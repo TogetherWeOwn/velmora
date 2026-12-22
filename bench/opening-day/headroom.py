@@ -16,8 +16,6 @@ TREND_DAYS = 7
 HORIZON_DAYS = 21
 SCOPE = re.compile(r"[a-z][a-z0-9-]{0,39}")
 
-# Numerators and denominators use the same unit. Multiple independent limits on
-# one resource are separate metrics so spare capacity cannot hide a hot shard.
 METRICS = {
     "usenet-connections": "connections",
     "usenet-post-throughput": "payload_bytes_per_second",
@@ -77,7 +75,6 @@ def forecast(history, day, peak, capacity):
     slope = linear_regression(range(TREND_DAYS), ratios).slope
     if slope <= 0:
         return peak
-    # A partial day can be lower than yesterday even as the peak trend rises.
     return min(1.0, max(peak, ratios[-1]) + slope * HORIZON_DAYS)
 
 

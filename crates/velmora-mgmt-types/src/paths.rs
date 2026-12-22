@@ -31,7 +31,7 @@
 //! | `usage_buckets` | `GET /v1/tenants/{t}/usage/buckets?after=&limit=` | `usage:read` |
 //! | `events` | `GET /v1/tenants/{t}/events?after=&limit=` (`not_served`) | `events:read` |
 //! | `objects` | `POST /v1/tenants/{t}/objects/list` | `objects:list` |
-//! | `presign` | `POST /v1/tenants/{t}/objects/presign` | `objects:presign_read` |
+//! | `presign` | `POST /v1/tenants/{t}/objects/presign` | `objects:presign_read`; `objects:presign_write`, confirmed, for a write op |
 //!
 //! "Confirmed" is the confirmed service token; every other call takes the
 //! standard one. The plane checks the scope only: `kofra-api` picks the
@@ -40,7 +40,6 @@
 
 use crate::ids::{valid_bucket_id, valid_key_id, valid_smoke_tenant_id, valid_tenant_id};
 
-/// The prefix of every path of the plane.
 pub const PREFIX: &str = "/v1";
 
 /// Method and path templates that answer `404 not_found` in the initial
@@ -60,7 +59,6 @@ pub fn tenants() -> String {
     format!("{PREFIX}/tenants")
 }
 
-/// `/v1/tenants/{t}` and `rest`, for an ordinary or smoke tenant ID.
 fn under(t: &str, rest: &str) -> Option<String> {
     (valid_tenant_id(t) || valid_smoke_tenant_id(t)).then(|| format!("{PREFIX}/tenants/{t}{rest}"))
 }
@@ -69,7 +67,6 @@ pub fn tenant(t: &str) -> Option<String> {
     under(t, "")
 }
 
-/// A tenant delete, with its hold.
 pub fn tenant_delete(t: &str, hold_days: u32) -> Option<String> {
     under(t, &format!("?hold_days={hold_days}"))
 }

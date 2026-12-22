@@ -1,10 +1,3 @@
-//! The rollback stamp: a catalogue that was restored to an earlier
-//! point is found from the safety bucket, closes for writes and stops
-//! its background jobs until a replay has ended.
-//!
-//! "Snapshot" here is a copy of every catalogue table inside the same
-//! SQLite database; "rollback" puts every table back to it.
-
 mod intent_support;
 mod service_support;
 
@@ -19,7 +12,6 @@ use velmora_bridge::*;
 
 const BUCKET: &str = "vault";
 
-/// Parents first.
 const TABLES: [&str; 16] = [
     "buckets",
     "access_keys",
@@ -56,8 +48,6 @@ fn snapshot(rig: &Rig) {
     }
 }
 
-/// Every table is as it was at the snapshot: what a Time Travel restore
-/// or an import of an older export does.
 fn rollback(rig: &Rig) {
     if rig.bridge.catalog.sql.dialect() == Dialect::Postgres {
         intent_support::rollback(rig);
@@ -89,7 +79,6 @@ async fn row(rig: &Rig) -> StampRow {
     rig.bridge.catalog.stamp("main").await.unwrap()
 }
 
-/// The raise found the catalogue behind its stamp.
 fn refused(raised: Result<()>) -> bool {
     matches!(raised, Err(BridgeError::Invalid(why)) if ERR_ROLLED_BACK.to_string().contains(why))
 }
@@ -101,7 +90,6 @@ fn behind(counter: u64) -> StampRow {
     }
 }
 
-/// Puts a stamp object as a raise would.
 async fn put_stamp(rig: &Rig, counter: u64) {
     let bucket = BucketId::new("-");
     let body = rig.now().0.to_string().into_bytes();
@@ -157,12 +145,10 @@ fn maintenance(rig: &mut Rig, mode: Maintenance) {
     Rc::get_mut(&mut rig.bridge).unwrap().cfg.maintenance = mode;
 }
 
-/// Runs the restore route to its end. Returns the body of its last call.
 async fn restore(rig: &Rig) -> Value {
     restore_with(rig, || ()).await
 }
 
-/// The same; `before_step` runs before every call that carries a cursor.
 async fn restore_with(rig: &Rig, before_step: impl Fn()) -> Value {
     let mut body = json!({ "since_ms": 0 });
     loop {
@@ -179,15 +165,10 @@ async fn restore_with(rig: &Rig, before_step: impl Fn()) -> Value {
     }
 }
 
-// ---------------------------------------------------------------------------
-// No false alarm
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_catalogue_is_not_locked_out() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // No row and no stamp object: nothing to be behind.
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
     assert_eq!(row(&rig).await.counter, None);
     rig.put(&signer, BUCKET, "a", b"a").await.expect(200);
@@ -198,7 +179,6 @@ async fn a_fresh_catalogue_is_not_locked_out() {
     assert_eq!(stamps(&rig), [stamp_key("main", 1)]);
     assert_eq!(stamp_key("main", 1), "rs/main/00000000000000000001");
 
-    // Each raise is one new object for a value the catalogue holds.
     rig.bridge.raise_stamp().await.unwrap();
     rig.bridge.dispatch().await.unwrap();
     assert_eq!(row(&rig).await, level(3));
@@ -216,13 +196,10 @@ async fn the_bucket_is_never_ahead_of_the_catalogue() {
     let rig = rig_selected();
     rig.bridge.raise_stamp().await.unwrap();
 
-    // The object cannot be put: the counter has moved, the bucket has
-    // not. That is the safe side, and the next raise covers it.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some(STAMP_PREFIX.to_string());
     assert!(rig.bridge.raise_stamp().await.is_err());
     assert_eq!(row(&rig).await, level(2));
     assert_eq!(stamps(&rig), [stamp_key("main", 1)]);
-    // The tick goes on without its stamp.
     let report = rig.bridge.dispatch().await.unwrap();
     assert!(report.stamp_failed && !report.rolled_back && report.permits_seeded);
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
@@ -233,14 +210,12 @@ async fn the_bucket_is_never_ahead_of_the_catalogue() {
     assert_eq!(stamps(&rig), [stamp_key("main", 1), stamp_key("main", 4)]);
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
 
-    // A counter that cannot be moved puts no object at all.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("UPDATE rollback_stamp", 0));
     assert!(rig.bridge.raise_stamp().await.is_err());
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
     assert_eq!(row(&rig).await, level(4));
     assert_eq!(stamps(&rig).len(), 2);
 
-    // A move from a value the counter has left changes nothing.
     assert!(!rig
         .bridge
         .catalog
@@ -255,7 +230,6 @@ async fn the_bucket_is_never_ahead_of_the_catalogue() {
         .unwrap());
     assert_eq!(row(&rig).await, level(4));
 
-    // The stamps of another catalogue over the same bucket do not count.
     let other = BucketId::new("-");
     let meta = BlobMeta {
         bucket: &other,
@@ -271,10 +245,6 @@ async fn the_bucket_is_never_ahead_of_the_catalogue() {
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
 }
 
-// ---------------------------------------------------------------------------
-// A rollback is found, closes the gate, and a replay opens it
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     let mut rig = rig_selected();
@@ -284,7 +254,6 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     rig.bridge.clock.advance_ms(1000);
     snapshot(&rig);
 
-    // After the restore point: a write, and the raise that covers it.
     rig.put(&signer, BUCKET, "b", b"b").await.expect(200);
     rig.bridge.raise_stamp().await.unwrap();
     assert_eq!(row(&rig).await, level(2));
@@ -294,8 +263,6 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     assert_eq!(row(&rig).await, level(1));
     get(&rig, &signer, "b").await.expect(404);
 
-    // The tick finds it before it does anything else, and does not move
-    // the counter: one more raise would have made the two level.
     let report = rig.bridge.dispatch().await.unwrap();
     assert!(report.rolled_back && !report.permits_seeded);
     assert_eq!(report.enqueued, 0);
@@ -309,7 +276,6 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     );
     assert_eq!(stamps(&rig).len(), 2);
 
-    // Writes are refused, reads are served, jobs do nothing.
     assert!(rig.bridge.catalogue_rolled_back().await.unwrap());
     rig.put(&signer, BUCKET, "c", b"c")
         .await
@@ -325,11 +291,9 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     let s = status(&rig).await;
     assert_eq!(s["catalogue_rolled_back"], true);
     assert_eq!(s["replay_unfinished"], true);
-    // It stays so over any number of ticks.
     assert!(rig.bridge.dispatch().await.unwrap().rolled_back);
     assert_eq!(row(&rig).await.counter, Some(1));
 
-    // The replay brings the write back and makes the two level.
     maintenance(&mut rig, Maintenance::Restore);
     restore(&rig).await;
     maintenance(&mut rig, Maintenance::Off);
@@ -343,9 +307,6 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     assert_eq!(status(&rig).await["catalogue_rolled_back"], false);
 }
 
-/// Runs `checked` up to its list call, lets `between` run to its end,
-/// then lets the list call go on: `checked` compares a counter it read
-/// before `between` with the objects that are there after it.
 async fn interleave<A, B>(rig: &Rig, checked: A, between: B) -> A::Output
 where
     A: std::future::Future,
@@ -354,7 +315,6 @@ where
     let safety = &rig.bridge.safety;
     safety.hold_list.set(true);
     let between = async {
-        // Bounded in time: a `checked` that makes no list call fails the test.
         safety.list_is_held().await;
         between.await;
         safety.release_list();
@@ -362,9 +322,6 @@ where
     tokio::join!(checked, between).0
 }
 
-/// Two raises at once: one reads the counter, the other moves it and
-/// puts its object, then the first one lists. The object it sees is no
-/// sign of a rollback.
 #[tokio::test(flavor = "current_thread")]
 async fn a_raise_beside_another_raise_is_not_a_rollback() {
     let rig = rig_selected();
@@ -389,7 +346,6 @@ async fn a_raise_beside_another_raise_is_not_a_rollback() {
     assert_eq!(stamps(&rig).len(), 6);
 }
 
-/// The same on a catalogue that has no counter yet.
 #[tokio::test(flavor = "current_thread")]
 async fn the_first_raise_beside_a_check_is_not_a_rollback() {
     let rig = rig_selected();
@@ -407,8 +363,6 @@ async fn the_first_raise_beside_a_check_is_not_a_rollback() {
     assert_eq!(row(&rig).await, level(2));
 }
 
-/// A rollback that happens between the read and the list call is still
-/// found: the counter is what was read, and an object is after it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_beside_a_check_is_found() {
     let rig = rig_selected();
@@ -416,7 +370,6 @@ async fn a_rollback_beside_a_check_is_found() {
     bridge.raise_stamp().await.unwrap();
     snapshot(&rig);
     let lost = async {
-        // Moves the counter and comes back to the same value.
         bridge.raise_stamp().await.unwrap();
         rollback(&rig);
     };
@@ -426,9 +379,6 @@ async fn a_rollback_beside_a_check_is_found() {
     assert!(row(&rig).await.rolled_back);
 }
 
-/// The same, with the other side slow in wall-clock time (as PostgreSQL
-/// round trips on a loaded runner are): the held list call waits for it,
-/// bounded in time, not in turns of the executor.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_beside_a_slow_check_is_found() {
     let rig = rig_selected();
@@ -451,9 +401,6 @@ async fn a_raise_on_a_rolled_back_catalogue_does_not_hide_it() {
     let rig = rig_selected();
     rig.bridge.raise_stamp().await.unwrap();
     snapshot(&rig);
-    // Exactly one raise is lost with the rollback: a raise that moved
-    // the counter first would find its own value already taken, put it
-    // again, and leave the two level.
     rig.bridge.raise_stamp().await.unwrap();
     rollback(&rig);
 
@@ -475,7 +422,6 @@ async fn a_catalogue_without_its_counter_is_behind_any_stamp() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.bridge.raise_stamp().await.unwrap();
-    // A restore from an export that has no counter row.
     sql(&rig, "DELETE FROM rollback_stamp;");
 
     assert!(rig.bridge.catalogue_rolled_back().await.unwrap());
@@ -505,10 +451,6 @@ async fn a_check_that_cannot_be_made_ends_the_tick() {
     assert!(stamps(&rig).is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// The replay and the stamp
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     let mut rig = rig_selected();
@@ -520,7 +462,6 @@ async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     rollback(&rig);
     assert!(rig.bridge.catalogue_rolled_back().await.unwrap());
 
-    // The end of an older replay does not make the stamp level.
     let catalog = &rig.bridge.catalog;
     let old = catalog
         .restore_begin(UnixMs(0), rig.now())
@@ -540,7 +481,6 @@ async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     assert_eq!(row(&rig).await.counter, Some(1));
     rig.put(&signer, BUCKET, "b", b"b").await.expect(503);
 
-    // The end of the one under way does, and never moves the counter down.
     assert!(catalog
         .restore_finish(run, rig.now(), 2, row(&rig).await.counter, "main")
         .await
@@ -553,8 +493,6 @@ async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     assert_eq!(row(&rig).await, level(2));
     rig.put(&signer, BUCKET, "b", b"b").await.expect(200);
 
-    // The route reads the newest stamp itself, also when the catalogue
-    // has no counter at all.
     rig.bridge.raise_stamp().await.unwrap();
     rig.bridge.raise_stamp().await.unwrap();
     sql(&rig, "DELETE FROM rollback_stamp;");
@@ -563,9 +501,6 @@ async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     assert_eq!(row(&rig).await, level(4));
 }
 
-/// A replay ended, and the catalogue was later rolled back to a point
-/// after it. The last call of that replay, sent again, is a cursor the
-/// catalogue knows; it reads no record. It must not open the catalogue.
 #[tokio::test(flavor = "current_thread")]
 async fn the_last_call_of_an_ended_replay_does_not_clear_a_later_rollback() {
     let mut rig = rig_selected();
@@ -574,7 +509,6 @@ async fn the_last_call_of_an_ended_replay_does_not_clear_a_later_rollback() {
     maintenance(&mut rig, Maintenance::Restore);
     let last = restore(&rig).await;
     assert!(last.get("cursor").is_some(), "{last}");
-    // Sent again while nothing happened: the same answer, as before.
     admin(&rig, Method::Post, "/restore", last.to_string().as_bytes())
         .await
         .expect(200);
@@ -602,16 +536,11 @@ async fn the_last_call_of_an_ended_replay_does_not_clear_a_later_rollback() {
     assert_eq!(status(&rig).await["catalogue_rolled_back"], true);
     get(&rig, &signer, "b").await.expect(404);
 
-    // A new replay reads the records and opens it.
     restore(&rig).await;
     assert!(!row(&rig).await.rolled_back);
     assert_eq!(get(&rig, &signer, "b").await.expect(200).body, b"b");
 }
 
-/// A replay ran, and the catalogue was later rolled back to a point
-/// where that replay had not ended yet. The rest of that replay reads
-/// none of the records written after it: its last call must not open
-/// the catalogue, and the tick says what happened.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
     let mut rig = rig_selected();
@@ -620,7 +549,6 @@ async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
     rig.bridge.dispatch().await.unwrap();
     rig.bridge.clock.advance_ms(1000);
 
-    // The snapshot that stays is the one before the last call.
     maintenance(&mut rig, Maintenance::Restore);
     let last = restore_with(&rig, || snapshot(&rig)).await;
     assert!(last.get("cursor").is_some(), "{last}");
@@ -639,8 +567,6 @@ async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
         assert_eq!(row(&rig).await, level(1));
         get(&rig, &signer, "b").await.expect(404);
         if tick_first {
-            // The replay is on record as not ended, so the tick sends
-            // nothing. It still looks at the bucket.
             let report = rig.bridge.dispatch().await.unwrap();
             assert!(report.rolled_back && !report.permits_seeded);
             assert!(rig.bridge.jobs.inner.sent().is_empty());
@@ -657,7 +583,6 @@ async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
     }
     maintenance(&mut rig, Maintenance::Restore);
 
-    // A new replay must not start later than the one that did not end.
     let later = json!({ "since_ms": 5000, "margin_ms": 0 }).to_string();
     let refused = admin(&rig, Method::Post, "/restore", later.as_bytes()).await;
     refused.expect(409);
@@ -673,17 +598,12 @@ async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
     assert_eq!(get(&rig, &signer, "b").await.expect(200).body, b"b");
     rig.put(&signer, BUCKET, "c", b"c").await.expect(200);
     assert!(!rig.bridge.dispatch().await.unwrap().rolled_back);
-    // Once a replay has ended, the next one starts where it is told to.
     maintenance(&mut rig, Maintenance::Restore);
     admin(&rig, Method::Post, "/restore", later.as_bytes())
         .await
         .expect(200);
 }
 
-/// The runbook closes a restored database with one statement file, then
-/// starts the replay from the restore point. That file must not look
-/// like a replay from the beginning that did not end; a replay that
-/// really did not end keeps its restore point through it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_starts_at_its_restore_point_after_the_runbook_statement() {
     let mut rig = rig_selected();
@@ -694,16 +614,13 @@ async fn a_replay_starts_at_its_restore_point_after_the_runbook_statement() {
         admin(rig, Method::Post, "/restore", body.as_bytes()).await
     };
 
-    // No replay ever ran on this database.
     arm_restore_fixture(rig);
     arm_restore_fixture(rig);
     begin(5000).await.expect(200);
-    // A replay ran to its end.
     restore(rig).await;
     arm_restore_fixture(rig);
     arm_restore_fixture(rig);
     begin(5000).await.expect(200);
-    // That one did not end.
     arm_restore_fixture(rig);
     let refused = begin(5001).await;
     refused.expect(409);
@@ -714,9 +631,6 @@ async fn a_replay_starts_at_its_restore_point_after_the_runbook_statement() {
     begin(4001).await.expect(409);
 }
 
-/// The last step reads the stamp, then ends the replay. A database that
-/// is brought back in between, to a point where that replay had not
-/// ended, must not be opened with what was read before.
 #[tokio::test(flavor = "current_thread")]
 async fn the_end_of_a_replay_holds_the_catalogue_to_the_counter_it_read() {
     let rig = rig_selected();
@@ -735,8 +649,6 @@ async fn the_end_of_a_replay_holds_the_catalogue_to_the_counter_it_read() {
     assert_eq!(row(&rig).await, level(2));
     assert!(!catalog.restore_pending().await.unwrap());
 
-    // The last step is sent again and reads the counter; then the
-    // database goes back.
     let seen = row(&rig).await.counter;
     rollback(&rig);
     assert!(!catalog
@@ -745,7 +657,6 @@ async fn the_end_of_a_replay_holds_the_catalogue_to_the_counter_it_read() {
         .unwrap());
     assert_eq!(row(&rig).await, level(1));
     assert!(catalog.restore_pending().await.unwrap());
-    // No row where one was read is the same.
     sql(&rig, "DELETE FROM rollback_stamp;");
     assert!(!catalog
         .restore_finish(run, rig.now(), 2, seen, "main")
@@ -753,7 +664,6 @@ async fn the_end_of_a_replay_holds_the_catalogue_to_the_counter_it_read() {
         .unwrap());
     assert_eq!(row(&rig).await.counter, None);
     assert!(catalog.restore_pending().await.unwrap());
-    // And a row where none was read.
     rollback(&rig);
     assert!(!catalog
         .restore_finish(run, rig.now(), 2, None, "main")
@@ -761,7 +671,6 @@ async fn the_end_of_a_replay_holds_the_catalogue_to_the_counter_it_read() {
         .unwrap());
     assert_eq!(row(&rig).await, level(1));
     assert!(catalog.restore_pending().await.unwrap());
-    // A level counter with a rollback on record does not open it either.
     sql(
         &rig,
         "UPDATE rollback_stamp SET counter = 2, rolled_back_at = 1;",
@@ -779,8 +688,6 @@ async fn the_end_of_a_replay_never_moves_the_counter_down() {
     let mut rig = rig_selected();
     rig.bridge.raise_stamp().await.unwrap();
     rig.bridge.raise_stamp().await.unwrap();
-    // Two values whose objects could not be put: the newest object is
-    // behind the counter.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some(STAMP_PREFIX.to_string());
     assert!(rig.bridge.raise_stamp().await.is_err());
     assert!(rig.bridge.raise_stamp().await.is_err());
@@ -792,7 +699,6 @@ async fn the_end_of_a_replay_never_moves_the_counter_down() {
     restore(&rig).await;
     assert_eq!(row(&rig).await, level(4));
 
-    // The same in the catalogue alone, for a replay that is under way.
     let catalog = &rig.bridge.catalog;
     let run = catalog
         .restore_begin(UnixMs(0), rig.now())
@@ -805,8 +711,6 @@ async fn the_end_of_a_replay_never_moves_the_counter_down() {
         .unwrap());
     assert_eq!(row(&rig).await, level(4));
 
-    // And a replay that has ended changes no stamp when it is ended
-    // again: a rollback found since stays on record.
     sql(&rig, "UPDATE rollback_stamp SET rolled_back_at = 1;");
     assert!(catalog
         .restore_finish(run, rig.now(), 9, row(&rig).await.counter, "main")
@@ -832,10 +736,6 @@ async fn the_newest_stamp_is_found_over_many_list_pages() {
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
 }
 
-// ---------------------------------------------------------------------------
-// Checks that fail, and checks beside something else
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_tick_whose_check_fails_sends_no_job() {
     let rig = rig_selected();
@@ -843,16 +743,13 @@ async fn a_tick_whose_check_fails_sends_no_job() {
     rig.put(&signer, BUCKET, "a", b"a").await.expect(200);
     rig.bridge.raise_stamp().await.unwrap();
     rig.bridge.jobs.inner.take();
-    // The tick has something to send.
     sql(&rig, "UPDATE outbox SET next_at = 0, sent_at = NULL;");
 
-    // The bucket cannot be listed.
     rig.bridge.safety.fail_list.set(true);
     assert!(rig.bridge.dispatch().await.is_err());
     rig.bridge.safety.fail_list.set(false);
     assert!(rig.bridge.jobs.inner.sent().is_empty());
 
-    // The stamp row cannot be read; every other statement works.
     let only_the_row = Some(("SELECT counter, rolled_back_at", 0));
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = only_the_row;
     assert!(!rig.bridge.catalog.restore_pending().await.unwrap());
@@ -866,8 +763,6 @@ async fn a_tick_whose_check_fails_sends_no_job() {
     assert!(!rig.bridge.jobs.inner.sent().is_empty());
 }
 
-/// The gate at the start of a request is read before its batch runs. A
-/// rollback that is recorded in between refuses the batch.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_recorded_after_the_gate_refuses_the_commit() {
     let rig = rig_selected();
@@ -906,8 +801,6 @@ async fn a_recorded_rollback_stops_the_counter() {
     assert_eq!(row(&rig).await, behind(1));
 }
 
-/// A write raises the stamp between the tick's check and the tick's own
-/// raise. The check was made: the tick goes on, without a raise.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tick_that_loses_its_raise_to_a_write_goes_on() {
     let rig = rig_selected();
@@ -921,15 +814,12 @@ async fn a_tick_that_loses_its_raise_to_a_write_goes_on() {
     assert_eq!(row(&rig).await, level(2));
     assert_eq!(stamps(&rig).len(), 2);
 
-    // A raise that must put its own object tries again.
     bridge.safety.list_first.set(true);
     let other = async { bridge.raise_stamp().await.unwrap() };
     interleave(&rig, bridge.raise_stamp(), other).await.unwrap();
     assert_eq!(row(&rig).await, level(4));
     assert_eq!(stamps(&rig).len(), 4);
 
-    // Lost to a restore of the database, which took the counter back:
-    // the check is made again and finds it.
     bridge.jobs.inner.take();
     snapshot(&rig);
     bridge.raise_stamp().await.unwrap();
@@ -941,8 +831,6 @@ async fn a_tick_that_loses_its_raise_to_a_write_goes_on() {
     assert_eq!(row(&rig).await, behind(4));
     assert_eq!(stamps(&rig).len(), 5);
 
-    // Lost to a raise, after which a check recorded a rollback: the
-    // counter moved up, and the tick ends all the same.
     sql(
         &rig,
         "UPDATE rollback_stamp SET counter = 5, rolled_back_at = NULL;",
@@ -958,8 +846,6 @@ async fn a_tick_that_loses_its_raise_to_a_write_goes_on() {
     assert_eq!(row(&rig).await, behind(6));
 }
 
-/// Garbage collection and eviction delete. Each looks at the bucket
-/// itself first, whatever the last tick saw.
 #[tokio::test(flavor = "current_thread")]
 async fn gc_and_eviction_check_the_stamp_before_they_delete() {
     let rig = rig_selected();
@@ -976,7 +862,6 @@ async fn gc_and_eviction_check_the_stamp_before_they_delete() {
     assert_eq!(bridge.evict_batch(0).await.unwrap(), 0);
     assert_eq!(row(&rig).await, behind(1));
 
-    // A check that cannot be made: the job comes back later.
     rollback(&rig);
     bridge.safety.fail_list.set(true);
     assert_ne!(bridge.run_job(&gc).await, JobOutcome::Ack);
@@ -984,8 +869,6 @@ async fn gc_and_eviction_check_the_stamp_before_they_delete() {
     assert_eq!(row(&rig).await, level(1));
 }
 
-/// The row keeps the id its objects are keyed by. Under another id the
-/// bucket would look empty and no rollback would ever be found.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stamp_of_another_catalogue_id_is_not_used() {
     let mut rig = rig_selected();
@@ -1040,10 +923,6 @@ async fn a_stamp_of_another_catalogue_id_is_not_used() {
     assert_eq!(s["catalogue_id_mismatch"], false);
     assert_eq!(s["catalogue_rolled_back"], false);
 }
-
-// ---------------------------------------------------------------------------
-// No delete removes a stamp or a reserved key
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn no_delete_removes_a_stamp_or_a_tenant_key() {

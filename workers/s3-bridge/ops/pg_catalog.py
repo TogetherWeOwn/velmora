@@ -50,7 +50,6 @@ ATTEMPT_ID = re.compile(r"[0-9a-f]{32}\Z")
 D1_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 F7_PREFIX = "cutover_f7:"
 R1B_PREFIX = "cutover_r1b:"
-# Last PG migration shipped at the D1 freeze (2026-11-28, c7b955e9).
 CUTOVER_BASELINE = "0003"
 # These baseline relation names are not visible in the D1 replay: SQLite
 # uses different implicit index names and does not have identity sequences.
@@ -374,7 +373,6 @@ class AdditiveStatement:
             if historical:
                 self.historical_index_predicate()
             else:
-                # LEAST/GREATEST are restricted to index keys and CHECKs.
                 self.expression(names=True, calls=INDEX_CALLS)
         self.indexes.add((table, index))
 
@@ -710,7 +708,6 @@ def boundary_data(read, receipt):
 
 
 def sqlite_boundaries(db, receipt):
-    # sqlite3.Row preserves types and allows name lookup without copying BLOBs.
     original = db.row_factory
     try:
         db.row_factory = sqlite3.Row

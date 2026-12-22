@@ -1,4 +1,3 @@
-//! Opt-in retry of generations held by the fresh publication gate.
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::stream::{self, StreamExt};
@@ -16,8 +15,6 @@ const AFTER_KEY: &str = "rc/held-after";
 const QUOTA: usize = JOB_COPIES / 4;
 const MAX_AGE_MS: i64 = 6 * 60 * 60 * 1000;
 
-/// A pass uses at most one held slice. Retrying the first queue job
-/// after a send failure must not rotate through a second slice.
 #[derive(Default, Deserialize, Serialize)]
 struct Rotation {
     pass: i64,
@@ -55,7 +52,6 @@ pub(super) fn retain(
     } else {
         BTreeSet::new()
     };
-    // Take the holds first: stale/ordinary prefixes must never evict a hold.
     let mut result: BTreeMap<_, _> = holds
         .iter()
         .map(|key| {
@@ -67,7 +63,6 @@ pub(super) fn retain(
     if trust_prefixes {
         let room = SWEEP_RECORDS - result.len();
         let kept = |key: &str| minted_ms(key).is_some_and(|ms| ms >= since) || holds.contains(key);
-        // The wait of a held record rides on its hold's slot.
         let (waits, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = saved
             .into_iter()
             .filter(|(key, _)| kept(waiting_record(key).unwrap_or(key)))
@@ -85,8 +80,6 @@ impl Known {
 }
 
 impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
-    /// Save a request before forgetting why it was needed. One write
-    /// suffices for every hold relinquished by this job.
     pub(super) async fn ask_for_held_walk(&self, known: &mut Known) -> bool {
         if !known.walk_requested {
             known.walk_requested = self.save_time(WANT_KEY, self.clock.now()).await.is_ok();
@@ -203,8 +196,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             budget.copies += 1;
             let expired = pass.0.saturating_sub(*written) >= MAX_AGE_MS;
 
-            // Not read again while the plan it waits for is not over
-            // there, until expiry makes a point repair due.
             let waiting = known.waiting(key).filter(|_| !expired);
             if let Some(plan) = waiting {
                 if self.arrived(plan).await == Some(false) {
@@ -217,8 +208,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 }
             }
 
-            // Point read from the bounded hold list: never list the old
-            // generation range. Use the same fresh publication gate below.
             let started = self.clock.now();
             let read = self.read_generation(key, None, true).await;
             budget.timing.generation_reads += 1;
@@ -281,8 +270,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             };
             let oversized = cost > remaining;
             if oversized && !first {
-                // This is the first candidate next pass. Only its sizing
-                // read was charged here; it cannot exceed this pass's slice.
                 break;
             }
             budget.copy_limit = if oversized { JOB_COPIES } else { QUOTA };
@@ -303,8 +290,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 .await;
             budget.copy_limit = JOB_COPIES;
             if chunk.finished == 0 {
-                // Keep a bounded prefix when the 250-op or time limit was
-                // hit, even when only the segmented head/segments remain.
                 known.keep_for_retry(key, place.plans as usize, of);
             }
             last = Some(key);
@@ -318,11 +303,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 pass: pass.0,
                 key: key.clone(),
             };
-            // The small safe-key record always serializes.
             let bytes = serde_json::to_vec(&mark).unwrap_or_default();
             known.mark_failed |= put_mark(self.safety, AFTER_KEY, bytes).await.is_err();
         }
-        // The successor resumes the normal fresh sweep, not another held slice.
         if outage {
             Walked::Outage
         } else {

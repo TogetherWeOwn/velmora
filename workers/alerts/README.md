@@ -96,7 +96,7 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
 2. **State database.** `wrangler d1 create velmora-alerts`, then
    `wrangler d1 migrations apply velmora-alerts --remote`.
 3. **Production config.** The protected `deploy alerts (production)` job in
-   `.github/workflows/ci.yml` compares the checked-out alerts revision to
+   `.github/workflows/deploy-production.yml` compares the checked-out alerts revision to
    the active version. It retains the active Worker's sender and state
    database and takes these variables from the production environment:
    - `VELMORA_HYPERDRIVE_READ_ID`, shared with the S3 Worker;

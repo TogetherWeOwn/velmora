@@ -1,5 +1,3 @@
-//! GetObject: only authenticated plaintext read from R2 is served.
-
 mod nntp_support;
 mod service_support;
 
@@ -46,12 +44,7 @@ async fn get_range<N: NntpConnector + 'static>(
     get(rig, signer, key, &[("range", range)]).await
 }
 
-async fn observed_get<N: NntpConnector + 'static>(
-    rig: &Rig<N>,
-    req: S3Request,
-    stage: &str,
-    size: &str,
-) -> Resp {
+async fn get_point<N: NntpConnector + 'static>(rig: &Rig<N>, req: S3Request) -> (Point, Resp) {
     let mut get = GetObservation::default();
     let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
     let point = request_point(
@@ -68,11 +61,169 @@ async fn observed_get<N: NntpConnector + 'static>(
         },
         1,
     );
+    (point, Resp::collect(resp).await)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_verified_read_of_the_probe_bucket_gets_the_probe_route() {
+    let probe = velmora_bridge::metrics::PROBE_BUCKET;
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(probe).await;
+    let signed = |name: &str| {
+        signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(name, "fixture.txt"),
+            &[],
+            &[],
+            Vec::new(),
+        )
+    };
+    let (missing, _) = get_point(&rig, signed(probe).into_request()).await;
+    assert_eq!(missing.blobs[3], "probe");
+    rig.put(&signer, probe, "fixture.txt", b"x")
+        .await
+        .expect(200);
+    let (served, resp) = get_point(&rig, signed(probe).into_request()).await;
+    resp.expect(200);
+    assert_eq!(served.blobs[3], "probe");
+    assert_eq!(served.analytics_blobs().nth(7), Some("safety"));
+
+    let (ungranted, _) = get_point(&rig, signed("other-bkt").into_request()).await;
+    assert_eq!(ungranted.blobs[3], "s3");
+    // A request without a signature never is.
+    let mut unsigned = signed(probe).into_request();
+    unsigned
+        .headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+    let (unsigned, _) = get_point(&rig, unsigned).await;
+    assert_eq!(unsigned.blobs[3], "s3");
+}
+
+async fn observed_get<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    req: S3Request,
+    stage: &str,
+    size: &str,
+) -> Resp {
+    let (point, resp) = get_point(rig, req).await;
+    // blob8 is the serving tier; what a failure reports of it is tested
+    // with the tiers.
     assert_eq!(
-        point.analytics_blobs().skip(5).collect::<Vec<_>>(),
+        point.analytics_blobs().skip(5).take(2).collect::<Vec<_>>(),
         [stage, size]
     );
-    Resp::collect(resp).await
+    resp
+}
+
+/// The `req` point of one signed request: its blobs, and the response.
+async fn point_of<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    signer: &Signer,
+    path: &str,
+    query: &[(&str, &str)],
+) -> (Vec<String>, Resp) {
+    let req = signer
+        .sign(rig.now(), Method::Get, path, query, &[], Vec::new())
+        .into_request();
+    let (point, resp) = get_point(rig, req).await;
+    let blobs = point.analytics_blobs().map(str::to_owned).collect();
+    (blobs, resp)
+}
+
+/// The tier a GET of `key` reports: blob8, after blob6 and blob7 that
+/// are empty because the request did not fail.
+async fn tier_of<N: NntpConnector + 'static>(rig: &Rig<N>, signer: &Signer, key: &str) -> String {
+    let (blobs, resp) = point_of(rig, signer, &path(BUCKET, key), &[]).await;
+    resp.expect(200);
+    assert_eq!(blobs[..4], ["req", "GET", "2xx", "s3"]);
+    assert_eq!(blobs[5..7], ["", ""], "{blobs:?}");
+    assert_eq!(blobs.len(), 8, "{blobs:?}");
+    blobs[7].clone()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_get_point_names_the_tier_that_served_its_first_byte() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    let body = pattern(21, 200_000);
+    rig.put(&signer, BUCKET, "k", &body).await.expect(200);
+    let (_, extents) = rig.live(&bucket, "k").await.unwrap();
+    let extent = &extents[0];
+
+    // A fresh object has its safety copy only.
+    assert_eq!(tier_of(&rig, &signer, "k").await, "safety");
+    // A cache copy the catalogue does not count is read only after the
+    // cold path was tried: the time to the first byte was the cold one.
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_exec(
+            "UPDATE extents SET safety_state = 'released' WHERE id = ?1",
+            &[SqlValue::Text(extent.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    warm_cache(&rig, &bucket, extent).await;
+    assert_eq!(tier_of(&rig, &signer, "k").await, "cold");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_get_point_says_cold_and_the_next_one_cache() {
+    let cold = cold_rig().await;
+    let rig = &cold.rig;
+    let body = pattern(22, 300_000);
+    let extent = cold.put_and_post("cold.bin", &body).await;
+    evict(rig, &extent).await;
+    assert_eq!(tier_of(rig, &cold.signer, "cold.bin").await, "cold");
+    // The fill left a counted cache copy.
+    assert_eq!(tier_of(rig, &cold.signer, "cold.bin").await, "cache");
+    let req = cold
+        .signer
+        .sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "cold.bin"),
+            &[],
+            &[("range", "bytes=10-20")],
+            Vec::new(),
+        )
+        .into_request();
+    let mut get = GetObservation::default();
+    let resp = Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
+    assert_eq!(resp.status, 206);
+    assert_eq!(get.tier().map(|t| t.code()), Some("cache"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_point_says_list() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"x").await.expect(200);
+    let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[("list-type", "2")]).await;
+    resp.expect(200);
+    assert_eq!(blobs[5..], ["", "", "list"]);
+    // Bucket sub-resource reads are catalogue-only answers too.
+    for query in ["location", "versioning"] {
+        let (blobs, resp) = point_of(&rig, &signer, &format!("/{BUCKET}"), &[(query, "")]).await;
+        resp.expect(200);
+        assert_eq!(blobs[5..], ["", "", "list"], "{query}");
+    }
+    // A HEAD or a PUT has no tier: its point keeps five blobs.
+    let req = signer
+        .sign(
+            rig.now(),
+            Method::Head,
+            &path(BUCKET, "k"),
+            &[],
+            &[],
+            vec![],
+        )
+        .into_request();
+    let mut get = GetObservation::default();
+    Rc::clone(&rig.bridge).handle_observed(req, &mut get).await;
+    assert_eq!(get.tier(), None);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -93,15 +244,11 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         )
     };
     let sql = &rig.bridge.catalog.sql;
-    // The key, the bucket, the grant, the generation and the extents of
-    // the range are one read: it fails at authentication.
     *sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     observed_get(&rig, req().into_request(), "auth", "unknown")
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
-    // A generation that cannot be read fails the lookup, once the
-    // request is authenticated.
     for size in [-1, 7] {
         sql.inner
             .fixture_exec(
@@ -120,8 +267,6 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         }
     }
 
-    // A two-byte range of a large object is classed by the object, not
-    // by the Range header or the XML response's length.
     sql.inner
         .fixture_exec(
             "UPDATE generations SET size = ?1, content_json = 'null' WHERE id = ?2",
@@ -145,8 +290,6 @@ async fn get_catalogue_and_range_planning_failures_keep_their_error_responses() 
         .expect(403);
 }
 
-/// Commits `parts` as one object of several extents, the way a completed
-/// multipart upload leaves it, and returns the extents.
 async fn commit_parts<N: NntpConnector + 'static>(
     rig: &Rig<N>,
     signer: &Signer,
@@ -154,7 +297,6 @@ async fn commit_parts<N: NntpConnector + 'static>(
     key: &str,
     parts: &[&[u8]],
 ) -> Vec<ExtentRow> {
-    // A one-extent PUT supplies the row shapes.
     rig.put(signer, BUCKET, "template", b"t").await.expect(200);
     let (template, template_extents) = rig.live(bucket, "template").await.unwrap();
     let bridge = &rig.bridge;
@@ -224,7 +366,6 @@ async fn commit_parts<N: NntpConnector + 'static>(
     extents
 }
 
-/// Copies an extent's safety blob into the cache.
 async fn warm_cache<N: NntpConnector + 'static>(rig: &Rig<N>, bucket: &Bucket, extent: &ExtentRow) {
     let blob = rig.bridge.safety.stored(&extent.id.safety_key()).unwrap();
     rig.bridge
@@ -288,14 +429,12 @@ async fn put_get_round_trip() {
     );
     assert_eq!(rig.bridge.budget.in_use(), 0);
 
-    // An empty object.
     rig.put(&signer, BUCKET, "empty", b"").await.expect(200);
     let resp = get(&rig, &signer, "empty", &[]).await;
     resp.expect(200);
     assert!(resp.body.is_empty());
     assert_eq!(resp.header("content-length"), Some("0"));
 
-    // A key that was never written, and one that was deleted.
     get(&rig, &signer, "absent", &[])
         .await
         .expect_error(404, "NoSuchKey");
@@ -334,13 +473,11 @@ async fn reserved_key_roundtrip() {
             .await
             .expect(200);
     }
-    // Every key reads back its own bytes, so no two collapsed together.
     for (i, key) in keys.iter().enumerate() {
         let resp = get(&rig, &signer, key, &[]).await;
         resp.expect(200);
         assert_eq!(resp.text(), format!("body {i}"), "{key}");
     }
-    // Near misses are different keys.
     for near in [
         "with+space/and+more.txt",
         "plus sign key",
@@ -360,7 +497,6 @@ async fn reserved_key_roundtrip() {
 async fn ranges_within_one_extent() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // Several encryption chunks.
     let body = pattern(11, 400_000);
     rig.put(&signer, BUCKET, "k", &body).await.expect(200);
 
@@ -409,12 +545,12 @@ async fn ranges_across_extent_boundaries() {
     assert_eq!(resp.header("content-length"), Some("310001"));
 
     for (range, start, end) in [
-        ("bytes=149999-150000", 149_999usize, 150_000usize), // first boundary
-        ("bytes=149990-220010", 149_990, 220_010),           // all three
-        ("bytes=150000-220000", 150_000, 220_000),           // exactly the middle
-        ("bytes=220000-220001", 220_000, 220_001),           // second boundary
-        ("bytes=0-149999", 0, 149_999),                      // exactly the first
-        ("bytes=220001-", 220_001, 310_000),                 // exactly the last
+        ("bytes=149999-150000", 149_999usize, 150_000usize),
+        ("bytes=149990-220010", 149_990, 220_010),
+        ("bytes=150000-220000", 150_000, 220_000),
+        ("bytes=220000-220001", 220_000, 220_001),
+        ("bytes=0-149999", 0, 149_999),
+        ("bytes=220001-", 220_001, 310_000),
         ("bytes=-100000", 210_001, 310_000),
     ] {
         let resp = get_range(&rig, &signer, "multi", range).await;
@@ -469,7 +605,6 @@ async fn read_conditions() {
     .expect_error(412, "PreconditionFailed");
 }
 
-/// Every `cache-control` value of `resp`.
 fn cache_controls(resp: &Resp) -> Vec<&str> {
     resp.headers
         .iter()
@@ -478,10 +613,6 @@ fn cache_controls(resp: &Resp) -> Vec<&str> {
         .collect()
 }
 
-/// The edge in front of the Worker compresses or rewrites text responses
-/// and then drops `Content-Length` and drops or weakens `ETag`. Every
-/// object answer (HEAD, GET, range GET, 304) is marked `no-transform`,
-/// with the exact length and the strong ETag beside it.
 #[tokio::test(flavor = "current_thread")]
 async fn object_responses_forbid_edge_transforms() {
     let rig = rig_selected();
@@ -560,7 +691,6 @@ async fn object_responses_forbid_edge_transforms() {
         assert_eq!(resp.header("etag"), Some(etag.as_str()), "HEAD 304 {key}");
     }
 
-    // Other content types are marked too; an empty object as well.
     rig.call(
         &signer,
         Method::Put,
@@ -604,7 +734,6 @@ async fn held_extent_uses_one_safety_get_and_falls_back_to_cache() {
         cache_gets
     );
 
-    // With only the cache copy left, the read still succeeds.
     warm_cache(&rig, &bucket, extent).await;
     rig.bridge
         .safety
@@ -618,8 +747,6 @@ async fn held_extent_uses_one_safety_get_and_falls_back_to_cache() {
     assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
 }
 
-/// A live pointer that names another key's generation is never served as
-/// the object it was asked for, on a GET or a HEAD.
 #[tokio::test(flavor = "current_thread")]
 async fn a_live_pointer_to_another_key_is_refused() {
     let rig = rig_selected();
@@ -654,9 +781,6 @@ async fn a_live_pointer_to_another_key_is_refused() {
     get(&rig, &signer, "second", &[]).await.expect(200);
 }
 
-/// A live generation that does not decode answers only an authorized
-/// request with an error: a bad signature and a key without a grant are
-/// refused as they are for any object.
 #[tokio::test(flavor = "current_thread")]
 async fn an_undecodable_generation_does_not_change_a_refusal() {
     let rig = rig_selected();
@@ -697,9 +821,6 @@ async fn an_undecodable_generation_does_not_change_a_refusal() {
         .expect_error(500, "InternalError");
 }
 
-/// The extents a read looks up with its generation are a guess at what
-/// the body needs: one that does not decode never answers in place of a
-/// condition or a range the request is judged by.
 #[tokio::test(flavor = "current_thread")]
 async fn an_undecodable_extent_does_not_change_a_condition() {
     let rig = rig_selected();
@@ -726,7 +847,6 @@ async fn an_undecodable_extent_does_not_change_a_condition() {
     get(&rig, &signer, "odd", &[("if-match", "\"0000\"")])
         .await
         .expect_error(412, "PreconditionFailed");
-    // A malformed range: the lookup reads the extents of the whole object.
     get_range(&rig, &signer, "odd", "bytes=abc")
         .await
         .expect_error(416, "InvalidRange");
@@ -745,7 +865,6 @@ async fn tampered_copy_is_never_served() {
     let extent = &extents[0];
     warm_cache(&rig, &bucket, extent).await;
 
-    // A flipped bit in the safety copy: the cache copy answers instead.
     assert!(rig
         .bridge
         .safety
@@ -756,14 +875,12 @@ async fn tampered_copy_is_never_served() {
     let resp = get_range(&rig, &signer, "k", "bytes=0-99").await;
     assert_eq!(resp.expect(206).body, body[..100]);
 
-    // A truncated safety copy is a miss as well.
     assert!(rig
         .bridge
         .safety
         .corrupt(&extent.id.safety_key(), |b| b.truncate(500)));
     assert_eq!(get(&rig, &signer, "k", &[]).await.expect(200).body, body);
 
-    // Both copies tampered and nothing posted: an error, never the bytes.
     assert!(rig
         .bridge
         .cache
@@ -775,7 +892,6 @@ async fn tampered_copy_is_never_served() {
         "The object cannot be read right now. Please try again."
     );
     assert!(resp.header("retry-after").is_some());
-    // A range that avoids the damaged chunk still authenticates.
     let resp = get_range(&rig, &signer, "k", "bytes=199000-199999").await;
     assert_eq!(resp.expect(206).body, body[199_000..]);
     assert_eq!(rig.bridge.budget.in_use(), 0);
@@ -846,7 +962,6 @@ async fn a_later_extent_that_cannot_be_read_ends_the_stream_with_an_error() {
     assert_eq!(resp.body, parts[0], "only verified bytes were sent");
     assert_eq!(resp.header("content-length"), Some("200000"));
 
-    // When the first extent is the unreadable one, the status says so.
     let resp = get_range(&rig, &signer, "multi", "bytes=100000-100009").await;
     resp.expect_error(503, "ServiceUnavailable");
     assert_eq!(rig.bridge.budget.in_use(), 0);
@@ -891,7 +1006,6 @@ async fn unread_body_stays_charged_to_the_budget() {
         Rc::clone(&rig.bridge).handle(req.into_request())
     };
 
-    // One extent: the plaintext waiting to be pulled is charged, exactly.
     let resp = open("single", None).await;
     assert_eq!(resp.status, 200);
     assert_eq!(budget.in_use(), 100_000);
@@ -902,13 +1016,11 @@ async fn unread_body_stays_charged_to_the_budget() {
     assert_eq!(budget.in_use(), 0, "released once the bytes are pulled");
     assert!(body.next().await.is_none());
 
-    // A range holds only the range.
     let resp = open("single", Some("bytes=10-19")).await;
     assert_eq!(budget.in_use(), 10);
     drop(resp);
     assert_eq!(budget.in_use(), 0, "released when the body is dropped");
 
-    // Several extents: only the piece that is ready is held, one at a time.
     let resp = open("multi", None).await;
     assert_eq!(budget.in_use(), 100_000);
     let RespBody::Stream(mut body) = resp.body else {
@@ -920,7 +1032,6 @@ async fn unread_body_stays_charged_to_the_budget() {
     assert_eq!(budget.in_use(), 0);
     assert!(body.next().await.is_none());
 
-    // Unread bodies count against later requests.
     let held: Vec<_> = [open("single", None).await, open("multi", None).await]
         .into_iter()
         .collect();
@@ -935,10 +1046,6 @@ async fn unread_body_stays_charged_to_the_budget() {
     assert_eq!(budget.in_use(), 0);
     get(&rig, &signer, "single", &[]).await.expect(200);
 }
-
-// ---------------------------------------------------------------------------
-// Cold reads
-// ---------------------------------------------------------------------------
 
 struct Cold {
     rig: Rig<TcpConnector>,
@@ -1005,10 +1112,7 @@ async fn frozen_get_refuses_cold_extents_before_headers_or_writes() {
         }
     }
 
-    // A seeded plan and an active DO client are enough to exercise the
-    // permit failure. No fixture server or NNTP socket is needed.
     let mut cfg = config(vec![provider_at("127.0.0.1:9".parse().unwrap())]);
-    // The mixed request would ordinarily fan out, the single cold one would not.
     cfg.get_fanout_bytes = Some(4);
     let rig = rig_with(NoNntp, cfg);
     let bridge = Rc::try_unwrap(rig.bridge).ok().unwrap();
@@ -1117,8 +1221,6 @@ async fn frozen_warm_get_skips_a_due_hot_hit_flush() {
         let flushes = Rc::clone(&flushes);
         Rc::new(move |work| flushes.borrow_mut().push(work))
     };
-    // The first hit on this test thread would flush immediately. Run the
-    // identical request unfrozen afterwards to prove the flush was due.
     for frozen in [true, false] {
         sql.frozen.set(frozen);
         let req = signer.sign(
@@ -1130,7 +1232,7 @@ async fn frozen_warm_get_skips_a_due_hot_hit_flush() {
             vec![],
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(Rc::clone(&spawner)),
@@ -1196,7 +1298,6 @@ async fn frozen_revocation_does_not_leave_a_durable_record() {
     assert_eq!(sql.frozen_write_attempts.get(), 0);
     assert!(rig.bridge.catalog.access_key_exists(AKID).await.unwrap());
 
-    // Restore maintenance alone intentionally still permits revocation.
     sql.frozen.set(false);
     assert_eq!(Rc::clone(&rig.bridge).handle(revoke()).await.status, 204);
     assert!(revocation_recorded(&rig.bridge.safety, AKID).await.unwrap());
@@ -1207,14 +1308,10 @@ async fn cold_rig() -> Cold {
     cold_rig_with(2, None).await
 }
 
-/// A cold-read rig whose provider allows `max_conns` connections and whose
-/// byte budget polls with `sleeper` (none: nothing ever waits).
 async fn cold_rig_with(max_conns: u32, sleeper: Option<Sleeper>) -> Cold {
     cold_rig_on(max_conns, sleeper, None).await
 }
 
-/// The same, on a host that runs the body of a GET as a task of its own
-/// when there is a `spawner`.
 async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<Spawner>) -> Cold {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
@@ -1253,7 +1350,6 @@ async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<S
 }
 
 impl Cold {
-    /// PUTs `body` and runs the posting stage for its extent.
     async fn put_and_post(&self, key: &str, body: &[u8]) -> ExtentRow {
         let rig = &self.rig;
         rig.put(&self.signer, BUCKET, key, body).await.expect(200);
@@ -1263,7 +1359,6 @@ impl Cold {
         extent
     }
 
-    /// Runs the posting stage for one extent of a committed generation.
     async fn post(&self, generation: &GenerationId, extent: &ExtentRow) {
         let rig = &self.rig;
         let catalog = &rig.bridge.catalog;
@@ -1291,7 +1386,6 @@ impl Cold {
 async fn cold_read_refills_the_cache_from_usenet() {
     let cold = cold_rig().await;
     let rig = &cold.rig;
-    // Three articles.
     let body = pattern(13, 1_500_000);
     let extent = cold.put_and_post("cold.bin", &body).await;
     assert_eq!(cold.server.posted_count().await, 3);
@@ -1304,16 +1398,13 @@ async fn cold_read_refills_the_cache_from_usenet() {
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     resp.expect(200);
     assert!(resp.body == body, "cold read returned other bytes");
-    // Every slot the provider has (two) was used, under four sockets.
     assert_eq!(rig.bridge.nntp.connects(), connects + 2);
     assert_eq!(rig.bridge.nntp.live(), 0);
 
-    // The verified ciphertext is now in the cache, and only there.
     let cached = rig.bridge.cache.stored(&extent.id.cache_key()).unwrap();
     assert_eq!(sha256(&cached.bytes), extent.cipher_sha256);
     assert!(rig.bridge.safety.keys().iter().all(|k| k.starts_with("m/")));
 
-    // The next reads are served from the cache without a session.
     let resp = get_range(rig, &cold.signer, "cold.bin", "bytes=999990-1000009").await;
     assert_eq!(resp.expect(206).body, body[999_990..=1_000_009]);
     assert!(get(rig, &cold.signer, "cold.bin", &[]).await.body == body);
@@ -1355,9 +1446,6 @@ async fn an_internal_presigned_get_uses_the_verified_cold_fill() {
     assert_eq!(sha256(&cached.bytes), extent.cipher_sha256);
 }
 
-/// An object of several extents on Usenet only: every extent posted and
-/// evicted, except those of `keep` (left in the cache) and of `lost`
-/// (evicted without ever being posted).
 async fn cold_parts(
     cold: &Cold,
     key: &str,
@@ -1470,8 +1558,6 @@ async fn cold_get_can_fill_the_next_extent_while_the_first_put_waits() {
                 &[],
                 Vec::new(),
             );
-            // Keep polling the request while waiting: a PostgreSQL
-            // catalogue needs the request driven before it starts any fill.
             let handle = Box::pin(Rc::clone(&rig.bridge).handle(req.into_request()));
             let second_filled = Box::pin(eventually(
                 "the second extent was filled beside the first",
@@ -1627,9 +1713,6 @@ async fn cold_get_is_slowed_down_when_the_budget_cannot_cover_the_fill_copy() {
     evict(rig, &extent).await;
     let budget = &rig.bridge.budget;
     let pulled = Rc::new(RefCell::new(budget.try_charge(0).unwrap()));
-    // Leave room for the plaintext by itself, but one byte short of
-    // the plaintext plus the ciphertext. The competing operation has
-    // pulled live bytes and must account for them even under pressure.
     let competing = budget.capacity() - (body.len() as u64 + extent.cipher_size - 1);
     nntp_support::before_body({
         let pulled = Rc::downgrade(&pulled);
@@ -1647,8 +1730,6 @@ async fn cold_get_is_slowed_down_when_the_budget_cannot_cover_the_fill_copy() {
     assert_eq!(rig.bridge.budget.in_use(), competing);
 }
 
-/// Sets the hot-tier counts of `extent` as release, fill and eviction
-/// leave them.
 async fn count_copies(rig: &Rig<TcpConnector>, extent: &ExtentRow, cache: bool, safety: bool) {
     let bytes = |counted: bool| {
         SqlValue::Int(if counted {
@@ -1676,7 +1757,6 @@ async fn count_copies(rig: &Rig<TcpConnector>, extent: &ExtentRow, cache: bool, 
         .unwrap();
 }
 
-/// R2 GETs of `extent` in (CACHE, SAFETY), and CACHE PUTs.
 fn r2_ops(rig: &Rig<TcpConnector>, extent: &ExtentRow) -> (u64, u64, usize) {
     (
         rig.bridge.cache.gets_under(&extent.id.cache_key()),
@@ -1693,15 +1773,12 @@ async fn released_extent_reads_only_the_copies_the_catalogue_counts() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     let range = "bytes=70000-140000";
 
-    // Only the safety copy is counted: one SAFETY GET, no cache probe.
     count_copies(rig, &extent, false, true).await;
     let (cache, safety, puts) = r2_ops(rig, &extent);
     let resp = get_range(rig, &cold.signer, "cold.bin", range).await;
     assert_eq!(resp.expect(206).body, body[70_000..=140_000]);
     assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts));
 
-    // Evicted from R2: no misses before the fill, then one PUT and the
-    // readback of the requested span.
     evict(rig, &extent).await;
     count_copies(rig, &extent, false, false).await;
     let (cache, safety, puts) = r2_ops(rig, &extent);
@@ -1710,12 +1787,10 @@ async fn released_extent_reads_only_the_copies_the_catalogue_counts() {
     assert_eq!(r2_ops(rig, &extent), (cache + 1, safety, puts + 1));
     assert!(cached(rig, &extent));
 
-    // The fill counted itself: the next read is one CACHE GET, no PUT.
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     assert_eq!(resp.expect(200).body, body);
     assert_eq!(r2_ops(rig, &extent), (cache + 2, safety, puts + 1));
 
-    // A count that outlived its copy costs one miss, then the cold path.
     rig.bridge
         .cache
         .delete(&extent.id.cache_key())
@@ -1732,7 +1807,6 @@ async fn an_uncounted_copy_serves_a_read_that_finds_no_provider_slot() {
     let rig = &cold.rig;
     let body = pattern(31, 300_000);
     let extent = cold.put_and_post("cold.bin", &body).await;
-    // The safety copy stays in R2 but is not counted.
     count_copies(rig, &extent, false, false).await;
     let _held = hold_all_slots(rig).await;
     let (cache, safety, puts) = r2_ops(rig, &extent);
@@ -1753,7 +1827,6 @@ async fn an_uncounted_copy_serves_a_read_whose_cache_fill_failed() {
     let (cache, safety, puts) = r2_ops(rig, &extent);
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     assert_eq!(resp.expect(200).body, body);
-    // The other store answers. The refused write is never read back.
     assert_eq!(r2_ops(rig, &extent), (cache, safety + 1, puts + 1));
     assert!(!cached(rig, &extent));
     assert_eq!(rig.bridge.budget.in_use(), 0);
@@ -1765,7 +1838,6 @@ async fn a_failed_fill_never_reads_back_the_store_it_wrote_to() {
     let rig = &cold.rig;
     let body = pattern(33, 300_000);
     let extent = cold.put_and_post("cold.bin", &body).await;
-    // The only R2 copy is an uncounted blob under the key the fill writes.
     warm_cache(rig, &cold.bucket, &extent).await;
     rig.bridge
         .safety
@@ -1788,7 +1860,6 @@ async fn a_fill_that_never_sent_its_write_leaves_the_copy_readable() {
     let rig = &cold.rig;
     let body = pattern(34, 300_000);
     let extent = cold.put_and_post("cold.bin", &body).await;
-    // The only R2 copy is an uncounted blob under the key the fill writes.
     warm_cache(rig, &cold.bucket, &extent).await;
     rig.bridge
         .safety
@@ -1796,7 +1867,6 @@ async fn a_fill_that_never_sent_its_write_leaves_the_copy_readable() {
         .await
         .unwrap();
     count_copies(rig, &extent, false, false).await;
-    // The count before the write fails: no write is sent.
     rig.bridge
         .catalog
         .sql
@@ -1822,7 +1892,6 @@ async fn a_confirmed_fill_whose_count_failed_is_read_back() {
         .await
         .unwrap();
     count_copies(rig, &extent, false, false).await;
-    // The PUT is confirmed, then the count after it fails.
     rig.bridge
         .catalog
         .sql
@@ -1842,7 +1911,6 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
     let rig = &cold.rig;
     let body = pattern(36, 300_000);
     let extent = cold.put_and_post("cold.bin", &body).await;
-    // An intact SAFETY copy that is not counted.
     count_copies(rig, &extent, false, false).await;
     let bridge = Rc::downgrade(&rig.bridge);
     rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
@@ -1851,8 +1919,6 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
     let (cache, safety, puts) = r2_ops(rig, &extent);
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
     assert_eq!(resp.expect(200).body, body);
-    // The failed CACHE readback (not counted) is not tried again: a
-    // second one would succeed and count. SAFETY answers.
     assert!(
         !rig.bridge.cache.fail_next_get.get(),
         "readback was attempted"
@@ -1861,9 +1927,6 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// The next extent's catalogue lookups run while the previous extent's
-/// connections are still open: a lookup that stalls must not keep them
-/// past their permits. They are closed when the idle timer fires.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
     stalled_lookup_closes_connections("SELECT 0 AS packed").await;
@@ -1874,22 +1937,16 @@ async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
     stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
 }
 
-/// A piece read ahead without a fill holds no connection while the
-/// piece before it is still being filled: nothing would watch it then.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_piece_read_ahead_ends_its_connections() {
     read_ahead_ends_its_connections(false).await;
 }
 
-/// The same when the piece read ahead fails after its Usenet read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_piece_read_ahead_ends_its_connections() {
     read_ahead_ends_its_connections(true).await;
 }
 
-/// Two cold extents: the first fills, and its CACHE put is held while
-/// the second is read ahead without a fill, or with a key that does not
-/// open it when `broken_key`.
 async fn read_ahead_ends_its_connections(broken_key: bool) {
     let local = tokio::task::LocalSet::new();
     let test = async {
@@ -1899,11 +1956,8 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
         let rig = &cold.rig;
         let parts = [pattern(141, 300_000), pattern(142, 300_000)];
         let extents = cold_parts(&cold, "ahead", &parts, &[], &[]).await;
-        // The first was read just now and fills; the second was never
-        // read again and is served without a fill.
+        rig.bridge.clock.advance_secs(1);
         for (n, (extent, read_at)) in extents.iter().zip([rig.now().0, 0]).enumerate() {
-            // A broken key is found once the copies the catalogue counts
-            // (both missing) have been tried and Usenet has been read.
             let counted = broken_key && n == 1;
             count_copies(rig, extent, counted, counted).await;
             rig.bridge
@@ -1963,11 +2017,9 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
     local.run_until(test).await;
 }
 
-/// A two-extent cold GET whose second `stalled` query never answers.
 async fn stalled_lookup_closes_connections(stalled: &'static str) {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // Only the connections' idle timer fires, after 200 ms.
         let sleeper = timed_sleeper(|ms| match ms {
             PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
             _ => 200,
@@ -1979,7 +2031,6 @@ async fn stalled_lookup_closes_connections(stalled: &'static str) {
         for extent in &extents {
             count_copies(rig, extent, false, false).await;
         }
-        // The first extent's lookup answers; the second one's stalls.
         let sql = &rig.bridge.catalog.sql;
         sql.stall_query_matching.set(Some((stalled, 1)));
         let req = cold.signer.sign(
@@ -2042,8 +2093,6 @@ async fn a_released_piece_taken_back_is_not_filled_twice() {
         let RespBody::Stream(mut body) = resp.body else {
             panic!("a GET body is a stream");
         };
-        // The second piece is filled ahead, then taken back while the
-        // reader is away. Made again, it is read from its fill.
         eventually("the piece is taken back", || {
             cached(rig, &extents[1]) && rig.bridge.nntp.live() == 0
         })
@@ -2069,8 +2118,6 @@ async fn an_uncounted_copy_is_read_when_usenet_cannot_serve() {
     rig.put(&signer, BUCKET, "k", &body).await.expect(200);
     let (_, extents) = rig.live(&bucket, "k").await.unwrap();
     let extent = &extents[0];
-    // Released with nothing counted and never posted: the cold path has
-    // no articles, so the uncounted safety copy answers.
     rig.bridge
         .catalog
         .sql
@@ -2158,16 +2205,12 @@ async fn cold_fanout_child_reads_each_requested_extent_from_cache() {
     }
 }
 
-/// A body of several cold extents is read over one set of connections
-/// where it is produced ahead of its reader, and every extent is in the
-/// cache when the body ends.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_keeps_its_connections_from_extent_to_extent() {
     let local = tokio::task::LocalSet::new();
     let test = async {
         let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
         let rig = &cold.rig;
-        // Two articles each.
         let parts = [
             pattern(71, 1_000_000),
             pattern(72, 900_000),
@@ -2181,7 +2224,6 @@ async fn a_cold_body_keeps_its_connections_from_extent_to_extent() {
         resp.expect(200);
         assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
         assert!(resp.body == parts.concat());
-        // Both slots of the provider, once: not once per extent.
         assert_eq!(rig.bridge.nntp.connects(), connects + 2);
         assert_eq!(rig.bridge.nntp.live(), 0);
         assert!(extents.iter().all(|e| cached(rig, e)));
@@ -2190,9 +2232,6 @@ async fn a_cold_body_keeps_its_connections_from_extent_to_extent() {
     local.run_until(test).await;
 }
 
-/// Where the body runs only while its reader asks, nobody watches the
-/// time between two pieces: the connections are ended before each piece
-/// is handed over, so none sits idle on a slot that runs out.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_read_on_demand_keeps_no_connection_between_pieces() {
     let cold = cold_rig().await;
@@ -2215,8 +2254,6 @@ async fn a_cold_body_read_on_demand_keeps_no_connection_between_pieces() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// An extent that is in the cache, between two that are not, ends the
-/// connections: they are not kept idle past their slots.
 #[tokio::test(flavor = "current_thread")]
 async fn a_warm_extent_ends_the_connections_of_a_cold_body() {
     let cold = cold_rig().await;
@@ -2239,11 +2276,6 @@ async fn a_warm_extent_ends_the_connections_of_a_cold_body() {
     assert_eq!(rig.bridge.budget.in_use(), 0);
 }
 
-/// The piece handed over is charged until it is pulled, and nothing
-/// else is: its ciphertext went to the cache beside the hand-over. No
-/// connection is open while a piece waits for a reader that nobody
-/// watches. The last piece comes after its cache write; a body that is
-/// dropped gives everything back.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_holds_one_piece_and_no_connection_while_it_waits() {
     tokio::task::LocalSet::new()
@@ -2252,10 +2284,6 @@ async fn a_cold_body_holds_one_piece_and_no_connection_while_it_waits() {
 }
 
 async fn cold_body_waits_for_reader() {
-    // Without a spawner, this producer is only polled by the reader, so
-    // waiting after the headers cannot finish its outstanding cache write.
-    // A spawner without a sleeper lets the write finish but does not enable
-    // read-ahead: the producer settles and waits for the next pull.
     let cold = cold_rig_on(2, None, Some(local_spawner())).await;
     let rig = &cold.rig;
     let parts = [
@@ -2314,14 +2342,12 @@ async fn cold_body_waits_for_reader() {
     assert!(cached(rig, &extents[1]) && !cached(rig, &extents[2]));
     assert_eq!(rig.bridge.nntp.live(), 0);
 
-    // The last piece: nothing is left to do after it.
     assert_eq!(body.next().await.unwrap().unwrap(), parts[2]);
     assert!(extents.iter().all(|e| cached(rig, e)));
     assert_eq!(rig.bridge.nntp.live(), 0);
     assert_eq!(budget.in_use(), 0);
     assert!(body.next().await.is_none());
 
-    // A reader that goes away after the first piece.
     for extent in &extents {
         evict(rig, extent).await;
     }
@@ -2333,48 +2359,340 @@ async fn cold_body_waits_for_reader() {
     drop(body);
     assert_eq!(budget.in_use(), 0);
     assert_eq!(rig.bridge.nntp.live(), 0);
-    // Its slots are free again at the latest when they expire; the next
-    // read does not depend on them.
     rig.bridge.clock.advance_secs(60);
     let resp = get(rig, &cold.signer, "multi", &[]).await;
     assert!(resp.expect(200).body == parts.concat());
 }
 
-/// With room for one extent and no more, the body is read all the same:
-/// each cache write ends before the next extent is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_without_room_beside_the_cache_write_reads_one_extent_at_a_time() {
-    let cold = cold_rig().await;
-    let rig = &cold.rig;
-    let parts = [
-        pattern(80, 300_000),
-        pattern(81, 300_000),
-        pattern(82, 300_000),
-    ];
-    let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
-    let step = extents
-        .iter()
-        .map(|e| velmora_bridge::fetch::cold_step_bytes(e.cipher_size, rig.bridge.cfg.cold_sockets))
-        .max()
-        .unwrap();
-    let held = rig
-        .bridge
-        .budget
-        .try_charge(rig.bridge.cfg.inflight_budget_bytes - step)
-        .unwrap();
-
-    let resp = get(rig, &cold.signer, "multi", &[]).await;
-    resp.expect(200);
-    assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
-    assert!(resp.body == parts.concat());
-    assert!(extents.iter().all(|e| cached(rig, e)));
-    drop(held);
-    assert_eq!(rig.bridge.budget.in_use(), 0);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(80, 300_000),
+                pattern(81, 300_000),
+                pattern(82, 300_000),
+                pattern(83, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+            let step = extents
+                .iter()
+                .map(|e| {
+                    velmora_bridge::fetch::cold_step_bytes(
+                        e.cipher_size,
+                        rig.bridge.cfg.cold_sockets,
+                    )
+                })
+                .max()
+                .unwrap();
+            let budget = &rig.bridge.budget;
+            let held = budget.try_charge(budget.capacity() - step).unwrap();
+            let third_requested = track_extent_reads(rig, &extents[2], None).await;
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let mut body = open_cold_stream(&cold, None).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the second fill is held", || cache.held.get()).await;
+            assert_eq!(third_requested.get(), 0);
+            *cache.hold_put_prefix.borrow_mut() = None;
+            for part in &parts[1..] {
+                assert_eq!(&body.next().await.unwrap().unwrap(), part);
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(third_requested.get(), 1);
+            assert!(extents.iter().all(|e| cached(rig, e)));
+            drop(held);
+            assert_eq!(budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
 }
 
-/// A later extent that Usenet does not have ends the body with an error
-/// after the bytes before it. What was read is in the cache, and the
-/// connections are ended before the error is handed over.
+#[tokio::test(flavor = "current_thread")]
+async fn a_prefetched_fill_overlaps_the_following_fetch_when_the_reader_is_ready() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(100, 300_000),
+                pattern(101, 300_000),
+                pattern(102, 300_000),
+                pattern(103, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
+            for extent in &extents {
+                count_copies(rig, extent, false, false).await;
+            }
+            let third_requested = track_extent_reads(rig, &extents[2], None).await;
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let puts = cache.puts.borrow().len();
+            let previous: Vec<_> = extents.iter().map(|extent| r2_ops(rig, extent)).collect();
+
+            let mut body = open_cold_stream(&cold, None).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the second fill is held", || cache.held.get()).await;
+            assert_eq!(third_requested.get(), 0, "the reader is still busy");
+            let expect_overlap = async {
+                eventually("the third extent is fetched beside the second fill", || {
+                    third_requested.get() > 0
+                })
+                .await;
+                assert!(!cached(rig, &extents[1]));
+                assert!(!cached(rig, &extents[2]));
+                *cache.hold_put_prefix.borrow_mut() = None;
+            };
+            let read_rest = async {
+                for part in &parts[1..] {
+                    assert_eq!(&body.next().await.unwrap().unwrap(), part);
+                }
+                assert!(body.next().await.is_none());
+            };
+            futures_util::future::join(read_rest, expect_overlap).await;
+            assert_eq!(third_requested.get(), 1);
+            assert_eq!(cache.puts.borrow().len(), puts + extents.len());
+            for (extent, (cache_before, safety_before, _)) in extents.iter().zip(previous) {
+                let (cache_after, safety_after, _) = r2_ops(rig, extent);
+                assert_eq!(
+                    (cache_after, safety_after),
+                    (cache_before + 1, safety_before)
+                );
+            }
+            assert_eq!(rig.bridge.budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
+async fn track_extent_reads(
+    rig: &Rig<TcpConnector>,
+    extent: &ExtentRow,
+    release_first: Option<Rc<tokio::sync::Notify>>,
+) -> Rc<Cell<u32>> {
+    let plan = rig.bridge.catalog.stored_plan(&extent.id).await.unwrap();
+    assert_eq!(plan.rows.len(), 1);
+    let message_id = plan.rows[0].message_id.trim_matches(['<', '>']).to_owned();
+    let reads = Rc::new(Cell::new(0));
+    nntp_support::before_body({
+        let reads = Rc::clone(&reads);
+        move |_, id| {
+            if id.trim_matches(['<', '>']) != message_id {
+                return None;
+            }
+            reads.set(reads.get() + 1);
+            let release = release_first.as_ref().filter(|_| reads.get() == 1)?;
+            let release = Rc::clone(release);
+            Some(Box::pin(async move { release.notified().await }))
+        }
+    });
+    reads
+}
+
+async fn open_cold_stream(
+    cold: &Cold,
+    hit_flush: Option<Spawner>,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>>> + Unpin {
+    let rig = &cold.rig;
+    let req = cold.signer.sign(
+        rig.now(),
+        Method::Get,
+        &path(BUCKET, "multi"),
+        &[],
+        &[],
+        Vec::new(),
+    );
+    let response = Rc::clone(&rig.bridge)
+        .handle_observed_with_background(req.into_request(), &mut Default::default(), hit_flush)
+        .await;
+    assert_eq!(response.status, 200);
+    let RespBody::Stream(body) = response.body else {
+        panic!("a GET body is a stream");
+    };
+    body
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adjacent_pieces_of_the_same_extent_share_one_cold_fetch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cold = cold_rig_on(2, Some(real_sleeper()), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            let parts = [
+                pattern(104, 300_000),
+                pattern(105, 300_000),
+                pattern(106, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[0], &[]).await;
+            count_copies(rig, &extents[0], false, true).await;
+            count_copies(rig, &extents[1], false, false).await;
+            rig.bridge
+                .catalog
+                .sql
+                .inner
+                .fixture_exec(
+                    "UPDATE generation_extents SET extent_id = ?1 WHERE extent_id = ?2",
+                    &[
+                        SqlValue::Text(extents[1].id.as_str().into()),
+                        SqlValue::Text(extents[2].id.as_str().into()),
+                    ],
+                )
+                .await
+                .unwrap();
+            let reads = track_extent_reads(rig, &extents[1], None).await;
+            let cache = &rig.bridge.cache;
+            *cache.hold_put_prefix.borrow_mut() = Some(extents[1].id.cache_key());
+            let mut body = open_cold_stream(&cold, None).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            eventually("the shared extent is being filled", || cache.held.get()).await;
+            *cache.hold_put_prefix.borrow_mut() = None;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[1]);
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[1]);
+            assert!(body.next().await.is_none());
+            assert_eq!(reads.get(), 1);
+            assert_eq!(rig.bridge.budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_read_ahead_is_cached_on_a_client_stall() {
+    prefetch_survives_current_interruption(true, ReadAheadOrder::FetchFirst).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_completed_read_ahead_is_kept_when_the_current_fill_recovers() {
+    prefetch_survives_current_interruption(false, ReadAheadOrder::FetchFirst).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_in_progress_read_ahead_is_cached_on_a_client_stall() {
+    prefetch_survives_current_interruption(true, ReadAheadOrder::CurrentFirst).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_in_progress_read_ahead_is_kept_when_the_current_fill_recovers() {
+    prefetch_survives_current_interruption(false, ReadAheadOrder::CurrentFirst).await;
+}
+
+enum ReadAheadOrder {
+    FetchFirst,
+    CurrentFirst,
+}
+
+async fn prefetch_survives_current_interruption(stall: bool, order: ReadAheadOrder) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let expire = Rc::new(tokio::sync::Notify::new());
+            let expired = Rc::new(Cell::new(false));
+            let real = real_sleeper();
+            let sleeper: Sleeper = {
+                let expire = Rc::clone(&expire);
+                let expired = Rc::clone(&expired);
+                Rc::new(move |ms| {
+                    if ms == PIECE_WAIT_MS {
+                        let expire = Rc::clone(&expire);
+                        let expired = Rc::clone(&expired);
+                        Box::pin(async move {
+                            expire.notified().await;
+                            expired.set(true);
+                        })
+                    } else {
+                        real(ms)
+                    }
+                })
+            };
+            let mut cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+            Rc::get_mut(&mut cold.rig.bridge).unwrap().cfg.hot_ctl.mode =
+                velmora_bridge::config::HotCtlMode::Shadow;
+            let hit_flushes = Rc::new(Cell::new(0));
+            let hit_flush: Spawner = {
+                let hit_flushes = Rc::clone(&hit_flushes);
+                Rc::new(move |_| hit_flushes.set(hit_flushes.get() + 1))
+            };
+            let rig = &cold.rig;
+            let parts = [
+                pattern(67, 300_000),
+                pattern(68, 300_000),
+                pattern(69, 300_000),
+                pattern(70, 300_000),
+            ];
+            let extents = cold_parts(&cold, "multi", &parts, &[0, 1], &[]).await;
+            count_copies(rig, &extents[0], false, true).await;
+            for extent in &extents[1..] {
+                count_copies(rig, extent, false, false).await;
+            }
+            let release_fetch = matches!(order, ReadAheadOrder::CurrentFirst)
+                .then(|| Rc::new(tokio::sync::Notify::new()));
+            let third_reads = track_extent_reads(rig, &extents[2], release_fetch.clone()).await;
+            let cache = &rig.bridge.cache;
+            let second_key = extents[1].id.cache_key();
+            let budget = &rig.bridge.budget;
+            *cache.hold_put_prefix.borrow_mut() = Some(second_key);
+            let mut body = open_cold_stream(&cold, Some(hit_flush)).await;
+            assert_eq!(body.next().await.unwrap().unwrap(), parts[0]);
+            assert_eq!(hit_flushes.get(), 1, "the first piece is a warm hit");
+            let current_charge = 2 * extents[1].cipher_size;
+            let next_fill_charge = 2 * extents[2].cipher_size;
+            eventually(
+                "the second PUT is held and the third fetch has started",
+                || {
+                    cache.held.get()
+                        && third_reads.get() == 1
+                        && (release_fetch.is_some()
+                            || budget.in_use() == current_charge + next_fill_charge)
+                },
+            )
+            .await;
+            let next_charge = budget.in_use() - current_charge;
+            assert!(!cached(rig, &extents[2]));
+            let (_, safety_before, _) = r2_ops(rig, &extents[1]);
+            if !stall {
+                cache.fail_next_get.set(true);
+            }
+            *cache.hold_put_prefix.borrow_mut() = None;
+            if stall {
+                eventually("the second piece waits for the reader", || {
+                    budget.in_use() == parts[1].len() as u64 + next_charge
+                })
+                .await;
+                expire.notify_one();
+                eventually("the reader's deadline expires", || expired.get()).await;
+            }
+            if let Some(release_fetch) = release_fetch {
+                if !stall {
+                    eventually("the second readback has failed", || {
+                        !cache.fail_next_get.get()
+                    })
+                    .await;
+                }
+                release_fetch.notify_one();
+            }
+            if stall {
+                eventually("the third fill settles and releases its charge", || {
+                    cached(rig, &extents[2]) && budget.in_use() == 0 && rig.bridge.nntp.live() == 0
+                })
+                .await;
+                rig.bridge.clock.advance_secs(16 * 60);
+            }
+            for part in &parts[1..] {
+                assert_eq!(&body.next().await.unwrap().unwrap(), part);
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(hit_flushes.get(), 1, "the cold fills count only as misses");
+            if !stall {
+                assert_eq!(r2_ops(rig, &extents[1]).1, safety_before + 1);
+            }
+            assert_eq!(third_reads.get(), 1);
+            assert_eq!(budget.in_use(), 0);
+            assert_eq!(rig.bridge.nntp.live(), 0);
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_that_fails_leaves_the_cache_what_it_read_and_no_connection() {
     thread_local! {
@@ -2419,15 +2737,12 @@ async fn a_cold_body_that_fails_leaves_the_cache_what_it_read_and_no_connection(
     );
 }
 
-/// Spawns on the `LocalSet` the test runs in.
 fn local_spawner() -> Spawner {
     Rc::new(|task| {
         tokio::task::spawn_local(task);
     })
 }
 
-/// On a host that can spawn, the body is produced by a task beside its
-/// reader: the bytes, the cache and what is held at the end are the same.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_produced_by_a_task_is_the_same_body() {
     let local = tokio::task::LocalSet::new();
@@ -2440,7 +2755,6 @@ async fn a_cold_body_produced_by_a_task_is_the_same_body() {
             pattern(93, 1_100_000),
             pattern(94, 300_000),
         ];
-        // The third still has a copy, the others are on Usenet only.
         let extents = cold_parts(&cold, "multi", &parts, &[2], &[]).await;
 
         let resp = get(rig, &cold.signer, "multi", &[]).await;
@@ -2448,13 +2762,11 @@ async fn a_cold_body_produced_by_a_task_is_the_same_body() {
         assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
         assert!(resp.body == parts.concat());
         for (i, extent) in extents.iter().enumerate() {
-            // The third was served from the copy it had.
             assert!(i == 2 || cached(rig, extent));
         }
         assert_eq!(rig.bridge.nntp.live(), 0);
         assert_eq!(rig.bridge.budget.in_use(), 0);
 
-        // A range that begins inside one extent and ends inside another.
         for extent in &extents {
             evict(rig, extent).await;
         }
@@ -2465,9 +2777,6 @@ async fn a_cold_body_produced_by_a_task_is_the_same_body() {
     local.run_until(test).await;
 }
 
-/// The task runs one piece ahead of its reader and no further, and a
-/// body that is dropped takes the task's work along at once: nothing
-/// stays charged for a client that went away.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_produced_by_a_task_stops_with_its_reader() {
     let local = tokio::task::LocalSet::new();
@@ -2495,8 +2804,6 @@ async fn a_cold_body_produced_by_a_task_stops_with_its_reader() {
             panic!("a GET body is a stream");
         };
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
-        // The reader is away: the task goes on to the second piece and
-        // stays there.
         for _ in 0..200 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             if cached(rig, &extents[1]) {
@@ -2519,7 +2826,6 @@ async fn a_cold_body_produced_by_a_task_stops_with_its_reader() {
     local.run_until(test).await;
 }
 
-/// Polls until `done` holds, for two seconds at most.
 async fn eventually(what: &str, done: impl Fn() -> bool) {
     for _ in 0..400 {
         if done() {
@@ -2530,16 +2836,10 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     panic!("never happened: {what}");
 }
 
-/// A piece that was produced ahead and is not taken in time is taken
-/// back: a reader that stalls holds none of the byte budget and no
-/// provider slot, and nothing more is read for it. When it asks again,
-/// the piece is produced again and the body is the same.
 #[tokio::test(flavor = "current_thread")]
 async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // The wait for the reader is 20 ms here; the other timers take
-        // the time they say.
         let sleeper = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
             true => 20,
             false => ms.into(),
@@ -2571,7 +2871,7 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             Vec::new(),
         );
         let resp = Rc::clone(&rig.bridge)
-            .handle_observed_with_hit_flush(
+            .handle_observed_with_background(
                 req.into_request(),
                 &mut Default::default(),
                 Some(flush),
@@ -2581,8 +2881,6 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
         let RespBody::Stream(mut body) = resp.body else {
             panic!("a GET body is a stream");
         };
-        // The answer holds the first piece. The reader stalls before
-        // it takes that one, and again later.
         let mut next = 0;
         for (ahead, held) in [(1, parts[0].len() as u64), (3, 0)] {
             eventually("the piece is taken back", || {
@@ -2598,7 +2896,6 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
                 !cached(rig, &extents[ahead + 1]),
                 "nothing is read for a reader that is away"
             );
-            // It takes all there is, and one more that it waits for.
             while next <= ahead {
                 assert!(body.next().await.unwrap().unwrap() == parts[next]);
                 next += 1;
@@ -2618,6 +2915,8 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
             work.await;
         }
         let cat = &rig.bridge.catalog;
+        let counted = velmora_bridge::testkit::take_hot_counters();
+        cat.hot_counters_add(&counted).await.unwrap();
         assert_eq!(
             cat.hot_ctl_load(&[velmora_bridge::hotctl::HIT_KEY])
                 .await
@@ -2639,16 +2938,10 @@ async fn a_piece_that_waits_too_long_is_taken_back_and_produced_again() {
     local.run_until(test).await;
 }
 
-/// A reader that let a piece wait too long gets nothing ahead until it
-/// asks for a piece soon after it took the one before: each piece is
-/// then made when it is asked for, so a slow reader does not have every
-/// extent read once to be taken back and once more to be served. A
-/// reader that is quick again gets pieces ahead again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_reader_gets_each_piece_when_it_asks_until_it_is_quick_again() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // The wait for the reader is 20 ms here.
         let sleeper = timed_sleeper(|ms| match ms == PIECE_WAIT_MS {
             true => 20,
             false => ms.into(),
@@ -2685,13 +2978,10 @@ async fn a_slow_reader_gets_each_piece_when_it_asks_until_it_is_quick_again() {
         .await;
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
         assert!(body.next().await.unwrap().unwrap() == parts[1]);
-        // The reader is slow again: nothing is read for it meanwhile.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert!(!cached(rig, &extents[2]), "nothing is made ahead");
         assert_eq!(rig.bridge.budget.in_use(), 0);
         assert_eq!(rig.bridge.nntp.live(), 0);
-        // It asks for two pieces one right after the other: the pieces
-        // after them are made ahead again.
         assert!(body.next().await.unwrap().unwrap() == parts[2]);
         assert!(body.next().await.unwrap().unwrap() == parts[3]);
         eventually("the next piece is made ahead", || cached(rig, &extents[4])).await;
@@ -2705,17 +2995,10 @@ async fn a_slow_reader_gets_each_piece_when_it_asks_until_it_is_quick_again() {
     local.run_until(test).await;
 }
 
-/// A body that is produced ahead of a reader that keeps up holds a
-/// piece or the room for the next one at every moment. A request that
-/// waits for more room than is left beside one piece is served all the
-/// same: the body charges for its next piece in turn, after the request
-/// that waited before it, and goes on when there is room again.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_ahead_of_its_reader_lets_a_waiting_request_have_its_room() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // A look for room takes the 100 ms it says, the other timers as
-        // in `real_sleeper`.
         let real = real_sleeper();
         let sleeper: Sleeper = Rc::new(move |ms| match ms {
             CHARGE_POLL_MS => Box::pin(tokio::time::sleep(std::time::Duration::from_millis(100))),
@@ -2728,9 +3011,6 @@ async fn a_body_ahead_of_its_reader_lets_a_waiting_request_have_its_room() {
         let extents = commit_parts(rig, &cold.signer, &cold.bucket, "warm", &slices).await;
         let cipher = extents.iter().map(|e| e.cipher_size).max().unwrap();
         let budget = &rig.bridge.budget;
-        // Room for one piece that waits and for making one more; the
-        // other request needs all of it but 100,000 bytes, so it fits
-        // only while the body holds nothing.
         let room = cipher + 650_000;
         let other = budget.try_charge(budget.capacity() - room).unwrap();
         let req = cold.signer.sign(
@@ -2750,7 +3030,6 @@ async fn a_body_ahead_of_its_reader_lets_a_waiting_request_have_its_room() {
             budget.in_use() == other.bytes() + 600_000
         })
         .await;
-        // The other request is served once and gives its room back.
         let served = Rc::new(Cell::new(false));
         let (bridge, slot) = (Rc::clone(&rig.bridge), Rc::clone(&served));
         tokio::task::spawn_local(async move {
@@ -2758,11 +3037,6 @@ async fn a_body_ahead_of_its_reader_lets_a_waiting_request_have_its_room() {
             assert_eq!(charge.bytes(), room - 100_000);
             slot.set(true);
         });
-        // It waits by now, and looks for room every 100 ms. The reader
-        // takes a piece every 50 ms, between those looks: a body that
-        // did not wait its turn would have made the next piece each
-        // time before the other request looked, which would never see
-        // the room.
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         assert!(!served.get());
         for part in &parts[..7] {
@@ -2777,9 +3051,6 @@ async fn a_body_ahead_of_its_reader_lets_a_waiting_request_have_its_room() {
     local.run_until(test).await;
 }
 
-/// A request that waits for nearly the whole budget does not hold back
-/// a body it has room beside: a small object is read at once, piece
-/// after piece, while the large request still waits.
 #[tokio::test(flavor = "current_thread")]
 async fn a_small_body_does_not_wait_for_a_large_request_that_waits() {
     let local = tokio::task::LocalSet::new();
@@ -2790,8 +3061,6 @@ async fn a_small_body_does_not_wait_for_a_large_request_that_waits() {
         let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         commit_parts(rig, &cold.signer, &cold.bucket, "small", &slices).await;
         let budget = &rig.bridge.budget;
-        // The large request has no room beside the other one, and all
-        // of the small body fits beside it.
         let other = budget.try_charge(200_000).unwrap();
         let large = budget.capacity() - 100_000;
         let served = Rc::new(Cell::new(false));
@@ -2820,7 +3089,6 @@ async fn a_small_body_does_not_wait_for_a_large_request_that_waits() {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         assert!(body.next().await.is_none());
-        // No piece waited a turn (5 s) or for room (20 s).
         assert!(began.elapsed() < std::time::Duration::from_secs(2));
         assert!(!served.get(), "the large request still waits");
         drop(other);
@@ -2829,15 +3097,10 @@ async fn a_small_body_does_not_wait_for_a_large_request_that_waits() {
     local.run_until(test).await;
 }
 
-/// A body that has begun waits for room longer than a request that has
-/// sent nothing: its reader has a part already, and an end after one
-/// wait would be an error in the middle of a download.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_that_has_begun_waits_longer_for_room() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // The room is given back at the 300th look for it: a wait and a
-        // half.
         let looks = Rc::new(Cell::new(0u32));
         let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
         let real = real_sleeper();
@@ -2871,8 +3134,6 @@ async fn a_body_that_has_begun_waits_longer_for_room() {
             panic!("a GET body is a stream");
         };
         eventually("a piece is made ahead", || budget.in_use() == 600_000).await;
-        // Another request takes all the rest: the last piece has no
-        // room, also once the two before it are taken.
         *taken.borrow_mut() = budget.try_charge(budget.capacity() - 600_000);
         assert!(taken.borrow().is_some());
         looks.set(0);
@@ -2886,8 +3147,6 @@ async fn a_body_that_has_begun_waits_longer_for_room() {
     local.run_until(test).await;
 }
 
-/// A request that has sent nothing waits for room once and is then told
-/// to slow down: only a body that has begun waits longer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_request_that_has_sent_nothing_waits_for_room_once() {
     let looks = Rc::new(Cell::new(0u32));
@@ -2918,17 +3177,10 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
     assert!(get(rig, &cold.signer, "k", &[]).await.expect(200).body == body);
 }
 
-/// A read that found every provider slot taken waits for room in turn
-/// before it tries again, as a request that waits for room: a body that
-/// runs ahead of its reader, and holds a piece or the room for the next
-/// one at every moment, lets it have the room, and it is served while
-/// that body still runs.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_reader() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // A look for room and a look for a slot take 100 ms; the looks
-        // for a slot are counted.
         let slot_looks = Rc::new(Cell::new(0u32));
         let real = real_sleeper();
         let n = Rc::clone(&slot_looks);
@@ -2952,9 +3204,6 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         evict(rig, &extent).await;
         let held = hold_all_slots(rig).await;
         let budget = &rig.bridge.budget;
-        // The cold read fits only while the body holds nothing; the
-        // body has room for one piece that waits and for making one
-        // more.
         let need =
             velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
         let room = need + 50_000;
@@ -2995,12 +3244,6 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
             }
             *slot.borrow_mut() = Some(all);
         });
-        // The reader of the body takes a piece every 50 ms, between the
-        // looks of the cold read. Once that has found no slot, the
-        // slots are given back. A read that only looked for room, and
-        // was not waited for, would find it by chance after some
-        // forty pieces or when the body has ended; this one has it
-        // after six.
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         let mut held = Some(held);
         let mut taken = 0;
@@ -3031,15 +3274,10 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
     local.run_until(test).await;
 }
 
-/// A body that waits for room in the byte budget ends its connections
-/// before their slots run out, and reads on once the room is there.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_body_that_waits_for_room_does_not_sit_on_its_slots() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        // Expire the idle connections after the reader consumes the first
-        // piece and another request holds the budget. Real catalogue I/O
-        // must not make the idle timer fire before the test reaches that state.
         let idle = Rc::new(tokio::sync::Notify::new());
         let timer = idle.clone();
         let sleeper: Sleeper = Rc::new(move |ms| {
@@ -3061,8 +3299,6 @@ async fn a_cold_body_that_waits_for_room_does_not_sit_on_its_slots() {
         ];
         let extents = cold_parts(&cold, "multi", &parts, &[], &[]).await;
         let budget = &rig.bridge.budget;
-        // Reserve room for exactly one cold fetch before the producer can
-        // run ahead. Both engines must reach the same one-piece state.
         let need = velmora_bridge::fetch::cold_step_bytes(
             extents[0].cipher_size,
             rig.bridge.cfg.cold_sockets,
@@ -3099,7 +3335,6 @@ async fn a_cold_body_that_waits_for_room_does_not_sit_on_its_slots() {
         );
         assert!(rig.bridge.nntp.live() > 0, "kept for the next extent");
         let connects = rig.bridge.nntp.connects();
-        // The other request takes the rest of the room too.
         let rest = budget.try_charge(need - 300_000).unwrap();
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
         idle.notify_one();
@@ -3118,10 +3353,6 @@ async fn a_cold_body_that_waits_for_room_does_not_sit_on_its_slots() {
     local.run_until(test).await;
 }
 
-/// Two bodies of extents that have a copy, with room for the ciphertext
-/// of both and the plaintext of neither beside it: each takes all it
-/// needs at once or nothing, so one of them always goes on. Neither
-/// holds a part and waits for the rest.
 #[tokio::test(flavor = "current_thread")]
 async fn two_warm_bodies_do_not_wait_for_each_other_s_room() {
     let asked = Rc::new(Cell::new(0u64));
@@ -3180,7 +3411,6 @@ async fn cold_read_never_serves_a_damaged_article() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
 
-    // One article is gone from the only provider.
     let plan = rig.bridge.catalog.articles(&extent.id).await.unwrap();
     cold.server.hide(&format!("<{}>", plan[1].message_id)).await;
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
@@ -3193,7 +3423,6 @@ async fn cold_read_never_serves_a_damaged_article() {
     );
     assert_eq!(rig.bridge.nntp.live(), 0);
 
-    // Once it is back the same request succeeds.
     cold.server
         .unhide(&format!("<{}>", plan[1].message_id))
         .await;
@@ -3210,7 +3439,6 @@ async fn cold_read_without_a_free_connection_is_slow_down() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
 
-    // Other readers hold every connection slot of the provider.
     let provider = &rig.bridge.cfg.providers[0];
     let mut held = Vec::new();
     while let Some(permit) = rig
@@ -3249,15 +3477,10 @@ async fn cold_read_without_a_free_connection_is_slow_down() {
     assert!(resp.body == body);
 }
 
-/// Whether a sleeper is asked for a timer that watches over something
-/// else (a renewal, a piece that waits, connections that sit idle), and
-/// not for the pause between two polls: those are short.
 fn is_watch(ms: u32) -> bool {
     ms > CHARGE_POLL_MS && !cold_get_backoff(ms)
 }
 
-/// Sleeper for a rig on real time: a poll is 1 ms. `watch` gives the
-/// real milliseconds of a timer that watches over something.
 fn timed_sleeper(watch: impl Fn(u32) -> u64 + 'static) -> Sleeper {
     Rc::new(move |ms| {
         let real = match is_watch(ms) {
@@ -3268,13 +3491,10 @@ fn timed_sleeper(watch: impl Fn(u32) -> u64 + 'static) -> Sleeper {
     })
 }
 
-/// [`timed_sleeper`] whose watching timers take the time they say: none
-/// of them fires in a test that does not wait for it.
 fn real_sleeper() -> Sleeper {
     timed_sleeper(u64::from)
 }
 
-/// How many read slots of the rig's provider are free.
 async fn free_slots(rig: &Rig<TcpConnector>) -> usize {
     let provider = &rig.bridge.cfg.providers[0];
     let mut held = Vec::new();
@@ -3293,8 +3513,6 @@ async fn free_slots(rig: &Rig<TcpConnector>) -> usize {
     held.len()
 }
 
-/// Gives concurrent reads real backoff and records its total across
-/// readers.
 fn short_sleeper(asked: Rc<Cell<u64>>, polls: Rc<Cell<u32>>) -> Sleeper {
     Rc::new(move |ms| {
         if is_watch(ms) {
@@ -3372,8 +3590,6 @@ async fn concurrent_cold_range_reads_wait_for_a_provider_slot() {
         }
     }
 
-    // Some readers found every slot taken and waited for one; at no point
-    // were more sessions open than the provider allows.
     assert!(polls.get() > 0, "no reader had to wait");
     assert!(asked.get() <= 12_000);
     assert!(rig.bridge.nntp.connects() > connects);
@@ -3387,7 +3603,6 @@ async fn concurrent_cold_range_reads_wait_for_a_provider_slot() {
     for extent in &extents {
         assert!(rig.bridge.cache.contains(&extent.id.cache_key()));
     }
-    // Every slot is free again.
     let provider = &rig.bridge.cfg.providers[0];
     let mut held = Vec::new();
     while let Some(permit) = rig
@@ -3403,15 +3618,9 @@ async fn concurrent_cold_range_reads_wait_for_a_provider_slot() {
     assert_eq!(held.len(), 4);
 }
 
-/// What a fake sleeper runs on each poll once the rig exists: gets the
-/// poll number, may inspect or change the rig.
 type OnPoll = Box<dyn Fn(u32, Rc<TestBridge<TcpConnector>>) -> LocalBoxFuture<'static, ()>>;
 type PollHook = Rc<RefCell<Option<OnPoll>>>;
 
-/// Sleeper that lets no real time pass. It adds up the milliseconds asked
-/// for, moves the rig's clock by them plus `overhead_ms` (the round trips
-/// of a poll), checks that the waiting read holds no budget, and runs
-/// `hook`.
 fn fake_cold_sleeper(
     asked: Rc<Cell<u64>>,
     polls: Rc<Cell<u32>>,
@@ -3421,7 +3630,6 @@ fn fake_cold_sleeper(
 ) -> Sleeper {
     Rc::new(move |ms| {
         if is_watch(ms) {
-            // No real time passes here: nothing is watched.
             return Box::pin(std::future::pending());
         }
         assert!(cold_get_backoff(ms));
@@ -3437,7 +3645,6 @@ fn fake_cold_sleeper(
     })
 }
 
-/// Takes every read slot of the rig's provider.
 async fn hold_all_slots(rig: &Rig<TcpConnector>) -> Vec<Permit> {
     let provider = &rig.bridge.cfg.providers[0];
     let mut held = Vec::new();
@@ -3455,8 +3662,6 @@ async fn hold_all_slots(rig: &Rig<TcpConnector>) -> Vec<Permit> {
     held
 }
 
-/// A poll hook under which the holders of `held` are at work: they renew
-/// on every poll, as a read does before every call to the provider.
 fn renewing(held: Vec<Permit>) -> OnPoll {
     Box::new(move |_, bridge| {
         let held = held.clone();
@@ -3469,9 +3674,6 @@ fn renewing(held: Vec<Permit>) -> OnPoll {
     })
 }
 
-/// A read that every provider broke off is begun again after a wait: a
-/// provider's or a proxy's bad moment does not end the response. One
-/// that keeps breaking off ends as `SlowDown` after a few tries.
 #[tokio::test(flavor = "current_thread")]
 async fn an_interrupted_cold_read_is_begun_again() {
     for heals in [true, false] {
@@ -3486,7 +3688,6 @@ async fn an_interrupted_cold_read_is_begun_again() {
         let body = pattern(53, 1_500_000);
         let extent = cold.put_and_post("cold.bin", &body).await;
         evict(&cold.rig, &extent).await;
-        // Every `BODY` breaks off.
         cold.server.drop_next_bodies(usize::MAX).await;
         let Cold {
             rig,
@@ -3496,7 +3697,6 @@ async fn an_interrupted_cold_read_is_begun_again() {
         } = cold;
         let server = Rc::new(server);
         if heals {
-            // The provider is well again by the time the read has waited.
             let server = Rc::clone(&server);
             *hook.borrow_mut() = Some(Box::new(move |_, _| {
                 let server = Rc::clone(&server);
@@ -3551,8 +3751,6 @@ async fn cold_read_waits_for_a_slot_then_slows_down() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
 
-    // Other readers hold every slot for longer than the bound. They are
-    // at work: they renew, as a read does before every call.
     let held = hold_all_slots(rig).await;
     *hook.borrow_mut() = Some(renewing(held.clone()));
     let connects = rig.bridge.nntp.connects();
@@ -3586,8 +3784,6 @@ async fn cold_read_waits_for_a_slot_then_slows_down() {
     assert!(resp.body == body);
 }
 
-/// The room is gone when the last wait for a slot is over: the read
-/// ends as `SlowDown` there, and begins no wait for room.
 #[tokio::test(flavor = "current_thread")]
 async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
     let asked = Rc::new(Cell::new(0u64));
@@ -3602,8 +3798,6 @@ async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
 
-    // The slots are held throughout, and another request takes the
-    // whole budget during the wait that reaches the bound.
     let held = hold_all_slots(rig).await;
     let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
     let (renew, slot) = (renewing(held), Rc::clone(&taken));
@@ -3629,7 +3823,6 @@ async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
     assert!(rig.bridge.cache.keys().is_empty());
 }
 
-/// An abandoned permit may expire after the request's retry allowance.
 #[tokio::test(flavor = "current_thread")]
 async fn a_waiting_read_refuses_before_an_abandoned_slot_expires() {
     let asked = Rc::new(Cell::new(0u64));
@@ -3649,7 +3842,6 @@ async fn a_waiting_read_refuses_before_an_abandoned_slot_expires() {
     let extent = cold.put_and_post("cold.bin", &body).await;
     evict(rig, &extent).await;
 
-    // Taken and never renewed or released.
     let _dropped = hold_all_slots(rig).await;
 
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
@@ -3817,7 +4009,6 @@ async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
 
     let cache_gets = rig.bridge.cache.gets();
     let safety_gets = rig.bridge.safety.gets();
-    // Another reader fills the cache during the last provider backoff.
     let bucket = cold.bucket.id.clone();
     *hook.borrow_mut() = Some(Box::new(move |n, bridge| {
         let (blob, bucket, extent) = (blob.clone(), bucket.clone(), extent.clone());
@@ -3852,8 +4043,6 @@ async fn retrying_a_cold_read_does_not_repeat_r2_miss_probes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn slow_polls_end_the_wait_by_the_clock() {
-    // Each poll also spends a second on round trips: the bound is elapsed
-    // time, not the sum of the sleeps asked for.
     let asked = Rc::new(Cell::new(0u64));
     let polls = Rc::new(Cell::new(0u32));
     let weak = Rc::new(RefCell::new(Weak::new()));
@@ -3964,14 +4153,12 @@ async fn never_posted_object_without_copies_is_unavailable() {
         .await
         .expect_error(503, "ServiceUnavailable");
 
-    // A failure while looking for the articles is still a 500.
     let sql = &rig.bridge.catalog.sql;
     *sql.fail_matching.borrow_mut() = Some(("plan AS headers", 0));
     observed_get(&rig, req().into_request(), "lookup", "le_1gib")
         .await
         .expect_error(500, "InternalError");
     sql.fail_matching.borrow_mut().take();
-    // The catalogue still knows the object.
     rig.head(&signer, BUCKET, "k").await.expect(200);
 }
 
@@ -4035,8 +4222,6 @@ async fn cold_read_waits_for_transient_budget_pressure_before_fetching() {
     let budget = &rig.bridge.budget;
     let need =
         velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
-    // Let the initial cache lookup proceed but block the cold working
-    // set for longer than the old interrupted-read retry allowance.
     *held.borrow_mut() = Some(budget.try_charge(budget.capacity() - need + 1).unwrap());
     let response = get_range(rig, &cold.signer, "cold.bin", "bytes=0-9").await;
 
@@ -4056,14 +4241,10 @@ async fn cold_read_without_budget_for_the_extent_is_slow_down() {
     evict(rig, &extent).await;
     let connects = rig.bridge.nntp.connects();
     let capacity = rig.bridge.cfg.inflight_budget_bytes;
-    // A cold read holds the ciphertext and, while it reads, the wire
-    // text of an article on every socket after the first: more, for an
-    // extent this small, than the plaintext it holds afterwards.
     let need =
         velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
     assert!(need > 2 * extent.cipher_size);
 
-    // One byte short: the small range is affordable warm, the extent is not.
     let held = rig.bridge.budget.try_charge(capacity - need + 1).unwrap();
     for range in [None, Some("bytes=0-9")] {
         let headers: Vec<(&str, &str)> = range.iter().map(|r| ("range", *r)).collect();
@@ -4080,7 +4261,6 @@ async fn cold_read_without_budget_for_the_extent_is_slow_down() {
     assert_eq!(rig.bridge.budget.in_use(), capacity - need + 1);
     drop(held);
 
-    // With exactly enough room it goes through.
     let held = rig.bridge.budget.try_charge(capacity - need).unwrap();
     let gets = rig.bridge.cache.gets_under(&extent.id.cache_key());
     let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
@@ -4098,8 +4278,6 @@ async fn cold_read_without_budget_for_the_extent_is_slow_down() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn largest_extent_fits_the_smallest_allowed_budget_cold() {
-    // At the shipped ratio (a budget of three times the extent limit) a
-    // cold read of a full extent has to fit.
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
     server_cfg.missing_ids.clear();
@@ -4114,8 +4292,6 @@ async fn largest_extent_fits_the_smallest_allowed_budget_cold() {
     let mut cfg = config(vec![provider(&server)]);
     cfg.max_extent_bytes = MIB as u64;
     cfg.inflight_budget_bytes = 3 * MIB as u64;
-    // What a deployment with this budget reads over: the configuration
-    // lowers `COLD_SOCKETS` to what fits beside the extent and its copy.
     cfg.cold_sockets = 1;
     let rig = rig_with_selected(TcpConnector::default(), cfg);
     rig.bridge
@@ -4139,30 +4315,21 @@ async fn largest_extent_fits_the_smallest_allowed_budget_cold() {
     assert_eq!(cold.rig.bridge.budget.in_use(), 0);
 }
 
-// ---------------------------------------------------------------------------
-// Cold reads that rebuild lost articles from the extent's parity
-// ---------------------------------------------------------------------------
-
-/// 24 data articles and 4 parity articles.
 const FULL_EXTENT: usize = 16 * 1024 * 1024;
 
-/// A cold-read rig that plans parity for what it posts.
 async fn parity_cold() -> Cold {
     parity_cold_with(None).await
 }
 
-/// The same, whose byte budget polls with `sleeper`.
 async fn parity_cold_with(sleeper: Option<Sleeper>) -> Cold {
     let mut cold = cold_rig_with(2, sleeper).await;
     let bridge = Rc::get_mut(&mut cold.rig.bridge).expect("the rig alone holds the bridge");
     bridge.cfg.packed_plans = true;
     bridge.cfg.parity = true;
-    // Every `BODY` is noted, with no time passing.
     bridge.nntp.slow(&bridge.clock, 0);
     cold
 }
 
-/// The data articles of the extent, then its parity articles.
 async fn stripe(cold: &Cold, extent: &ExtentRow) -> (Vec<ArticleRow>, Vec<ArticleRow>) {
     let stored = cold
         .rig
@@ -4179,20 +4346,16 @@ async fn stripe(cold: &Cold, extent: &ExtentRow) -> (Vec<ArticleRow>, Vec<Articl
 }
 
 impl Cold {
-    /// The provider no longer has these articles.
     async fn lose<'a>(&self, rows: impl IntoIterator<Item = &'a ArticleRow>) {
         for row in rows {
             self.server.hide(&format!("<{}>", row.message_id)).await;
         }
     }
 
-    /// The provider has `row` again.
     async fn restore(&self, row: &ArticleRow) {
         self.server.unhide(&format!("<{}>", row.message_id)).await;
     }
 
-    /// The provider now holds, under the message-id of `row`, a
-    /// well-formed article of the right length with other bytes.
     async fn damage(&self, extent: &ExtentRow, rows: &[ArticleRow], row: &ArticleRow) {
         let end = (row.cipher_offset + row.cipher_len).max(extent.cipher_size);
         let other = vec![0x5au8; end as usize];
@@ -4208,19 +4371,16 @@ impl Cold {
         client.quit().await;
     }
 
-    /// `BODY` commands sent so far.
     fn bodies(&self) -> usize {
         let calls = self.rig.bridge.nntp.calls();
         calls.iter().filter(|call| call.0 == "body").count()
     }
 
-    /// A GET of the whole object with nothing in the cache.
     async fn cold_get(&self, key: &str, extent: &ExtentRow) -> Resp {
         evict(&self.rig, extent).await;
         get(&self.rig, &self.signer, key, &[]).await
     }
 
-    /// The GET failed, served nothing of `body` and cached nothing.
     fn nothing_served(&self, resp: &Resp, body: &[u8]) {
         resp.expect_error(503, "ServiceUnavailable");
         assert!(!resp.body.windows(32).any(|w| w == &body[..32]));
@@ -4230,9 +4390,6 @@ impl Cold {
     }
 }
 
-/// A full extent with one, two, three and four of its data articles gone
-/// from the provider reads back bit for bit, and the rebuilt extent is
-/// cached. With five gone nothing is served and nothing is cached.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_read_rebuilds_up_to_as_many_lost_articles_as_the_extent_has_parity() {
     let cold = parity_cold().await;
@@ -4241,7 +4398,6 @@ async fn a_cold_read_rebuilds_up_to_as_many_lost_articles_as_the_extent_has_pari
     let (data, parity) = stripe(&cold, &extent).await;
     assert_eq!((data.len(), parity.len()), (24, 4));
 
-    // The first article, the last (shorter than a shard), and others.
     for lost in [23usize, 0, 7, 16] {
         cold.lose([&data[lost]]).await;
         let resp = cold.cold_get("full.bin", &extent).await;
@@ -4255,16 +4411,12 @@ async fn a_cold_read_rebuilds_up_to_as_many_lost_articles_as_the_extent_has_pari
     let resp = cold.cold_get("full.bin", &extent).await;
     cold.nothing_served(&resp, &body);
 
-    // With one of the five back, the same request succeeds.
     cold.restore(&data[0]).await;
     let resp = cold.cold_get("full.bin", &extent).await;
     resp.expect(200);
     assert_eq!(sha256(&resp.body), sha256(&body));
 }
 
-/// Parity is read only for an extent that lost an article: a read that
-/// finds every data article sends one `BODY` each and no other, and one
-/// that lost a single article reads a single parity article.
 #[tokio::test(flavor = "current_thread")]
 async fn parity_is_read_only_when_an_article_is_lost() {
     let cold = parity_cold().await;
@@ -4279,7 +4431,6 @@ async fn parity_is_read_only_when_an_article_is_lost() {
     assert!(resp.body == body);
     assert_eq!(cold.bodies() - before, data.len());
 
-    // The lost article is asked for twice, then one parity article.
     cold.lose([&data[4]]).await;
     let before = cold.bodies();
     let resp = cold.cold_get("ten.bin", &extent).await;
@@ -4288,8 +4439,6 @@ async fn parity_is_read_only_when_an_article_is_lost() {
     assert_eq!(cold.bodies() - before, data.len() + 1 + 1);
 }
 
-/// An article the provider holds with other bytes is a lost article: it
-/// is rebuilt, and the bytes the provider sent are not served.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_read_rebuilds_an_article_that_fails_its_hash() {
     let cold = parity_cold().await;
@@ -4305,9 +4454,6 @@ async fn a_cold_read_rebuilds_an_article_that_fails_its_hash() {
     assert!(cached(&cold.rig, &extent));
 }
 
-/// A parity article that fails its hash is not given to the codec: the
-/// next one is read in its place. When no other is left, nothing is
-/// served.
 #[tokio::test(flavor = "current_thread")]
 async fn a_parity_article_that_fails_its_hash_is_not_used() {
     let cold = parity_cold().await;
@@ -4318,30 +4464,22 @@ async fn a_parity_article_that_fails_its_hash_is_not_used() {
     let all = [data.clone(), parity.clone()].concat();
     cold.damage(&extent, &all, &parity[0]).await;
 
-    // A rebuild from the damaged article would not match the plan.
     let before = cold.bodies();
     let resp = cold.cold_get("ten.bin", &extent).await;
     resp.expect(200);
     assert!(resp.body == body);
-    // Ten data articles, the lost one once more, and both parity
-    // articles.
     assert_eq!(cold.bodies() - before, data.len() + 1 + 2);
 
-    // The other parity article is gone as well: within the margin by
-    // count, but only one of the two shards needed is intact.
     cold.lose([&parity[1]]).await;
     let resp = cold.cold_get("ten.bin", &extent).await;
     cold.nothing_served(&resp, &body);
 
-    // Two data articles lost and one parity article left: not enough.
     cold.restore(&parity[1]).await;
     cold.lose([&parity[0], &data[9]]).await;
     let resp = cold.cold_get("ten.bin", &extent).await;
     cold.nothing_served(&resp, &body);
 }
 
-/// A lost data article and a lost parity article, within what the parity
-/// left can rebuild.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_read_rebuilds_with_a_parity_article_lost_too() {
     let cold = parity_cold().await;
@@ -4355,9 +4493,6 @@ async fn a_cold_read_rebuilds_with_a_parity_article_lost_too() {
     assert!(resp.body == body);
 }
 
-/// A small extent has one parity article: its one lost article is
-/// rebuilt, for a ranged GET that needs it as for a whole one; two lost
-/// articles are not.
 #[tokio::test(flavor = "current_thread")]
 async fn a_small_extent_is_rebuilt_from_its_one_parity_article() {
     let cold = parity_cold().await;
@@ -4379,7 +4514,6 @@ async fn a_small_extent_is_rebuilt_from_its_one_parity_article() {
     cold.nothing_served(&resp, &body);
 }
 
-/// An extent of a single article.
 #[tokio::test(flavor = "current_thread")]
 async fn an_extent_of_one_article_is_rebuilt_from_its_parity_article() {
     let cold = parity_cold().await;
@@ -4394,9 +4528,6 @@ async fn an_extent_of_one_article_is_rebuilt_from_its_parity_article() {
     assert!(resp.body == body);
 }
 
-/// An addendum that cannot be read rebuilds nothing: the read of an
-/// extent that lost an article fails, and the read of one that lost
-/// none is not touched by it.
 #[tokio::test(flavor = "current_thread")]
 async fn an_addendum_that_cannot_be_read_rebuilds_nothing() {
     let cold = parity_cold().await;
@@ -4429,8 +4560,6 @@ async fn an_addendum_that_cannot_be_read_rebuilds_nothing() {
     cold.nothing_served(&resp, &body);
 }
 
-/// A rebuild is a read: it posts nothing, and the GET writes to the
-/// catalogue what a cold GET of an extent that lost nothing writes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rebuild_posts_nothing_and_writes_nothing_more() {
     let cold = parity_cold().await;
@@ -4459,7 +4588,6 @@ async fn a_rebuild_posts_nothing_and_writes_nothing_more() {
     let resp = cold.cold_get("small.bin", &extent).await;
     resp.expect(200);
     assert!(resp.body == body);
-    // sqlite_only: preupdate-hook billing; both engines check output and posts.
     if let (Some(sql), Some(before), Some(plain)) = (sqlite, before, plain) {
         let rebuilt = sql.writes().since(&before);
         assert_eq!(rebuilt.writing_statements, plain.writing_statements);
@@ -4469,10 +4597,6 @@ async fn a_rebuild_posts_nothing_and_writes_nothing_more() {
     assert_eq!(cold.server.posted_count().await, held);
 }
 
-/// A read whose rebuild found no room waits until there is room for the
-/// extent and for the rebuild together, and holds nothing meanwhile. It
-/// is not made again as soon as the extent alone fits: that read would
-/// be refused its rebuild again, every time.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
     let polls = Rc::new(Cell::new(0u32));
@@ -4489,7 +4613,6 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
             assert_eq!(bridge.budget.in_use(), held, "a waiting read holds budget");
             bridge.clock.advance_ms(i64::from(ms));
             polls.set(polls.get() + 1);
-            // Room is made after a few looks.
             if polls.get() == 2 {
                 taken.borrow_mut().take();
             }
@@ -4504,7 +4627,6 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
     cold.lose([&data[1]]).await;
     evict(&cold.rig, &extent).await;
 
-    // Room for the read of the extent, one byte short of the rebuild.
     let budget = &cold.rig.bridge.budget;
     let step = velmora_bridge::fetch::cold_step_bytes(
         extent.cipher_size,
@@ -4520,9 +4642,6 @@ async fn a_read_refused_its_rebuild_waits_for_room_for_both() {
     resp.expect(200);
     assert!(resp.body == body);
     assert_eq!(polls.get(), 2);
-    // Two reads of the extent: the one that was refused its rebuild
-    // (three articles, the lost one asked for twice), and the one that
-    // rebuilt (the same and one parity article).
     assert_eq!(cold.bodies() - before, 4 + 5);
     assert_eq!(budget.in_use(), 0);
     assert_eq!(cold.rig.bridge.nntp.live(), 0);
@@ -4615,7 +4734,6 @@ thread_local! {
     static COLD_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The log line of an extent that cannot be rebuilt names the extent.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unrecoverable_extent_is_named_in_the_log() {
     velmora_bridge::trace::log_cold_reads(|line| {
@@ -4638,7 +4756,6 @@ async fn an_unrecoverable_extent_is_named_in_the_log() {
         .any(|line| line.contains(" extent-unrecoverable=1 ")));
 }
 
-/// A setting of [`cold_read_speed`] from the environment, or `default`.
 fn speed_var(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -4646,21 +4763,6 @@ fn speed_var(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Measures cold GETs of one 80 MiB object whose extents are on Usenet
-/// only, each run after evicting every copy, and prints one line per run
-/// with the time to the first body byte and the throughput. It fails if
-/// any run returns other bytes.
-///
-/// By default the provider and the cache answer as fast as loopback and
-/// memory allow, which measures CPU. A model of production is set by:
-/// - `COLD_SPEED_BPS`: bytes per second of each provider connection;
-/// - `COLD_SPEED_PUT_MS` and `COLD_SPEED_PUT_US_PER_MIB`: what every
-///   cache write waits, fixed and per MiB written;
-/// - `COLD_SPEED_GET_MS`: what every cache read waits;
-///
-/// and the read itself by `COLD_SPEED_SOCKETS` (8, as `COLD_SOCKETS` in
-/// production), `COLD_SPEED_PART_MIB` (16: extents of 16 MiB),
-/// `COLD_SPEED_BUDGET_MIB` (48) and `COLD_SPEED_RUNS` (3).
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "a measurement: run with --ignored --nocapture"]
 async fn cold_read_speed() {
@@ -4703,7 +4805,6 @@ async fn cold_read_speed() {
                 signer,
             };
             let rig = &cold.rig;
-            // 80 MiB whatever the extent size: the last extent may be short.
             let (object, part) = (80usize << 20, (part_mib << 20) as usize);
             let parts: Vec<Vec<u8>> = (0..object.div_ceil(part))
                 .map(|i| pattern(40 + i as u8, part.min(object - i * part)))
@@ -4734,8 +4835,6 @@ async fn cold_read_speed() {
                 let RespBody::Stream(mut body) = response.body else {
                     panic!("expected an extent stream");
                 };
-                // Chunks are kept as they come and compared after the
-                // clock stopped: the copy is not part of the read.
                 let mut chunks = Vec::new();
                 let (mut first_byte, mut last_byte) = (None, None);
                 while let Some(chunk) = body.next().await {

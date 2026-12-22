@@ -43,8 +43,6 @@ def stage_attempts(receipts):
 
 
 def estimate(attempts, traces, prices):
-    # An edge ray can appear in child-service bindings too. The trace exporter
-    # must aggregate attributable GET CPU before emitting one row per edge ray.
     trace_by_ray = {}
     for trace in traces:
         raw_ray = trace["cf_ray"]
@@ -64,8 +62,6 @@ def estimate(attempts, traces, prices):
         trace_by_ray[ray] = (cpu_ms, requests)
 
     counts = Counter(point.get("cf_ray") for point in attempts)
-    # Never reuse evidence for two client attempts. Counting a joined subset
-    # alone could hide failed or expensive requests that never returned a ray.
     pairs = []
     for point in attempts:
         ray = point.get("cf_ray")
@@ -109,8 +105,6 @@ def estimate(attempts, traces, prices):
     result["workers_usd_per_gb"] = (
         sum(block[1] for block in blocks.values()) / delivered * 1e9
     )
-    # Resample complete minutes across all generator shards. This preserves
-    # within-minute correlation and the mix of small and multipart GETs.
     rng = random.Random(0)
     minutes = [blocks[minute] for minute in sorted(blocks)]
     rates = []
@@ -118,8 +112,6 @@ def estimate(attempts, traces, prices):
         sample = rng.choices(minutes, k=len(minutes))
         sample_bytes = sum(block[0] for block in sample)
         if not sample_bytes:
-            # A workload with too few minutes delivering bytes has no finite
-            # supported upper endpoint under this resampling scheme.
             return result
         rates.append(sum(block[1] for block in sample) / sample_bytes * 1e9)
     endpoints = quantiles(rates, n=40, method="inclusive")

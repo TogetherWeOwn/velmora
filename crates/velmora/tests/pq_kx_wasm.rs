@@ -1,9 +1,3 @@
-//! The NNTP TLS provider as the Worker builds it (wasm32): the hybrid
-//! post-quantum group is offered first and works with the wasm RNG.
-//!
-//! Runs under `wasm-bindgen-test-runner` (Node), see the `rust-tls-pq-wasm`
-//! CI job. Natively the same checks run as unit tests in `peer_tls` and
-//! `x25519_mlkem768`.
 #![cfg(all(
     target_arch = "wasm32",
     any(feature = "worker-pinned-tls", feature = "worker-socks5-tls")

@@ -1,6 +1,3 @@
-//! Contract tests for the agreed NntpConfig.max_article_bytes API.
-//! The cap counts newly appended, dot-unstuffed bytes, including each CRLF.
-
 #[path = "review_support/nntp.rs"]
 mod support;
 
@@ -68,7 +65,6 @@ async fn exact_cap_including_crlf_accepts_prefilled_destination_and_unstuffed_do
         Method::Raw,
     ] {
         for chunk in [1, 4096] {
-            // Nine wire bytes, eight output bytes: ".a\r\nbb\r\n".
             let (mut client, _) =
                 support::connect(&reply(method, b"..a\r\nbb\r\n"), chunk, &config).await;
             let mut out = b"existing bytes longer than the per-article cap:".to_vec();
@@ -97,7 +93,6 @@ async fn cap_plus_one_rejects_and_leaves_every_entrypoint_unusable() {
         Method::Raw,
     ] {
         for chunk in [1, 4096] {
-            // The final CRLF makes this nine bytes, not seven.
             let (mut client, trace) =
                 support::connect(&reply(method, b"aa\r\nbbb\r\n"), chunk, &config).await;
             let prefix = b"untouched-prefix:";

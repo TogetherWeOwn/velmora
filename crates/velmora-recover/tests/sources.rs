@@ -110,7 +110,6 @@ fn refuses_config_errors_without_echoing_credential() {
         NntpSource::from_toml(config).err().unwrap(),
         "invalid provider configuration"
     );
-    // Exercise the config from a reader without ever putting secrets in argv.
     let mut config = config.as_slice();
     let mut data = Vec::new();
     config.read_to_end(&mut data).unwrap();

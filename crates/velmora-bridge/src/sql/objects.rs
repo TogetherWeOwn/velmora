@@ -29,12 +29,7 @@ pub(super) const SHRED_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 /// is returned truncated with a valid cursor.
 const LIST_QUERY_BUDGET: u32 = 200;
 
-/// Rows fetched per LIST query (plus one look-ahead row).
 const LIST_BATCH_MAX: u32 = 1000;
-
-// ---------------------------------------------------------------------------
-// Row encoding helpers (shared with `auth`)
-// ---------------------------------------------------------------------------
 
 pub(super) fn text(s: &str) -> SqlValue {
     SqlValue::Text(s.to_string())
@@ -58,7 +53,6 @@ pub(super) fn bad(what: &'static str) -> BridgeError {
     BridgeError::Sql(format!("row decode: {what}"))
 }
 
-/// Reads one result row column by column, in statement order.
 pub(super) struct Cols(std::vec::IntoIter<SqlValue>);
 
 impl Cols {
@@ -120,13 +114,11 @@ impl Cols {
         <[u8; N]>::try_from(self.blob()?).map_err(|_| bad("digest length"))
     }
 
-    /// A `CHECK (… IN (…))` column through the enum's `parse`.
     pub(super) fn parsed<T>(&mut self, parse: fn(&str) -> Option<T>) -> Result<T> {
         parse(&self.text()?).ok_or_else(|| bad("unknown enum value"))
     }
 }
 
-/// How many columns the generation projection selects.
 pub(super) const GENERATION_WIDTH: usize = 12;
 macro_rules! generation_cols {
     () => {
@@ -154,8 +146,6 @@ pub(super) fn generation_row(row: Row) -> Result<GenerationRow> {
     })
 }
 
-/// The `extents` columns in schema order, with the place the extent has
-/// in the generation it was first written for.
 macro_rules! extent_cols {
     () => {
         "id, bucket_id, generation_id, state, seq, plain_offset, plain_size, cipher_size, \
@@ -166,7 +156,6 @@ macro_rules! extent_cols {
 }
 pub(super) use extent_cols;
 
-/// One extent row: the `extents` columns in schema order.
 pub(super) fn extent_row(row: Row) -> Result<ExtentRow> {
     let mut c = Cols::new(row);
     Ok(ExtentRow {
@@ -194,10 +183,6 @@ pub(super) fn extent_row(row: Row) -> Result<ExtentRow> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Reads
-// ---------------------------------------------------------------------------
-
 pub(super) async fn live_generation<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -206,8 +191,6 @@ pub(super) async fn live_generation<S: Sql>(
     live_generation_asked(c, bucket, key, false).await
 }
 
-/// [`live_generation`], asked through [`Sql::query_after_refusal`] when
-/// `after_refusal` is set: the caller follows a batch that was refused.
 pub(super) async fn live_generation_asked<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -281,7 +264,6 @@ macro_rules! bisect {
     ($name:literal, $cmp:literal, $at:literal, $seed:literal) => {
         bisect!($name, $cmp, $at, $seed, "?1")
     };
-    // `$gen`: the generation, where it is not parameter `?1`.
     ($name:literal, $cmp:literal, $at:literal, $seed:literal, $gen:literal) => {
         concat!(
             $name,
@@ -337,7 +319,7 @@ pub(super) async fn extents_in<S: Sql>(
     generation: &GenerationId,
     start: u64,
     end: u64,
-) -> Result<Vec<(ExtentRow, R2Copies)>> {
+) -> Result<Vec<crate::ports::ReadExtent>> {
     let (Ok(start), Ok(end)) = (i64::try_from(start), i64::try_from(end)) else {
         return Err(bad("range offset"));
     };
@@ -353,11 +335,9 @@ pub(super) async fn extents_in<S: Sql>(
             ],
         )
         .await?;
-    rows.into_iter().map(placed_extent).collect()
+    rows.into_iter().map(super::read::read_extent).collect()
 }
 
-/// A row of [`EXTENTS_IN`]: the placed extent, then its two hot-tier
-/// counts.
 pub(super) fn placed_extent(mut row: Row) -> Result<(ExtentRow, R2Copies)> {
     let mut counted = || match row.pop() {
         Some(SqlValue::Int(bytes)) => Ok(bytes > 0),
@@ -376,9 +356,6 @@ pub(super) async fn live_object<S: Sql>(
     let Some(generation) = live_generation(c, bucket, key).await? else {
         return Ok(None);
     };
-    // The extents this generation references, placed where it has them:
-    // `seq` and `plain_offset` come from the reference, not from the
-    // generation the extent was first written for.
     let rows = c
         .sql
         .query(LIVE_EXTENTS, &[text(generation.id.as_str())])
@@ -386,10 +363,6 @@ pub(super) async fn live_object<S: Sql>(
     let extents = rows.into_iter().map(extent_row).collect::<Result<_>>()?;
     Ok(Some((generation, extents)))
 }
-
-// ---------------------------------------------------------------------------
-// Publication and deletion
-// ---------------------------------------------------------------------------
 
 pub(super) type Stmt = (&'static str, Vec<SqlValue>);
 
@@ -423,6 +396,55 @@ pub(super) fn retire_live_in(
     to: GenerationState,
     now: UnixMs,
 ) -> Vec<Stmt> {
+    retire_in(
+        dialect,
+        bucket,
+        key,
+        now,
+        (
+            RETIRE_GENERATION,
+            vec![text(bucket.as_str()), text(key), text(to.as_str()), ms(now)],
+        ),
+    )
+}
+
+/// A PostgreSQL owner delete records the exact tombstone in the same
+/// generation update, even when many deletes share one mint time.
+pub(super) fn retire_deleted_in(
+    dialect: Dialect,
+    bucket: &BucketId,
+    key: &str,
+    now: UnixMs,
+    tombstone: &GenerationId,
+) -> Vec<Stmt> {
+    if dialect == Dialect::Postgres {
+        retire_in(
+            dialect,
+            bucket,
+            key,
+            now,
+            (
+                RETIRE_GENERATION_DELETED_PG,
+                vec![
+                    text(bucket.as_str()),
+                    text(key),
+                    ms(now),
+                    text(tombstone.as_str()),
+                ],
+            ),
+        )
+    } else {
+        retire_live_in(dialect, bucket, key, GenerationState::Deleted, now)
+    }
+}
+
+fn retire_in(
+    dialect: Dialect,
+    bucket: &BucketId,
+    key: &str,
+    now: UnixMs,
+    retire: Stmt,
+) -> Vec<Stmt> {
     let b = || text(bucket.as_str());
     vec![
         (
@@ -430,14 +452,10 @@ pub(super) fn retire_live_in(
             vec![b(), text(key), ms(now), ms(now.plus_ms(SHRED_GRACE_MS))],
         ),
         (RETIRE_OUTBOX, vec![b(), text(key), ms(now)]),
-        (
-            RETIRE_GENERATION,
-            vec![b(), text(key), text(to.as_str()), ms(now)],
-        ),
+        retire,
     ]
 }
 
-/// The row of a new live generation.
 fn generation_insert(g: &GenerationRow) -> Result<Stmt> {
     Ok((
         INSERT_GENERATION,
@@ -457,7 +475,6 @@ fn generation_insert(g: &GenerationRow) -> Result<Stmt> {
     ))
 }
 
-/// Points `(bucket, key)` of `g` at it.
 pub(super) fn pointer_upsert(g: &GenerationRow) -> Stmt {
     (
         UPSERT_POINTER,
@@ -469,7 +486,6 @@ pub(super) fn pointer_upsert(g: &GenerationRow) -> Stmt {
     )
 }
 
-/// Inserts a freshly sealed extent as `committed` in `generation`.
 fn extent_insert(e: &ExtentRow, generation: &GenerationId) -> Result<Stmt> {
     Ok((
         INSERT_EXTENT,
@@ -578,7 +594,6 @@ fn settle_floor_stmt(bucket: &BucketId, key: &str, id: &GenerationId) -> Stmt {
     )
 }
 
-/// [`settle_floor`] for every `(key, id)`, as one batch.
 pub(super) async fn settle_floors<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -803,8 +818,6 @@ pub(super) async fn commit_generation<S: Sql>(
             vec![text(e.id.as_str())],
         ));
         stmts.push((
-            // Marked as sent from the start (`sent_at`): the caller
-            // sends the post job itself (`Catalog::commit_generation`).
             ENQUEUE_POST,
             vec![text(e.id.as_str()), text(g.id.as_str()), ms(commit.now)],
         ));
@@ -822,9 +835,6 @@ pub(super) async fn commit_generation<S: Sql>(
     published_stamped(c, stmts, &g.id, record, versioning).await
 }
 
-/// The end of a publication of `g`: what it replaces retired (with
-/// versioning: [`super::versioning::replaced_in`]), the pointer moved,
-/// and with versioning the statements that say which version it is.
 fn replace_and_point<S: Sql>(
     c: &SqlCatalog<S>,
     stmts: &mut Vec<Stmt>,
@@ -849,6 +859,7 @@ fn replace_and_point<S: Sql>(
         ));
     }
     stmts.push(pointer_upsert(g));
+    stmts.extend(c.customer_quota_guard(&g.bucket_id, false));
     if versioning {
         stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
     }
@@ -887,7 +898,6 @@ pub(super) async fn copy_generation<S: Sql>(
     }
     let source = || text(copy.source.as_str());
     let source_guard = if source_version {
-        // A version named by id: live, current or not.
         super::versioning::guard_copy_version(
             &g.bucket_id,
             &copy.source_key,
@@ -910,10 +920,8 @@ pub(super) async fn copy_generation<S: Sql>(
         )
     };
     let mut stmts: Vec<Stmt> = vec![source_guard, guard_no_replay()];
-    // On the destination key. The source has its own guard above.
     stmts.extend(condition.map(|c| guard_precondition(&g.bucket_id, &g.key, c)));
     stmts.extend([
-        // The copy is the newest id of its key as well, as for a PUT.
         guard_newest(&g.bucket_id, &g.key, &g.id, versioning),
         clear_floor(&g.bucket_id, &g.key, &g.id),
         generation_insert(g)?,
@@ -933,18 +941,10 @@ pub(super) async fn copy_generation<S: Sql>(
     published_stamped(c, stmts, &g.id, record, versioning).await
 }
 
-// ---------------------------------------------------------------------------
-// Listing
-// ---------------------------------------------------------------------------
-
-/// For NUL-free stored text, being strictly after `abc\0...` is
-/// equivalent to being strictly after `abc` in byte order.
 pub(super) fn before_nul(s: &str) -> &str {
     s.split_once('\0').map_or(s, |(prefix, _)| prefix)
 }
 
-/// The least string greater than every string that starts with `s`, or
-/// `None` when no such string exists (`s` is empty or all U+10FFFF).
 /// UTF-8 byte order equals code-point order, so this is also the bound in
 /// SQLite's binary text collation.
 pub(super) fn successor(s: &str) -> Option<String> {
@@ -962,8 +962,6 @@ pub(super) fn successor(s: &str) -> Option<String> {
     None
 }
 
-/// The inclusive lower bound after a skipped prefix. No stored key can
-/// contain NUL, so the first valid extension of its NUL-free head is U+0001.
 pub(super) fn skip_prefix_bound(done: &str) -> Option<String> {
     if let Some((head, _)) = done.split_once('\0') {
         Some(format!("{head}\u{1}"))
@@ -972,11 +970,6 @@ pub(super) fn skip_prefix_bound(done: &str) -> Option<String> {
     }
 }
 
-/// One ListObjectsV2 page. The prefix is a key range (no `LIKE`). With a
-/// delimiter, keys are folded into common prefixes here and the scan
-/// seeks past each emitted prefix. The returned cursor carries the last
-/// key consumed and the prefix being skipped, so the next page never
-/// repeats a common prefix.
 pub(super) async fn list<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -997,9 +990,9 @@ pub(super) async fn list<S: Sql>(
         LIST_OBJECTS
     };
 
-    let mut from = q.prefix.clone(); // inclusive lower bound
-    let mut after = before_nul(q.after.as_deref().unwrap_or_default()).to_owned(); // exclusive lower bound
-    let mut skip: Option<String> = None; // common prefix being folded
+    let mut from = q.prefix.clone();
+    let mut after = before_nul(q.after.as_deref().unwrap_or_default()).to_owned();
+    let mut skip: Option<String> = None;
     if let Some(done) = &q.skip_prefix {
         match skip_prefix_bound(done) {
             Some(s) => from = from.max(s),
@@ -1009,7 +1002,6 @@ pub(super) async fn list<S: Sql>(
 
     let mut emitted = 0u32;
     for _ in 0..LIST_QUERY_BUDGET {
-        // One look-ahead row decides truncation.
         let limit = (q.max_keys - emitted).min(LIST_BATCH_MAX) + 1;
         let mut params = vec![
             text(bucket.as_str()),
@@ -1033,8 +1025,6 @@ pub(super) async fn list<S: Sql>(
                 let end = q.prefix.len() + rest.find(d)? + d.len();
                 Some(key[..end].to_string())
             });
-            // A common prefix that the lower bound lies inside sorts at or
-            // before that bound: it is not reported, and its keys are skipped.
             if let Some(prefix) = &folded {
                 if q.after.as_deref().is_some_and(|a| a.starts_with(prefix)) {
                     skip = folded;
@@ -1072,14 +1062,12 @@ pub(super) async fn list<S: Sql>(
             return Ok(page);
         }
         if let Some(prefix) = &skip {
-            // Seek past the rest of the folded prefix in one step.
             match successor(prefix) {
                 Some(s) => from = s,
                 None => return Ok(page),
             }
         }
     }
-    // Query budget spent: a valid partial page; the next one resumes here.
     page.next = Some(ListCursor {
         after,
         skip_prefix: skip,
@@ -1087,12 +1075,6 @@ pub(super) async fn list<S: Sql>(
     Ok(page)
 }
 
-/// See [`crate::ports::Catalog::list_heads`]. With a delimiter this is
-/// one statement, a skip-scan: each step of the recursion seeks the next
-/// key on the primary key of `objects` (one row), and after a key that
-/// holds the delimiter past the prefix it seeks to the successor of that
-/// key's group. `q.max_keys` heads cost about three rows each (the seek,
-/// the object, its generation), however many keys the groups hold.
 pub(super) async fn list_heads<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -1108,7 +1090,6 @@ pub(super) async fn list_heads<S: Sql>(
     }
     let limit = q.max_keys;
     let upper = successor(&q.prefix);
-    // One lower bound: inclusive at `from`, or exclusive at `after`.
     let mut from = q.prefix.clone();
     if let Some(done) = &q.skip_prefix {
         match skip_prefix_bound(done) {
@@ -1122,9 +1103,6 @@ pub(super) async fn list_heads<S: Sql>(
     } else {
         (from, false)
     };
-    // The successor of a group is its head up to the delimiter, then the
-    // successor of the delimiter. A delimiter that has none (all
-    // U+10FFFF) is listed row by row: the caller folds either way.
     let group = q
         .delimiter
         .as_deref()
@@ -1177,10 +1155,6 @@ pub(super) async fn list_heads<S: Sql>(
     Ok(heads)
 }
 
-// ---------------------------------------------------------------------------
-// Admin
-// ---------------------------------------------------------------------------
-
 pub(super) async fn object_status<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -1215,7 +1189,6 @@ pub(super) async fn object_status<S: Sql>(
         });
     }
 
-    // Latest verification per backbone at the extent's current plan_rev.
     let rows = c.sql.query(STATUS_VERIFICATIONS, &gid).await?;
     for row in rows {
         let mut r = Cols::new(row);
@@ -1252,7 +1225,6 @@ pub(super) async fn object_status<S: Sql>(
     }))
 }
 
-/// Compare-and-set: `true` only if the extent was in `from`.
 pub(super) async fn set_safety_state<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -1262,8 +1234,6 @@ pub(super) async fn set_safety_state<S: Sql>(
     let changed = c
         .sql
         .exec(
-            // Every change of state bumps the eviction fence, so an eviction
-            // listed before it is refused.
             SAFETY_CAS,
             &[
                 text(extent.as_str()),
@@ -1287,6 +1257,10 @@ const LIVE_EXTENTS: &str =
 
 const RETIRE_GENERATION: &str = "UPDATE generations SET state = ?3, retired_at = ?4 WHERE id = \
                (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
+
+const RETIRE_GENERATION_DELETED_PG: &str = "UPDATE generations SET state = 'deleted', \
+    retired_at = ?3, deleted_by = ?4 WHERE id = \
+    (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
 
 const INSERT_GENERATION: &str =
     "INSERT INTO generations(id, bucket_id, key, state, size, etag, checksum_json, \
@@ -1368,8 +1342,6 @@ const NEWEST_ID: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM ob
              UNION ALL SELECT floor_id FROM key_floors \
                WHERE bucket_id = ?1 AND key = ?2)";
 
-/// [`NEWEST_ID`] with the newest version or marker of the key, read from
-/// `generations_versions`.
 const NEWEST_ID_VERSIONS: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
@@ -1450,7 +1422,7 @@ const EXTENTS_IN: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    ", e.hot_cache_bytes, e.hot_safety_bytes \
+    ", e.hot_cache_bytes, e.hot_safety_bytes, e.last_read_at \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT MAX(lo, 0) FROM first_ref WHERE hi - lo <= 1) \
@@ -1466,7 +1438,7 @@ const EXTENTS_IN_PG: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    ", e.hot_cache_bytes, e.hot_safety_bytes \
+    ", e.hot_cache_bytes, e.hot_safety_bytes, e.last_read_at \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT GREATEST(lo, 0) FROM first_ref WHERE hi - lo <= 1) \
@@ -1474,11 +1446,12 @@ const EXTENTS_IN_PG: &str = concat!(
          ORDER BY ge.seq"
 );
 
+// Materialized for the reason given at `retire_outbox!` in versioning.rs.
 const RETIRE_OUTBOX: &str = concat!(
-    "UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
-                 WHERE stage NOT IN ('done', 'cancelled') AND extent_id IN (",
+    "WITH x AS MATERIALIZED (",
     retiring!(),
-    ")"
+    ") UPDATE outbox SET stage = 'cancelled', sent_at = NULL, updated_at = ?3 \
+       WHERE stage NOT IN ('done', 'cancelled') AND extent_id IN (SELECT extent_id FROM x)"
 );
 
 const RETIRE_GC: &str = concat!(
@@ -1619,6 +1592,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
     super::pg_manifest(&[
         (LIVE_EXTENTS, "T"),
         (RETIRE_GENERATION, "TTTI"),
+        (RETIRE_GENERATION_DELETED_PG, "TTIT"),
         (INSERT_GENERATION, "TTTTITTTTII"),
         (INSERT_GENERATION, "TTTTITNTTII"),
         (UPSERT_POINTER, "TTT"),
@@ -1635,7 +1609,6 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (GUARD_PRESENT, "TT"),
         (GUARD_ETAG, "TTT"),
         (CLEAR_FLOOR, "TTT"),
-        // Run on PostgreSQL by a catalogue without versioning (tests).
         (NEWEST_ID, "TT"),
         (NEWEST_ID_VERSIONS, "TT"),
         (INSERT_EXTENT_REFERENCE_PG, "T"),

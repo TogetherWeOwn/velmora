@@ -1,13 +1,3 @@
-//! The hot tier: R2 as a bounded cache in front of Usenet, on the SQL
-//! catalogue (SQLite with the production schema) and the in-process NNTP
-//! server.
-//!
-//! - A release keeps the safety copy and makes it evictable.
-//! - Over the cap, the eviction job drops least recently read evictable
-//!   extents down to the low watermark, and nothing else.
-//! - A pinned extent (unverified or too young) is never evicted.
-//! - An evicted extent is still readable: a cold read refills the cache.
-
 mod nntp_support;
 mod service_support;
 
@@ -27,17 +17,14 @@ use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
 const BUCKET: &str = "bkt-hot";
-/// Plaintext size of every test object, so that all extents weigh the same.
 const LEN: usize = 40_000;
 const WEEK_SECS: u32 = 604_800;
 
-/// Starts a drain: the job totals the tier itself.
 const EVICT: Job = Job::Evict {
     v: JOB_VERSION,
     remaining: 0,
 };
 
-/// A later step of a drain that still has `remaining` bytes to evict.
 fn resume(remaining: u64) -> Job {
     Job::Evict {
         v: JOB_VERSION,
@@ -47,15 +34,12 @@ fn resume(remaining: u64) -> Job {
 
 struct Hot {
     rig: Rig<TcpConnector>,
-    #[allow(dead_code)] // keeps the server alive
+    #[allow(dead_code)]
     server: TestNntpServer,
     bucket: Bucket,
     signer: Signer,
 }
 
-/// A rig with one backbone, no minimum age, garbage collection off and a
-/// cap of zero (everything evictable is over the cap) unless `tune` says
-/// otherwise.
 async fn hot_with(tune: impl FnOnce(&mut BridgeConfig)) -> Hot {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
@@ -100,8 +84,6 @@ async fn hot_with(tune: impl FnOnce(&mut BridgeConfig)) -> Hot {
         .seed_permits(&rig.bridge.cfg.providers)
         .await
         .unwrap();
-    // A catalogue whose first sweep of the eviction order has run: these
-    // tests are about drains, not the sweep after a new rule.
     rig.bridge
         .catalog
         .set_evict_rule_seen(&rig.bridge.rule_fingerprint())
@@ -125,9 +107,6 @@ impl Hot {
         &self.rig.bridge
     }
 
-    /// Match the Worker's bounded wait for a cold miss observation. Without
-    /// a timer the GET only polls that write once, which works for inline
-    /// SQLite but cannot wait for PostgreSQL I/O before starting the fill.
     fn enable_cold_wait(&mut self) {
         let bridge = Rc::get_mut(&mut self.rig.bridge).expect("no request in flight");
         bridge.budget = velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
@@ -136,6 +115,16 @@ impl Hot {
                     u64::from(ms),
                 )))
             }));
+    }
+
+    /// Sends what this isolate's GETs counted, as the next request would.
+    async fn flush_counts(&self) {
+        let counters = velmora_bridge::testkit::take_hot_counters();
+        self.bridge()
+            .catalog
+            .hot_counters_add(&counters)
+            .await
+            .unwrap();
     }
 
     fn cfg_mut(&mut self) -> &mut BridgeConfig {
@@ -148,7 +137,6 @@ impl Hot {
         self.cfg_mut().hot_cap_bytes = bytes;
     }
 
-    /// Makes the dispatcher's hot-tier check due on its next run.
     fn check_due(&self) {
         self.bridge()
             .catalog
@@ -158,7 +146,6 @@ impl Hot {
             .unwrap();
     }
 
-    /// As a release leaves an extent, without posting it.
     fn mark_released(&self, extent: &ExtentRow) {
         self.sql(
             "UPDATE extents SET safety_state = 'released', hot_safety_bytes = cipher_size, \
@@ -169,8 +156,6 @@ impl Hot {
         );
     }
 
-    /// Writes a cache fill behind the catalogue's back: a blob that is
-    /// not counted.
     async fn uncounted_fill(&self, extent: &ExtentRow) {
         let bridge = self.bridge();
         let from = bridge.safety.stored(&extent.id.safety_key());
@@ -184,7 +169,6 @@ impl Hot {
         bridge.cache.inner.put(&key, bytes, &meta).await.unwrap();
     }
 
-    /// The eviction jobs now in the queue, which they leave.
     fn sent_evictions(&self) -> Vec<Job> {
         let sent = self.bridge().jobs.inner.take();
         let jobs = sent.into_iter().map(|s| s.job);
@@ -196,8 +180,6 @@ impl Hot {
         pattern(key.len() as u8 ^ key.as_bytes()[key.len() - 1], LEN)
     }
 
-    /// PUTs an object and returns its extent. The posting job the PUT sent
-    /// stays in the queue.
     async fn put(&self, key: &str) -> ExtentRow {
         self.rig
             .put(&self.signer, BUCKET, key, &Self::body(key))
@@ -208,14 +190,10 @@ impl Hot {
         extents.into_iter().next().unwrap()
     }
 
-    /// Drops every queued job: the extents they name stay where they are.
     fn discard_jobs(&self) {
         self.bridge().jobs.inner.take();
     }
 
-    /// Runs queued jobs that `wanted` accepts, in due order, moving the
-    /// clock to each due time, until none is left. Others are dropped.
-    /// Returns the number of deliveries.
     async fn pump_if(&self, wanted: impl Fn(&Job) -> bool) -> u32 {
         let clock = &self.bridge().clock;
         let mut queue: Vec<(UnixMs, Job)> = Vec::new();
@@ -247,14 +225,10 @@ impl Hot {
         self.pump_if(|_| true).await
     }
 
-    /// Runs the queue up to the wait for the minimum age: the wake-up
-    /// that would release the extent once it is old enough is dropped,
-    /// so the clock stays put and the extent stays held.
     async fn pump_until_held(&self) -> u32 {
         self.pump_if(|job| !matches!(job, Job::Wake { .. })).await
     }
 
-    /// PUT, post, verify and release: the extent ends evictable.
     async fn released(&self, key: &str) -> ExtentRow {
         let extent = self.put(key).await;
         self.pump().await;
@@ -262,23 +236,17 @@ impl Hot {
         extent
     }
 
-    /// Runs one job and expects it to be acknowledged.
     async fn run(&self, job: &Job) {
         assert_eq!(self.bridge().run_job(job).await, JobOutcome::Ack);
     }
 
-    /// Runs a later step of a drain as the step before it would have
-    /// left it: recorded in the catalogue, then sent.
     async fn run_resumed(&self, remaining: u64) {
         let catalog = &self.bridge().catalog;
         catalog.hot_drain_set(remaining).await.unwrap();
         self.run(&resume(remaining)).await;
-        // The step took the record with it.
         assert!(!catalog.hot_drain_claim(remaining).await.unwrap());
     }
 
-    /// The dispatcher's report, with its hot-tier check due; only the
-    /// eviction job it sent is run.
     async fn dispatch_and_evict(&self) -> (DispatchReport, u32) {
         self.check_due();
         let report = self.bridge().dispatch().await.unwrap();
@@ -361,8 +329,6 @@ impl Hot {
         self.bridge().catalog.hot_stats().await.unwrap()
     }
 
-    /// The extent as the eviction job would list it right now, whether or
-    /// not it is evictable.
     fn as_candidate(&self, extent: &ExtentRow, safety_bytes: u64) -> EvictCandidate {
         let state = self.text(extent, "safety_state");
         EvictCandidate {
@@ -374,9 +340,6 @@ impl Hot {
         }
     }
 
-    /// Whether the catalogue grants an eviction that claims the safety
-    /// copy, to a job that lists the extent truthfully or to one that
-    /// wrongly believes it is not pinned.
     async fn grants_safety(&self, extent: &ExtentRow) -> bool {
         let catalog = &self.bridge().catalog;
         let safety_bytes = extent.cipher_size;
@@ -408,10 +371,6 @@ impl Hot {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Release
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn release_keeps_the_copy_and_makes_it_evictable() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -431,11 +390,9 @@ async fn release_keeps_the_copy_and_makes_it_evictable() {
     hot.bridge().clock.advance_secs(60);
     let x = hot.released("released").await;
 
-    // Nothing was deleted, and the copy still serves reads without Usenet.
     assert!(hot.has_safety(&x));
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
-    // A never-read extent takes its place in the order by upload time.
     assert_eq!(hot.num(&x, "last_read_at"), Some(x.created_at.0));
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("released").await;
@@ -453,18 +410,12 @@ async fn release_keeps_the_copy_and_makes_it_evictable() {
     assert_eq!(hot.num(&held, "hot_safety_bytes"), Some(0));
 }
 
-// ---------------------------------------------------------------------------
-// Eviction
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
-    // Garbage collection is off in this rig: eviction does not depend on it.
     let mut hot = hot().await;
     assert_eq!(hot.bridge().cfg.gc_mode, GcMode::Off);
     let clock = |secs| hot.bridge().clock.advance_secs(secs);
 
-    // The oldest extent of all is pinned: its job never runs.
     let pinned = hot.put("pinned").await;
     hot.discard_jobs();
     let cipher = pinned.cipher_size;
@@ -474,13 +425,11 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
         clock(60);
         xs.push(hot.released(key).await);
     }
-    // The two oldest are read two hours later: they become the newest.
     clock(7200);
     hot.get_ok("k0").await;
     hot.get_ok("k1").await;
     assert_eq!(hot.num(&xs[0], "last_read_at"), Some(hot.rig.now().0));
 
-    // A recovery manifest shares the safety store. Eviction must not see it.
     let manifest = BlobMeta {
         bucket: &hot.bucket.id,
         extent: &pinned.id,
@@ -495,8 +444,6 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
             .unwrap();
     }
 
-    // Six evictable extents against a cap of five: two must go to get
-    // under the low watermark of four and a half.
     assert_eq!(hot.evictable().await, 6 * cipher);
     hot.set_cap(5 * cipher);
     let low = low_watermark(5 * cipher);
@@ -512,7 +459,6 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
     assert_eq!(hot.evictable().await, 4 * cipher);
     for x in &xs[2..4] {
         assert_eq!(hot.num(x, "hot_safety_bytes"), Some(0));
-        // Only R2 bytes went: the catalogue still describes the extent.
         assert_eq!(hot.text(x, "safety_state"), "released");
     }
     assert_eq!(hot.rig.count("extents"), extents);
@@ -529,13 +475,11 @@ async fn over_the_cap_the_least_recently_read_go_down_to_the_low_watermark() {
     assert_eq!(status["hot"]["cap_bytes"], 5 * cipher);
     assert_eq!(status["hot"]["low_watermark_bytes"], low);
 
-    // Under the cap again: the next run sends nothing.
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(!report.evict_enqueued);
     assert_eq!(runs, 0);
     assert_eq!(hot.evictable().await, 4 * cipher);
 
-    // The evicted objects are still there for a reader.
     hot.get_ok("k2").await;
     hot.get_ok("k4").await;
 }
@@ -549,21 +493,16 @@ async fn nothing_is_evicted_at_or_under_the_cap() {
         xs.push(hot.released(key).await);
     }
     let cipher = xs[0].cipher_size;
-    // Exactly at the cap is not over it.
     hot.set_cap(3 * cipher);
 
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(!report.evict_enqueued);
     assert_eq!(runs, 0);
-    // An eviction job that arrives anyway (a duplicate, a late one) finds
-    // nothing to do.
     hot.run(&EVICT).await;
     assert!(xs.iter().all(|x| hot.has_safety(x)));
     assert_eq!(hot.evictable().await, 3 * cipher);
     assert!(hot.bridge().jobs.inner.take().is_empty());
 
-    // A drain that is already under way does not total the tier again:
-    // it evicts what the step before it left, oldest first, and stops.
     hot.set_cap(100 * cipher);
     hot.run_resumed(1).await;
     let kept: Vec<bool> = xs.iter().map(|x| hot.has_safety(x)).collect();
@@ -572,9 +511,6 @@ async fn nothing_is_evicted_at_or_under_the_cap() {
     assert!(hot.sent_evictions().is_empty());
 }
 
-/// A queue may deliver a job twice. The second delivery of a later step
-/// carries a stale amount to evict; it must not act on it, or it would
-/// start a whole drain of its own.
 #[tokio::test(flavor = "current_thread")]
 async fn a_step_delivered_twice_evicts_once() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -590,13 +526,11 @@ async fn a_step_delivered_twice_evicts_once() {
     let batch = u64::from(EVICT_BATCH);
     let left = |hot: &Hot| xs.iter().filter(|x| hot.has_safety(x)).count() as u64;
 
-    // A step that was never recorded does nothing at all.
     let step = resume((batch + 2) * cipher);
     hot.run(&step).await;
     assert_eq!(left(&hot), n as u64);
     assert!(hot.sent_evictions().is_empty());
 
-    // Recorded, it evicts one batch and hands on the rest.
     let catalog = &hot.bridge().catalog;
     catalog.hot_drain_set((batch + 2) * cipher).await.unwrap();
     hot.run(&step).await;
@@ -604,7 +538,6 @@ async fn a_step_delivered_twice_evicts_once() {
     let next = hot.sent_evictions();
     assert_eq!(next, [resume(2 * cipher)]);
 
-    // Delivered again, before or after the step it sent: nothing.
     hot.run(&step).await;
     assert_eq!(left(&hot), n as u64 - batch);
     hot.run(&next[0]).await;
@@ -619,13 +552,10 @@ async fn a_step_delivered_twice_evicts_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
-    // Cap zero: anything evictable would go at once.
     let hot = hot_with(|cfg| cfg.safety_min_age_secs = WEEK_SECS).await;
 
-    // Never posted, so not verified anywhere.
     let unverified = hot.put("unverified").await;
     hot.discard_jobs();
-    // Posted and verified, but younger than the minimum age.
     let young = hot.put("young").await;
     hot.pump_until_held().await;
     assert_eq!(hot.text(&young, "safety_state"), "held");
@@ -645,8 +575,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
     hot.run_resumed(10 * cipher).await;
     untouched(&hot);
 
-    // Even with a byte count that claims otherwise, in either pinned
-    // state, the catalogue neither lists nor grants a pinned safety copy.
     for state in ["held", "releasing"] {
         for x in [&unverified, &young] {
             hot.sql(
@@ -669,8 +597,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         hot.run_resumed(10 * cipher).await;
         untouched(&hot);
 
-        // With a cache fill beside it, the fill is evictable and goes;
-        // the pinned safety copy does not, and stays pinned.
         hot.uncounted_fill(&young).await;
         hot.sql(
             "UPDATE extents SET hot_cache_bytes = cipher_size WHERE id = ?1",
@@ -685,8 +611,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         hot.run(&EVICT).await;
         assert!(!hot.has_cache(&young));
         assert_eq!(hot.num(&young, "hot_cache_bytes"), Some(0));
-        // The forged safety count of a pinned extent is not the job's to
-        // clear, and is never summed.
         assert_eq!(hot.num(&young, "hot_safety_bytes"), Some(cipher as i64));
         assert_eq!(hot.evictable().await, 0);
         untouched(&hot);
@@ -699,10 +623,6 @@ async fn pinned_extents_are_never_evicted_however_far_over_the_cap() {
         );
     }
 
-    // A week later the verified one is released, after a fresh read-back,
-    // and only then can it go. The unverified one stays.
-    // (The release's own wake-up went with the jobs dropped above, so
-    // the dispatcher sends it once its mark has aged.)
     hot.bridge()
         .clock
         .advance_secs(WEEK_SECS + velmora_bridge::jobs::RESEND_SECS);
@@ -772,7 +692,6 @@ fn adaptive_wiring_does_not_change_eviction_candidates_fences_or_watermark() {
             "\n}\n",
             "c85022163c692ed8e95707f86c4246d8247f0f791149ac1037d2462e39452d79",
         ),
-        // The dialect port moved the unchanged fence SQL out of these bodies.
         (
             sql,
             "const BEGIN_EVICT_PINNED: &str =",
@@ -1213,7 +1132,11 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     hot.check_due();
     let bridge = hot.bridge();
     let cat = &bridge.catalog;
-    cat.hot_counters_add(96 * GIB).await.unwrap();
+    let hits = hotctl::Counters {
+        hit: 96 * GIB,
+        ..hotctl::Counters::NONE
+    };
+    cat.hot_counters_add(&hits).await.unwrap();
     cat.sql
         .inner
         .fixture_exec(
@@ -1222,8 +1145,6 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
         )
         .await
         .unwrap();
-    // The first decision observes a 96% hit rate, between the floor and
-    // shrink margin. Stop its hold before the batch reaches SQLite.
     cat.sql.stall_batch_key.set(Some("hot_ctl_at"));
     let mut old = pin!(bridge.dispatch());
     tokio::time::timeout(
@@ -1244,8 +1165,6 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
         vec![Some(-1)]
     );
 
-    // The next tick sees the new eligible misses and grows. Its decision
-    // commits first even though both ticks loaded the same state version.
     cat.sql
         .inner
         .fixture_exec(
@@ -1282,8 +1201,6 @@ async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nn
     let x = hot.released("p3-roundtrip").await;
     hot.get_ok("p3-roundtrip").await;
     let pinned = hot.put("p3-pinned").await;
-    // Fake the tier's occupancy, not the payload. The original bytes and
-    // the subsequent cold fill still go through the in-process NNTP server.
     hot.sql(
         "UPDATE extents SET hot_safety_bytes = 12884901888 WHERE id = ?1",
         &x,
@@ -1306,6 +1223,7 @@ async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nn
     hot.get_ok("p3-roundtrip").await;
     assert!(hot.bridge().nntp.connects() > connects);
     assert!(hot.has_cache(&x));
+    hot.flush_counts().await;
 
     hot.bridge().clock.advance_secs(3600);
     let (measured, _) = hot.dispatch_and_evict().await;
@@ -1336,7 +1254,6 @@ async fn an_evicted_extent_is_read_cold_and_the_cache_refill_is_evictable() {
     assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
 
-    // The GET goes to Usenet, returns the right bytes and refills the cache.
     hot.bridge().clock.advance_secs(120);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("cold").await;
@@ -1346,11 +1263,9 @@ async fn an_evicted_extent_is_read_cold_and_the_cache_refill_is_evictable() {
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.evictable().await, cipher);
-    // The refill serves the next read.
     hot.get_ok("cold").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 1);
 
-    // The refill is evictable at once, and the cycle repeats.
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
@@ -1368,7 +1283,6 @@ async fn hot_shape_counts_only_evictable_bytes_and_separates_never_read() {
     let never_read = hot.released("never-read").await;
     let pinned = hot.put("hold").await;
     assert!(hot.has_safety(&pinned));
-    // Even a stale safety count must not include a held copy in the shape.
     hot.sql(
         "UPDATE extents SET hot_safety_bytes = cipher_size WHERE id = ?1",
         &pinned,
@@ -1451,13 +1365,12 @@ async fn meta_write_meter_preserves_postgres_rollback_counts() {
         .await
         .unwrap()
         .is_empty());
-    // The shared SQLite meter intentionally discards rolled-back writes.
     let expected = u64::from(db.dialect() == Dialect::Postgres);
     assert_eq!(writes.count().await, expected, "rollback write count");
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_write_meta() {
+async fn customer_cold_fill_records_reuse_before_stamping_and_writes_no_meta_on_the_read() {
     let mut hot =
         hot_with(|cfg| cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow).await;
     hot.enable_cold_wait();
@@ -1467,12 +1380,15 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
     let cat = &hot.bridge().catalog;
     let writes = MetaWrites::start(&cat.sql.inner);
     hot.get_ok("signal").await;
+    assert_eq!(writes.count().await, 0);
+    hot.flush_counts().await;
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
         vec![Some(x.cipher_size as i64), None]
     );
     assert_eq!(writes.count().await, 1);
     hot.get_ok("signal").await;
+    hot.flush_counts().await;
     assert_eq!(writes.count().await, 1);
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
@@ -1481,116 +1397,11 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
 
     hot.bridge().evict_batch(0).await.unwrap();
     let before = writes.count().await;
-    // Internal cold fetch uses the same cache fill, but is not a customer GET.
     assert!(matches!(
         hot.bridge().fetch_cold(&x).await.unwrap(),
         velmora_bridge::fetch::ColdFetch::Filled(_)
     ));
     assert_eq!(writes.count().await, before);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
-    stalled_ghost_write(false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_ghost_timeout_fails_the_get_without_refilling_or_stamping() {
-    stalled_ghost_write(true).await;
-}
-
-async fn stalled_ghost_write(time_out: bool) {
-    use std::time::Duration;
-    use velmora_bridge::ingress::ByteBudget;
-    let mut hot = hot_with(|cfg| {
-        cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow;
-        cfg.max_extent_bytes = LEN as u64 / 2;
-        cfg.slice_bytes = cfg.max_extent_bytes;
-    })
-    .await;
-    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
-    let clock = bridge.clock.clone();
-    bridge.budget =
-        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
-            let clock = clock.clone();
-            let due = clock.now().0 + i64::from(ms);
-            Box::pin(std::future::poll_fn(move |_| {
-                if clock.now().0 >= due {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }))
-        }));
-    hot.rig
-        .put(&hot.signer, BUCKET, "cold-drop", &Hot::body("cold-drop"))
-        .await
-        .expect(200);
-    let (_, xs) = hot.rig.live(&hot.bucket, "cold-drop").await.unwrap();
-    assert_eq!(xs.len(), 2);
-    hot.pump().await;
-    hot.bridge().evict_batch(0).await.unwrap();
-    assert!(!hot.has_cache(&xs[0]) && !hot.has_safety(&xs[0]));
-    let cat = &hot.bridge().catalog;
-    cat.sql.trip.jitter(42);
-    cat.sql
-        .stall_exec_matching
-        .set(Some("INSERT INTO meta(k, v) SELECT CASE"));
-    let req = hot
-        .signer
-        .sign(
-            hot.rig.now(),
-            Method::Get,
-            &path(BUCKET, "cold-drop"),
-            &[],
-            &[],
-            Vec::new(),
-        )
-        .into_request();
-    let mut handle = pin!(Rc::clone(&hot.rig.bridge).handle(req));
-    let before = hot.num(&xs[0], "last_read_at");
-    let at_miss = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|cx| {
-            let response = handle.as_mut().poll(cx);
-            if response.is_ready() || cat.sql.stall_exec_matching.get().is_none() {
-                Poll::Ready(response)
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await
-    .expect("GET reached the selected ghost write");
-    assert!(
-        at_miss.is_pending(),
-        "a served miss must not depend on the body continuing to drive its cache refill"
-    );
-    assert!(hot.bridge().nntp.live() > 0);
-    assert!(
-        !hot.has_cache(&xs[0]),
-        "refill must not race the ghost write"
-    );
-    if time_out {
-        hot.bridge().clock.advance_ms(12_000);
-        let resp = tokio::time::timeout(Duration::from_secs(5), async {
-            Resp::collect(handle.await).await
-        })
-        .await
-        .expect("the GET fails while the ghost write is still stalled");
-        resp.expect_error(503, "ServiceUnavailable");
-        assert!(!hot.has_cache(&xs[0]));
-        assert_eq!(hot.num(&xs[0], "last_read_at"), before);
-        assert_eq!(hot.bridge().nntp.live(), 0);
-    } else {
-        cat.sql.selected_exec.release();
-        // A caller can abandon the body as soon as its first piece has arrived.
-        assert_eq!(handle.await.status, 200);
-        assert_eq!(
-            cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
-            vec![Some(xs[0].cipher_size as i64)]
-        );
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1621,7 +1432,7 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
                 )
                 .into_request();
             Rc::clone(&hot.rig.bridge)
-                .handle_observed_with_hit_flush(
+                .handle_observed_with_background(
                     req,
                     &mut Default::default(),
                     Some(Rc::clone(spawner)),
@@ -1629,7 +1440,6 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
                 .await
         }
     };
-    // Merely building the response (including opening its first piece) is not a read.
     drop(get("warm").await);
     assert!(tasks.borrow().is_empty());
     Resp::collect(get("warm").await).await.expect(200);
@@ -1651,7 +1461,6 @@ async fn served_r2_hits_flush_in_background_even_when_the_next_request_is_not_a_
     );
 }
 
-/// One job handles a bounded number of extents and hands the rest on.
 #[tokio::test(flavor = "current_thread")]
 async fn a_large_drain_runs_in_bounded_steps() {
     let hot = hot().await;
@@ -1659,7 +1468,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     let mut xs = Vec::new();
     for i in 0..n {
         let x = hot.put(&format!("bulk-{i:03}")).await;
-        // The release itself is tested above.
         hot.mark_released(&x);
         xs.push(x);
     }
@@ -1671,8 +1479,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     let left = xs.iter().filter(|x| hot.has_safety(x)).count();
     assert_eq!(left, 10);
     assert_eq!(hot.evictable().await, 10 * cipher);
-    // The step hands on what is left to evict, so the next one does not
-    // have to total the tier: it runs even when the total cannot be had.
     let sent = hot.sent_evictions();
     assert_eq!(sent, [resume(10 * cipher)]);
     hot.bridge()
@@ -1692,10 +1498,6 @@ async fn a_large_drain_runs_in_bounded_steps() {
     assert_eq!(hot.rig.count("extents"), n as i64);
 }
 
-// ---------------------------------------------------------------------------
-// Races
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn two_eviction_jobs_cannot_both_take_an_extent() {
     let hot = hot().await;
@@ -1703,21 +1505,16 @@ async fn two_eviction_jobs_cannot_both_take_an_extent() {
     let cipher = x.cipher_size;
     let catalog = &hot.bridge().catalog;
 
-    // Both jobs list the extent; only one may begin.
     let listed = catalog.evict_candidates(10).await.unwrap();
     assert_eq!(listed, [hot.as_candidate(&x, cipher)]);
     assert!(catalog.begin_evict(&listed[0]).await.unwrap());
     assert!(!catalog.begin_evict(&listed[0]).await.unwrap());
 
-    // The loser stops without deleting. A job that crashed after its
-    // begin leaves the extent listed and counted, so a later job takes it.
     assert_eq!(hot.evictable().await, cipher);
     let again = catalog.evict_candidates(10).await.unwrap();
     assert_eq!(again[0].seq, listed[0].seq + 1);
 
     assert!(catalog.finish_evict(&listed[0]).await.unwrap());
-    // Finishing twice, or beginning again from the old listing, changes
-    // nothing: the count cannot go below zero.
     assert!(!catalog.finish_evict(&listed[0]).await.unwrap());
     assert!(!catalog.begin_evict(&listed[0]).await.unwrap());
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
@@ -1738,8 +1535,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
         stage,
     };
 
-    // Before every step of the pipeline an eviction job runs, and an
-    // eviction that believes the extent is evictable asks to begin.
     let attempt = || hot.grants_safety(&x);
     hot.discard_jobs();
     for stage in [OutboxStage::Post, OutboxStage::Verify] {
@@ -1753,7 +1548,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     hot.run(&EVICT).await;
     assert!(!attempt().await);
 
-    // The release has decided but not finished.
     hot.sql(
         "UPDATE extents SET safety_state = 'releasing' WHERE id = ?1",
         &x,
@@ -1763,12 +1557,8 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     assert!(hot.has_safety(&x));
     hot.sql("UPDATE extents SET safety_state = 'held' WHERE id = ?1", &x);
 
-    // A listing taken before the release is stale after it, whatever it
-    // claimed about the extent.
     let stale = hot.as_candidate(&x, cipher);
     hot.discard_jobs();
-    // After the instant of verify's checks, so the release job's own
-    // `STAT` answers are on record beside them.
     hot.bridge().clock.advance_secs(1);
     hot.run(&job(OutboxStage::Release)).await;
     assert_eq!(hot.text(&x, "safety_state"), "released");
@@ -1782,7 +1572,6 @@ async fn a_release_racing_an_eviction_never_loses_the_pinned_copy() {
     }
     assert!(hot.has_safety(&x));
 
-    // Released and listed afresh, it goes.
     hot.run(&EVICT).await;
     assert!(!hot.has_safety(&x));
     hot.get_ok("racing").await;
@@ -1802,26 +1591,18 @@ async fn a_cache_fill_during_an_eviction_stays_counted() {
         .delete(&x.id.safety_key())
         .await
         .unwrap();
-    // A reader misses, reads from Usenet and fills the cache before the
-    // eviction finishes.
     hot.get_ok("refilled").await;
     assert!(hot.has_cache(&x));
 
-    // The eviction must not zero the count of a copy that exists.
     assert!(!catalog.finish_evict(&listed[0]).await.unwrap());
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
     assert!(hot.evictable().await >= cipher);
 
-    // The next eviction takes what is left and the count is exact again.
     hot.run(&EVICT).await;
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.evictable().await, 0);
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
 }
-
-// ---------------------------------------------------------------------------
-// Last read
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn last_read_is_written_at_most_once_an_hour() {
@@ -1831,21 +1612,24 @@ async fn last_read_is_written_at_most_once_an_hour() {
     let stamp = |hot: &Hot| hot.num(&x, "last_read_at").unwrap();
     let minutes = |n: u32| clock.advance_secs(n * 60);
 
-    // The release starts the stamp at the upload time.
     let uploaded = x.created_at.0;
     assert_eq!(stamp(&hot), uploaded);
     clock.set(UnixMs(uploaded));
 
     minutes(10);
     hot.get_ok("read").await;
+    let first = hot.rig.now().0;
+    assert_eq!(stamp(&hot), first);
+
+    minutes(10);
+    hot.get_ok("read").await;
     minutes(49);
     hot.get_ok("read").await;
-    assert_eq!(stamp(&hot), uploaded, "stamped twice within the hour");
+    assert_eq!(stamp(&hot), first, "stamped twice within the hour");
 
     minutes(1);
     hot.get_ok("read").await;
-    let first = hot.rig.now().0;
-    assert_eq!(first - uploaded, READ_STAMP_MS);
+    let first = first + READ_STAMP_MS;
     assert_eq!(stamp(&hot), first);
 
     for _ in 0..5 {
@@ -1857,8 +1641,6 @@ async fn last_read_is_written_at_most_once_an_hour() {
     hot.get_ok("read").await;
     assert_eq!(stamp(&hot), first + READ_STAMP_MS);
 
-    // The catalogue holds the gap on its own, for a second isolate that
-    // has not seen the stamp: it answers with the stamp it keeps.
     let catalog = &hot.bridge().catalog;
     let now = hot.rig.now().plus_secs(1800);
     let kept = catalog
@@ -1873,10 +1655,6 @@ async fn last_read_is_written_at_most_once_an_hour() {
     assert_eq!(stamp(&hot), later.0);
 }
 
-// ---------------------------------------------------------------------------
-// Other deletes keep the count right
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn garbage_collection_and_admin_evict_end_the_count() {
     let hot = hot_with(|cfg| {
@@ -1886,7 +1664,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     .await;
     let token = hot.bridge().cfg.admin_token.expose().to_string();
 
-    // Admin evict deletes both copies of a released extent.
     let a = hot.released("admin").await;
     assert_eq!(hot.evictable().await, a.cipher_size);
     let resp = hot
@@ -1902,8 +1679,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert!(!hot.has_safety(&a));
     assert_eq!(hot.evictable().await, 0);
 
-    // A cold read that fills the cache while an admin evict is between
-    // its deletes and its bookkeeping stays counted.
     let catalog = &hot.bridge().catalog;
     let seq = catalog.hot_seq(&a.id).await.unwrap();
     hot.get_ok("admin").await;
@@ -1916,7 +1691,6 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert!(!catalog.hot_forget(&a.id, seq, false, true).await.unwrap());
     assert_eq!(hot.evictable().await, 0);
 
-    // A deleted object's copies leave through garbage collection.
     let b = hot.released("deleted").await;
     assert_eq!(hot.evictable().await, b.cipher_size);
     hot.rig
@@ -1938,19 +1712,10 @@ async fn garbage_collection_and_admin_evict_end_the_count() {
     assert_eq!(hot.stats().await, HotStats::default());
 }
 
-// ---------------------------------------------------------------------------
-// Cost
-// ---------------------------------------------------------------------------
-
-/// The statements the dispatcher and the eviction job run every time are
-/// answered from a partial covering index: no table scan, no sort. Held
-/// on the schema as it is and as it will be once the next release has
-/// dropped the indexes that `extents_safety` replaces; until then the
-/// pinned total may be read from the older, narrower one.
 #[tokio::test(flavor = "current_thread")]
 async fn periodic_statements_read_only_their_index() {
     if velmora_bridge::testkit::TestSql::postgres_selected() {
-        return; // sqlite_only: asserts SQLite EXPLAIN QUERY PLAN before and after an index migration.
+        return;
     }
     let hot = hot().await;
     let plans = || -> Vec<(&str, &str, String)> {
@@ -1988,15 +1753,8 @@ async fn periodic_statements_read_only_their_index() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cache fills and their count
-// ---------------------------------------------------------------------------
-
 const COUNT_FILL: &str = "SET hot_cache_bytes = cipher_size, last_read_at";
 
-/// A fill is counted before it is written and again after. Whichever of
-/// the two counts is lost, no cache blob is left that the catalogue does
-/// not count.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cache_fill_is_never_written_uncounted() {
     let hot = hot().await;
@@ -2010,7 +1768,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     };
     evict().await;
 
-    // The count before the write fails: nothing is written or served.
     sql.fail_matching.replace(Some((COUNT_FILL, 0)));
     hot.get("filled")
         .await
@@ -2018,9 +1775,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
 
-    // The write happens and the count after it never runs (the request
-    // was cancelled, or the catalogue failed): the copy is counted. The
-    // store confirmed the write, so the read is served from R2 anyway.
     sql.fail_matching.replace(Some((COUNT_FILL, 1)));
     hot.get_ok("filled").await;
     assert_eq!(sql.fail_matching.take(), Some((COUNT_FILL, 0)));
@@ -2028,8 +1782,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
     evict().await;
 
-    // An eviction runs between the first count and the write, and ends
-    // the count. The count after the write restores it.
     let bridge = hot.rig.bridge.clone();
     let cache = &hot.bridge().cache;
     cache.before_put_async.replace(Some(Box::new(move |_| {
@@ -2044,8 +1796,6 @@ async fn a_cache_fill_is_never_written_uncounted() {
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
     evict().await;
 
-    // The write itself fails after the first count: the count stands for
-    // a copy that does not exist, and the next eviction corrects it.
     hot.bridge().cache.fail_put.set(true);
     hot.get("filled")
         .await
@@ -2058,15 +1808,11 @@ async fn a_cache_fill_is_never_written_uncounted() {
     hot.get_ok("filled").await;
 }
 
-/// A cache blob the catalogue does not count (written before the counts
-/// existed, or by an older Worker) does not stay outside the cap.
 #[tokio::test(flavor = "current_thread")]
 async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     let hot = hot().await;
     let clock = &hot.bridge().clock;
 
-    // Beside a counted safety copy: the eviction deletes both keys,
-    // whatever the counts say.
     let both = hot.released("both").await;
     let cipher = both.cipher_size;
     hot.uncounted_fill(&both).await;
@@ -2075,8 +1821,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&both) && !hot.has_safety(&both));
 
-    // The other way round: a safety copy that is not counted, beside a
-    // counted cache fill. It goes too.
     let stray = hot.released("stray").await;
     hot.uncounted_fill(&stray).await;
     let catalog = &hot.bridge().catalog;
@@ -2091,7 +1835,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_cache(&stray) && !hot.has_safety(&stray));
 
-    // Alone, with nothing counted: no eviction lists the extent.
     let alone = hot.released("alone").await;
     hot.uncounted_fill(&alone).await;
     let safety = &hot.bridge().safety;
@@ -2104,9 +1847,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     hot.run(&EVICT).await;
     assert!(hot.has_cache(&alone));
 
-    // With nothing counted, a read goes to Usenet without probing R2.
-    // Its verified fill rewrites the blob and counts it, before and after
-    // the write, with the read stamp.
     let seq = hot.num(&alone, "evict_seq").unwrap();
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
@@ -2114,10 +1854,8 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert!(hot.bridge().nntp.connects() > connects);
     assert_eq!(hot.num(&alone, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.num(&alone, "last_read_at"), Some(hot.rig.now().0));
-    // A listing from before does not survive the new count.
     assert_eq!(hot.num(&alone, "evict_seq"), Some(seq + 2));
     assert_eq!(hot.evictable().await, cipher);
-    // A read from an already counted fill is a stamp and nothing more.
     clock.advance_ms(READ_STAMP_MS);
     let connects = hot.bridge().nntp.connects();
     hot.get_ok("alone").await;
@@ -2128,16 +1866,12 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert!(!hot.has_cache(&alone));
     assert_eq!(hot.evictable().await, 0);
 
-    // A read served from the safety copy counts no cache fill.
     let warm = hot.released("warm").await;
     clock.advance_ms(READ_STAMP_MS);
     hot.get_ok("warm").await;
     assert_eq!(hot.num(&warm, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.num(&warm, "hot_cache_bytes"), Some(0));
 
-    // An uncounted fill is counted by the first isolate that reads from
-    // it, even when the stamp is fresh (as it is right after the fill's
-    // own first count).
     hot.uncounted_fill(&warm).await;
     let catalog = &hot.bridge().catalog;
     let now = hot.rig.now().plus_secs(60);
@@ -2150,11 +1884,6 @@ async fn an_uncounted_cache_blob_is_evicted_or_counted_again() {
     assert_eq!(hot.evictable().await, 2 * cipher);
 }
 
-// ---------------------------------------------------------------------------
-// The job when things go wrong
-// ---------------------------------------------------------------------------
-
-/// Three released extents, oldest first.
 async fn three(hot: &Hot) -> Vec<ExtentRow> {
     let mut xs = Vec::new();
     for key in ["e0", "e1", "e2"] {
@@ -2174,15 +1903,12 @@ async fn a_failed_delete_is_retried_and_does_not_hold_up_the_rest() {
     safety.fail_delete.replace(Some(xs[0].id.safety_key()));
     let outcome = hot.bridge().run_job(&EVICT).await;
     assert!(matches!(outcome, JobOutcome::Retry { .. }), "{outcome:?}");
-    // The extent whose delete failed is intact and still counted; the
-    // ones behind it went.
     assert!(hot.has_safety(&xs[0]));
     assert_eq!(hot.num(&xs[0], "hot_safety_bytes"), Some(cipher as i64));
     assert!(!hot.has_safety(&xs[1]) && !hot.has_safety(&xs[2]));
     assert_eq!(hot.evictable().await, cipher);
     assert!(hot.sent_evictions().is_empty());
 
-    // The retry finishes the job.
     safety.fail_delete.replace(None);
     hot.run(&EVICT).await;
     assert!(!hot.has_safety(&xs[0]));
@@ -2192,9 +1918,6 @@ async fn a_failed_delete_is_retried_and_does_not_hold_up_the_rest() {
     }
 }
 
-/// A read refills the extent between the job's deletes and its
-/// bookkeeping. The job no longer knows how much is left to evict, so it
-/// stops: it evicts nothing more and hands nothing on.
 #[tokio::test(flavor = "current_thread")]
 async fn a_drain_stops_when_an_extent_changes_under_it() {
     let hot = hot().await;
@@ -2220,14 +1943,11 @@ async fn a_drain_stops_when_an_extent_changes_under_it() {
     hot.uncounted_fill(&xs[0]).await;
     hot.run(&EVICT).await;
 
-    // The fill that raced the eviction is still counted.
     assert_eq!(hot.num(&xs[0], "hot_cache_bytes"), Some(cipher as i64));
     assert!(hot.has_safety(&xs[1]) && hot.has_safety(&xs[2]));
     assert!(hot.sent_evictions().is_empty());
     assert_eq!(hot.evictable().await, 4 * cipher);
 
-    // The count is above what R2 holds until the next drain, which the
-    // dispatcher starts because the tier is still over the cap.
     let (report, runs) = hot.dispatch_and_evict().await;
     assert!(report.evict_enqueued);
     assert_eq!(runs, 1);
@@ -2235,8 +1955,6 @@ async fn a_drain_stops_when_an_extent_changes_under_it() {
     assert!(xs.iter().all(|x| !hot.has_safety(x) && !hot.has_cache(x)));
 }
 
-/// Two drains at once, the second one running in full in the middle of
-/// the first: together they evict what one would have, and no more.
 #[tokio::test(flavor = "current_thread")]
 async fn two_drains_at_once_do_not_evict_past_the_low_watermark() {
     let mut hot = hot().await;
@@ -2244,7 +1962,6 @@ async fn two_drains_at_once_do_not_evict_past_the_low_watermark() {
     hot.bridge().clock.advance_secs(60);
     xs.push(hot.released("e3").await);
     let cipher = xs[0].cipher_size;
-    // Four extents against a cap of three: two go.
     hot.set_cap(3 * cipher);
     assert!(low_watermark(3 * cipher) < 3 * cipher);
     assert!(low_watermark(3 * cipher) >= 2 * cipher);
@@ -2289,17 +2006,12 @@ async fn nothing_is_evicted_during_a_restore() {
         assert_eq!(hot.evictable().await, 3 * cipher);
         assert!(hot.sent_evictions().is_empty());
     }
-    // The step was put aside whole: its record is still there.
     assert!(catalog.hot_drain_claim(3 * cipher).await.unwrap());
 
     hot.cfg_mut().maintenance = Maintenance::Off;
     hot.run(&EVICT).await;
     assert_eq!(hot.evictable().await, 0);
 }
-
-// ---------------------------------------------------------------------------
-// The dispatcher's check
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
@@ -2311,11 +2023,7 @@ async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
     let mut hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
     three(&hot).await;
 
-    // The first run checks: under the cap, nothing to do.
     assert_eq!(dispatch(&hot).await, (false, vec![]));
-    // From now the tier is over the cap, but the next check is not due:
-    // the runs in between do not total it (they work even when the total
-    // cannot be had).
     hot.set_cap(0);
     let clock = |secs| hot.bridge().clock.advance_secs(secs);
     let sql = &hot.bridge().catalog.sql;
@@ -2326,16 +2034,12 @@ async fn the_dispatcher_totals_the_tier_at_most_every_half_hour() {
     }
     sql.fail_matching.replace(None);
 
-    // Half an hour after the last check the next one runs and starts a
-    // drain; the run after that does not check again.
     clock(3);
     assert_eq!(dispatch(&hot).await, (true, vec![EVICT]));
     clock(60);
     assert_eq!(dispatch(&hot).await, (false, vec![]));
 }
 
-/// A hot-tier check that fails is reported and does not stop the rest of
-/// the dispatcher's run; it is due again on the next run.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_check_does_not_abort_the_dispatcher() {
     let hot = hot().await;
@@ -2346,7 +2050,6 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
         stats.last_dispatch_at
     };
 
-    // The total cannot be had.
     hot.bridge().clock.advance_secs(60);
     sql.fail_matching.replace(Some(("SUM(", 0)));
     let report = hot.bridge().dispatch().await.unwrap();
@@ -2355,7 +2058,6 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
     assert_eq!(last_dispatch().await, Some(hot.rig.now()));
     assert!(hot.sent_evictions().is_empty());
 
-    // The queue refuses the eviction job.
     hot.bridge().clock.advance_secs(60);
     hot.bridge().jobs.fail.set(true);
     let report = hot.bridge().dispatch().await.unwrap();
@@ -2363,16 +2065,11 @@ async fn a_failed_check_does_not_abort_the_dispatcher() {
     assert!(report.evict_failed && !report.evict_enqueued);
     assert_eq!(last_dispatch().await, Some(hot.rig.now()));
 
-    // Neither failure used up the half hour: the very next run checks.
     hot.bridge().clock.advance_secs(60);
     let report = hot.bridge().dispatch().await.unwrap();
     assert!(!report.evict_failed && report.evict_enqueued);
     assert_eq!(hot.sent_evictions(), [EVICT]);
 }
-
-// ---------------------------------------------------------------------------
-// Garbage collection racing a fill
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
@@ -2386,7 +2083,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     let bridge = hot.bridge();
     let catalog = &bridge.catalog;
 
-    // The extent has a counted cache fill, and its object is deleted.
     hot.uncounted_fill(&x).await;
     catalog
         .record_cache_fill(&x.id, hot.rig.now())
@@ -2404,14 +2100,11 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     let row = row.expect("a cache delete is due");
     assert_eq!(row.extent_id, x.id);
 
-    // Collection stops counting the fill before it deletes the blob.
     let step = catalog.gc_begin(row, now).await.unwrap();
     assert!(matches!(step, GcStep::DeleteBlob { .. }), "{step:?}");
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(0));
     assert!(hot.has_cache(&x));
 
-    // A reader that still held the object fills the cache right then,
-    // on either side of the delete: its copy is counted.
     let seq = hot.num(&x, "evict_seq");
     catalog.record_cache_fill(&x.id, now).await.unwrap();
     assert_ne!(hot.num(&x, "evict_seq"), seq);
@@ -2421,8 +2114,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher));
 
-    // The rest of the collection ends the safety copy's count and leaves
-    // the cache count to the eviction job, which takes the stray fill.
     hot.run(&Job::Gc { v: JOB_VERSION }).await;
     assert!(!hot.has_safety(&x));
     assert_eq!(hot.num(&x, "hot_safety_bytes"), Some(0));
@@ -2432,10 +2123,6 @@ async fn a_fill_racing_the_collection_of_its_cache_blob_stays_counted() {
     assert!(!hot.has_cache(&x));
     assert_eq!(hot.stats().await, HotStats::default());
 }
-
-// ---------------------------------------------------------------------------
-// The fence
-// ---------------------------------------------------------------------------
 
 fn sets_safety_state(clause: &str) -> bool {
     clause.match_indices("safety_state").any(|(at, column)| {
@@ -2464,10 +2151,6 @@ fn safety_state_scanner_recognizes_assignment_with_or_without_whitespace() {
     ));
 }
 
-/// Every statement that sets an extent's `safety_state` must bump
-/// `evict_seq` in the same statement. Without that, an eviction that
-/// listed an extent as released could begin after the extent went back
-/// to `held` or `releasing` and delete a pinned copy.
 #[test]
 fn every_safety_state_change_bumps_the_fence() {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -2488,7 +2171,6 @@ fn every_safety_state_change_bumps_the_fence() {
     let mut checked = 0;
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        // Line continuations and layout must not hide a clause.
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let flat = flat.replace("\\ ", "").replace("\", \"", "");
         for (at, _) in flat.match_indices("UPDATE extents") {
@@ -2504,19 +2186,14 @@ fn every_safety_state_change_bumps_the_fence() {
                 file.display()
             );
         }
-        // Extents are created pinned, never as evictable.
         for (at, _) in flat.match_indices("INSERT INTO extents") {
             let rest = &flat[at..(at + 900).min(flat.len())];
             assert!(!rest.contains("'released'"), "{}", file.display());
         }
     }
-    // The release (begin and finish), the generic state change and
-    // garbage collection.
     assert!(checked >= 4, "only {checked} statements found");
 }
 
-/// The same, observed: after any state change, a listing taken before it
-/// is refused, in particular one taken while the extent was evictable.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listing_does_not_survive_a_state_change() {
     use SafetyState::*;
@@ -2544,19 +2221,12 @@ async fn a_listing_does_not_survive_a_state_change() {
     }
     assert!(hot.has_safety(&x));
 
-    // Back in `held`, the copy is pinned whatever was counted before.
     assert_eq!(hot.evictable().await, 0);
     hot.run(&EVICT).await;
     hot.run_resumed(cipher).await;
     assert!(hot.has_safety(&x));
 }
 
-// ---------------------------------------------------------------------------
-// Migration
-// ---------------------------------------------------------------------------
-
-/// The migration runs on a catalogue that already has extents, and leaves
-/// them as they are in R2: held copies pinned, nothing evictable.
 #[tokio::test(flavor = "current_thread")]
 async fn the_migration_applies_to_a_catalogue_with_extents() {
     use velmora_bridge::testkit::*;
@@ -2584,8 +2254,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
         }
     });
     db.apply(MIGRATION_0004).unwrap();
-    // The usage counters arrive unarmed: the figures below are still read
-    // from the tables.
     db.apply(MIGRATION_0020).unwrap();
 
     let new_columns: Vec<(i64, i64, Option<i64>, i64)> = db.with_conn(|c| {
@@ -2612,7 +2280,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
     );
     assert!(catalog.evict_candidates(10).await.unwrap().is_empty());
 
-    // An old extent takes part from its first cache fill on.
     let old = ExtentId::new("x_2".to_string());
     catalog.record_cache_fill(&old, UnixMs(9000)).await.unwrap();
     let listed = catalog.evict_candidates(10).await.unwrap();
@@ -2623,8 +2290,6 @@ async fn the_migration_applies_to_a_catalogue_with_extents() {
     assert_eq!(catalog.evictable_bytes().await.unwrap(), 0);
 }
 
-/// Admin evict of a held extent changes its state, which bumps the
-/// fence; the counts of what it deleted must end all the same.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_evict_of_a_held_extent_ends_its_counts() {
     let hot = hot_with(|cfg| {
@@ -2632,7 +2297,6 @@ async fn admin_evict_of_a_held_extent_ends_its_counts() {
         cfg.hot_cap_bytes = u64::MAX / 4;
     })
     .await;
-    // Posted and verified, but too young to release.
     let x = hot.put("young").await;
     hot.pump_until_held().await;
     assert_eq!(hot.text(&x, "safety_state"), "held");
@@ -2662,9 +2326,6 @@ async fn admin_evict_of_a_held_extent_ends_its_counts() {
     hot.get_ok("young").await;
 }
 
-/// A job that lists a pinned extent as not pinned is refused even when
-/// it claims the cache fill alone: granted, it would go on to delete the
-/// safety copy.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pinned_extent_is_never_granted_as_unpinned() {
     let hot = hot_with(|cfg| cfg.hot_cap_bytes = u64::MAX / 4).await;
@@ -2682,7 +2343,6 @@ async fn a_pinned_extent_is_never_granted_as_unpinned() {
     let seq = hot.num(&x, "evict_seq");
     assert!(!catalog.begin_evict(&wrong).await.unwrap());
     assert_eq!(hot.num(&x, "evict_seq"), seq);
-    // Listed truthfully, the cache fill alone is granted.
     let right = hot.as_candidate(&x, 0);
     assert!(right.pinned);
     assert!(catalog.begin_evict(&right).await.unwrap());
@@ -2696,8 +2356,6 @@ async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_rerea
     assert_eq!(hot.bridge().evict_batch(0).await.unwrap(), cipher);
     assert!(!hot.has_safety(&x) && !hot.has_cache(&x));
 
-    // Last read outside the window: Usenet serves the verified bytes and
-    // nothing is written to R2, but the read is stamped.
     hot.bridge().clock.advance_secs(
         u32::try_from(velmora_bridge::config::COLD_FILL_REREAD_MS / 1000).unwrap() + 60,
     );
@@ -2709,14 +2367,12 @@ async fn a_one_time_cold_read_is_served_verified_without_an_r2_write_and_a_rerea
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
     assert_eq!(hot.evictable().await, 0);
 
-    // A read within the window fills the cache as before.
     hot.bridge().clock.advance_secs(120);
     hot.get_ok("once").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 2);
     assert!(hot.has_cache(&x));
     assert_eq!(hot.num(&x, "hot_cache_bytes"), Some(cipher as i64));
     assert_eq!(hot.evictable().await, cipher);
-    // And the cached copy serves the next one.
     hot.get_ok("once").await;
     assert_eq!(hot.bridge().nntp.connects(), connects + 2);
 }
@@ -2734,9 +2390,28 @@ async fn a_never_read_cold_extent_is_not_cached_on_its_first_read() {
     assert_eq!(hot.num(&x, "last_read_at"), Some(hot.rig.now().0));
 }
 
-/// Under `COLD_FILL=reread`, a released extent last read long ago is read
-/// cold while the catalogue statement matching `stalled` hangs. The GET
-/// must not wait on it past the admission wait.
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_cold_extent_needs_a_real_read_before_promotion() {
+    let hot = hot_with(|cfg| cfg.cold_fill = velmora_bridge::config::ColdFill::Reread).await;
+    let extent = hot.released("small-released").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.bridge().clock.advance_secs(1);
+    assert!(hot.rig.now().0 - extent.created_at.0 < READ_STAMP_MS);
+    assert_eq!(hot.num(&extent, "last_read_at"), Some(extent.created_at.0));
+
+    let connects = hot.bridge().nntp.connects();
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 1);
+    assert!(!hot.has_cache(&extent) && !hot.has_safety(&extent));
+    assert_eq!(hot.num(&extent, "last_read_at"), Some(hot.rig.now().0));
+
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+    assert!(hot.has_cache(&extent));
+    hot.get_ok("small-released").await;
+    assert_eq!(hot.bridge().nntp.connects(), connects + 2);
+}
+
 async fn stalled_admission(stalled: &'static str, exec: bool) -> (Hot, ExtentRow) {
     use std::time::Duration;
     use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
@@ -2832,7 +2507,6 @@ async fn a_stalled_admission_lookup_fills_as_before() {
 async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
     let hot = hot_with(|cfg| cfg.cold_fill = ColdFill::Reread).await;
-    // Several 64 KiB chunks in one extent.
     let body: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
     hot.rig
         .put(&hot.signer, BUCKET, "slice", &body)
@@ -2848,7 +2522,6 @@ async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     hot.bridge()
         .clock
         .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
-    // Starts in the second chunk and ends in the third.
     let (from, to) = (70_001usize, 150_000usize);
     let resp = hot
         .rig
@@ -2867,8 +2540,6 @@ async fn a_ranged_cold_read_without_a_fill_serves_the_authenticated_slice() {
     assert!(!hot.has_cache(x) && !hot.has_safety(x));
 }
 
-/// A Usenet read served without a fill is a miss to the controller, not
-/// an R2 hit: it records its ghost and queues no hit flush.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     use std::cell::RefCell;
@@ -2902,7 +2573,7 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
         .into_request();
     let resp = Resp::collect(
         Rc::clone(&hot.rig.bridge)
-            .handle_observed_with_hit_flush(req, &mut Default::default(), Some(spawner))
+            .handle_observed_with_background(req, &mut Default::default(), Some(spawner))
             .await,
     )
     .await;
@@ -2910,7 +2581,7 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     assert!(resp.body == Hot::body("miss"));
     assert!(!hot.has_cache(&x));
     assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
-    // The miss is recorded by reuse age, as before a fill.
+    hot.flush_counts().await;
     assert_eq!(
         hot.bridge()
             .catalog
@@ -2919,4 +2590,1010 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
             .unwrap(),
         vec![Some(x.cipher_size as i64)]
     );
+}
+
+/// The hot-tier counter write: the one statement a counted miss makes,
+/// with the hits, on a request after its GET.
+const COUNT_MISS: &str = "INSERT INTO meta(k, v) VALUES";
+
+/// How the catalogue takes hot-tier counter writes while a GET runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissCount {
+    Works,
+    /// Never answers one.
+    Hangs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColdAsk {
+    fills: bool,
+    read_ahead: bool,
+    range: Option<(usize, usize)>,
+    lost_extent: Option<usize>,
+    slow_put: bool,
+    /// Extents of the object.
+    parts: usize,
+    late: Late,
+    wall: Wall,
+}
+
+/// How late the GET's timers fire.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Each by this many ms.
+    Every(i64),
+    /// By 0, 1 and so on up to this many ms, one timer after another.
+    UpTo(i64),
+}
+
+impl Late {
+    fn most(self) -> i64 {
+        match self {
+            Self::Every(ms) | Self::UpTo(ms) => ms,
+        }
+    }
+}
+
+/// What the bridge's wall clock does while time moves.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    /// Keeps step with the timers.
+    Ticks,
+    /// Keeps step, and moves by `by` ms once `at` ms have passed.
+    Moves { at: i64, by: i64 },
+    /// As `Moves`, again in every `every` ms.
+    Repeats { at: i64, by: i64, every: i64 },
+    /// Stands still.
+    Stands,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ColdGot {
+    status: u16,
+    body_len: usize,
+    broke_off: bool,
+    r2_gets: u64,
+    r2_puts: usize,
+    cached: Vec<bool>,
+    stamped: Vec<bool>,
+}
+
+struct ColdRun {
+    got: ColdGot,
+    /// Bytes in the miss buckets once the isolate sent what it counted.
+    counted: u64,
+    /// Bytes of the extents read cold.
+    read: u64,
+    /// What the GET waited for counter writes, by the timers.
+    waited_ms: i64,
+}
+
+/// One GET of a released object that R2 does not hold. Time moves 1 ms
+/// at a time, only while a counter write hangs and for 11.6 of the 12 s a
+/// fill may take while a slow PUT is held. The timers follow their own
+/// clock; `ask.wall` says what the wall does.
+async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
+    use config::{ColdFill, COLD_FILL_REREAD_MS};
+    use velmora_bridge::ingress::ByteBudget;
+    use velmora_bridge::testkit::FixedClock;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = mode;
+        cfg.max_extent_bytes = (LEN / ask.parts) as u64;
+        cfg.slice_bytes = cfg.max_extent_bytes;
+        if !ask.fills {
+            cfg.cold_fill = ColdFill::Reread;
+        }
+    })
+    .await;
+    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+    let timer = FixedClock::new(bridge.clock.now());
+    let clock = timer.clone();
+    let timers = std::cell::Cell::new(0);
+    let mut budget =
+        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
+            let clock = clock.clone();
+            let late = match ask.late {
+                Late::Every(late) => late,
+                Late::UpTo(most) => timers.replace(timers.get() + 1) % (most + 1),
+            };
+            let due = clock.now().plus_ms(i64::from(ms) + late);
+            Box::pin(async move {
+                if ms < 500 || cold_get_backoff(ms) {
+                    return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                while clock.now() < due {
+                    tokio::task::yield_now().await;
+                }
+            })
+        }));
+    if ask.read_ahead {
+        budget = budget.with_spawner(Rc::new(|task| {
+            tokio::task::spawn_local(task);
+        }));
+    }
+    bridge.budget = budget;
+
+    let body = Hot::body("cold");
+    hot.rig
+        .put(&hot.signer, BUCKET, "cold", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
+    assert_eq!(xs.len(), ask.parts);
+    hot.pump().await;
+    // Adaptive mode keeps at least its minimum; the GET starts from none.
+    let ctl = std::mem::replace(&mut hot.cfg_mut().hot_ctl.mode, config::HotCtlMode::Fixed);
+    let held = |hot: &Hot| xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
+    for _ in 0..ask.parts {
+        if !held(&hot) {
+            break;
+        }
+        hot.bridge().evict_batch(0).await.unwrap();
+    }
+    assert!(!held(&hot));
+    hot.cfg_mut().hot_ctl.mode = ctl;
+    if !ask.fills {
+        let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
+        hot.bridge().clock.advance_secs(reread_secs + 60);
+    }
+    let cat = &hot.bridge().catalog;
+    if let Some(lost) = ask.lost_extent {
+        for row in cat.stored_plan(&xs[lost].id).await.unwrap().rows {
+            hot.server.hide(&row.message_id).await;
+        }
+    }
+    if misses == MissCount::Hangs {
+        cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
+    }
+
+    let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
+    if ask.slow_put {
+        *cache.hold_put_prefix.borrow_mut() = Some(xs[0].id.cache_key());
+    }
+    let r2_gets = || cache.gets_under("") + safety.gets_under("");
+    let r2_puts = || cache.puts.borrow().len() + safety.puts.borrow().len();
+    let before = (r2_gets(), r2_puts());
+    let stamps: Vec<_> = xs.iter().map(|x| hot.num(x, "last_read_at")).collect();
+    let (from, to) = ask.range.unwrap_or((0, LEN - 1));
+    let range = format!("bytes={from}-{to}");
+    let headers: &[(&str, &str)] = match ask.range {
+        Some(_) => &[("range", &range)],
+        None => &[],
+    };
+    let cold_path = path(BUCKET, "cold");
+    let asked = hot
+        .rig
+        .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
+    let mut waited_ms = 0;
+    let resp = {
+        let wall = &hot.bridge().clock;
+        let mut moved = 0;
+        let mut tick = || {
+            timer.advance_ms(1);
+            moved += 1;
+            match ask.wall {
+                Wall::Ticks => wall.advance_ms(1),
+                Wall::Moves { at, by } => wall.advance_ms(if at == moved { 1 + by } else { 1 }),
+                Wall::Repeats { at, by, every } => {
+                    let due = (moved - 1) % every + 1 == at;
+                    wall.advance_ms(if due { 1 + by } else { 1 });
+                }
+                Wall::Stands => {}
+            }
+        };
+        let hang = async {
+            let mut put_ms = 0;
+            loop {
+                if cache.held.get() && put_ms < 11_600 {
+                    tick();
+                    put_ms += 1;
+                } else if cache.held.get() {
+                    *cache.hold_put_prefix.borrow_mut() = None;
+                }
+                if cat.sql.hanging_execs.get() > 0 {
+                    tick();
+                    waited_ms += 1;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        // The GET sees each step of the clock before the next.
+        tokio::select! {
+            biased;
+            resp = asked => resp,
+            () = hang => unreachable!(),
+        }
+    };
+    if resp.status < 300 {
+        assert!(body[from..=to].starts_with(&resp.body), "other bytes");
+    }
+    assert_eq!(hot.bridge().nntp.live(), 0);
+    assert_eq!(hot.bridge().budget.in_use(), 0);
+    assert_eq!(
+        cat.sql.hanging_execs.get(),
+        0,
+        "a GET sends no counter write"
+    );
+    cat.sql.hang_exec_matching.set(None);
+    let got = ColdGot {
+        status: resp.status,
+        body_len: resp.body.len(),
+        broke_off: resp.stream_error.is_some(),
+        r2_gets: r2_gets() - before.0,
+        r2_puts: r2_puts() - before.1,
+        cached: xs.iter().map(|x| hot.has_cache(x)).collect(),
+        stamped: xs
+            .iter()
+            .zip(stamps)
+            .map(|(x, before)| hot.num(x, "last_read_at") != before)
+            .collect(),
+    };
+    hot.flush_counts().await;
+    let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+    ColdRun {
+        counted: misses.into_iter().flatten().sum::<i64>() as u64,
+        read: xs
+            .iter()
+            .zip(&got.stamped)
+            .filter_map(|(x, read)| read.then_some(x.cipher_size))
+            .sum(),
+        got,
+        waited_ms,
+    }
+}
+
+/// Whole bodies read ahead or pulled, a fill held for 11.6 of its 12 s,
+/// ranges and lost extents: a GET in shadow mode serves what fixed mode
+/// serves, waits for no counter write, and counts each cold read once.
+async fn cold_gets_match_fixed_mode(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let whole = ColdAsk {
+        fills,
+        read_ahead: true,
+        range: None,
+        lost_extent: None,
+        slow_put: false,
+        parts: 4,
+        late: Late::Every(0),
+        wall: Wall::Ticks,
+    };
+    let within = |from, to| ColdAsk {
+        range: Some((from, to)),
+        ..whole
+    };
+    let losing = |extent| ColdAsk {
+        lost_extent: Some(extent),
+        ..whole
+    };
+    let pulled = ColdAsk {
+        read_ahead: false,
+        ..whole
+    };
+    let slow_put = ColdAsk {
+        slow_put: fills,
+        ..whole
+    };
+    let local = tokio::task::LocalSet::new();
+    for (ask, status, sent) in [
+        (whole, 200, Some(LEN)),
+        (pulled, 200, Some(LEN)),
+        (slow_put, 200, Some(LEN)),
+        (within(12_345, 17_000), 206, Some(4_656)),
+        (within(5_000, 34_999), 206, Some(30_000)),
+        (losing(0), 503, None),
+        (losing(2), 200, Some(LEN / 2)),
+    ] {
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        assert_eq!(fixed.got.status, status, "{ask:?}");
+        if let Some(sent) = sent {
+            assert_eq!(fixed.got.body_len, sent, "{ask:?}");
+        }
+        assert_eq!(fixed.got.broke_off, ask.lost_extent == Some(2), "{ask:?}");
+        assert_eq!(fixed.counted, 0);
+        for misses in [MissCount::Works, MissCount::Hangs] {
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+            assert_eq!(run.waited_ms, 0, "{misses:?} {ask:?}");
+            assert_eq!(run.counted, run.read, "{misses:?} {ask:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_filled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(false).await;
+}
+
+/// Bodies of `parts` extents with timers `late` and the wall doing `wall`,
+/// with counter writes taken or never answered: the body waits at most
+/// 500 ms and one timer's lateness for its counts, serves fixed mode's
+/// bytes and counts every cold read once.
+async fn counts_never_hold_the_body(fills: bool, cases: &[(usize, Late, Wall)]) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut fixed = std::collections::HashMap::new();
+    let mut wrong = Vec::new();
+    for read_ahead in [false, true] {
+        for &(parts, late, wall) in cases {
+            let ask = ColdAsk {
+                fills,
+                read_ahead,
+                range: None,
+                lost_extent: None,
+                slow_put: false,
+                parts,
+                late,
+                wall,
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                fixed.entry((parts, read_ahead))
+            {
+                let run = local
+                    .run_until(cold_get(Fixed, MissCount::Works, ask))
+                    .await;
+                slot.insert(run.got);
+            }
+            for misses in [MissCount::Works, MissCount::Hangs] {
+                let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+                assert_eq!(run.got, fixed[&(parts, read_ahead)], "{misses:?} {ask:?}");
+                if run.waited_ms > 500 + late.most() || run.counted != run.read {
+                    wrong.push(format!(
+                        "{misses:?} {ask:?}: waited {} ms, counted {} of {} bytes",
+                        run.waited_ms, run.counted, run.read
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Many quick reads, every timer late, the wall still, stepping back or
+/// ticking.
+async fn late_timers_never_add_up(fills: bool) {
+    let back = Wall::Moves { at: 3, by: -2 };
+    let cases = [
+        (64, Late::Every(2), Wall::Stands),
+        (16, Late::UpTo(7), back),
+        (16, Late::Every(7), Wall::Ticks),
+    ];
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_a_filled_cold_get() {
+    late_timers_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_an_unfilled_cold_get() {
+    late_timers_never_add_up(false).await;
+}
+
+/// The wall steps back or ahead again and again, once, or stands, with
+/// every timer late.
+async fn wall_steps_never_add_up(fills: bool) {
+    let walls = [
+        Wall::Repeats {
+            at: 60,
+            by: -10,
+            every: 70,
+        },
+        Wall::Repeats {
+            at: 5,
+            by: -3,
+            every: 9,
+        },
+        Wall::Repeats {
+            at: 30,
+            by: -20,
+            every: 40,
+        },
+        Wall::Repeats {
+            at: 50,
+            by: 40,
+            every: 100,
+        },
+        Wall::Moves { at: 60, by: -10 },
+        Wall::Moves { at: 120, by: 300 },
+        Wall::Stands,
+        Wall::Ticks,
+    ];
+    let cases: Vec<_> = [Late::Every(7), Late::UpTo(7)]
+        .into_iter()
+        .flat_map(|late| walls.map(|wall| (8, late, wall)))
+        .chain([(4, Late::Every(7), Wall::Moves { at: 60, by: -10 })])
+        .collect();
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_a_filled_cold_get() {
+    wall_steps_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_an_unfilled_cold_get() {
+    wall_steps_never_add_up(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_counter_write_holds_no_get_and_its_miss_reaches_the_controller() {
+    use std::cell::RefCell;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+        cfg.hot_ctl.min_reads = 0;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let x = hot.released("lost").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.set_cap(100 * GIB);
+    let (baseline, _) = hot.dispatch_and_evict().await;
+    assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+
+    let cat = &hot.bridge().catalog;
+    cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
+    hot.get_ok("lost").await;
+    assert_eq!(cat.sql.hanging_execs.get(), 0);
+    cat.sql.hang_exec_matching.set(None);
+
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    for _ in 0..2 {
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "lost"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&spawner)),
+            )
+            .await;
+        Resp::collect(resp).await.expect(200);
+        let task = tasks.borrow_mut().pop().expect("a flush is queued");
+        task.await;
+        hot.bridge().clock.advance_secs(1800);
+    }
+    // The fixture read it within the hour: its miss is a reuse, not a first read.
+    let bytes = Some(x.cipher_size as i64);
+    let mut misses = vec![None; hotctl::MISS_KEYS.len()];
+    misses[0] = bytes;
+    assert_eq!(cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(), [bytes]);
+    assert_eq!(cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(), misses);
+    let (hour, _) = hot.dispatch_and_evict().await;
+    let ctl = hour.hot_ctl.unwrap();
+    assert_eq!(
+        (ctl.reason, ctl.step, ctl.target),
+        ("hold", "hold", 100 * GIB)
+    );
+}
+
+thread_local! {
+    static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn alerts(prefix: &str) -> usize {
+    ALERTS.with_borrow(|lines| lines.iter().filter(|l| l.starts_with(prefix)).count())
+}
+
+fn unsure_alerts() -> usize {
+    alerts("hot-counters-unsure")
+}
+
+/// What a counter flush does when it reaches the catalogue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flush {
+    Lands,
+    FailsBeforeCommit,
+    LosesItsReply,
+}
+
+/// A shadow controller at #505's bounds, a baseline taken, and an object
+/// whose only extent was evicted. Other isolates count 200 MB an hour
+/// (`other`), so a lost cold read decides between hold and shrink.
+struct Counted {
+    hot: Hot,
+    extent: ExtentRow,
+    tasks: Rc<std::cell::RefCell<Vec<futures_util::future::LocalBoxFuture<'static, ()>>>>,
+    spawner: velmora_bridge::ingress::Spawner,
+    /// Waits of a second or more outside a GET: they move the clock at once.
+    slept: Rc<std::cell::RefCell<Vec<u32>>>,
+    in_get: Rc<std::cell::Cell<bool>>,
+}
+
+impl Counted {
+    async fn new() -> Self {
+        let mut hot = hot_with(|cfg| {
+            cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+            cfg.hot_ctl.min_reads = 200;
+            cfg.hot_ctl.max_bytes = Some(100 * GIB);
+            cfg.inflight_budget_bytes = 48 << 20;
+        })
+        .await;
+        let slept = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let in_get = Rc::new(std::cell::Cell::new(false));
+        {
+            let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+            let (clock, slept, in_get) =
+                (bridge.clock.clone(), Rc::clone(&slept), Rc::clone(&in_get));
+            bridge.budget =
+                velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
+                    .with_sleeper(Rc::new(move |ms| {
+                        let (clock, slept) = (clock.clone(), Rc::clone(&slept));
+                        let real = ms < 1_000 || in_get.get();
+                        Box::pin(async move {
+                            if real {
+                                let ms = std::time::Duration::from_millis(u64::from(ms));
+                                return tokio::time::sleep(ms).await;
+                            }
+                            slept.borrow_mut().push(ms);
+                            clock.advance_ms(i64::from(ms));
+                            tokio::task::yield_now().await;
+                        })
+                    }));
+        }
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
+        let extent = hot.released("counted").await;
+        hot.bridge().evict_batch(0).await.unwrap();
+        hot.set_cap(100 * GIB);
+        let (baseline, _) = hot.dispatch_and_evict().await;
+        assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+        let tasks = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spawner: velmora_bridge::ingress::Spawner = {
+            let tasks = Rc::clone(&tasks);
+            Rc::new(move |task| tasks.borrow_mut().push(task))
+        };
+        Self {
+            hot,
+            extent,
+            tasks,
+            spawner,
+            slept,
+            in_get,
+        }
+    }
+
+    async fn cold_read(&self) {
+        self.in_get.set(true);
+        self.hot.get_ok("counted").await;
+        self.in_get.set(false);
+    }
+
+    async fn other(&self) {
+        let mut other = hotctl::Counters {
+            hit: 194_000_000,
+            ..hotctl::Counters::NONE
+        };
+        other.miss[0] = 6_000_000;
+        let cat = &self.hot.bridge().catalog;
+        cat.hot_counters_add(&other).await.unwrap();
+    }
+
+    /// One GET as the Worker serves it: the bytes, and the flush it left
+    /// to run after the response, if any.
+    async fn get(&self) -> Option<futures_util::future::LocalBoxFuture<'static, ()>> {
+        self.in_get.set(true);
+        let hot = &self.hot;
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "counted"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&self.spawner)),
+            )
+            .await;
+        let resp = Resp::collect(resp).await;
+        self.in_get.set(false);
+        resp.expect(200);
+        assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+        assert!(
+            resp.body == Hot::body("counted"),
+            "GET returned other bytes"
+        );
+        let mut tasks = self.tasks.borrow_mut();
+        assert!(tasks.len() <= 1, "one flush per GET");
+        tasks.pop()
+    }
+
+    async fn run(&self, flush: futures_util::future::LocalBoxFuture<'static, ()>, how: Flush) {
+        let sql = &self.hot.bridge().catalog.sql;
+        match how {
+            Flush::Lands => {}
+            Flush::FailsBeforeCommit => sql.fail_batches.set(1),
+            Flush::LosesItsReply => sql.lose_batch_matching.set(Some(COUNT_MISS)),
+        }
+        flush.await;
+        assert_eq!(sql.fail_batches.get(), 0);
+        assert_eq!(sql.lose_batch_matching.get(), None);
+    }
+
+    /// A cold read, then two GETs of it half an hour apart. Each request
+    /// first sends what is due: the first only the miss, the second only
+    /// the hit. `first` is what happens to the first.
+    async fn hour(&self, first: Flush) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        self.other().await;
+        self.cold_read().await;
+        let clock = &self.hot.bridge().clock;
+        for how in [first, Flush::Lands] {
+            let flush = self.get().await.expect("a flush is queued");
+            self.run(flush, how).await;
+            clock.advance_secs(1800);
+        }
+        self.stored().await
+    }
+
+    async fn stored(&self) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let cat = &self.hot.bridge().catalog;
+        (
+            cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(),
+            cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(),
+        )
+    }
+
+    async fn decide(&self) -> (&'static str, &'static str, u64) {
+        let (hour, _) = self.hot.dispatch_and_evict().await;
+        let ctl = hour.hot_ctl.unwrap();
+        (ctl.reason, ctl.step, ctl.target)
+    }
+
+    /// The other isolates' `hours` and these GETs' `hits` and `misses`.
+    fn counted(&self, hours: i64, hits: i64, misses: i64) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let bytes = self.extent.cipher_size as i64;
+        let mut miss = vec![None; hotctl::MISS_KEYS.len()];
+        miss[0] = Some(hours * 6_000_000 + misses * bytes);
+        (vec![Some(hours * 194_000_000 + hits * bytes)], miss)
+    }
+}
+
+/// A first flush that lands, fails or may have landed, then an hour with
+/// every count. A failed flush is not sent again, and none lands twice.
+async fn first_flush_then_a_full_hour(first: Flush) {
+    let mut run = Counted::new().await;
+    let lost = i64::from(first == Flush::FailsBeforeCommit);
+    assert_eq!(run.hour(first).await, run.counted(1, 1, 1 - lost));
+    let reason = if first == Flush::Lands {
+        "hold"
+    } else {
+        "hold_unsure"
+    };
+    assert_eq!(run.decide().await, (reason, "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), usize::from(first != Flush::Lands));
+
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 2 - lost));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn counted_hours_hold_at_the_505_bounds() {
+    first_flush_then_a_full_hour(Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_failed_skips_its_sample_instead_of_shrinking() {
+    first_flush_then_a_full_hour(Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_lost_its_reply_skips_its_sample() {
+    first_flush_then_a_full_hour(Flush::LosesItsReply).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_flushes_keep_their_own_outcomes() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let sql = &run.hot.bridge().catalog.sql;
+    sql.fail_batches.set(1);
+    let ((), ()) = tokio::join!(first, async {
+        tokio::task::yield_now().await;
+        second.await
+    });
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    // The flush and every write of its doubt fail.
+    sql.fail_batches.set(6);
+    first.await;
+    sql.fail_batches.set(0);
+    // A second later, not fifteen minutes: the doubt goes with this GET.
+    run.hot.bridge().clock.advance_secs(1);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+/// The flush fails, and so do the first `failures - 1` writes of its
+/// doubt, and this isolate gets no more requests. Another records a hit.
+async fn a_doubt_with_no_later_request(failures: u32) -> Counted {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(failures);
+    first.await;
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 1);
+    let hit = hotctl::Counters {
+        hit: run.extent.cipher_size,
+        ..hotctl::Counters::NONE
+    };
+    run.hot
+        .bridge()
+        .catalog
+        .hot_counters_add(&hit)
+        .await
+        .unwrap();
+    // The hour is an hour, however long the report took.
+    let slept: u32 = run.slept.borrow().iter().sum();
+    run.hot.bridge().clock.advance_secs(3600 - slept / 1000);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    run
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_with_no_later_request_holds() {
+    let run = a_doubt_with_no_later_request(1).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [] as [u32; 0]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_report_with_no_later_request_still_holds() {
+    let mut run = a_doubt_with_no_later_request(2).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 0);
+
+    // The next hour has every count again and decides from it alone.
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 1));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_that_loses_its_reply_is_written_again_without_credit() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(1);
+    sql.lose_batch_matching.set(Some(COUNT_MISS));
+    first.await;
+    assert_eq!(sql.lose_batch_matching.get(), None);
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_failures_share_one_bounded_report() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    let sql = &run.hot.bridge().catalog.sql;
+    // Both flushes and the first doubt fail.
+    sql.fail_batches.set(3);
+    let ((), ()) = tokio::join!(first, second);
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 2);
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    clock.advance_secs(1800);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sustained_outage_stops_reporting_and_the_next_request_reports() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(u32::MAX);
+    first.await;
+    // The flush, then its doubt five times over 15 s, and no more.
+    assert_eq!(u32::MAX - sql.fail_batches.get(), 6);
+    assert_eq!(*run.slept.borrow(), [1_000, 2_000, 4_000, 8_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 1);
+    // The hour passes with the catalogue unable to write: nothing decided.
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_err", "hold", 100 * GIB));
+
+    // Back again. The next request on this isolate carries the doubt.
+    sql.fail_batches.set(0);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(6);
+    first.await;
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(3600);
+    // The doubt has not landed: this hour decides from what reached it.
+    assert_eq!(run.decide().await, ("shrink", "shrink", 90 * GIB));
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.other().await;
+    clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
+}
+
+/// Where a flush's background task stops while its isolate lives on.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    RetrySleep,
+    DoubtWrite,
+    CountsWrite,
+    /// Never polled again, and never dropped either.
+    StalledDoubtWrite,
+}
+
+/// A flush's task is dropped at `at`, and the catalogue is well again.
+/// Half an hour later a flush fails (`later`), and half an hour after that
+/// one lands. However the first ended, the hour must not shrink.
+async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    match at {
+        Cancel::RetrySleep => sql.fail_batches.set(2),
+        Cancel::DoubtWrite | Cancel::StalledDoubtWrite => {
+            sql.fail_batches.set(1);
+            sql.stall_batch_key.set(Some(hotctl::UNSURE_KEY));
+        }
+        Cancel::CountsWrite => sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0])),
+    }
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending(), "{at:?}");
+    assert_eq!(sql.stall_batch_key.get(), None, "{at:?}");
+    match at {
+        Cancel::StalledDoubtWrite => std::mem::forget(first),
+        _ => drop(first),
+    }
+    sql.selected_batch.release();
+    sql.fail_batches.set(0);
+
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(1800);
+    let next = run.get().await.expect("a flush is queued");
+    run.run(next, later).await;
+    clock.advance_secs(1800);
+    let last = run.get().await.expect("a flush is queued");
+    run.run(last, Flush::Lands).await;
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1, "{at:?}");
+    assert_eq!(
+        run.decide().await,
+        ("hold_unsure", "hold", 100 * GIB),
+        "{at:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_wait_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_write_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::DoubtWrite, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_before_it_landed_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_stalled_in_its_write_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::StalledDoubtWrite, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_dropped_in_its_write_is_reported_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::CountsWrite, Flush::Lands).await;
+}
+
+/// A counts write is suspended, never dropped, while the isolate serves
+/// on. The next due flush carries its doubt; when it lands an hour late,
+/// it is credited once and the hour it lands in is skipped too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(sql.stall_batch_key.get(), None);
+    sql.selected_batch.release();
+    let clock = &run.hot.bridge().clock;
+    for _ in 0..2 {
+        clock.advance_secs(1800);
+        let next = run.get().await.expect("a flush is queued");
+        run.run(next, Flush::Lands).await;
+    }
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+
+    run.other().await;
+    first.await;
+    clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(2, 2, 1));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(alerts("hot-counters-late"), 1);
 }

@@ -1,4 +1,3 @@
-// A D1-shaped adapter over node:sqlite, so tests run the real SQL.
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -58,7 +57,6 @@ export class FakeD1 {
   }
 }
 
-/** An R2-shaped bucket holding only keys. */
 export class FakeBucket {
   constructor(keys = []) {
     this.keys = [...keys].sort();

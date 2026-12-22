@@ -1,6 +1,3 @@
-//! Verify every catalogue PG statement parses with the adapter's wire types,
-//! then compare the manifest with statements the real PG suite executed.
-
 #![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,7 +54,6 @@ fn executed(dir: &Path) -> BTreeSet<Statement> {
         let file = fs::File::open(path).expect("open statement recording");
         for (index, line) in BufReader::new(file).lines().enumerate() {
             let line = line.expect("read statement recording line");
-            // Do not echo an invalid recorder line into CI output.
             let statement: Statement = serde_json::from_str(&line)
                 .unwrap_or_else(|_| panic!("invalid statement recording at line {}", index + 1));
             out.insert(statement);
@@ -137,9 +133,6 @@ async fn prepare(client: &tokio_postgres::Client, statement: &Statement) -> Resu
             )
         })?;
     let actual: Vec<_> = prepared.params().iter().map(Type::oid).collect();
-    // The extended protocol uses OID 705 for NULLs so PostgreSQL infers the
-    // column/expression type at that position. Every concrete bind must
-    // match, and inferred parameters may never fill in missing entries.
     if actual.len() != statement.parameter_oids.len()
         || statement
             .parameter_oids
@@ -254,8 +247,6 @@ async fn postgres_testkit_preserves_private_type_lookup_statements() {
     if !TestSql::postgres_selected() {
         return;
     }
-    // Type lookups happen on the one-Sync-per-statement transport only: the
-    // single-Sync transport takes column types from the built-in table.
     let db = TestSql::Postgres(Box::new(TestPostgres::with_typed_writes().unwrap()));
     db.fixture_script(
         "CREATE TYPE testkit_enum_one AS ENUM ('value');
@@ -267,7 +258,6 @@ async fn postgres_testkit_preserves_private_type_lookup_statements() {
     db.fixture_exec(one, &[]).await.unwrap();
     db.fixture_exec(two, &[]).await.unwrap();
 
-    // Also exercise both server type lookups on the same pooled connection.
     let pid = "SELECT pg_backend_pid()";
     let before = db.query(pid, &[]).await.unwrap();
     db.exec(one, &[]).await.unwrap();
@@ -300,8 +290,6 @@ async fn postgres_testkit_fixture_locks_do_not_remain_held_after_return() {
         .await
         .unwrap_or_else(|err| panic!("fixture session retained its lock: {:?}", err.code()));
 
-    // Drive an independent session without checking out the pooled one.
-    // The reset must release the lock even if nobody reuses that connection.
     db.exec(lock, &[]).await.unwrap();
     separate
         .batch_execute(&probe)
@@ -409,7 +397,6 @@ async fn postgres_gc_clean_verdict_keeps_sqlite_decimal_and_saturation_rules() {
             )
             .await
             .unwrap();
-        // Query directly since the catalogue port intentionally rejects values >2^53-1.
         for threshold in [0, 1, 122, 123, i64::MAX - 1, i64::MAX] {
             let result = client.execute(&stmt, &[&"probe", &threshold]).await;
             if decimal.is_some_and(|value| value > threshold) {
@@ -473,8 +460,6 @@ async fn catalog_statement_coverage() {
         "PostgreSQL statement coverage:\n{}",
         errors.join("\n")
     );
-    // A nullable bind can produce more than one wire signature for a single
-    // statement. Check every observed signature as well as the declared ones.
     prepare_all(
         &actual
             .difference(&declared)
@@ -511,9 +496,7 @@ fn coverage_rejects_hidden_new_missing_and_stale_exceptions() {
 
 /// Tables whose rows carry wrapped key material. A CHECK, NOT NULL or
 /// UNIQUE failure on them logs the failing row (or key) in the server's
-/// error DETAIL, wrapped bytes included. This exists without the
-/// single-Sync transport; the lists below make every statement, constraint
-/// and trigger function that can raise there visible in review.
+/// error DETAIL, wrapped bytes included.
 const SECRET_ROW_TABLES: [&str; 3] = ["buckets", "access_keys", "extents"];
 const SECRET_ROW_WRITES: &str = include_str!("pg-secret-row-writes.txt");
 
@@ -593,8 +576,6 @@ async fn statements_constraints_and_triggers_that_can_log_secret_rows_are_pinned
             row.get::<_, String>(1)
         ));
     }
-    // Trigger functions of the schema that write those tables, and the
-    // triggers on them.
     for row in client
         .query(
             "SELECT p.proname, p.prosrc FROM pg_proc p \

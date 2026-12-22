@@ -10,10 +10,6 @@
 //! in one change of this crate, and a change that breaks a caller bumps
 //! its major version.
 //!
-//! **Neutral text.** The source under `src/` names no backend, place or
-//! project, because a caller may copy it into a repository with its own
-//! deny-list; `tests/neutral_text.rs` guards it.
-//!
 //! **Transport.** A service binding to the plane's management entry point,
 //! `Authorization: Bearer <service token>`, JSON bodies (UTF-8,
 //! `Content-Type: application/json`). Unknown body fields are refused

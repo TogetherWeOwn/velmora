@@ -1,10 +1,3 @@
-//! Test support: the only writer of segmented generation records
-//! (format 2). Production code reads them and does not write them.
-//!
-//! A record is made from a format-1 record: the same bucket, the same
-//! generation, the same extents, cut into segments of a size the test
-//! picks.
-
 #![allow(dead_code)]
 
 use sha2::{Digest, Sha256};
@@ -15,13 +8,10 @@ use velmora_bridge::recovery::{
     GenerationHead, GenerationManifest, Layout, Segment, SegmentEntry, SEGMENTED_VERSION,
 };
 
-/// A set id as a writer would mint it: `s_`, 13 hex digits of the time
-/// and 16 more.
 pub fn set_id(ms: i64, tail: u64) -> String {
     format!("s_{ms:013x}{tail:016x}")
 }
 
-/// The extents of `m` in segments of `per`, the last one shorter.
 pub fn split(m: &GenerationManifest, set: &str, per: usize) -> Vec<Segment> {
     m.extents
         .chunks(per)
@@ -35,7 +25,6 @@ pub fn split(m: &GenerationManifest, set: &str, per: usize) -> Vec<Segment> {
         .collect()
 }
 
-/// The head that names `segments`, whose sealed bytes have `digests`.
 pub fn head_of(
     m: &GenerationManifest,
     set: &str,
@@ -61,18 +50,14 @@ pub fn head_of(
     }
 }
 
-/// A segmented record, sealed: what to store, segments first.
 pub struct Sealed {
     pub head: GenerationHead,
     pub head_key: String,
     pub head_sealed: Vec<u8>,
-    /// Name and sealed bytes of each segment, in order.
     pub segments: Vec<(String, Vec<u8>)>,
-    /// The segments as they were sealed.
     pub plain: Vec<Segment>,
 }
 
-/// Seals one segment under its name in `layout`.
 pub fn seal_segment<K: Kek>(kek: &K, layout: &Layout, segment: &Segment) -> (String, Vec<u8>) {
     let name = layout.segment_key(&segment.set, segment.index);
     let plain = serde_json::to_vec(segment).unwrap();
@@ -80,14 +65,11 @@ pub fn seal_segment<K: Kek>(kek: &K, layout: &Layout, segment: &Segment) -> (Str
     (name, sealed)
 }
 
-/// Seals `head` under `head_key`.
 pub fn seal_head<K: Kek>(kek: &K, head_key: &str, head: &GenerationHead) -> Vec<u8> {
     let plain = serde_json::to_vec(head).unwrap();
     seal_manifest(kek, head_key, &plain, &mut SystemRng).unwrap()
 }
 
-/// The record `m`, stored at `head_key` of `layout`, as a segmented
-/// record with segments of `per` extents.
 pub fn seal<K: Kek>(
     kek: &K,
     layout: &Layout,
@@ -115,7 +97,6 @@ pub fn seal<K: Kek>(
 }
 
 impl Sealed {
-    /// Seals the head again, after a test changed it.
     pub fn reseal_head<K: Kek>(&mut self, kek: &K) {
         self.head_sealed = seal_head(kek, &self.head_key, &self.head);
     }

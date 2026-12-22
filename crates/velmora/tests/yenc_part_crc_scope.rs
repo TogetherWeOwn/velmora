@@ -1,38 +1,3 @@
-//! Acceptance tests: a multipart yEnc article is validated against its
-//! *part* checksum (`pcrc32=`) only. The whole-file checksum (`crc32=`)
-//! covers bytes this article does not contain, so it must never be compared
-//! against the decoded part alone.
-//!
-//! Contract under test (for the Builder), via `velmora::yenc::decode_to`:
-//! - Multipart, `pcrc32=` present: it is checked against the decoded part
-//!   (match decodes, mismatch is `Error::CrcMismatch`), whether or not a
-//!   whole-file `crc32=` is also present, in either field order.
-//! - Multipart, only whole-file `crc32=` present (no optional `pcrc32=`):
-//!   the article still decodes. The whole-file value cannot be verified
-//!   from one part and must not be used as if it were the part checksum.
-//! - Multipart, neither checksum present: still decodes (checksums stay
-//!   optional; none becomes mandatory).
-//! - A present but malformed applicable checksum (non-hex, empty, trailing
-//!   junk) is still rejected as `Error::Malformed`; uppercase hex stays
-//!   acceptable.
-//! - Single-part checksum behaviour is unchanged: `crc32=` (and a lone
-//!   `pcrc32=`, where part == whole file) is checked against the payload,
-//!   and an absent checksum stays optional.
-//! - Declared trailer size and destination bounds are still enforced on
-//!   multipart articles.
-//!
-//! The payload is a tiny synthetic two-part file (`abcdef` = `abc` + `def`)
-//! whose whole-file CRC differs from each part CRC (pinned by
-//! `whole_file_crc_differs_from_each_part_crc`). Each article is produced
-//! by the crate's own encoder and then mutated only in its `=yend` trailer
-//! checksum tokens, so header size, `=ypart` range, trailer size, part
-//! number and encoded body all pass on their own merits. No real Usenet
-//! articles and no external endpoints are used.
-//!
-//! Deliberately not pinned: the *syntax* handling of a whole-file `crc32=`
-//! token on a multipart article whose value is not compared, and any
-//! whole-file reassembly/verification feature (out of scope).
-
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Error;
 
@@ -52,7 +17,6 @@ fn single(payload: &[u8]) -> Vec<u8> {
     article
 }
 
-/// One part of the two-part `WHOLE` file; `payload` must be `PART1`/`PART2`.
 fn multipart(part: u32, payload: &[u8]) -> Vec<u8> {
     let len = payload.len() as u64;
     let begin = if part == 1 { 1 } else { 1 + PART1.len() as u64 };
@@ -69,8 +33,6 @@ fn multipart(part: u32, payload: &[u8]) -> Vec<u8> {
     article
 }
 
-/// Replace everything from `=yend` onward with `trailer`, leaving the
-/// header, `=ypart` line and encoded body byte-identical.
 fn with_trailer(article: &[u8], trailer: &str) -> Vec<u8> {
     let start = article
         .windows(5)
@@ -111,8 +73,6 @@ fn assert_malformed(article: &[u8], payload_len: usize, label: &str) {
     }
 }
 
-/// Present-but-malformed checksum values: not valid hex for a CRC32. None
-/// may be silently treated as an omitted (optional) checksum.
 const MALFORMED_CHECKSUMS: &[(&str, &str)] = &[
     ("non-hex", "zzzzzzzz"),
     ("empty", ""),
@@ -121,9 +81,6 @@ const MALFORMED_CHECKSUMS: &[(&str, &str)] = &[
 
 #[test]
 fn whole_file_crc_differs_from_each_part_crc() {
-    // Premise of every case below: if the whole-file CRC happened to equal
-    // a part CRC, a decoder that wrongly falls back to `crc32=` for a part
-    // could pass by accident.
     assert_ne!(crc32(WHOLE), crc32(PART1), "whole vs part 1 CRC");
     assert_ne!(crc32(WHOLE), crc32(PART2), "whole vs part 2 CRC");
     assert_ne!(crc32(PART1), crc32(PART2), "part 1 vs part 2 CRC");
@@ -131,10 +88,6 @@ fn whole_file_crc_differs_from_each_part_crc() {
 
 #[test]
 fn multipart_whole_file_crc_without_pcrc_decodes_each_part() {
-    // Core regression: `crc32=` here is the *whole-file* CRC and the
-    // optional `pcrc32=` is absent, so there is no part checksum to check.
-    // Both parts must decode and reassemble to the whole file. All part
-    // results are reported in one run instead of stopping at the first.
     let whole_crc = crc32(WHOLE);
     let mut reassembled = Vec::new();
     let mut failures = Vec::new();
@@ -163,7 +116,6 @@ fn multipart_whole_file_crc_without_pcrc_decodes_each_part() {
 
 #[test]
 fn multipart_matching_pcrc_without_whole_crc_decodes() {
-    // Positive control: this is also the encoder's own multipart framing.
     for (part, payload) in [(1, PART1), (2, PART2)] {
         assert_decodes_to(
             &multipart(part, payload),
@@ -188,8 +140,6 @@ fn multipart_matching_pcrc_without_whole_crc_decodes() {
 
 #[test]
 fn multipart_mismatching_pcrc_without_whole_crc_is_rejected() {
-    // The applicable part checksum must not be skipped: a pcrc32 that does
-    // not match the decoded part fails, naming the part CRC as `got`.
     for (part, payload) in [(1, PART1), (2, PART2)] {
         let wrong = crc32(payload) ^ 1;
         let article = with_trailer(
@@ -211,9 +161,6 @@ fn multipart_mismatching_pcrc_without_whole_crc_is_rejected() {
 
 #[test]
 fn multipart_both_checksums_with_matching_pcrc_decodes() {
-    // Both fields present: the matching pcrc32 governs; the whole-file
-    // crc32 (which differs from the part CRC) must not veto the part.
-    // Field order in the trailer must not matter.
     for (part, payload) in [(1, PART1), (2, PART2)] {
         for trailer in [
             format!(
@@ -241,8 +188,6 @@ fn multipart_both_checksums_with_matching_pcrc_decodes() {
 
 #[test]
 fn multipart_both_checksums_with_mismatching_pcrc_is_rejected() {
-    // A correct whole-file crc32 must not rescue a part whose pcrc32
-    // mismatches: the part checksum is the one that applies.
     let wrong = crc32(PART1) ^ 1;
     let article = with_trailer(
         &multipart(1, PART1),
@@ -263,7 +208,6 @@ fn multipart_both_checksums_with_mismatching_pcrc_is_rejected() {
 
 #[test]
 fn multipart_without_any_checksum_decodes() {
-    // Optional-field compatibility: no checksum becomes mandatory.
     for (part, payload) in [(1, PART1), (2, PART2)] {
         let article = with_trailer(
             &multipart(part, payload),
@@ -303,9 +247,6 @@ fn multipart_uppercase_hex_pcrc_decodes() {
 
 #[test]
 fn multipart_size_and_destination_bounds_still_enforced() {
-    // Preserved guards: fixing checksum scope must not bypass the declared
-    // part size (here the whole-file size is a *wrong* trailer size for a
-    // part) or the destination bound.
     let wrong_size = with_trailer(
         &multipart(1, PART1),
         &format!(
@@ -334,8 +275,6 @@ fn single_part_matching_crc_decodes() {
 
 #[test]
 fn single_part_mismatching_crc_is_rejected() {
-    // Single-part scope is unchanged: crc32 covers the whole payload here,
-    // so a mismatch is still a CrcMismatch against the payload CRC.
     let wrong = crc32(WHOLE) ^ 1;
     let article = with_trailer(
         &single(WHOLE),
@@ -369,9 +308,6 @@ fn single_part_malformed_crc_is_rejected_as_malformed() {
 
 #[test]
 fn single_part_pcrc_only_is_still_checked() {
-    // Preserves existing single-part behaviour: with no `crc32=`, a lone
-    // `pcrc32=` covers the payload (part == whole file), so a match
-    // decodes and a mismatch is rejected.
     let matching = with_trailer(
         &single(WHOLE),
         &format!("=yend size={} pcrc32={:08x}\r\n", WHOLE.len(), crc32(WHOLE)),

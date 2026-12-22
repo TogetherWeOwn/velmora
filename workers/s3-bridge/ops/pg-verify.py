@@ -107,7 +107,6 @@ def compare(db, pg, source, receipt, size):
     report = {}
     for table, (cols, keys) in source.items():
         left_count, right_count = source_count(db, table, receipt), pg_count(pg, table)
-        # Hash even on unequal counts so keyed discrepancies identify a range.
         if keys:
             left = restore_chunks(receipt) if table == "restore_state" else chunks(
                 db.execute, table, cols, keys, size, "?", projection(table))
@@ -161,7 +160,6 @@ def main():
         start = monotonic()
         tables, seq_hash = compare(db, pg, source, receipt, args.chunk_rows)
         checked = monotonic()
-        # WP2 --verify is read-only and does not acquire W1.
         migrate(args.pg_env, "--verify")
         if args.activate:
             for table, info in tables.items():

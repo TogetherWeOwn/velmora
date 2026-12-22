@@ -1,9 +1,3 @@
-//! The management entry point's gate on the selected SQLite or PostgreSQL
-//! catalogue: the switch, the restore closure, the token classes, the
-//! disabled-token check (catalogue row or recovery record),
-//! the scopes, the M1 identity rule, the request bounds, the object-only
-//! body, and the contract's `NOT_SERVED` routes.
-
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -61,11 +55,9 @@ fn hashes() -> velmora_bridge::mgmt::token::TokenHashes {
 
 struct Fx {
     cat: SqlCatalog<TestSql>,
-    /// The recovery records (`SAFETY`).
     safety: MemBlobStore,
     kek: TestKek,
     maintenance: RefCell<Maintenance>,
-    /// An active tenant, created record first.
     tenant: String,
 }
 
@@ -97,7 +89,6 @@ impl Fx {
         }
     }
 
-    /// Disables a token as the plane will: record, then row.
     async fn disable(&self, token: &str, class: &str, reason: &str) {
         disable_management_token(
             &self.cat,
@@ -112,7 +103,6 @@ impl Fx {
         .unwrap();
     }
 
-    /// `template` with this fixture's tenant and the example ids.
     fn path(&self, template: &str) -> String {
         template
             .replace("{t}", &self.tenant)
@@ -136,7 +126,6 @@ impl Fx {
     }
 }
 
-/// A request as the management entry point hands it on.
 struct Call_ {
     method: &'static str,
     target: String,
@@ -248,17 +237,12 @@ fn admitted(result: Result<Admitted, Answer>) -> Admitted {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The switch
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
     let fx = fx().await;
     for switch in [None, Some("off"), Some(" off ")] {
         let config = MgmtConfig::from_vars(|name| match name {
             SWITCH => switch.map(str::to_string),
-            // A refused secret does not matter while off.
             STANDARD_HASHES => Some("not-a-digest".into()),
             _ => None,
         })
@@ -281,7 +265,6 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
             MgmtConfig::from_vars(|name| (name == SWITCH).then(|| bad.to_string())).unwrap_err();
         assert_eq!(err, SWITCH, "{bad:?}");
     }
-    // On with a refused secret: refused by the secret's name.
     let err = MgmtConfig::from_vars(|name| match name {
         SWITCH => Some("on".into()),
         CONFIRMED_HASHES => Some(digest(CONFIRMED).to_uppercase()),
@@ -295,7 +278,6 @@ async fn off_unless_switched_on_and_no_token_is_checked_while_off() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_admitted_call_waits_for_its_handler() {
     let fx = fx().await;
-    // `objects/presign` has no handler yet.
     let served = call("POST", fx.path("/v1/tenants/{t}/objects/presign"))
         .serve(&fx)
         .await;
@@ -309,10 +291,6 @@ async fn an_admitted_call_waits_for_its_handler() {
     );
     assert_eq!(served.route, "POST /v1/tenants/{t}/objects/presign");
 }
-
-// ---------------------------------------------------------------------------
-// Token classes, the disabled check, scopes
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_authenticates_both_classes_without_any_tenant() {
@@ -356,11 +334,8 @@ async fn each_token_class_is_admitted_to_its_scopes_only() {
         let scope = velmora_bridge::mgmt::route::route(method, &path)
             .unwrap()
             .scope();
-        // The confirmed token: every served call.
         let got = admitted(call(method, &path).token(Some(CONFIRMED)).admit(&fx).await);
         assert_eq!(got.class, TokenClass::Confirmed);
-        // The standard token: every call whose scope is not confirmed-only,
-        // both of its digests (a rotation).
         for token in [STANDARD, STANDARD_NEXT] {
             let result = call(method, &path).token(Some(token)).admit(&fx).await;
             if scope.confirmed_only() {
@@ -374,7 +349,6 @@ async fn each_token_class_is_admitted_to_its_scopes_only() {
             }
         }
     }
-    // The contract's confirmed calls among the served ones.
     for (method, template) in [
         ("POST", "/v1/tenants"),
         ("DELETE", "/v1/tenants/{t}/buckets/{b}"),
@@ -388,7 +362,6 @@ async fn each_token_class_is_admitted_to_its_scopes_only() {
             "insufficient_scope",
         );
     }
-    // A handler that reads a wider scope from the body asks for it.
     let std = admitted(
         call("POST", fx.path("/v1/tenants/{t}/keys"))
             .token(Some(STANDARD))
@@ -417,9 +390,7 @@ async fn a_missing_or_unknown_token_is_unauthenticated() {
     for token in [
         None,
         Some("unknown-token-0123456789abcdef0123456789ab"),
-        // All but the last byte of a real token.
         Some(near.as_str()),
-        // A digest of a token, sent as a token.
         Some(&*Box::leak(digest(STANDARD).into_boxed_str())),
         Some("short"),
     ] {
@@ -429,7 +400,6 @@ async fn a_missing_or_unknown_token_is_unauthenticated() {
             "unauthenticated",
         );
     }
-    // Not `Bearer`, or two values joined.
     let mut req = call("GET", &path).token(None).request();
     req.headers
         .push(("authorization".into(), format!("Basic {STANDARD}")));
@@ -442,7 +412,6 @@ async fn a_missing_or_unknown_token_is_unauthenticated() {
     ));
     let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "unauthenticated");
-    // No class configured: nothing is admitted.
     let none = MgmtConfig::from_vars(|name| (name == SWITCH).then(|| "on".into())).unwrap();
     let served = dispatch(&fx, &none, call("GET", &path).request()).await;
     assert_eq!(served.answer.code, "unauthenticated");
@@ -459,7 +428,6 @@ async fn a_disabled_token_is_refused_on_the_next_call() {
         401,
         "unauthenticated",
     );
-    // The other digest of the class and the other class are not touched.
     admitted(
         call("GET", &path)
             .token(Some(STANDARD_NEXT))
@@ -468,7 +436,6 @@ async fn a_disabled_token_is_refused_on_the_next_call() {
     );
     admitted(call("GET", &path).token(Some(CONFIRMED)).admit(&fx).await);
     fx.disable(CONFIRMED, "confirmed", "leaked").await;
-    // Disabled wins over every route and scope.
     for (method, template) in SERVED {
         refused(
             call(method, fx.path(template))
@@ -501,8 +468,6 @@ async fn a_disable_only_its_record_holds_is_refused() {
     let fx = fx().await;
     let path = fx.path("/v1/tenants/{t}");
     fx.disable(STANDARD, "standard", "leaked").await;
-    // A catalogue restored to before the disable: the row is gone, the
-    // record is not.
     fx.cat
         .sql
         .fixture_exec(
@@ -518,7 +483,6 @@ async fn a_disable_only_its_record_holds_is_refused() {
         401,
         "unauthenticated",
     );
-    // The other digest of the class still passes.
     admitted(
         call("GET", &path)
             .token(Some(STANDARD_NEXT))
@@ -527,7 +491,6 @@ async fn a_disable_only_its_record_holds_is_refused() {
     );
 }
 
-/// Every route, served or not, answers `503` with the closed `Retry-After`.
 async fn assert_closed(fx: &Fx, why: &str) {
     for (method, template) in SERVED.iter().chain(NOT_SERVED) {
         let served = call(method, fx.path(template)).serve(fx).await;
@@ -594,10 +557,6 @@ async fn a_failed_open_check_fails_closed() {
     assert_eq!(answer.retry_after, Some(CLOSED_RETRY_AFTER_SECS));
 }
 
-// ---------------------------------------------------------------------------
-// The M1 identity rule: per tenant, the acting ref checked for form only
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_valid_acting_ref_on_a_write_to_an_active_tenant_passes() {
     let fx = fx().await;
@@ -608,10 +567,8 @@ async fn a_valid_acting_ref_on_a_write_to_an_active_tenant_passes() {
         } else {
             assert_eq!(got.tenant.as_ref().unwrap().id, fx.tenant);
         }
-        // Never looked up: no principal has this ref.
         assert_eq!(got.acting.as_deref(), Some(ACTING));
     }
-    // Any ref of the form: the plane does not resolve it.
     let other = "member:ZZ-99_unknown";
     let got = admitted(
         call("POST", fx.path("/v1/tenants/{t}/buckets"))
@@ -660,8 +617,6 @@ async fn the_acting_ref_is_required_where_the_contract_lists_it() {
             assert_eq!(admitted(result).acting, None);
         }
     }
-    // The contract's list: every write but tenant create, objects/list and
-    // objects/presign.
     let needs: Vec<_> = SERVED
         .iter()
         .filter(|(m, t)| {
@@ -689,7 +644,6 @@ async fn the_acting_ref_is_required_where_the_contract_lists_it() {
 async fn a_missing_or_inactive_tenant_is_refused() {
     let fx = fx().await;
     let tenant_routes = || SERVED.iter().filter(|(_, t)| t.contains("{t}"));
-    // A tenant id of the form that the catalogue does not have.
     for (method, template) in tenant_routes() {
         let path = template
             .replace("{t}", "t_00000000000000ff")
@@ -740,11 +694,6 @@ async fn a_failed_tenant_lookup_fails_closed() {
     assert_eq!(answer.retry_after, Some(RETRY_AFTER_SECS));
 }
 
-// ---------------------------------------------------------------------------
-// The body: an object at the top, before any handler deserializes it
-// ---------------------------------------------------------------------------
-
-/// Every JSON value whose top level is not an object.
 const NOT_OBJECTS: &[&[u8]] = &[
     b"[]",
     b"[\"workspace-a\", null]",
@@ -756,9 +705,6 @@ const NOT_OBJECTS: &[&[u8]] = &[
     b"true",
 ];
 
-/// One test per route that takes a body: a non-object body is
-/// `400 bad_request` with every other part of the request valid, and the
-/// same request with `{}` passes the gate.
 async fn non_object_bodies_are_refused(method: &'static str, template: &'static str) {
     let fx = fx().await;
     let path = fx.path(template);
@@ -783,7 +729,6 @@ macro_rules! body_tests {
             }
         )*
 
-        /// Every served route that takes a body has its test above.
         #[test]
         fn every_route_with_a_body_has_an_array_body_test() {
             let tested = [$(($method, $template)),*];
@@ -840,13 +785,10 @@ async fn a_body_is_bounded_and_must_be_json() {
             "bad_request",
         );
     }
-    // No body at all.
     let mut none = call("POST", &path);
     none.body = None;
     refused(none.admit(&fx).await, 400, "bad_request");
 
-    // A declared length over the bound is refused unread; a body with no
-    // declared length is read no further than one chunk past the bound.
     let polled = Rc::new(Cell::new(0usize));
     let watched = |declared: Option<u64>, chunks: Vec<Vec<u8>>| {
         let polled = Rc::clone(&polled);
@@ -871,8 +813,6 @@ async fn a_body_is_bounded_and_must_be_json() {
     let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "bad_request");
     assert_eq!(polled.get(), 2);
-    // A chunk that crosses the bound by more than one byte: received
-    // whole, refused, and nothing after it is read.
     polled.set(0);
     let req = watched(
         None,
@@ -881,14 +821,12 @@ async fn a_body_is_bounded_and_must_be_json() {
     let answer = admit(&fx.plane(), &hashes(), req).await.unwrap_err().0;
     assert_eq!(answer.code, "bad_request");
     assert_eq!(polled.get(), 2);
-    // Exactly the bound in chunks is still a body.
     polled.set(0);
     let mut chunks = vec![b"{\"p\":\"".to_vec(), vec![b'x'; max - 8]];
     chunks.push(b"\"}".to_vec());
     let got = admit(&fx.plane(), &hashes(), watched(None, chunks)).await;
     assert_eq!(admitted(got.map_err(|e| e.0)).body.len(), max);
 
-    // A call that takes no body does not read one.
     polled.set(0);
     let mut req = watched(None, vec![b"[]".to_vec()]);
     req.method = Method::Get;
@@ -916,17 +854,11 @@ async fn a_long_target_is_bad_request() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Routes: NOT_SERVED and unknown paths are 404, another method 405
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn not_served_routes_answer_not_found() {
     let fx = fx().await;
     for (method, template) in NOT_SERVED {
         let path = fx.path(template);
-        // With every part of the request valid, a confirmed token and a
-        // query, and with no token at all: the route is refused first.
         for target in [
             path.clone(),
             format!("{path}?hold_days=30"),
@@ -976,7 +908,6 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
     for (method, template, allow) in [
         ("GET", "/v1/tenants", "POST"),
         ("POST", "/v1/readiness", "GET"),
-        // DELETE of a tenant is NOT_SERVED: never in `Allow`.
         ("PUT", "/v1/tenants/{t}", "GET"),
         ("PATCH", "/v1/tenants/{t}/buckets/{b}", "GET, DELETE"),
         ("DELETE", "/v1/tenants/{t}/keys", "GET, POST"),
@@ -997,13 +928,11 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
             "{method} {template}"
         );
     }
-    // A 404 has no `Allow`, a NOT_SERVED method included.
     let served = call("DELETE", fx.path("/v1/tenants/{t}")).serve(&fx).await;
     assert_eq!(
         (served.answer.code, served.answer.allow),
         ("not_found", None)
     );
-    // A path of which no method is served: 404 for every method.
     for method in ["GET", "POST", "PUT"] {
         let served = call(method, fx.path("/v1/tenants/{t}/reach"))
             .serve(&fx)
@@ -1011,10 +940,6 @@ async fn unknown_paths_and_ids_are_not_found_and_other_methods_not_allowed() {
         assert_eq!(served.answer.code, "not_found", "{method}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Idempotency-Key: required on every write but objects/presign
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_covered_write_without_an_idempotency_key_is_refused() {
@@ -1029,7 +954,6 @@ async fn a_covered_write_without_an_idempotency_key_is_refused() {
         if needs {
             covered.push((*method, *template));
             refused(result, 400, "idempotency_key_required");
-            // With a key: admitted, and the key is handed on.
             let got = admitted(call(method, &path).admit(&fx).await);
             assert_eq!(got.idempotency_key.as_deref(), Some(IDEM));
         } else {
@@ -1063,7 +987,6 @@ async fn objects_list_and_presign_need_no_idempotency_key() {
     ] {
         let got = admitted(call("POST", fx.path(template)).idem(None).admit(&fx).await);
         assert_eq!(got.idempotency_key, None, "{template}");
-        // Sent anyway: of its form, and not kept.
         let got = admitted(call("POST", fx.path(template)).admit(&fx).await);
         assert_eq!(got.idempotency_key, None, "{template}");
     }
@@ -1093,10 +1016,6 @@ async fn a_malformed_idempotency_key_is_bad_request_wherever_it_is_sent() {
             .await,
     );
 }
-
-// ---------------------------------------------------------------------------
-// The log line and Debug carry no secret
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
 async fn no_token_digest_or_request_value_in_a_log_line() {
@@ -1134,8 +1053,6 @@ async fn no_token_digest_or_request_value_in_a_log_line() {
             "part of a digest is shown"
         );
     }
-    // The log names the route template, never the path's ids or the
-    // acting ref.
     for line in &lines {
         assert!(!line.contains(&fx.tenant), "{line}");
         assert!(!line.contains(ACTING), "{line}");

@@ -1,12 +1,3 @@
-//! DeleteObjects answers `200` once the request can no longer fail with
-//! a status code, and its document may follow its headers: the XML
-//! declaration at once, a whitespace byte now and then while keys are
-//! deleted, then the `DeleteResult`. The streamed document is valid XML
-//! and says for each key what the buffered one says; a failure while it
-//! streams is the answer for the keys it hit, and the document is whole.
-//! The deletes run apart from the body: a client that stops reading
-//! leaves what a client that read the answer leaves.
-
 mod service_support;
 
 use std::rc::Rc;
@@ -22,7 +13,6 @@ use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-keepalive";
 
-/// A tick is a few turns of the executor.
 fn quick_ticks() -> Sleeper {
     Rc::new(|_ms| {
         Box::pin(async {
@@ -33,7 +23,6 @@ fn quick_ticks() -> Sleeper {
     })
 }
 
-/// A window that never elapses.
 fn never() -> Sleeper {
     Rc::new(|_ms| Box::pin(std::future::pending()))
 }
@@ -65,8 +54,6 @@ fn delete_request(rig: &Rig, signer: &Signer, keys: &[String]) -> S3Request {
         .into_request()
 }
 
-/// A rig with `n` objects, and its keys. Two keys need escaping, one is
-/// named twice and one does not exist.
 async fn scene(n: usize) -> (Rig, Signer, Vec<String>) {
     let rig = rig();
     let (_, signer) = rig.standard(BUCKET).await;
@@ -83,7 +70,6 @@ async fn scene(n: usize) -> (Rig, Signer, Vec<String>) {
     (rig, signer, keys)
 }
 
-/// The response of a DeleteObjects, not yet read.
 async fn send(rig: &Rig, signer: &Signer, keys: &[String]) -> S3Response {
     Rc::clone(&rig.bridge)
         .handle(delete_request(rig, signer, keys))
@@ -105,9 +91,6 @@ fn live_keys(rig: &Rig) -> usize {
     }) as usize
 }
 
-/// Reads `body` with a strict reader: one declaration first, only
-/// whitespace before the root, one `DeleteResult` root, every end tag
-/// matched. Returns the bytes from the root on.
 fn check_document(body: &[u8]) -> &[u8] {
     assert!(body.starts_with(XML_DECLARATION), "declaration first");
     let mut reader = quick_xml::Reader::from_reader(body);
@@ -150,7 +133,6 @@ fn check_document(body: &[u8]) -> &[u8] {
     &body[start..]
 }
 
-/// Reads the body to its end; counts the keepalive bytes.
 async fn read_all(mut body: ByteStream) -> (Vec<u8>, usize) {
     let (mut out, mut keepalives) = (Vec::new(), 0);
     while let Some(chunk) = body.next().await {
@@ -163,7 +145,6 @@ async fn read_all(mut body: ByteStream) -> (Vec<u8>, usize) {
     (out, keepalives)
 }
 
-/// The buffered answer of the same request on a rig of its own.
 async fn buffered(n: usize) -> Vec<u8> {
     let (rig, signer, keys) = scene(n).await;
     let resp = send(&rig, &signer, &keys).await;
@@ -175,9 +156,6 @@ async fn buffered(n: usize) -> Vec<u8> {
     doc
 }
 
-/// While the tombstones are held up, the body sends the declaration and
-/// whitespace; then the document, which is valid XML and the bytes of
-/// the buffered answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_delete_streams_the_buffered_document_after_keepalives() {
     let expected = buffered(120).await;
@@ -206,9 +184,6 @@ async fn a_slow_delete_streams_the_buffered_document_after_keepalives() {
     assert_eq!(live_keys(&rig), 0);
 }
 
-/// Tombstone puts that fail once the headers are out are the answer of
-/// the keys they hit: `InternalError` for each, in a whole document, and
-/// nothing deleted without its tombstone.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failure_after_the_headers_is_a_per_key_error() {
     let (rig, signer, keys) = scene(60).await;
@@ -220,7 +195,6 @@ async fn a_failure_after_the_headers_is_a_per_key_error() {
         body.next().await.unwrap().unwrap(),
         keepalive::KEEPALIVE_BYTE
     );
-    // The store goes down under the request.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = Some(TOMBSTONE_PREFIX.to_string());
     *rig.bridge.safety.hold_put_prefix.borrow_mut() = None;
     let (rest, _) = read_all(body).await;
@@ -228,8 +202,6 @@ async fn a_failure_after_the_headers_is_a_per_key_error() {
     whole.push(b'\n');
     whole.extend(rest);
     let doc = String::from_utf8(check_document(&whole).to_vec()).unwrap();
-    // Every key that exists failed; the one never written needs no
-    // tombstone and is deleted.
     assert_eq!(doc.matches("<Code>InternalError</Code>").count(), 62);
     assert_eq!(doc.matches("<Deleted>").count(), 1);
     assert!(doc.contains("<Deleted><Key>never-written</Key></Deleted>"));
@@ -237,7 +209,6 @@ async fn a_failure_after_the_headers_is_a_per_key_error() {
     assert!(doc.ends_with("</DeleteResult>"));
     assert_eq!(live_keys(&rig), 61);
 
-    // Sent again with the store back, the request converges.
     *rig.bridge.safety.fail_put_prefix.borrow_mut() = None;
     let again = Resp::collect(send(&rig, &signer, &keys).await).await;
     again.expect(200);
@@ -245,8 +216,6 @@ async fn a_failure_after_the_headers_is_a_per_key_error() {
     assert_eq!(live_keys(&rig), 0);
 }
 
-/// Work that is dropped before it is done is answered as a failure of
-/// every key, in a whole document.
 #[tokio::test(flavor = "current_thread")]
 async fn work_that_is_dropped_closes_the_document_with_errors() {
     let (rig, signer, keys) = scene(10).await;
@@ -254,7 +223,6 @@ async fn work_that_is_dropped_closes_the_document_with_errors() {
     let mut d = deferred(send(&rig, &signer, &keys).await);
     let mut work = d.take_work().expect("the work, once");
     assert!(d.take_work().is_none());
-    // Start the work, then drop it while its tombstones are held up.
     assert!(futures_util::FutureExt::now_or_never(&mut work).is_none());
     drop(work);
     let (whole, _) = read_all(d.into_stream(quick_ticks(), 5_000)).await;
@@ -267,8 +235,6 @@ async fn work_that_is_dropped_closes_the_document_with_errors() {
     assert_eq!(live_keys(&rig), 11);
 }
 
-/// The adapter drives the work apart from the body: a client that goes
-/// away after the first bytes leaves every key deleted.
 #[tokio::test(flavor = "current_thread")]
 async fn a_client_that_goes_away_leaves_the_deletes_done() {
     let (rig, signer, keys) = scene(80).await;
@@ -283,8 +249,6 @@ async fn a_client_that_goes_away_leaves_the_deletes_done() {
     assert_eq!(live_keys(&rig), 0);
 }
 
-/// A body whose work was taken waits for it, and has its document once
-/// the work is done.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_waits_for_work_that_runs_elsewhere() {
     let expected = buffered(30).await;
@@ -296,9 +260,6 @@ async fn a_body_waits_for_work_that_runs_elsewhere() {
     assert_eq!(check_document(&whole), expected.as_slice());
 }
 
-/// `settle_response`: a document that is done within the window is sent
-/// buffered, as before; one that is not is streamed, without a length,
-/// and marked so the edge does not compress it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_fast_delete_is_buffered_and_a_slow_one_streamed() {
     let expected = buffered(20).await;
@@ -334,8 +295,6 @@ async fn a_fast_delete_is_buffered_and_a_slow_one_streamed() {
     assert!(keepalives <= 1, "{keepalives}");
 }
 
-/// What fails before the answer keeps its status code: nothing is
-/// deferred.
 #[tokio::test(flavor = "current_thread")]
 async fn a_request_that_fails_before_the_answer_keeps_its_status() {
     let (rig, signer, keys) = scene(3).await;
@@ -364,16 +323,11 @@ async fn a_request_that_fails_before_the_answer_keeps_its_status() {
     assert_eq!(live_keys(&rig), 4);
 }
 
-/// How the Worker runs it: the work on a task of its own, the body only
-/// waiting for it, and no tick ever firing. The body ends because the
-/// work wakes it; `settle` returns because the work wakes it.
 #[tokio::test(flavor = "current_thread")]
 async fn work_on_its_own_task_wakes_the_body_and_the_window() {
     let expected = buffered(40).await;
     tokio::task::LocalSet::new()
         .run_until(async {
-            // A timeout that elapses polls its future once more, which
-            // would hide a missing wake: the answer must come well before.
             let wait = std::time::Duration::from_secs(10);
             let soon = std::time::Duration::from_secs(3);
 
@@ -403,8 +357,6 @@ async fn work_on_its_own_task_wakes_the_body_and_the_window() {
         .await;
 }
 
-/// The window is 2 s and a tick 5 s, and a streamed answer has no length
-/// even if one was set.
 #[tokio::test(flavor = "current_thread")]
 async fn the_window_and_the_ticks_are_asked_of_the_sleeper() {
     let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -442,8 +394,6 @@ async fn the_window_and_the_ticks_are_asked_of_the_sleeper() {
     assert_eq!(keepalive::KEEPALIVE_INTERVAL_MS, 5_000);
 }
 
-/// Work that never ends and is never dropped does not hold the body
-/// forever: after `MAX_STREAM_MS` of ticks it ends with the fallback.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_ends_with_the_fallback_when_the_work_never_answers() {
     let mut d = Deferred::new(std::future::pending::<Vec<u8>>(), || {

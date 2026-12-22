@@ -50,7 +50,6 @@ macro_rules! live_ref {
     };
 }
 
-/// True while a part of an open upload references the extent `$x`.
 macro_rules! part_ref {
     ($x:literal) => {
         concat!(
@@ -69,6 +68,7 @@ macro_rules! part_ref {
 mod auth;
 mod cors;
 mod gc;
+mod gc_full;
 mod health;
 mod hot;
 mod hotctl;
@@ -97,9 +97,6 @@ pub mod usage;
 mod versioning;
 
 pub(crate) use health::LOGIN_REFUSED_COOLDOWN_MAX_MS;
-/// Hot-tier statements that must use covering partial indexes.
-/// The eviction job's bounded windows (from the head, after a cursor),
-/// with the scrub's loss check, for SQLite and PostgreSQL: plan tests.
 pub const HOT_EVICT_WINDOWS: [&str; 4] = [
     hot::EVICT_WINDOW_SCRUB,
     hot::EVICT_WINDOW_SCRUB_AFTER,
@@ -113,7 +110,6 @@ pub const HOT_INDEX_ONLY: [(&str, &str); 4] = [
     (hotctl::HOT_SHAPE, "extents_evictable"),
 ];
 pub use outbox::{BURY_EXHAUSTED, EXHAUSTED_INDEX_ATTEMPTS};
-/// The one-statement read lookup for SQLite and PostgreSQL: plan tests.
 #[doc(hidden)]
 pub const READ_LOOKUP_STATEMENTS: [&str; 4] = [
     read::READ_LOOKUP,
@@ -151,9 +147,8 @@ use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
 };
-use crate::types::{R2Copies, Resend, UploadState};
+use crate::types::{Resend, UploadState};
 
-/// `meta` key the guard self-test writes inside its failing batch.
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
 /// Says that a publication batch failed its guard and wrote nothing.
@@ -163,30 +158,51 @@ const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 /// deletes it.
 pub(crate) struct GuardRefused(());
 
-/// The scrub's due query, word for word as it runs (for a test of its
-/// query plan).
 #[doc(hidden)]
 pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
     scrub::range_queries(dialect)
 }
 
-/// The catalogue over any [`Sql`] backend.
+// W1 already serializes this batch with the previous catalogue writer.
+// The quota sees each bucket counter after this batch's net change.
+// Read at most 101 buckets, even for a tenant created before quotas.
+const CHECK_CUSTOMER_QUOTA: &str = "WITH usage AS (
+    SELECT totals.buckets, totals.stored
+    FROM buckets b JOIN tenants t ON t.id = b.owner
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS buckets, coalesce(sum(CASE WHEN ?2::bigint IS NOT NULL THEN
+            (SELECT u.live_bytes FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = owned.id)
+        END), 0) AS stored
+        FROM (SELECT id FROM buckets WHERE owner = t.id ORDER BY name LIMIT 101) owned
+    ) totals
+    WHERE b.id = ?1 AND t.external_ref <> ?3
+      AND (?4::bigint IS NULL OR t.created_at_ms >= ?4)
+), refusal AS (
+    SELECT CASE
+        WHEN buckets > 100 THEN 1
+        WHEN ?2::bigint IS NULL THEN NULL
+        WHEN NOT EXISTS (SELECT 1 FROM usage_global WHERE id = 1 AND all_g = 1) THEN 3
+        WHEN stored > ?2 THEN 2
+    END AS reason FROM usage
+)
+INSERT INTO tx_customer_quota(reason) SELECT reason FROM refusal WHERE reason IS NOT NULL";
+
+struct CustomerQuotas {
+    storage_limit: i64,
+    tenant_created_since: Option<UnixMs>,
+}
+
 pub struct SqlCatalog<S: Sql> {
     pub sql: S,
-    /// Hands out provider permits from memory instead of slot rows
-    /// while it is active ([`crate::gate`]).
     gate: Option<Rc<dyn PermitGate>>,
-    /// When this catalogue last ran the rollout step after an acquire
-    /// that found nothing.
     nudged: Cell<i64>,
     cors_enabled: bool,
     cors_cache: cors::Cache,
-    /// PutBucketVersioning is served ([`Self::enable_bucket_versioning`]).
     versioning_puts: bool,
+    customer_quotas: Option<CustomerQuotas>,
 }
 
 impl<S: Sql> SqlCatalog<S> {
-    /// Enable bucket CORS after the PostgreSQL or local SQLite migration is present.
     pub fn enable_bucket_cors(&mut self) -> Result<()> {
         if !self.sql.supports_bucket_cors() {
             return Err(BridgeError::Sql(
@@ -212,6 +228,52 @@ impl<S: Sql> SqlCatalog<S> {
         Ok(())
     }
 
+    /// Enable quotas with the usage meter's byte allocation, optionally for
+    /// tenants created at or after the given time.
+    pub fn enable_customer_quotas(
+        &mut self,
+        storage_limit: u64,
+        tenant_created_since: Option<UnixMs>,
+    ) -> Result<()> {
+        let Some(storage_limit) = i64::try_from(storage_limit).ok().filter(|limit| *limit > 0)
+        else {
+            return Err(BridgeError::Invalid("invalid customer storage limit"));
+        };
+        if self.sql.dialect() != crate::ports::Dialect::Postgres {
+            return Err(BridgeError::Invalid("customer quotas require PostgreSQL"));
+        }
+        self.customer_quotas = Some(CustomerQuotas {
+            storage_limit,
+            tenant_created_since,
+        });
+        Ok(())
+    }
+
+    fn customer_quota_guard(
+        &self,
+        bucket: &BucketId,
+        create_bucket: bool,
+    ) -> Option<objects::Stmt> {
+        self.customer_quotas.as_ref().map(|quotas| {
+            let allocation = if create_bucket {
+                SqlValue::Null
+            } else {
+                SqlValue::Int(quotas.storage_limit)
+            };
+            (
+                CHECK_CUSTOMER_QUOTA,
+                vec![
+                    SqlValue::Text(bucket.to_string()),
+                    allocation,
+                    SqlValue::Text(crate::types::OPS_TENANT_REF.into()),
+                    quotas
+                        .tenant_created_since
+                        .map_or(SqlValue::Null, |since| SqlValue::Int(since.0)),
+                ],
+            )
+        })
+    }
+
     pub fn new(sql: S) -> Self {
         SqlCatalog {
             sql,
@@ -220,11 +282,10 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_quotas: None,
         }
     }
 
-    /// The catalogue with a permit gate. Whether permits come from it
-    /// or from the slot rows is the gate's [`PermitGate::active`].
     pub fn with_gate(sql: S, gate: Rc<dyn PermitGate>) -> Self {
         SqlCatalog {
             sql,
@@ -233,10 +294,10 @@ impl<S: Sql> SqlCatalog<S> {
             cors_enabled: false,
             cors_cache: cors::Cache::default(),
             versioning_puts: false,
+            customer_quotas: None,
         }
     }
 
-    /// The gate, while permits come from it.
     fn active_gate(&self) -> Option<&dyn PermitGate> {
         self.gate.as_deref().filter(|g| g.active())
     }
@@ -401,7 +462,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         idem::idem_sweep(self, limit).await
     }
 
-    // admin + auth
     async fn create_bucket(&self, b: &Bucket) -> Result<Guard<()>> {
         let result = auth::create_bucket(self, b).await;
         if self.cors_enabled {
@@ -471,6 +531,13 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
         auth::authority(self, akid, bucket).await
     }
+    async fn write_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+    ) -> Result<(crate::ports::Authority, bool)> {
+        auth::write_authority(self, akid, bucket).await
+    }
     async fn read_lookup(
         &self,
         akid: &str,
@@ -498,7 +565,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         auth::delete_access_keys(self, akids, now).await
     }
 
-    // reassignment
     async fn access_key_owner(&self, akid: &str) -> Result<Option<crate::ports::KeyOwnership>> {
         reassign::access_key_owner(self, akid).await
     }
@@ -549,7 +615,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         reassign::replay_owner_change(self, change).await
     }
 
-    // objects
     async fn live_object(
         &self,
         bucket: &BucketId,
@@ -574,19 +639,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         end: u64,
     ) -> Result<Vec<ExtentRow>> {
         let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed.into_iter().map(|(extent, _)| extent).collect())
+        Ok(placed.into_iter().map(|extent| extent.row).collect())
     }
     async fn extents_to_serve(
         &self,
         generation: &GenerationId,
         start: u64,
         end: u64,
-    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
-        let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed
-            .into_iter()
-            .map(|(extent, copies)| (extent, Some(copies)))
-            .collect())
+    ) -> Result<Vec<crate::ports::ReadExtent>> {
+        objects::extents_in(self, generation, start, end).await
     }
     async fn commit_generation(
         &self,
@@ -792,7 +853,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         objects::set_safety_state(self, extent, from, to).await
     }
 
-    // uploads
     async fn create_upload(&self, u: &UploadRow) -> Result<()> {
         uploads::create_upload(self, u).await
     }
@@ -902,7 +962,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         uploads::abort_upload(self, t, now).await
     }
 
-    // outbox
     async fn claim(
         &self,
         extent: &ExtentId,
@@ -992,12 +1051,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         permits: &[Permit],
         now: UnixMs,
     ) -> Result<(bool, Vec<bool>)> {
-        // A job's permits, never a drill's: those are renewed one by
-        // one as slot rows (`renew_permit`), and a gate knows none.
         debug_assert!(permits.iter().all(|p| p.class != PermitClass::Drill));
         match self.active_gate() {
-            // The lease stays a fenced row; the permits are renewed at
-            // their gate in the same round.
             Some(gate) => {
                 let (lease, held) =
                     futures_util::future::join(outbox::renew(self, l, now), gate.renew(permits))
@@ -1097,8 +1152,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::outbox_stats(self).await
     }
 
-    /// Writes a marker, then fires the guard, in one batch. Rolled back
-    /// means: the batch reported `GuardFailed` and the marker is absent.
     async fn guard_selftest(&self) -> Result<bool> {
         let key = || vec![SqlValue::Text(GUARD_SELFTEST_KEY.to_string())];
         let outcome = self
@@ -1118,13 +1171,11 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         };
         let marker = self.sql.query(SELFTEST_READ, &key()).await?;
         if !marker.is_empty() {
-            // Atomicity is broken; leave no residue for the next run.
             self.sql.exec(SELFTEST_CLEAN, &key()).await?;
         }
         Ok(guard_fired && marker.is_empty())
     }
 
-    // gc
     async fn gc_enqueue_scrub_safety(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
         gc::gc_enqueue_scrub_safety(self, extent, now).await
     }
@@ -1136,6 +1187,43 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn gc_done(&self, id: i64, now: UnixMs) -> Result<()> {
         gc::gc_done(self, id, now).await
+    }
+    async fn gc_full_window(
+        &self,
+        after: crate::gc_full::Position,
+        cutoff: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<GcRow>> {
+        gc_full::window(self, after, cutoff, limit).await
+    }
+    async fn gc_full_references(
+        &self,
+        extent: &ExtentId,
+    ) -> Result<Option<crate::gc_full::ExtentEvidence>> {
+        gc_full::references(self, extent).await
+    }
+    async fn gc_full_replay_blocks(&self, cutoff: UnixMs) -> Result<bool> {
+        gc_full::replay_blocks(self, cutoff).await
+    }
+    async fn gc_full_unpublished(&self) -> Result<bool> {
+        gc_full::unpublished(self).await
+    }
+    async fn gc_full_versioning(&self) -> Result<bool> {
+        gc_full::versioning(self).await
+    }
+    async fn gc_full_cursor(&self) -> Result<Option<String>> {
+        gc_full::cursor(self).await
+    }
+    async fn gc_full_save_cursor(&self, previous: Option<&str>, next: &str) -> Result<bool> {
+        gc_full::save_cursor(self, previous, next).await
+    }
+    async fn gc_full_claim(
+        &self,
+        claims: &[crate::gc_full::Claim],
+        cutoff: UnixMs,
+        stamp: Option<u64>,
+    ) -> Result<()> {
+        gc_full::claim(self, claims, cutoff, stamp).await
     }
     async fn gc_orphans_due(&self, now: UnixMs) -> Result<bool> {
         gc::gc_orphans_due(self, now).await
@@ -1164,7 +1252,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         gc::gc_orphan_done(self, id, now).await
     }
 
-    // recovery replay
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe> {
         replay::replay_probe(self, g).await
     }
@@ -1213,6 +1300,22 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+
+    async fn capture_quota_replay_fence(
+        &self,
+    ) -> Result<Option<crate::recovery::QuotaReplayFence>> {
+        if self.customer_quotas.is_none() {
+            return Ok(None);
+        }
+        replay::capture_quota_replay_fence(self).await.map(Some)
+    }
+
+    async fn check_quota_replay_fence(
+        &self,
+        fence: crate::recovery::QuotaReplayFence,
+    ) -> Result<()> {
+        replay::check_quota_replay_fence(self, fence).await
+    }
     async fn restore_import_incomplete(&self) -> Result<bool> {
         let rows = self
             .sql
@@ -1250,11 +1353,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         replay::replay_twin(self, g, placements).await
     }
 
-    // provider permits
     async fn seed_permits(&self, providers: &[ProviderConfig]) -> Result<()> {
         permits::seed_permits(self, providers).await?;
-        // A gate that cannot be reached is told again by the next call:
-        // the rest of the caller's work does not wait for it.
         let _ = permits::sweep_gates(self, self.gate.as_deref()).await;
         Ok(())
     }
@@ -1269,12 +1369,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
             Some(gate) => gate.acquire(p, class, holder).await?,
             None => permits::acquire_permit(self, p, class, holder, now).await?,
         };
-        // After a change of `PERMITS` the other side may still own the
-        // slots: the rollout step runs now, not at the next sweep. A
-        // gate says so itself when it is not in charge; the slot rows
-        // cannot, so there nothing free is taken for it. At most once
-        // per [`NUDGE_EVERY_MS`], and a failure of it is not a failure
-        // of the acquire.
         let gate = self.gate.as_deref().filter(|_| class != PermitClass::Drill);
         if let (None, Some(gate)) = (&permit, gate) {
             let due = match gate.active() {
@@ -1311,13 +1405,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         }
     }
 
-    // provider pool
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
         let Some(gate) = self.active_gate() else {
             return health::provider_load(self, now).await;
         };
-        // The order of providers is a preference, not worth a request
-        // to every gate. An absent provider counts as zero load in Pool.
         let load = health::provider_health(self).await?;
         Ok(health::merge_gate_load(load, gate.hint(now)))
     }
@@ -1363,7 +1454,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         outbox::pack_plans(self, limit).await
     }
 
-    // usage counters
     async fn usage_counters(&self) -> Result<UsageCounters> {
         usage::counters(self).await
     }
@@ -1392,7 +1482,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         usage::off(self).await
     }
 
-    // scrub
     async fn scrub_take(&self, now: UnixMs, until: UnixMs) -> Result<Option<u64>> {
         scrub::take(self, now, until).await
     }
@@ -1515,7 +1604,6 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         scrub::end(self, token, run, now).await
     }
 
-    // hot tier
     async fn hot_stats(&self) -> Result<HotStats> {
         hot::hot_stats(self).await
     }
@@ -1525,11 +1613,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn hot_shape(&self) -> Result<crate::types::HotShape> {
         hotctl::shape(self).await
     }
-    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
-        hotctl::ghost(self, extent, now).await
-    }
-    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()> {
-        hotctl::add(self, hit_bytes).await
+    async fn hot_counters_add(&self, counters: &crate::hotctl::Counters) -> Result<()> {
+        hotctl::add(self, counters).await
     }
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>> {
         hotctl::load(self, keys).await
@@ -1665,6 +1750,10 @@ fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (SELFTEST_READ, "T"),
         (SELFTEST_CLEAN, "T"),
         (IMPORT_INCOMPLETE_PG, ""),
+        (CHECK_CUSTOMER_QUOTA, "TITI"),
+        (CHECK_CUSTOMER_QUOTA, "TITN"),
+        (CHECK_CUSTOMER_QUOTA, "TNTI"),
+        (CHECK_CUSTOMER_QUOTA, "TNTN"),
     ])
 }
 
@@ -1688,7 +1777,6 @@ fn pg_manifest(statements: &[(&'static str, &str)]) -> Vec<(&'static str, Vec<Sq
         .collect()
 }
 
-/// Test inventory of the complete data-path statement texts and their bind types.
 #[doc(hidden)]
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
@@ -1751,9 +1839,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        // Count every generated replay and hot-controller lookup arity,
-        // plus both wire signatures for the nullable hot-controller guard.
-        assert_eq!(statements.len(), 398, "background inventory entry count");
+        assert_eq!(statements.len(), 411, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
@@ -1767,6 +1853,7 @@ pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
         outbox::pg_statements(),
         replay::pg_statements(),
         gc::pg_statements(),
+        gc_full::pg_statements(),
         usage::pg_statements(),
         hot::pg_statements(),
         hotctl::pg_statements(),
