@@ -21,7 +21,7 @@ use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
     NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_SLACK_SECS,
+    READ_RENEW_SECS, READ_SLACK_SECS,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -208,21 +208,30 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
                 return Err(Stop::Fenced);
             }
         }
-        let renewed = {
-            let renewal = self.catalog.renew_permit(&self.permit, now);
+        let (now, renewed) = {
+            let (catalog, permit) = (self.catalog, &self.permit);
+            let renew = |now| async move { (now, catalog.renew_permit(permit, now).await) };
             match (self.permit.class.renew_secs(), &self.timer) {
                 (Some(secs), Some(sleep)) => {
-                    let renewal = core::pin::pin!(renewal);
+                    // An error is no refusal: the permit still runs.
+                    let renewal = core::pin::pin!(async {
+                        let mut renewed = renew(now).await;
+                        while renewed.1.is_err() && asks_again(now, self.clock.now()) {
+                            sleep(ASK_AGAIN_MS).await;
+                            renewed = renew(self.clock.now()).await;
+                        }
+                        renewed
+                    });
                     let limit = core::pin::pin!(async { sleep(secs * 1000).await });
                     match select(renewal, limit).await {
                         Either::Left((renewed, _)) => renewed,
                         // Given up. If it lands after all, the slot is
                         // extended once and then released or left to
                         // expire: nothing here counts on it.
-                        Either::Right(_) => Ok(false),
+                        Either::Right(_) => (now, Ok(false)),
                     }
                 }
-                _ => renewal.await,
+                _ => renew(now).await,
             }
         };
         // The new expiry counts from `now`. A renewal that took too long
@@ -395,6 +404,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
         self.health
     }
+}
+
+const ASK_AGAIN_MS: u32 = 1_000;
+
+/// Whether a read whose permit call failed makes it again: an outage of
+/// the catalogue may be shorter than the time a renewal has anyway.
+fn asks_again(from: UnixMs, now: UnixMs) -> bool {
+    now.0.saturating_sub(from.0) + i64::from(ASK_AGAIN_MS) < i64::from(READ_RENEW_SECS) * 1000
 }
 
 pub(crate) type Health = Option<core::result::Result<(), ProviderFault>>;
@@ -1567,6 +1584,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         retry_slot: &mut [SlotRetry],
     ) -> Result<()> {
         let drill = self.drill;
+        let mut failing = None;
         loop {
             // A drill opens several connections on one account at once,
             // and an account that refuses the login would refuse each of
@@ -1668,8 +1686,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
             }
+            let mut pause = None;
             if let Some(e) = failed {
-                return Err(e);
+                let from = *failing.get_or_insert(began);
+                let timer = self.timer.as_ref().filter(|_| !self.background);
+                match timer.filter(|_| asks_again(from, self.clock.now())) {
+                    Some(sleep) => pause = Some(sleep(ASK_AGAIN_MS)),
+                    None => return Err(e),
+                }
             }
             if !first.is_empty() && self.first_logins(&first, order, out, full).await {
                 return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
@@ -1685,6 +1709,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 {
                     out[i] = Some(Out::Busy);
                 }
+            }
+            if let Some(pause) = pause {
+                self.between_reads(pause).await;
+                continue;
             }
             // Another round could end these sessions too, and so on for as
             // long as the catalogue is this slow: read with what there is.
