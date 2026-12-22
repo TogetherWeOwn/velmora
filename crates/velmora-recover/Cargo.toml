@@ -39,7 +39,7 @@ zeroize = "1"
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.13"
-tokio = { version = "1", features = ["macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 velmora-bridge = { version = "0.1.0", path = "../velmora-bridge", features = ["testkit"] }
 velmora-test-nntp = { version = "0.1.0", path = "../velmora-test-nntp" }
 

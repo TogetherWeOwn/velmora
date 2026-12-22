@@ -666,9 +666,10 @@ async fn posting_resumes_after_the_catalogue_is_lost_partway() {
     w.reissue_keys().await;
     assert_eq!(w.view().await, FROM_RECORDS);
 
-    w.posts_left(usize::MAX);
+    // Enough only if the two posted articles are not sent again.
+    w.posts_left(5);
     w.post_verify_and_release().await;
-    assert_eq!(w.usenet.posted_count().await, 7, "no article posted twice");
+    assert_eq!(w.usenet.posted_count().await, 7);
     w.lose_protected_copies();
     assert_eq!(w.view().await, FROM_RECORDS);
 }
@@ -851,7 +852,8 @@ async fn a_killed_restore_goes_on_from_the_last_whole_extent() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let _held = silent.accept().await.unwrap();
+    let asked = tokio::time::timeout(HOLD_TIMEOUT, silent.accept()).await;
+    let _held = asked.expect("the tool asks the silent server").unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(tool.files(), "600 unfinished, 1048576 bytes\n");
@@ -1085,14 +1087,14 @@ async fn world_and_catalogue_from_before_its_files() -> (World, TestSql) {
     let w = World::empty().await;
     let scratch = Offline::beside(&w);
     let file = scratch.0.join("catalogue.db").display().to_string();
+    let file = [SqlValue::Text(file)];
     let db = &w.rig.bridge.catalog.sql.inner;
-    db.fixture_script(&format!("VACUUM INTO '{file}'")).unwrap();
+    db.fixture_query_now("VACUUM INTO ?1", &file).unwrap();
 
     let copy = TestSql::Sqlite(Box::new(RusqliteSql::open_in_memory().unwrap()));
     let run = |sql: &str| copy.fixture_script(sql).unwrap();
-    run(&format!(
-        "PRAGMA foreign_keys = OFF; ATTACH '{file}' AS file"
-    ));
+    run("PRAGMA foreign_keys = OFF");
+    copy.fixture_query_now("ATTACH ?1 AS file", &file).unwrap();
     let schema = "SELECT type, name, sql FROM file.sqlite_master \
                   WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type != 'table'";
     for row in copy.fixture_query_now(schema, &[]).unwrap() {
