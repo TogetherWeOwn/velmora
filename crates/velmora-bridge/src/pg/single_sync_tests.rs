@@ -1,4 +1,4 @@
-use super::batch::{message_error, prelude, prelude_statements};
+use super::batch::{message_error, prelude, prelude_statements, Lock};
 use super::{PgConfig, PgConnect, PgConnection, PgSql, WriteTx};
 use crate::{Sql, SqlValue, MAX_SQL_INT};
 
@@ -44,13 +44,14 @@ fn refused_values_are_refused_identically_by_both_transports_without_io() {
 
 #[test]
 fn the_prelude_statement_count_matches_the_prelude() {
-    for key in [Some(7_413_000_001), None] {
-        let statements = prelude(key).split("; ").count();
-        assert_eq!(prelude_statements(key), statements);
+    let w1 = Some(Lock::Writer(7_413_000_001));
+    for lock in [w1, Some(Lock::Table("m")), None] {
+        let statements = prelude(lock).split("; ").count();
+        assert_eq!(prelude_statements(lock), statements);
     }
-    assert_eq!(prelude_statements(Some(1)), 6);
+    assert_eq!(prelude_statements(w1), 6);
     assert_eq!(prelude_statements(None), 5);
-    assert!(prelude(Some(1)).contains("SET LOCAL log_parameter_max_length_on_error = 0"));
+    assert!(prelude(w1).contains("SET LOCAL log_parameter_max_length_on_error = 0"));
 }
 
 #[test]

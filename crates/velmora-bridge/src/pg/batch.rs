@@ -135,8 +135,22 @@ impl Reply {
     }
 }
 
-pub(super) fn prelude_statements(lock_key: Option<i64>) -> usize {
-    PRELUDE.len() + usize::from(lock_key.is_some())
+/// What a write transaction locks before its first statement.
+#[derive(Clone, Copy)]
+pub(super) enum Lock {
+    /// The catalogue's writer lock (W1), by its key.
+    Writer(i64),
+    /// One table, against every other write of it. Those under W1 or no lock
+    /// take ROW EXCLUSIVE on it, which this mode conflicts with.
+    Table(&'static str),
+}
+
+fn lock_table(table: &str) -> String {
+    format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+}
+
+pub(super) fn prelude_statements(lock: Option<Lock>) -> usize {
+    PRELUDE.len() + usize::from(lock.is_some())
 }
 
 /// The prelude of the single-Sync transport, one statement each. The app
@@ -153,14 +167,19 @@ const PRELUDE: [&str; 5] = [
 
 const LOCK: &str = "SELECT pg_advisory_xact_lock($1::bigint)";
 
-pub(super) fn prelude(lock_key: Option<i64>) -> String {
+pub(super) fn prelude(lock: Option<Lock>) -> String {
     // The app role defaults to read-only. If a proxy drops this prelude,
     // later extended requests must not autocommit writes on that role.
     let mut start = PRELUDE.join("; ");
-    if let Some(key) = lock_key {
-        use std::fmt::Write;
-        write!(start, "; SELECT pg_advisory_xact_lock({key}::bigint)")
-            .expect("writing to a String does not fail");
+    match lock {
+        Some(Lock::Writer(key)) => {
+            start.push_str(&format!("; SELECT pg_advisory_xact_lock({key}::bigint)"));
+        }
+        Some(Lock::Table(table)) => {
+            start.push_str("; ");
+            start.push_str(&lock_table(table));
+        }
+        None => {}
     }
     start
 }
@@ -211,7 +230,7 @@ pub(super) const COMMIT: &str = "COMMIT";
 /// has the same statements and binds.
 pub const MAX_SINGLE_SYNC_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn single_sync_bytes(lock_key: Option<i64>, prepared: &[Prepared], end: &str) -> usize {
+pub(super) fn single_sync_bytes(lock: Option<Lock>, prepared: &[Prepared], end: &str) -> usize {
     fn statement(text: usize, params: usize, bytes: usize) -> usize {
         let parse = 1 + 4 + 1 + text + 1 + 2 + 4 * params;
         let bind = 1 + 4 + 1 + 1 + 2 + 2 * params + 2 + 4 * params + bytes + 2 + 2;
@@ -223,9 +242,11 @@ pub(super) fn single_sync_bytes(lock_key: Option<i64>, prepared: &[Prepared], en
         .sum::<usize>()
         + statement(end.len(), 0, 0)
         + 5;
-    if lock_key.is_some() {
-        total += statement(LOCK.len(), 1, 8);
-    }
+    total += match lock {
+        Some(Lock::Writer(_)) => statement(LOCK.len(), 1, 8),
+        Some(Lock::Table(table)) => statement(lock_table(table).len(), 0, 0),
+        None => 0,
+    };
     for p in prepared {
         let (params, bytes) = p.values.wire_size();
         total = total.saturating_add(statement(p.statement.text.len(), params, bytes));
@@ -244,7 +265,7 @@ pub fn oversize_fallbacks() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn transaction(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     write_tx: WriteTx,
     prepared: &[Prepared],
     collect_rows: bool,
@@ -253,7 +274,7 @@ pub(super) async fn transaction(
     on_oversize: Option<fn(usize)>,
 ) -> Result<Vec<Reply>> {
     let write_tx = if write_tx == WriteTx::SingleSync
-        && single_sync_bytes(lock_key, prepared, end) > MAX_SINGLE_SYNC_BYTES
+        && single_sync_bytes(lock, prepared, end) > MAX_SINGLE_SYNC_BYTES
     {
         OVERSIZE.with(|n| n.set(n.get() + 1));
         if let Some(hook) = on_oversize {
@@ -264,9 +285,9 @@ pub(super) async fn transaction(
         write_tx
     };
     match write_tx {
-        WriteTx::Pipeline => pipelined(client, lock_key, prepared, collect_rows, record, end).await,
+        WriteTx::Pipeline => pipelined(client, lock, prepared, collect_rows, record, end).await,
         WriteTx::SingleSync => {
-            match single_sync(client, lock_key, prepared, collect_rows, record, end).await {
+            match single_sync(client, lock, prepared, collect_rows, record, end).await {
                 Ok(replies) => Ok(replies),
                 Err((sent, position, err)) => {
                     if sent {
@@ -323,13 +344,12 @@ pub(super) fn message_error(
 
 async fn single_sync(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     prepared: &[Prepared],
     collect_rows: bool,
     _record: bool,
     end: &'static str,
 ) -> core::result::Result<Vec<Reply>, (bool, Option<ErrorPosition>, BridgeError)> {
-    let key = lock_key.unwrap_or_default();
     let mut stmts: Vec<PipelineStatement<'_>> = PRELUDE
         .iter()
         .map(|query| PipelineStatement {
@@ -337,14 +357,23 @@ async fn single_sync(
             params: Vec::new(),
         })
         .collect();
-    if lock_key.is_some() {
-        stmts.push(PipelineStatement {
+    let table_lock;
+    match &lock {
+        Some(Lock::Writer(key)) => stmts.push(PipelineStatement {
             query: LOCK,
-            params: vec![(&key as &(dyn ToSql + Sync), Type::INT8)],
-        });
+            params: vec![(key as &(dyn ToSql + Sync), Type::INT8)],
+        }),
+        Some(Lock::Table(table)) => {
+            table_lock = lock_table(table);
+            stmts.push(PipelineStatement {
+                query: &table_lock,
+                params: Vec::new(),
+            });
+        }
+        None => {}
     }
     let prelude = stmts.len();
-    debug_assert_eq!(prelude, prelude_statements(lock_key));
+    debug_assert_eq!(prelude, prelude_statements(lock));
     stmts.extend(prepared.iter().map(|p| PipelineStatement {
         query: &p.statement.text,
         params: p.values.typed().collect(),
@@ -409,13 +438,13 @@ async fn single_sync(
 
 async fn pipelined(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     prepared: &[Prepared],
     collect_rows: bool,
     record: bool,
     end: &'static str,
 ) -> Result<Vec<Reply>> {
-    let start = prelude(lock_key);
+    let start = prelude(lock);
     let begin = async {
         client
             .simple_query(&start)

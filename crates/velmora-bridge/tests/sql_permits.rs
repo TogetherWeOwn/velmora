@@ -290,6 +290,29 @@ async fn pool_shared_permits_never_exceed_the_pool_limit() {
 }
 
 #[tokio::test]
+async fn acquires_at_once_never_exceed_the_pool_or_the_address_limit() {
+    let c = catalog();
+    let mut accounts = ["a", "b", "c", "d"].map(|id| pooled(id, 3, "bundle", 4));
+    accounts[3] = capped("d", 6, 2);
+    c.seed_permits(&accounts).await.unwrap();
+    for round in 0..8i64 {
+        let now = T0.plus_ms(round * 2 * READ_TTL_MS);
+        let c = &c;
+        let asks = accounts.iter().flat_map(|p| {
+            (0..4).map(move |n| async move {
+                let holder = format!("{}{n}", p.id);
+                let got = c.acquire_permit(p, PermitClass::Read, &holder, now).await;
+                got.unwrap().map(|permit| permit.provider)
+            })
+        });
+        let got = futures_util::future::join_all(asks).await;
+        let capped = got.iter().flatten().filter(|p| *p == "d").count();
+        let in_pool = got.iter().flatten().count() - capped;
+        assert_eq!((in_pool, capped), (4, 2), "round {round}");
+    }
+}
+
+#[tokio::test]
 async fn pool_limit_counts_live_slots_of_its_own_pool_only() {
     let c = catalog();
     let a = pooled("a", 2, "one", 2);
@@ -1100,7 +1123,7 @@ async fn an_acquire_under_every_limit_is_one_statement() {
 
     let granted = c.acquire_permit(&p, PermitClass::Read, "a", T0).await;
     assert!(granted.unwrap().is_some());
-    assert_eq!(sent(), (seeded.0 + 1, seeded.1 + 1));
+    assert_eq!(sent(), (seeded.0 + 2, seeded.1));
     c.acquire_permit(&p, PermitClass::Read, "b", T0)
         .await
         .unwrap()
@@ -1108,7 +1131,7 @@ async fn an_acquire_under_every_limit_is_one_statement() {
     let before = sent();
     let refused = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
     assert!(refused.unwrap().is_none());
-    assert_eq!(sent(), (before.0 + 1, before.1 + 2));
+    assert_eq!(sent(), (before.0 + 2, before.1 + 1));
     let slots = c
         .sql
         .db

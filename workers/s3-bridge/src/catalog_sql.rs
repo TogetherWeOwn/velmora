@@ -308,6 +308,27 @@ impl Sql for CatalogSql {
         }
     }
 
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.reject_mutation(None)?;
+        match self {
+            Self::D1(db) | Self::D1Frozen(db) => db.exec(sql, params).await,
+            Self::Pg(db) | Self::PgFrozen(db) => db.exec_unserialized(sql, params).await,
+        }
+    }
+
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.reject_mutation(None)?;
+        match self {
+            Self::D1(db) | Self::D1Frozen(db) => db.query(sql, params).await,
+            Self::Pg(db) | Self::PgFrozen(db) => db.query_locking(table, sql, params).await,
+        }
+    }
+
     fn dialect(&self) -> Dialect {
         match self {
             Self::D1(_) | Self::D1Frozen(_) => Dialect::Sqlite,

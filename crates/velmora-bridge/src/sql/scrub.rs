@@ -818,7 +818,7 @@ pub(super) async fn put_intent<S: Sql>(
     until: UnixMs,
 ) -> Result<()> {
     c.sql
-        .exec(
+        .exec_unserialized(
             c.sql.dialect().pick(PUT_INTENT, PUT_INTENT_PG),
             &[
                 text(&intent_key(until.0, Some(extent))),

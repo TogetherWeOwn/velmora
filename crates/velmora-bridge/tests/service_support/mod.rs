@@ -706,6 +706,43 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.faulted_query(sql, self.inner.query(sql, params), params)
+            .await
+    }
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.faulted_query(sql, self.inner.query_locking(table, sql, params), params)
+            .await
+    }
+    async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.faulted_exec(sql, self.inner.exec(sql, params)).await
+    }
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.faulted_exec(sql, self.inner.exec_unserialized(sql, params))
+            .await
+    }
+    async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        self.faulted_batch(stmts, true).await
+    }
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.faulted_batch(stmts, false).await
+    }
+}
+
+impl FailSql {
+    async fn faulted_query(
+        &self,
+        sql: &str,
+        sent: impl std::future::Future<Output = Result<Vec<Row>>>,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
         self.round_trips.set(self.round_trips.get() + 1);
         if sql.contains("FROM bucket_cors") || sql.contains("JOIN bucket_cors") {
             self.cors_queries.set(self.cors_queries.get() + 1);
@@ -744,7 +781,7 @@ impl Sql for FailSql {
             return Err(BridgeError::Sql("database down".into()));
         }
         self.interleave(sql);
-        let call = self.trip.guard(sql_down, self.inner.query(sql, params));
+        let call = self.trip.guard(sql_down, sent);
         if let Some((text, pass)) = self.stall_query_matching.get() {
             if sql.contains(text) {
                 if pass == 0 {
@@ -757,7 +794,12 @@ impl Sql for FailSql {
         }
         call.await
     }
-    async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+
+    async fn faulted_exec(
+        &self,
+        sql: &str,
+        sent: impl std::future::Future<Output = Result<u64>>,
+    ) -> Result<u64> {
         self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() {
             self.frozen_write_attempts
@@ -777,7 +819,7 @@ impl Sql for FailSql {
             let _hanging = Reading(&self.hanging_execs);
             return std::future::pending().await;
         }
-        let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
+        let call = self.trip.guard(sql_down, sent);
         if self
             .stall_exec_matching
             .get()
@@ -789,18 +831,7 @@ impl Sql for FailSql {
         }
         call.await
     }
-    async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, true).await
-    }
-    async fn batch_unserialized(
-        &self,
-        stmts: Vec<(&'static str, Vec<SqlValue>)>,
-    ) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, false).await
-    }
-}
 
-impl FailSql {
     async fn send_batch(
         &self,
         stmts: Vec<(&'static str, Vec<SqlValue>)>,

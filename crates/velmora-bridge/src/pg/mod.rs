@@ -14,7 +14,7 @@ mod value;
 mod wire_tests;
 
 use crate::{Dialect, Result, Row, Sql, SqlValue};
-use batch::Prepared;
+use batch::{Lock, Prepared};
 use params::Kind;
 use std::cell::Cell;
 
@@ -41,7 +41,8 @@ pub fn single_sync_request_bytes(
         .iter()
         .map(|(sql, args)| Prepared::new(sql, args))
         .collect::<Result<Vec<_>>>()?;
-    Ok(batch::single_sync_bytes(lock_key, &prepared, batch::COMMIT))
+    let lock = lock_key.map(Lock::Writer);
+    Ok(batch::single_sync_bytes(lock, &prepared, batch::COMMIT))
 }
 
 /// Redact connection failures before they leave a runtime connector.
@@ -222,17 +223,17 @@ impl<C: PgConnect> PgSql<C> {
         }
     }
 
-    fn lock_key(&self) -> Option<i64> {
+    fn writer_lock(&self) -> Option<Lock> {
         #[cfg(feature = "pg-test-unlocked")]
-        let lock_key = (!self.unlocked).then_some(self.config.lock_key);
+        let lock = (!self.unlocked).then_some(Lock::Writer(self.config.lock_key));
         #[cfg(not(feature = "pg-test-unlocked"))]
-        let lock_key = Some(self.config.lock_key);
-        lock_key
+        let lock = Some(Lock::Writer(self.config.lock_key));
+        lock
     }
 
     async fn write(&self, prepared: &[Prepared], collect_rows: bool) -> Result<Vec<batch::Reply>> {
         self.write_ending(
-            self.lock_key(),
+            self.writer_lock(),
             prepared,
             collect_rows,
             self.config.write_tx,
@@ -243,7 +244,7 @@ impl<C: PgConnect> PgSql<C> {
 
     async fn write_ending(
         &self,
-        lock_key: Option<i64>,
+        lock: Option<Lock>,
         prepared: &[Prepared],
         collect_rows: bool,
         write_tx: WriteTx,
@@ -252,7 +253,7 @@ impl<C: PgConnect> PgSql<C> {
         let conn = self.writer.connect().await.map_err(error::without_guard)?;
         let result = batch::transaction(
             conn.client(),
-            lock_key,
+            lock,
             write_tx,
             prepared,
             collect_rows,
@@ -265,9 +266,21 @@ impl<C: PgConnect> PgSql<C> {
         result
     }
 
+    async fn exec_under(&self, lock: Option<Lock>, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        Box::pin(async {
+            let stmt = Prepared::new(sql, params)?;
+            self.write_ending(lock, &[stmt], false, self.config.write_tx, batch::COMMIT)
+                .await?
+                .first()
+                .ok_or_else(error::shape)?
+                .changed()
+        })
+        .await
+    }
+
     async fn batch_under(
         &self,
-        lock_key: Option<i64>,
+        lock: Option<Lock>,
         stmts: Vec<(&'static str, Vec<SqlValue>)>,
     ) -> Result<Vec<u64>> {
         if stmts.is_empty() {
@@ -278,7 +291,7 @@ impl<C: PgConnect> PgSql<C> {
                 .into_iter()
                 .map(|(sql, args)| Prepared::new(sql, &args))
                 .collect::<Result<Vec<_>>>()?;
-            self.write_ending(lock_key, &all, false, self.config.write_tx, batch::COMMIT)
+            self.write_ending(lock, &all, false, self.config.write_tx, batch::COMMIT)
                 .await?
                 .iter()
                 .map(batch::Reply::changed)
@@ -312,7 +325,7 @@ impl<C: PgConnect> PgSql<C> {
         batch::take_error_position();
         let replies = self
             .write_ending(
-                self.lock_key(),
+                self.writer_lock(),
                 &prepared,
                 collect_rows,
                 write_tx,
@@ -345,19 +358,33 @@ impl<C: PgConnect> Sql for PgSql<C> {
     }
 
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.exec_under(self.writer_lock(), sql, params).await
+    }
+
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.exec_under(None, sql, params).await
+    }
+
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
         Box::pin(async {
             let stmt = Prepared::new(sql, params)?;
-            self.write(&[stmt], false)
+            let lock = Some(Lock::Table(table));
+            self.write_ending(lock, &[stmt], true, self.config.write_tx, batch::COMMIT)
                 .await?
-                .first()
+                .pop()
                 .ok_or_else(error::shape)?
-                .changed()
+                .rows()
         })
         .await
     }
 
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        self.batch_under(self.lock_key(), stmts).await
+        self.batch_under(self.writer_lock(), stmts).await
     }
 
     async fn batch_unserialized(
