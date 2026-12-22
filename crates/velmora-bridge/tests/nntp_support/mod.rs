@@ -31,11 +31,13 @@ thread_local! {
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
+    static BEFORE_QUIT: RefCell<Option<BeforeQuit>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
 type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
+type BeforeQuit = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
 pub fn post_starts() -> Vec<(String, String)> {
     POST_STARTS.with(|s| s.borrow().clone())
@@ -47,6 +49,10 @@ pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'sta
 
 pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
     BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+pub fn before_quit(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_QUIT.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -282,6 +288,10 @@ impl NntpSession for CountedSession {
         NntpSession::ask_many(self.client(), message_ids, how).await
     }
     async fn quit(mut self) {
+        let wait = BEFORE_QUIT.with(|g| g.borrow_mut().as_mut().and_then(|f| f(&self.provider)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
         if let Some(client) = self.inner.take() {
             NntpSession::quit(client).await;
         }

@@ -1,7 +1,7 @@
 mod nntp_support;
 mod service_support;
 
-use nntp_support::{TcpConnector, PASS, USER};
+use nntp_support::{before_quit, TcpConnector, PASS, USER};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -1313,6 +1313,19 @@ async fn cold_rig_with(max_conns: u32, sleeper: Option<Sleeper>) -> Cold {
 }
 
 async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<Spawner>) -> Cold {
+    cold_rig_from(
+        |p| vec![ProviderConfig { max_conns, ..p }],
+        sleeper,
+        spawner,
+    )
+    .await
+}
+
+async fn cold_rig_from(
+    providers: impl FnOnce(ProviderConfig) -> Vec<ProviderConfig>,
+    sleeper: Option<Sleeper>,
+    spawner: Option<Spawner>,
+) -> Cold {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
     server_cfg.missing_ids.clear();
@@ -1324,9 +1337,7 @@ async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<S
         },
     );
     let server = TestNntpServer::spawn(server_cfg).await;
-    let mut p = provider(&server);
-    p.max_conns = max_conns;
-    let cfg = config(vec![p]);
+    let cfg = config(providers(provider(&server)));
     let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
     if let Some(sleeper) = sleeper {
         budget = budget.with_sleeper(sleeper);
@@ -1938,6 +1949,71 @@ async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_stalled_slot_request_closes_the_previous_extents_connections() {
+    stalled_lookup_closes_connections("UPDATE provider_permits SET token = token + 1").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_plan_lookup_closes_a_drills_connection() {
+    let cold = cold_rig_on(2, Some(short_idle_sleeper()), None).await;
+    let rig = &cold.rig;
+    let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+    cold_parts(&cold, "plan", &parts, &[], &[]).await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.stall_query_matching
+        .set(Some(("SELECT 0 AS packed", 1)));
+    let drill = Rc::clone(&rig.bridge).handle(S3Request {
+        method: Method::Post,
+        raw_target: format!("/_admin/drill/{BUCKET}/plan"),
+        headers: vec![(
+            "authorization".into(),
+            format!("Bearer {}", rig.bridge.cfg.admin_token.expose()),
+        )],
+        body: Body::Empty,
+    });
+    let closed = async {
+        eventually("the second lookup stalls", || {
+            sql.stall_query_matching.get().is_none()
+        })
+        .await;
+        eventually("the idle connection is closed", || {
+            rig.bridge.nntp.live() == 0
+        })
+        .await;
+    };
+    tokio::select! {
+        _ = drill => panic!("the drill ended without its second lookup"),
+        () = closed => {}
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_between_extents_closes_every_connection() {
+    let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+    let mut quit = Some(quit);
+    before_quit(move |provider| {
+        let quit = (provider == "p1").then(|| quit.take()).flatten()?;
+        Some(Box::pin(async move { quit.await.unwrap() }))
+    });
+    slow_goodbye_closes_connections(
+        "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
+         VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
+         DO UPDATE SET cooldown_until = excluded.cooldown_until",
+        Some(goodbye),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_within_an_extent_closes_every_connection() {
+    slow_goodbye_closes_connections(
+        "UPDATE provider_permits SET token = token + 1 WHERE provider_id = 'p1'",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_piece_read_ahead_ends_its_connections() {
     read_ahead_ends_its_connections(false).await;
 }
@@ -2017,16 +2093,80 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
     local.run_until(test).await;
 }
 
+fn short_idle_sleeper() -> Sleeper {
+    timed_sleeper(|ms| match ms {
+        PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
+        _ => 200,
+    })
+}
+
+/// `scene` costs p1 its connection before the second extent is read. The
+/// first slot given back then stalls, and p1 says `goodbye` when told to.
+async fn slow_goodbye_closes_connections(
+    scene: &str,
+    goodbye: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let two = |p: ProviderConfig| {
+            let p0 = ProviderConfig { max_conns: 1, ..p };
+            let p1 = ProviderConfig {
+                id: "p1".into(),
+                post: false,
+                ..p0.clone()
+            };
+            vec![p0, p1]
+        };
+        let cold = cold_rig_from(two, Some(short_idle_sleeper()), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(133, 1_500_000), pattern(134, 1_500_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, scene.to_owned()));
+        let bridge = Rc::downgrade(&rig.bridge);
+        rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+            let bridge = bridge.upgrade().unwrap();
+            assert_eq!(bridge.nntp.live(), 2, "both providers are connected");
+            bridge.clock.advance_ms(i64::from(READ_RENEW_SECS) * 1000);
+            let stalled = "UPDATE provider_permits SET lease_until = 0";
+            bridge.catalog.sql.stall_exec_matching.set(Some(stalled));
+        })));
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "goodbye"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        eventually("a slot given back stalls", || {
+            sql.stall_exec_matching.get().is_none()
+        })
+        .await;
+        if let Some(goodbye) = goodbye {
+            assert_eq!(rig.bridge.nntp.live(), 1, "p1 has not said goodbye");
+            goodbye.send(()).unwrap();
+        }
+        eventually("every connection is closed", || rig.bridge.nntp.live() == 0).await;
+        drop(body);
+    };
+    local.run_until(test).await;
+}
+
 async fn stalled_lookup_closes_connections(stalled: &'static str) {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let sleeper = timed_sleeper(|ms| match ms {
-            PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
-            _ => 200,
-        });
-        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let cold = cold_rig_on(2, Some(short_idle_sleeper()), Some(local_spawner())).await;
         let rig = &cold.rig;
-        let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+        let parts = [pattern(131, 300_000), pattern(132, 1_500_000)];
         let extents = cold_parts(&cold, "plan", &parts, &[], &[]).await;
         for extent in &extents {
             count_copies(rig, extent, false, false).await;
