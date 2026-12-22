@@ -248,16 +248,30 @@ test("a source replaced during the move is kept", async () => {
   assert.equal((await res.json()).error, "SourceChanged");
 });
 
-test("unfinished uploads are listed across pages", async () => {
-  const up = fakeUpstream((c) =>
-    c.url.searchParams.get("key-marker") === null
-      ? new Response("<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k1</NextKeyMarker><NextUploadIdMarker>u1</NextUploadIdMarker><Upload><Key>k1</Key><UploadId>u1</UploadId></Upload></ListMultipartUploadsResult>")
-      : new Response("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>k2</Key><UploadId>u2</UploadId></Upload></ListMultipartUploadsResult>"),
-  );
+test("unfinished uploads are listed across pages, also when one key spans two", async () => {
+  const row = (key, id) => `<Upload><Key>${key}</Key><UploadId>${id}</UploadId></Upload>`;
+  const twoPages = (idMarker) =>
+    fakeUpstream((c) => {
+      const q = c.url.searchParams;
+      if (!q.has("key-marker")) {
+        return new Response(`<Result><IsTruncated>true</IsTruncated><NextKeyMarker>k</NextKeyMarker>${idMarker}${row("k", "u1")}</Result>`);
+      }
+      // Without an upload id, velmora resumes after every upload of the key.
+      const sameKey = q.get("upload-id-marker") === "u1" ? row("k", "u2") : "";
+      return new Response(`<Result><IsTruncated>false</IsTruncated>${sameKey}${row("z", "u3")}</Result>`);
+    });
+  const up = twoPages("<NextUploadIdMarker>u1</NextUploadIdMarker>");
   const out = await (await call(up, "/api/mpu/list?bucket=files")).json();
-  assert.deepEqual(out.uploads.map((u) => u.uploadId), ["u1", "u2"]);
-  assert.equal(up.calls[1].url.searchParams.get("upload-id-marker"), "u1");
+  assert.deepEqual(out.uploads.map((u) => u.uploadId), ["u1", "u2", "u3"]);
   await assertSigned(up.calls[1], EMPTY_SHA256);
+
+  for (const idMarker of ["", "<NextUploadIdMarker></NextUploadIdMarker>"]) {
+    const cut = twoPages(idMarker);
+    const res = await call(cut, "/api/mpu/list?bucket=files");
+    assert.equal(res.status, 502, idMarker);
+    assert.equal((await res.json()).error, "IncompleteListing");
+    assert.equal(cut.calls.length, 1);
+  }
 });
 
 test("a listing velmora leaves unfinished is an error, never a short listing", async () => {
@@ -271,7 +285,7 @@ test("a listing velmora leaves unfinished is an error, never a short listing", a
     [mpuParts, page(parts)],
     [mpuParts, page(parts, "<NextPartNumberMarker>1</NextPartNumberMarker>")],
     ["/api/mpu/list?bucket=files", page(uploads)],
-    ["/api/mpu/list?bucket=files", page(uploads, "<NextKeyMarker>k</NextKeyMarker>")],
+    ["/api/mpu/list?bucket=files", page(uploads, "<NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker>u</NextUploadIdMarker>")],
   ]) {
     const res = await call(fakeUpstream(() => new Response(body)), path);
     assert.equal(res.status, 502, `${path} ${body}`);

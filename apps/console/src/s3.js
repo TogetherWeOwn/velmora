@@ -217,7 +217,7 @@ export function createClient(cfg) {
       let idMarker;
       for (let page = 0; page < 50; page++) {
         const query = [["uploads", ""]];
-        if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker ?? ""]);
+        if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker]);
         const xml = await (await ok(await send({ operation: "list-uploads", method: "GET", bucket, query }))).text();
         for (const b of blocks(xml, "Upload")) {
           uploads.push({ key: text(b, "Key"), uploadId: text(b, "UploadId"), initiated: text(b, "Initiated") });
@@ -225,7 +225,7 @@ export function createClient(cfg) {
         const top = strip(xml, "Upload");
         keyMarker = nextPage(top, "NextKeyMarker");
         if (!keyMarker) return uploads;
-        idMarker = text(top, "NextUploadIdMarker");
+        idMarker = nextPage(top, "NextUploadIdMarker");
       }
       throw cutShort();
     },
