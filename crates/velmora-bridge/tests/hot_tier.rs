@@ -3088,6 +3088,260 @@ async fn a_stalled_counter_write_holds_no_get_and_its_miss_reaches_the_controlle
     );
 }
 
+#[cfg(feature = "testkit-pg")]
+mod open_counts {
+    use futures_util::future::LocalBoxFuture;
+
+    use super::*;
+
+    /// Permits held in memory, as production's Durable Object holds them.
+    #[derive(Default)]
+    struct MemoryPermits {
+        held: std::cell::RefCell<Vec<ports::Permit>>,
+        issued: std::cell::Cell<u64>,
+    }
+
+    impl gate::PermitGate for MemoryPermits {
+        fn active(&self) -> bool {
+            true
+        }
+        fn acquire<'a>(
+            &'a self,
+            p: &'a ProviderConfig,
+            class: ports::PermitClass,
+            _: &'a str,
+        ) -> LocalBoxFuture<'a, Result<Option<ports::Permit>>> {
+            let mut held = self.held.borrow_mut();
+            let taken = |slot: &u32| held.iter().any(|h| h.provider == p.id && h.slot == *slot);
+            let permit = (0..p.max_conns).find(|slot| !taken(slot)).map(|slot| {
+                self.issued.set(self.issued.get() + 1);
+                ports::Permit {
+                    provider: p.id.clone(),
+                    slot,
+                    token: self.issued.get(),
+                    class,
+                }
+            });
+            held.extend(permit.clone());
+            Box::pin(async { Ok(permit) })
+        }
+        fn renew<'a>(
+            &'a self,
+            permits: &'a [ports::Permit],
+        ) -> LocalBoxFuture<'a, Result<Vec<bool>>> {
+            Box::pin(async { Ok(vec![true; permits.len()]) })
+        }
+        fn release<'a>(&'a self, permit: &'a ports::Permit) -> LocalBoxFuture<'a, Result<()>> {
+            self.forget(permit);
+            Box::pin(async { Ok(()) })
+        }
+        fn forget(&self, permit: &ports::Permit) {
+            self.held.borrow_mut().retain(|h| h.token != permit.token);
+        }
+        fn load(&self) -> LocalBoxFuture<'_, Result<Vec<gate::GateLoad>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn hint(&self, _: UnixMs) -> Vec<gate::GateLoad> {
+            Vec::new()
+        }
+        fn unowned(&self) -> bool {
+            false
+        }
+        fn sweep<'a>(&'a self, _: &'a [String]) -> LocalBoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Keeps every counter transaction open after its first row, until a row in
+    /// `count_gate` lets it end: by its COMMIT, or by an error if `fails`. The
+    /// sequence shows from outside that one is open.
+    const HOLD_COUNTS: &str = "CREATE SEQUENCE counts_open; \
+    CREATE TABLE count_gate (fails boolean NOT NULL); \
+    CREATE FUNCTION hold_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+        PERFORM nextval('counts_open'); \
+        WHILE NOT EXISTS (SELECT FROM count_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+        IF (SELECT fails FROM count_gate) THEN RAISE EXCEPTION 'count refused'; END IF; \
+        RETURN NULL; END $$; \
+    CREATE TRIGGER hold_count AFTER INSERT OR UPDATE ON meta FOR EACH ROW \
+        WHEN (NEW.k LIKE 'hotc%' OR NEW.k LIKE 'hotg%') EXECUTE FUNCTION hold_count()";
+
+    /// Cold GETs while an earlier request's counter transaction stays open in
+    /// PostgreSQL. They end before it does, so no time limit is involved: each
+    /// serves its bytes, or its own error. The counts then land, or are lost
+    /// and reported, in full.
+    async fn cold_gets_beside_an_open_count(fills: bool, gated: bool, fails: bool) {
+        if !TestSql::postgres_selected() {
+            return;
+        }
+        let mut hot = hot_with(|cfg| {
+            cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+            cfg.max_extent_bytes = (LEN / 4) as u64;
+            cfg.slice_bytes = cfg.max_extent_bytes;
+            if !fills {
+                cfg.cold_fill = config::ColdFill::Reread;
+            }
+        })
+        .await;
+        if gated {
+            let bridge = Rc::try_unwrap(hot.rig.bridge).ok().unwrap();
+            let gate = Rc::new(MemoryPermits::default());
+            hot.rig.bridge = Rc::new(Bridge {
+                catalog: sql::SqlCatalog::with_gate(bridge.catalog.sql, gate),
+                ..bridge
+            });
+        }
+        hot.enable_cold_wait();
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
+        let mut extents = std::collections::HashMap::new();
+        for key in ["day", "fortnight", "slow", "gone", "fixed"] {
+            let body = Hot::body(key);
+            let put = hot.rig.put(&hot.signer, BUCKET, key, &body);
+            put.await.expect(200);
+            extents.insert(key, hot.rig.live(&hot.bucket, key).await.unwrap().1);
+        }
+        hot.pump().await;
+        let cat = &hot.bridge().catalog;
+        while extents
+            .values()
+            .flatten()
+            .any(|x| hot.has_cache(x) || hot.has_safety(x))
+        {
+            hot.bridge().evict_batch(0).await.unwrap();
+        }
+        for x in &extents["gone"] {
+            for row in cat.stored_plan(&x.id).await.unwrap().rows {
+                hot.server.hide(&row.message_id).await;
+            }
+        }
+        // Two ages of reuse: the open transaction has two statements.
+        hot.bridge().clock.advance_secs(90_000);
+        hot.get_ok("day").await;
+        hot.bridge().clock.advance_secs(WEEK_SECS);
+        hot.get_ok("fortnight").await;
+        let size = |key: &str| {
+            extents[key]
+                .iter()
+                .map(|x| x.cipher_size as i64)
+                .sum::<i64>()
+        };
+
+        let db = &cat.sql.inner;
+        db.fixture_script(HOLD_COUNTS).unwrap();
+        let flush: Rc<std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>> = Rc::default();
+        let spawner: velmora_bridge::ingress::Spawner = {
+            let flush = Rc::clone(&flush);
+            Rc::new(move |task| {
+                let last = flush.borrow_mut().replace(tokio::task::spawn_local(task));
+                assert!(last.is_none(), "one flush is due");
+            })
+        };
+        let get = |key: &'static str, background| {
+            let req = hot
+                .signer
+                .sign(
+                    hot.rig.now(),
+                    Method::Get,
+                    &path(BUCKET, key),
+                    &[],
+                    &[],
+                    Vec::new(),
+                )
+                .into_request();
+            let bridge = Rc::clone(&hot.rig.bridge);
+            async move {
+                let mut seen = Default::default();
+                let resp = bridge.handle_observed_with_background(req, &mut seen, background);
+                Resp::collect(resp.await).await
+            }
+        };
+        get("nothing", Some(spawner)).await.expect(404);
+        let flush = flush.borrow_mut().take().expect("a flush is due");
+        let open = "SELECT count(*) FROM counts_open WHERE is_called";
+        while db.fixture_query(open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+            assert!(!flush.is_finished(), "the counts are held open");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let started = hot.bridge().clock.now().0;
+        let slow = get("slow", None).await;
+        let gone = get("gone", None).await;
+        assert!(!flush.is_finished(), "the GETs ended before the counts");
+        slow.expect(200);
+        assert!(slow.stream_error.is_none(), "{:?}", slow.stream_error);
+        assert!(slow.body == Hot::body("slow"), "other bytes");
+        assert_eq!(extents["slow"].iter().all(|x| hot.has_cache(x)), fills);
+        let mut stamps = extents["slow"].iter().map(|x| hot.num(x, "last_read_at"));
+        assert!(
+            stamps.all(|at| at.is_some_and(|at| at >= started)),
+            "a read lost its stamp"
+        );
+        gone.expect(503);
+        let counts = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+        assert!(counts.iter().all(Option::is_none), "nothing is committed");
+
+        db.fixture_script(&format!("INSERT INTO count_gate VALUES ({fails})"))
+            .unwrap();
+        if fails {
+            // The first report of the doubt fails as the counts did.
+            let sql = format!("{open} AND last_value > 1");
+            while db.fixture_query(&sql, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            db.fixture_script("UPDATE count_gate SET fails = false")
+                .unwrap();
+        }
+        flush.await.unwrap();
+        let landed = |key| (!fails).then(|| size(key));
+        let keys = ["hotg_48h", "hotg_14d", hotctl::UNSURE_KEY];
+        assert_eq!(
+            cat.hot_ctl_load(&keys).await.unwrap(),
+            [landed("day"), landed("fortnight"), fails.then_some(1)]
+        );
+        assert_eq!(unsure_alerts(), usize::from(fails));
+        let held = format!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+         AND (classid::bigint << 32) | objid::bigint = '{}'::bigint",
+            db.postgres_lock_key().unwrap()
+        );
+        let held = db.fixture_query(&held, &[]).await.unwrap();
+        assert_eq!(held, [[SqlValue::Int(0)]], "the writer lock is free");
+
+        hot.flush_counts().await;
+        let cat = &hot.bridge().catalog;
+        let read: i64 = size("slow") + landed("fortnight").unwrap_or(0);
+        assert_eq!(cat.hot_ctl_load(&["hotg_14d"]).await.unwrap(), [Some(read)]);
+
+        hot.cfg_mut().hot_ctl.mode = config::HotCtlMode::Fixed;
+        hot.get_ok("fixed").await;
+        assert_eq!(
+            velmora_bridge::testkit::take_hot_counters(),
+            hotctl::Counters::NONE
+        );
+    }
+
+    macro_rules! beside_an_open_count {
+    ($($name:ident: $fills:literal, $gated:literal, $fails:literal;)*) => {$(
+        #[tokio::test(flavor = "current_thread")]
+        async fn $name() {
+            tokio::task::LocalSet::new()
+                .run_until(cold_gets_beside_an_open_count($fills, $gated, $fails))
+                .await;
+        }
+    )*};
+}
+
+    beside_an_open_count! {
+        an_open_count_fails_no_filled_get_with_gate_permits: true, true, false;
+        an_open_count_fails_no_direct_get_with_gate_permits: false, true, false;
+        an_open_count_fails_no_filled_get_with_catalogue_permits: true, false, false;
+        an_open_count_fails_no_direct_get_with_catalogue_permits: false, false, false;
+        a_refused_count_fails_no_filled_get_and_is_reported: true, true, true;
+        a_refused_count_fails_no_direct_get_and_is_reported: false, false, true;
+        a_refused_count_fails_no_filled_get_with_catalogue_permits: true, false, true;
+        a_refused_count_fails_no_direct_get_with_gate_permits: false, true, true;
+    }
+}
+
 thread_local! {
     static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }

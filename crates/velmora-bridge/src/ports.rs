@@ -78,6 +78,16 @@ pub trait Sql {
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64>;
     /// Atomic. Returns rows changed per statement.
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>>;
+    /// [`Self::batch`] for writes that need no order with other writes: they
+    /// have no guard, and only such batches write their rows, always in the
+    /// same order. PostgreSQL runs it without the catalogue's writer lock, so
+    /// no other write waits for it.
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.batch(stmts).await
+    }
     /// [`Self::query`] for a read that is asked right after a batch was
     /// refused: the read that finds out which guard refused it.
     ///

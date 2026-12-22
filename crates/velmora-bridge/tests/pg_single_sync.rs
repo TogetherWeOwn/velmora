@@ -111,6 +111,62 @@ async fn w1_held_elsewhere_is_overloaded_and_leaves_no_rows() {
     assert_eq!(s.count("m").await, 0);
 }
 
+const COUNT: &str = "INSERT INTO m(n, t) VALUES (?1, '1') \
+    ON CONFLICT(n) DO UPDATE SET t = (m.t::bigint + 1)::text";
+
+#[tokio::test]
+async fn an_unserialized_batch_neither_waits_for_w1_nor_takes_it() {
+    for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
+        let Some(s) = schema().await else { return };
+        let pg = s.pg(Direct(s.config()), write_tx);
+        let holder = connect(&s.config()).await;
+        let w1 = format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({}::bigint)",
+            s.lock_key
+        );
+        holder.batch_execute(&w1).await.unwrap();
+        let counts = || vec![(COUNT, vec![int(1)]), (COUNT, vec![int(2)])];
+        assert_eq!(pg.batch_unserialized(counts()).await.unwrap(), [1, 1]);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+
+        // Its second row is locked, so the batch stays open.
+        let row = "BEGIN; UPDATE m SET t = t WHERE n = 2";
+        holder.batch_execute(row).await.unwrap();
+        let mut open = Box::pin(pg.batch_unserialized(counts()));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut open).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        assert_eq!(pg.batch(vec![insert(10)]).await.unwrap(), [1]);
+        let r = open.await;
+        assert!(is(&r, "pg: overloaded"), "lock_timeout is 2 s: {r:?}");
+
+        let mut left = Box::pin(pg.batch_unserialized(counts()));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut left).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        drop(left);
+        assert_eq!(pg.batch(vec![insert(11)]).await.unwrap(), [1]);
+    }
+}
+
+#[tokio::test]
+async fn unserialized_batches_lose_no_count_and_roll_back_whole() {
+    for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
+        let Some(s) = schema().await else { return };
+        let pg = s.pg(Direct(s.config()), write_tx);
+        let counts = || [1, 2, 3].map(|n| (COUNT, vec![int(n)])).to_vec();
+        let adds = (0..20).map(|_| pg.batch_unserialized(counts()));
+        for added in futures_util::future::join_all(adds).await {
+            assert_eq!(added.unwrap(), [1, 1, 1], "{write_tx:?}");
+        }
+        let mut refused = counts();
+        refused.push(("SELECT 1/0", vec![]));
+        let r = pg.batch_unserialized(refused).await;
+        assert!(is(&r, FAILED), "{write_tx:?}: {r:?}");
+        let sum = format!("SELECT array_agg(t ORDER BY n) FROM {}.m", s.name);
+        let row = s.admin.query_one(&sum, &[]).await.unwrap();
+        assert_eq!(row.get::<_, Vec<String>>(0), ["20"; 3], "{write_tx:?}");
+    }
+}
+
 #[tokio::test]
 async fn type_and_syntax_errors_are_statement_failed_and_leave_no_rows() {
     let Some(s) = schema().await else { return };

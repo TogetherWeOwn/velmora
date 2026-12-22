@@ -207,14 +207,22 @@ impl Sql for TestSql {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => {
-                if !stmts.is_empty() {
-                    let probe: Vec<(&str, Vec<SqlValue>)> = stmts
-                        .iter()
-                        .map(|(sql, args)| (*sql, args.clone()))
-                        .collect();
-                    Box::pin(db.differential(&probe, false)).await;
-                }
+                Box::pin(db.differential(&stmts, false)).await;
                 db.sql.batch(stmts).await
+            }
+        }
+    }
+
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        match self {
+            Self::Sqlite(db) => db.batch_unserialized(stmts).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&stmts, false)).await;
+                db.sql.batch_unserialized(stmts).await
             }
         }
     }

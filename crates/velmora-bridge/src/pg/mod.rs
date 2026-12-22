@@ -231,18 +231,24 @@ impl<C: PgConnect> PgSql<C> {
     }
 
     async fn write(&self, prepared: &[Prepared], collect_rows: bool) -> Result<Vec<batch::Reply>> {
-        self.write_ending(prepared, collect_rows, self.config.write_tx, batch::COMMIT)
-            .await
+        self.write_ending(
+            self.lock_key(),
+            prepared,
+            collect_rows,
+            self.config.write_tx,
+            batch::COMMIT,
+        )
+        .await
     }
 
     async fn write_ending(
         &self,
+        lock_key: Option<i64>,
         prepared: &[Prepared],
         collect_rows: bool,
         write_tx: WriteTx,
         end: &'static str,
     ) -> Result<Vec<batch::Reply>> {
-        let lock_key = self.lock_key();
         let conn = self.writer.connect().await.map_err(error::without_guard)?;
         let result = batch::transaction(
             conn.client(),
@@ -257,6 +263,28 @@ impl<C: PgConnect> PgSql<C> {
         .await;
         finish_connection!(write conn, result);
         result
+    }
+
+    async fn batch_under(
+        &self,
+        lock_key: Option<i64>,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        if stmts.is_empty() {
+            return Ok(Vec::new());
+        }
+        Box::pin(async {
+            let all = stmts
+                .into_iter()
+                .map(|(sql, args)| Prepared::new(sql, &args))
+                .collect::<Result<Vec<_>>>()?;
+            self.write_ending(lock_key, &all, false, self.config.write_tx, batch::COMMIT)
+                .await?
+                .iter()
+                .map(batch::Reply::changed)
+                .collect()
+        })
+        .await
     }
 }
 
@@ -283,7 +311,13 @@ impl<C: PgConnect> PgSql<C> {
             .map_err(|e| (None, e))?;
         batch::take_error_position();
         let replies = self
-            .write_ending(&prepared, collect_rows, write_tx, "ROLLBACK")
+            .write_ending(
+                self.lock_key(),
+                &prepared,
+                collect_rows,
+                write_tx,
+                "ROLLBACK",
+            )
             .await
             .map_err(|e| (batch::take_error_position(), e))?;
         let counts = replies
@@ -323,21 +357,14 @@ impl<C: PgConnect> Sql for PgSql<C> {
     }
 
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        if stmts.is_empty() {
-            return Ok(Vec::new());
-        }
-        Box::pin(async {
-            let all = stmts
-                .into_iter()
-                .map(|(sql, args)| Prepared::new(sql, &args))
-                .collect::<Result<Vec<_>>>()?;
-            self.write(&all, false)
-                .await?
-                .iter()
-                .map(batch::Reply::changed)
-                .collect()
-        })
-        .await
+        self.batch_under(self.lock_key(), stmts).await
+    }
+
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.batch_under(None, stmts).await
     }
 
     fn dialect(&self) -> Dialect {

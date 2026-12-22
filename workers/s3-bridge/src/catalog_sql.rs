@@ -294,6 +294,20 @@ impl Sql for CatalogSql {
         }
     }
 
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        if stmts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reject_mutation(None)?;
+        match self {
+            Self::D1(db) | Self::D1Frozen(db) => db.batch(stmts).await,
+            Self::Pg(db) | Self::PgFrozen(db) => db.batch_unserialized(stmts).await,
+        }
+    }
+
     fn dialect(&self) -> Dialect {
         match self {
             Self::D1(_) | Self::D1Frozen(_) => Dialect::Sqlite,
