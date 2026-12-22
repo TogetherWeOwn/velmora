@@ -1415,7 +1415,8 @@ mod renewal_beside_an_acquire {
         renewal_first: bool,
         [old_renewal, old_acquire]: [bool; 2],
     ) -> Option<String> {
-        let c = catalog();
+        // The older renewal is not one of the catalogue's statements now.
+        let c = SqlCatalog::new(TestSql::with_schema_unrecorded().unwrap());
         let older = SqlCatalog::new(Older(&c.sql));
         c.seed_permits(&[p.clone(), q.clone()]).await.unwrap();
         let first = c.acquire_permit(p, class, "first", T0).await.unwrap();
