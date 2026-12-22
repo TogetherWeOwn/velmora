@@ -1312,13 +1312,14 @@ mod renewal_beside_an_acquire {
     impl Older<'_> {
         /// Sends `stmts` as that Worker does: it holds the writer lock alone.
         async fn alone(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-            let Some(key) = self.0.postgres_lock_key() else {
-                return self.0.batch(stmts).await;
-            };
-            let lock = format!("SELECT pg_advisory_xact_lock('{key}'::bigint)");
-            let mut all = vec![(&*lock.leak(), Vec::new())];
-            all.extend(stmts);
-            Ok(self.0.batch_unserialized(all).await?.split_off(1))
+            #[cfg(feature = "testkit-pg")]
+            if let Some(key) = self.0.postgres_lock_key() {
+                let lock = format!("SELECT pg_advisory_xact_lock('{key}'::bigint)");
+                let mut all = vec![(&*lock.leak(), Vec::new())];
+                all.extend(stmts);
+                return Ok(self.0.batch_unserialized(all).await?.split_off(1));
+            }
+            self.0.batch(stmts).await
         }
     }
 
