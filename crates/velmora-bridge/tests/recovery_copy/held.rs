@@ -220,11 +220,9 @@ async fn destination_cursor_prefix_is_trusted_only_at_its_destination_in_strict_
 async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
     let w = World::with_parallel_fresh(true);
     let key = generation(SIX_HOURS, "_expired");
-    let missing = "m/art/x_missing";
     let missed_hint = "m/art/x_missed_hint";
     let replaced = "m/art/x_replaced";
-    w.generation(&key, &["x_missing", "x_missed_hint", "x_replaced"])
-        .await;
+    w.generation(&key, &["x_missed_hint", "x_replaced"]).await;
     let expected = w.record(missed_hint, b"plan from a lost hint").await;
     let newer = w.record(replaced, b"plan after a repair").await;
     w.e2.set(replaced, b"plan before it");
@@ -242,28 +240,31 @@ async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
     assert_eq!(w.e2.get(replaced), Some(newer));
     assert!(put_at(w.e2, missed_hint).unwrap() < put_at(w.e2, &key).unwrap());
     assert!(put_at(w.e2, replaced).unwrap() < put_at(w.e2, &key).unwrap());
-    assert!(w.e2.get(missing).is_none());
     assert!(time_at(&w, WANT_KEY).await.is_none());
     assert!(saved(&w).await.is_none());
     assert!(!held_map(&w).await.contains_key(&held(&key).0));
-
-    // The existing hint still sends a plan written after the repair.
-    w.posted("x_missing").await;
-    assert!(w.e2.get(missing).is_some());
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn expired_hold_with_unreadable_plan_drops_only_after_requesting_the_walk() {
-    for fail in [true, false] {
+async fn expired_hold_without_a_usable_plan_drops_only_after_requesting_the_walk() {
+    for (unsaved, absent) in [
+        (Some(WANT_KEY), false),
+        (None, false),
+        (Some(WANT_KEY), true),
+        (Some("rc/held-left"), true),
+        (None, true),
+    ] {
         let w = World::with_parallel_fresh(true);
         let key = generation(SIX_HOURS, "_expired");
-        w.generation(&key, &["x_unreadable"]).await;
-        w.raw("m/art/x_unreadable", b"unreadable".to_vec()).await;
+        w.generation(&key, &["x_unusable"]).await;
+        if !absent {
+            w.raw("m/art/x_unusable", b"unreadable".to_vec()).await;
+        }
         let (held_key, stamped) = held(&key);
         save_held(&w, [(held_key.clone(), stamped)]).await;
         let now = UnixMs(NOW);
         rest(&w, now).await;
-        let source = NoMark(&w.safety, if fail { WANT_KEY } else { "unused" });
+        let source = NoMark(&w.safety, unsaved.unwrap_or("unused"));
         let copier = Copier {
             safety: &source,
             kek: &w.kek,
@@ -275,10 +276,14 @@ async fn expired_hold_with_unreadable_plan_drops_only_after_requesting_the_walk(
             copier.run_job_report(&w.jobs, now, "").await.0,
             JobOutcome::Ack
         );
-        assert_eq!(time_at(&w, WANT_KEY).await.is_none(), fail);
-        assert_eq!(held_map(&w).await.contains_key(&held_key), fail);
+        let asked = time_at(&w, WANT_KEY).await.is_some();
+        assert_eq!(asked, unsaved != Some(WANT_KEY));
+        assert_eq!(
+            held_map(&w).await.contains_key(&held_key),
+            unsaved.is_some()
+        );
         assert!(w.e2.get(&key).is_none());
-        if fail {
+        if unsaved.is_some() {
             let next = UnixMs(NOW + PASS_INTERVAL_MS);
             rest(&w, next).await;
             pass(&w, next).await;
@@ -289,9 +294,17 @@ async fn expired_hold_with_unreadable_plan_drops_only_after_requesting_the_walk(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn holds_a_slice_leaves_are_all_over_there_by_the_next_early_walk() {
+async fn plans_with_lost_hints_are_all_over_there_by_the_next_early_walk() {
     const SEEN: i64 = 4;
-    for (expired, recent) in [(2 * QUOTA, 0), (1, QUOTA)] {
+    // The holds expire in pass 0, the recent ones in pass 16. The walk runs in
+    // pass 8. In the last case it comes before the plans, and the recent hold
+    // has to bring the next one.
+    for (expired, recent, written, by) in [
+        (2 * QUOTA, 0, 0, 12),
+        (1, QUOTA, 0, 12),
+        (1, 0, 1, 12),
+        (1, 1, 9, 20),
+    ] {
         let w = World::with_parallel_fresh(true);
         let (mut holds, mut keys, mut plans) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..expired + recent {
@@ -307,8 +320,8 @@ async fn holds_a_slice_leaves_are_all_over_there_by_the_next_early_walk() {
         save_held(&w, holds).await;
         rest(&w, UnixMs(NOW - SEEN * PASS_INTERVAL_MS)).await;
 
-        for i in -SEEN..=WALK_SOON_MS / PASS_INTERVAL_MS {
-            if i == 0 {
+        for i in -SEEN..=by {
+            if i == written {
                 for plan in &plans {
                     w.record(plan, b"plan from a lost hint").await;
                 }
@@ -324,7 +337,7 @@ async fn holds_a_slice_leaves_are_all_over_there_by_the_next_early_walk() {
         assert_eq!(
             left.count(),
             0,
-            "{expired} expired and {recent} recent holds"
+            "{expired} expired and {recent} recent holds, plans written in pass {written}"
         );
     }
 }
