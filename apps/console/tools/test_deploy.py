@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -124,6 +125,8 @@ TEAM = "example-team.cloudflareaccess.com"
 SCRIPT = f"workers/scripts/{deploy.PRODUCTION}"
 PREVIOUS = "11111111-1111-4111-8111-111111111111"
 CANDIDATE = "22222222-2222-4222-8222-222222222222"
+NEWER = "33333333-3333-4333-8333-333333333333"
+VERSION_BINDING = tomllib.loads((APP / "wrangler.toml").read_text()).get("version_metadata", {}).get("binding")
 SERVICE_TOKEN = {
     "CF-Access-Client-Id": SECRETS["CONSOLE_SMOKE_ACCESS_CLIENT_ID"],
     "CF-Access-Client-Secret": SECRETS["CONSOLE_SMOKE_ACCESS_CLIENT_SECRET"],
@@ -143,13 +146,19 @@ class Release:
     """Runs deploy.production() against a stand-in for Cloudflare, Wrangler and the console.
 
     Like the real Access application, it accepts the service token on any request and
-    answers its own session cookie with a redirect to the sign-in page.
+    answers its own session cookie with a redirect to the sign-in page. Once promoted,
+    `route` picks the version that answers each signed-in request, counted from 0.
     """
 
-    def __init__(self, broken=None, previous_takes_token=True):
+    def __init__(self, broken=None, previous_takes_token=True, previous_names_itself=True, route=None):
         self.broken = broken or {}
         self.previous_takes_token = previous_takes_token
+        self.previous_names_itself = previous_names_itself
+        self.route = route or (lambda _: self.active)
+        self.routed = []
         self.active = PREVIOUS
+        self.now = 0
+        self.upload_seconds = 5
         self.requests = []
         self.launches = []
         self.log = io.StringIO()
@@ -157,12 +166,25 @@ class Release:
     def answer(self, path, headers):
         if headers != SERVICE_TOKEN:
             return 302, {"Location": f"https://{TEAM}/cdn-cgi/access/login/{HOST}"}, b""
-        if self.active == CANDIDATE and path in self.broken:
-            return self.broken[path]
-        if self.active == PREVIOUS and not self.previous_takes_token:
+        version = self.active
+        if self.active != PREVIOUS:
+            version = self.route(len(self.routed))
+            self.routed.append((path, version))
+        if version == PREVIOUS and not self.previous_takes_token:
             return 403, {}, b"Forbidden"
         fields, body = PAGES[path]
-        return 200, {**fields, "Set-Cookie": "CF_Authorization=aaaa.bbbb.cccc; Path=/"}, body
+        answer = 200, {**fields, "Set-Cookie": "CF_Authorization=aaaa.bbbb.cccc; Path=/"}, body
+        if version == CANDIDATE:
+            answer = self.broken.get(path, answer)
+        if version != PREVIOUS or self.previous_names_itself:
+            answer[1]["x-console-version"] = version
+        return answer
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
 
     def connect(self, hostname, timeout):
         connection = mock.Mock()
@@ -183,6 +205,8 @@ class Release:
         kinds = {"ACCESS_AUD": "plain_text", "ALLOWED_EMAILS": "plain_text", "S3_HOST": "plain_text",
                  "S3_ACCESS_KEY_ID": "secret_text", "S3_SECRET_ACCESS_KEY": "secret_text",
                  "ADMIN_TOKEN": "secret_text", "ASSETS": "assets", "S3": "service", ANALYTICS_BINDING: "secret_text"}
+        if VERSION_BINDING and (self.active != PREVIOUS or self.previous_names_itself):
+            kinds[VERSION_BINDING] = "version_metadata"
         return {
             f"{SCRIPT}/deployments": {"deployments": [{"versions": [{"version_id": self.active, "percentage": 100}]}]},
             f"{SCRIPT}/settings": {"bindings": [
@@ -200,6 +224,7 @@ class Release:
             output = Path(env["WRANGLER_OUTPUT_FILE_PATH"])
             files = {file.name: file.read_text() for file in output.parent.iterdir()}
             if command[1:3] == ["versions", "upload"]:
+                self.now += self.upload_seconds
                 output.write_text(json.dumps({"type": "version-upload", "version_id": CANDIDATE}))
             elif command[1:3] == ["versions", "deploy"]:
                 self.active = CANDIDATE
@@ -214,7 +239,7 @@ class Release:
                 mock.patch.object(deploy, "cloudflare", self.cloudflare), \
                 mock.patch.object(deploy.subprocess, "run", self.run), \
                 mock.patch.object(deploy.http.client, "HTTPSConnection", self.connect), \
-                mock.patch.object(deploy.time, "sleep"), contextlib.redirect_stdout(self.log):
+                mock.patch.object(deploy, "time", self), contextlib.redirect_stdout(self.log):
             deploy.production()
 
     def probes(self, version):
@@ -248,7 +273,8 @@ class ProductionSmokeTests(unittest.TestCase):
             for name, answer in answers.items():
                 with self.subTest(path=path, answer=name):
                     release = Release(broken={path: answer})
-                    with self.assertRaisesRegex(DeployError, "Console HTTP smoke failed"):
+                    label = rf"failed: signed-in {path} \(HTTP {answer[0]} from the new version\)\.$"
+                    with self.assertRaisesRegex(DeployError, label):
                         release.start()
                     self.assertEqual(release.active, PREVIOUS)
                     self.assertEqual(release.wrangler_actions()[-1], ["rollback", PREVIOUS])
@@ -256,12 +282,12 @@ class ProductionSmokeTests(unittest.TestCase):
 
     def test_an_active_version_that_refuses_the_token_blocks_the_upload(self):
         release = Release(previous_takes_token=False)
-        with self.assertRaisesRegex(DeployError, "Console HTTP smoke failed"):
+        with self.assertRaisesRegex(DeployError, r"^Console HTTP smoke failed: signed-in /api/session \(HTTP 403\)\.$"):
             release.start()
         self.assertEqual(release.wrangler_actions(), [])
 
     def test_the_first_release_switch_relaxes_only_the_previous_version(self):
-        release = Release(previous_takes_token=False)
+        release = Release(previous_takes_token=False, previous_names_itself=False)
         release.start(CONSOLE_SMOKE_BOOTSTRAP="1")
         self.assertEqual(release.active, CANDIDATE)
         self.assertEqual(release.probes(PREVIOUS), self.ANONYMOUS)
@@ -272,6 +298,79 @@ class ProductionSmokeTests(unittest.TestCase):
             refused.start(CONSOLE_SMOKE_BOOTSTRAP="1")
         self.assertEqual(refused.active, PREVIOUS)
         self.assertEqual(refused.probes(PREVIOUS), self.ANONYMOUS * 2)
+
+    def test_a_first_release_waits_out_requests_that_still_reach_the_previous_version(self):
+        # The signed-in requests of the release that failed on 22 December 2026, in order.
+        o, n = PREVIOUS, CANDIDATE
+        recorded = [o, n, n, o, o, o, n, o, o]
+        release = Release(previous_takes_token=False, previous_names_itself=False,
+                          route=lambda count: recorded[count] if count < len(recorded) else CANDIDATE)
+        release.start(CONSOLE_SMOKE_BOOTSTRAP="1")
+        self.assertEqual(release.active, CANDIDATE)
+        self.assertEqual(release.routed[len(recorded):], [
+            (path, CANDIDATE) for path in ("/api/session", "/app.js", "/api/buckets", "/")])
+
+    def test_a_pass_needs_the_new_version_on_every_check_of_one_attempt(self):
+        routes = {
+            "never the new version": (lambda _: PREVIOUS, True, "/api/session", "another version"),
+            "never named": (lambda _: PREVIOUS, False, "/api/session", "an unknown version"),
+            # Every check would pass in turn if an attempt could build on the one before it.
+            "every second request": (lambda count: (CANDIDATE, PREVIOUS)[count % 2], True, "/app.js", "another version"),
+            "all but the page": (lambda count: PREVIOUS if count % 4 == 3 else CANDIDATE, True, "/", "another version"),
+        }
+        for name, (route, names_itself, path, origin) in routes.items():
+            with self.subTest(route=name):
+                release = Release(route=route, previous_names_itself=names_itself)
+                label = rf"failed: signed-in {path} \(HTTP 200 from {origin}\)\.$"
+                with self.assertRaisesRegex(DeployError, label):
+                    release.start()
+                self.assertEqual(release.active, PREVIOUS)
+                self.assertEqual(release.wrangler_actions()[-1], ["rollback", PREVIOUS])
+                self.assertLess(release.now, 5 + deploy.VERIFY_SECONDS + 60)
+
+    def test_lost_connections_roll_back_in_time(self):
+        release = Release()
+        connect = release.connect
+
+        def lost(hostname, timeout):
+            if release.active == CANDIDATE:
+                release.now += timeout
+                raise TimeoutError("synthetic private detail")
+            return connect(hostname, timeout)
+
+        release.connect = lost
+        with self.assertRaisesRegex(DeployError, r"^Console HTTP smoke failed: connection\.$"):
+            release.start()
+        self.assertEqual(release.active, PREVIOUS)
+        self.assertLessEqual(release.now, 5 + deploy.VERIFY_SECONDS + 1)
+
+    def test_a_newer_release_is_left_alone(self):
+        for when in (0, 3):
+            with self.subTest(taken_over_at_request=when):
+                def route(count):
+                    if count == when:
+                        release.active = NEWER
+                    return CANDIDATE if count <= when else NEWER
+
+                release = Release(route=route)
+                with self.assertRaisesRegex(DeployError, "A different production version is active"):
+                    release.start()
+                self.assertEqual(release.active, NEWER)
+                self.assertEqual(release.wrangler_actions()[-1], ["versions", "deploy"])
+
+    def test_a_release_promotes_only_with_time_left_to_roll_back(self):
+        release = Release()
+        release.upload_seconds = 121
+        with self.assertRaisesRegex(DeployError, "Too little time is left"):
+            release.start()
+        self.assertEqual(release.wrangler_actions(), [["versions", "upload"]])
+
+        workflow = (APP.parents[1] / ".github/workflows/deploy-production.yml").read_text()
+        job = workflow.split("\n  deploy-console:\n")[1]
+        minutes = int(job.split("timeout-minutes: ")[1].split("\n")[0])
+        self.assertGreaterEqual(minutes * 60 - deploy.RELEASE_SECONDS, 120)
+        wrangler, reads, smoke = 300, 2 * 30, 60
+        self.assertGreaterEqual(deploy.ROLLBACK_SECONDS, wrangler + reads + smoke)
 
 
 class WranglerEnvironmentTests(unittest.TestCase):

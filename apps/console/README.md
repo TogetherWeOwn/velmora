@@ -119,6 +119,14 @@ promotion and rolls back automatically if verification of the new version
 fails. After a deploy, watch production errors and health; on a regression, fix
 forward or merge a revert, which deploys the same way.
 
+For a while after a promotion Cloudflare still sends some requests to the
+previous version. The console therefore names its version in the
+`x-console-version` header, only on answers to the smoke token. The release
+passes when one complete attempt gets that header from the new version on every
+authenticated check. It retries for up to three minutes and keeps enough of the
+job's time to roll back. Failures print the checked path, the status and whether
+the new version answered.
+
 The first release that carries the service-token check runs while the active
 version cannot yet accept the token. Create the Access service token, its
 Service Auth rule and the Worker variable first, merge, then store the two
