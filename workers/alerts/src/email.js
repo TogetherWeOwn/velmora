@@ -65,7 +65,6 @@ export function digestMessage(d, figures, now) {
   return { subject, text: L.join("\n") };
 }
 
-/** Sends one email. Throws on failure (the caller gives its claim back). */
 export async function send(env, { subject, text }) {
   if (!env.ALERT_EMAIL) throw new Error("ALERT_EMAIL binding missing");
   if (!env.ALERT_EMAIL_TO) throw new Error("ALERT_EMAIL_TO secret missing");

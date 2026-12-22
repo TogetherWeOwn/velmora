@@ -1,13 +1,3 @@
-//! Differential test of the two write transports: every catalogue
-//! statement of the manifests runs, rolled back, on the one-Sync-per-
-//! statement transport and on the single-Sync transport against the same
-//! catalogue state, alone and before a failing statement, with its
-//! manifest values, with NULL in every position, at the integer edges, with
-//! text full of quotes, backslashes and non-ASCII, and with refused values
-//! (out-of-range integers, NUL). Counts, rows and error classes must be
-//! identical. `VELMORA_TEST_PG_DIFFERENTIAL=1` does the same for every
-//! write of any other test binary, with that test's own values.
-
 #![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 
 use velmora_bridge::pg::{is_postgres_read_only, ProbeOutcome};
@@ -43,7 +33,6 @@ fn variants(params: &[SqlValue]) -> Vec<(String, Vec<SqlValue>)> {
         ),
         ("ones".to_owned(), map(1, "x", &[1])),
     ];
-    // NULL in each single position, the others at their manifest values.
     for i in 0..params.len() {
         let mut v = params.to_vec();
         v[i] = SqlValue::Null;
@@ -113,7 +102,6 @@ async fn both_transports_return_the_same_for_every_manifest_statement() {
     let mut differences = Vec::new();
     let mut runs = 0;
     for (sql, params) in &manifest {
-        // Write-routed statements can be a `query`: compare their rows too.
         let write = !is_postgres_read_only(sql);
         for (variant, values) in variants(params) {
             for (shape, collect_rows) in [

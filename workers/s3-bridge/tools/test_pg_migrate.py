@@ -144,7 +144,6 @@ class MigrationParser(unittest.TestCase):
         sql = "-- leading line comment\n/* leading block comment */\nCREATE TABLE parser_comments (value TEXT);"
         _, raw = namespace['lint_migration'](sql, False, 'parser_comments.sql')
         self.assertEqual(raw, [sql])
-        # A comment after a semicolon belongs to the statement that follows it.
         first = "CREATE TABLE parser_first (value TEXT);"
         second = "\n-- between statements\n/* block */\nCREATE TABLE parser_second (value TEXT);"
         _, raw = namespace['lint_migration'](first + second, False, 'parser_comments.sql')
@@ -153,12 +152,10 @@ class MigrationParser(unittest.TestCase):
                      "SET LOCAL velmora . migration_apply = off;", 'SET "velmora".migration_apply = off;'):
             with self.subTest(flag), self.assertRaisesRegex(AssertionError, "belongs to the migration runner"):
                 namespace['lint_migration'](flag, False, 'parser_flag.sql')
-        # Comments and unrelated names that merely contain the word are fine.
         harmless = "-- velmora.migration_apply\nCREATE INDEX CONCURRENTLY IF NOT EXISTS migration_apply_idx ON t (id);"
         self.assertEqual(namespace['lint_migration'](harmless, True, 'parser_flag.sql')[1], [harmless])
         alias = "SELECT velmora.migration_ apply FROM velmora;"
         self.assertEqual(namespace['lint_migration'](alias, False, 'parser_flag.sql')[1], [alias])
-        # The wrapper reads each statement as a literal; this setting must stay on.
         for scs in ("SET LOCAL standard_conforming_strings = off;",
                     "SELECT set_config('standard_conforming_strings', 'off', true);",
                     'SET "standard_conforming_strings" TO off;'):
@@ -229,7 +226,6 @@ class MigrationParser(unittest.TestCase):
             ("id) WHERE cipher_size + 1 > 3", 'historical index predicate'),
             ("id) WHERE safety_state = 'released'::text", 'historical index predicate'),
             ("cipher_size + 1)", 'historical index keys must be plain columns'),
-            # SQL value functions are not columns, unquoted, in a predicate or key.
             ("id) WHERE current_timestamp IS NOT NULL", 'expected an unqualified catalogue identifier'),
             ("id) WHERE CURRENT_USER = 'x'", 'expected an unqualified catalogue identifier'),
             ("localtime)", 'expected an unqualified catalogue identifier'),
@@ -418,7 +414,6 @@ class MigrationParser(unittest.TestCase):
                 self.assertIn(f'0004_bad.sql:2: {diagnostic} in migration SQL', result.stderr)
 
     def test_pg_file_refuses_control_bytes_inside_line_comments(self):
-        # Offline byte-check fixtures only. The DROP token has no operand.
         for control in ('\rDROP', '\v', '\f', '\x1b', '\x7f'):
             with self.subTest(control=control), tempfile.TemporaryDirectory() as tmp:
                 script = clone_bridge(tmp)
@@ -495,8 +490,6 @@ class MigrationParser(unittest.TestCase):
             self.assertIn('aggregate', result.stderr)
 
     def test_oversized_online_batch_names_the_argument_limit(self):
-        # Linux refuses a single argv string of 128 KiB or more (MAX_ARG_STRLEN).
-        # This fails before any connection, so the port need not be listening.
         with tempfile.TemporaryDirectory() as tmp:
             script = clone_bridge(tmp, {"0001_baseline_pre.sql": "\nSELECT '" + "x" * 131072 + "';\n"})
             env = Path(tmp) / "pg.env"
@@ -509,22 +502,6 @@ class MigrationParser(unittest.TestCase):
         self.assertIn("128 KiB", result.stderr)
 
 
-# A psql shim for deterministic races. hook.json beside it names the hooks:
-#   after_snapshot: admin SQL in another session after the read-only index snapshot;
-#   inject: SQL in the runner's own session right after the index fence (or,
-#           for a concurrent file, after the first message containing inject_after);
-#   between: SQL (as between_user) in another session before a concurrent
-#            migration's ledger transaction, which then runs in a new session
-#            with the per-build records the first session made;
-#   hold_w1: hold the W1 advisory key in another session during the first
-#            concurrent ledger transaction, which runs in a new session;
-#   replace: [old, new] pairs applied to the runner's SQL, each recorded when seen;
-#   hold_w1_prepare: hold the W1 advisory key in another session while the
-#            first concurrent batch runs (its prepare then times out), and
-#            let it go when that batch ends;
-#   fail_batches: answer this many concurrent batches with a 55P03 before any
-#            SQL runs, as a prepare that timed out on W1 does.
-# Each hook fires once, and only for the configured version.
 HOOK_PSQL = r'''#!/usr/bin/env python3
 import json
 import os
@@ -694,7 +671,6 @@ REUSE_TABLES = ('CREATE TABLE kofra_t (id bigint PRIMARY KEY, a bigint, b bigint
                 'CREATE TABLE kofra_u (id bigint PRIMARY KEY, v bigint);\n')
 REUSE_TWIN = ('CREATE TABLE kofra_t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);\n'
               'CREATE TABLE kofra_u (id INTEGER PRIMARY KEY, v INTEGER);\n')
-# kofra_a already exists when 0005 runs; kofra_b does not.
 REUSE_BOTH = ('CREATE INDEX IF NOT EXISTS kofra_a ON kofra_t (id);\n'
               'CREATE INDEX IF NOT EXISTS kofra_b ON kofra_u (v);\n')
 REUSE_ONLY = 'CREATE INDEX IF NOT EXISTS kofra_a ON kofra_t (id);\n'
@@ -787,8 +763,6 @@ class PgMigrate(unittest.TestCase):
         self.assertEqual(self.owner_sql("SELECT to_regclass('operator_test') IS NULL").stdout.strip(), "t")
 
     def test_online_statement_budget_applies_to_each_statement(self):
-        # Two 2 s statements: each fits the 3 s statement budget, but together
-        # they exceed PostgreSQL 17+'s 3 s transaction budget.
         sleeps = "\nSELECT pg_sleep(2);\nSELECT pg_sleep(2);\n"
         if self.server_version() >= 170000:
             result = self.migrate_online_with(sleeps, ok=False)
@@ -817,7 +791,6 @@ class PgMigrate(unittest.TestCase):
         self.assertEqual(self.owner_sql("SELECT to_regclass('operator_reset') IS NULL").stdout.strip(), "t")
 
     def test_online_migration_cannot_skip_its_ledger_row(self):
-        # The lint cannot see a computed setting name; the ledger check must.
         result = self.migrate_online_with(
             "\nCREATE TABLE review_partial (x int);\n"
             "SELECT set_config('velmora.' || 'migration_' || 'apply', 'off', true);\n"
@@ -831,7 +804,6 @@ class PgMigrate(unittest.TestCase):
         self.migrate()
         self.owner_sql(f'GRANT USAGE ON SCHEMA "{self.schema}" TO kofra_app')
         before = self.owner_sql("SELECT applied_at FROM schema_migrations ORDER BY version").stdout
-        # A second online run skips every guarded statement, the seeds and the ledger row.
         triggers = "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid " \
                    "WHERE c.relnamespace = current_schema()::regnamespace AND NOT t.tgisinternal"
         count = self.owner_sql(triggers).stdout
@@ -976,7 +948,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
         try:
             out, err = runner.communicate(timeout=600)
         except subprocess.TimeoutExpired:
-            # Reaped before the schema cleanup, which would wait on its locks.
             runner.kill()
             runner.communicate()
             raise
@@ -984,9 +955,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
         return subprocess.CompletedProcess(runner.args, runner.returncode, out, err), waited
 
     def test_a_concurrent_index_stage_waits_out_a_long_writer(self):
-        # An app writer transaction older than the build and longer than the
-        # migrator's 3 s lock timeout: CREATE INDEX CONCURRENTLY waits for it,
-        # and must not fail and leave an INVALID index.
         self.migrate()
         self.owner_sql(f'GRANT USAGE ON SCHEMA "{self.schema}" TO kofra_app')
         with tempfile.TemporaryDirectory() as tmp:
@@ -995,8 +963,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             sql = 'CREATE INDEX IF NOT EXISTS fixture_extent_bucket ON extents(bucket_id);\n'
             add_migration(script, name, '-- velmora: no-transaction\n' +
                           sql.replace('CREATE INDEX', 'CREATE INDEX CONCURRENTLY'), sql)
-            # Held 5 s past the moment the build is seen waiting: longer than
-            # the old 3 s timeout, however long the runner took to get there.
             result, waited = self.migrate_while_held(self.hold_extents(), script, 5)
             self.assertTrue(waited, 'the build waited for the writer')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1023,9 +989,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
         self.assertEqual(self.ledger(), STAGES, 'no ledger row')
 
     def test_a_blocker_held_past_the_build_timeout_ends_in_the_runners_refusal(self):
-        # A writer older than the build and held longer than the build's
-        # lock_timeout: the build times out in its wait for older transactions
-        # and is refused at once, not retried, with no ledger row.
         self.migrate()
         self.owner_sql(f'GRANT USAGE ON SCHEMA "{self.schema}" TO kofra_app')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1038,14 +1001,10 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             refused, waited = self.migrate_while_held(self.hold_extents(), script, 5)
             self.assertTrue(waited, 'the build waited for the writer')
             self.assert_one_build_refusal(refused, name)
-            # The build had created its index: the next run names it invalid.
             self.assertIn(f'{name}: catalogue contains an invalid index; repair it before retrying',
                           self.migrate(script=script, ok=False).stderr)
 
     def test_a_table_lock_held_past_the_build_timeout_is_refused_once(self):
-        # A session holding SHARE UPDATE EXCLUSIVE (a manual VACUUM or
-        # ANALYZE, another index build): the build times out taking its table
-        # lock. Refused at once, with no retry, no index and no ledger row.
         self.migrate()
         self.owner_sql(f'GRANT USAGE ON SCHEMA "{self.schema}" TO kofra_app')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1063,13 +1022,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                              '0', 'no index')
 
     def test_a_live_cutover_schema_takes_later_stages_online_over_a_delayed_network(self):
-        # Smoke coverage: latency only, no lock contention; the lock-wait
-        # bounds are tested by test_a_concurrent_index_stage_waits_out_a_long_writer
-        # and test_a_blocker_held_past_the_build_timeout_ends_in_the_runners_refusal.
-        # The production upgrade: a schema at the cutover baseline with app
-        # access granted takes a later transactional stage and a later
-        # concurrent-index stage online, over a network with round-trip
-        # latency, ledger and verification included.
         self.migrate()
         self.owner_sql(f'GRANT USAGE ON SCHEMA "{self.schema}" TO kofra_app')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1197,11 +1149,9 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
         return script, result
 
     def test_reused_index_dropped_before_concurrent_ledger_write_is_refused(self):
-        # A plain DROP INDEX after the fence: the migration stays pending.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.concurrent_reuse_race(tmp, 'DROP INDEX kofra_a;')
             self.assertEqual(self.index_oid('kofra_a'), '0')
-            # The next run builds the missing index and records the migration.
             self.assertIn('0005_kofra_indexes.sql: applied', self.migrate(script=script).stdout)
             self.assertIn('Post-cutover objects verified', self.migrate('--verify', script=script).stdout)
 
@@ -1211,9 +1161,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertEqual(self.index_oid('kofra_a'), '0')
 
     def test_a_prepare_lock_timeout_is_retried_not_taken_for_the_build(self):
-        # W1 busy past the 3 s lock_timeout during the first concurrent
-        # prepare only: that 55P03 comes before 'velmora-building', so it is
-        # retried, not refused as a timeout of the build itself.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='concurrent')
             env, log = self.hooked(tmp, hold_w1_prepare=str(self.lock))
@@ -1225,9 +1172,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertEqual(self.ledger(), [*STAGES, '0004', '0005'])
 
     def test_a_build_timeout_on_the_last_attempt_gets_the_build_diagnosis(self):
-        # Five prepares refused (55P03 before any SQL), then the sixth and last
-        # attempt's build times out behind a writer: the same build-timeout
-        # refusal as on any other attempt, not a bare 55P03.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='concurrent')
             self.cut_build_timeout(script)
@@ -1251,8 +1195,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertEqual(self.ledger(), [*STAGES, '0004'])
 
     def test_concurrent_ledger_lock_timeout_retries_with_a_fresh_plan(self):
-        # W1 is busy past the 3 s lock_timeout after kofra_b was built. The
-        # retry must reuse kofra_b, not refuse it against the stale snapshot.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='concurrent')
             env, log = self.hooked(tmp, hold_w1=str(self.lock))
@@ -1264,7 +1206,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertIn('Post-cutover objects verified', self.migrate('--verify', script=script).stdout)
 
     def test_reused_index_made_invalid_maps_to_the_concurrent_mismatch(self):
-        # The reuse check runs before the catalogue-wide invalid-index check.
         with tempfile.TemporaryDirectory() as tmp:
             _, result = self.concurrent_reuse_race(
                 tmp, 'UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '
@@ -1272,7 +1213,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertNotIn('invalid index', result.stderr)
 
     def test_reused_index_replaced_before_online_ledger_write_is_refused(self):
-        # Same name and definition, new OID.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='online')
             before = self.index_oid('kofra_a')
@@ -1284,7 +1224,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertEqual(self.index_oid('kofra_b'), '0')
 
     def test_reused_index_definition_change_before_lock_is_refused(self):
-        # Same OID, valid and ready; only the deparsed definition differs.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='online')
             env, log = self.hooked(tmp, inject='ALTER INDEX kofra_a SET (fillfactor = 50);')
@@ -1342,14 +1281,11 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             result = self.held_reused_table(script, args, env)
             for old, _ in replace:
                 self.assertIn(f'seen {old}', log.read_text())
-            # Busy, not a mismatch: the matching index must not look droppable.
             self.assert_refused_without_ledger_row(result, script, TABLE_BUSY, retried=True)
             self.assertNotIn('does not match', result.stderr)
             self.assertNotEqual(self.index_oid('kofra_a'), '0')
             self.assertIn('0005_kofra_indexes.sql: applied', self.migrate(*args, script=script).stdout)
 
-    # With app access, the real timeouts: the lock wait ends inside the 3 s
-    # statement and transaction budgets, so the refusal is the busy table.
     def test_concurrent_reuse_lock_timeout_writes_no_ledger_row(self):
         self.reuse_lock_timeout('concurrent')
 
@@ -1357,7 +1293,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
         self.reuse_lock_timeout('online')
 
     def test_import_reuse_lock_timeout_writes_no_ledger_row(self):
-        # Without app access the wait is 30 s, shortened to 1 s for the test.
         self.reuse_lock_timeout('import', replace=[["SET LOCAL lock_timeout = '30s'", "SET LOCAL lock_timeout = '1s'"]])
 
     def busy_until_retry(self, mode):
@@ -1387,11 +1322,9 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assert_refused_without_ledger_row(result, script, CONCURRENT_MISMATCH)
             self.assertNotEqual(self.index_oid('kofra_b'), '0')
             if recovers:
-                # The next run builds what is missing and records the migration.
                 self.assertIn('0005_kofra_indexes.sql: applied', self.migrate(script=script).stdout)
                 self.assertIn('Post-cutover objects verified', self.migrate('--verify', script=script).stdout)
             else:
-                # A different index under the name stays refused until repaired.
                 self.assertIn(CONCURRENT_MISMATCH, self.migrate(script=script, ok=False).stderr)
 
     def test_index_built_by_this_run_dropped_before_ledger_write_is_refused(self):
@@ -1421,8 +1354,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assert_refused_without_ledger_row(result, script, ORDINARY_MISMATCH)
 
     def test_absent_index_is_built_without_if_not_exists(self):
-        # A different same-name index appearing after the fence fails the
-        # build instead of turning it into a silent no-op.
         with tempfile.TemporaryDirectory() as tmp:
             script, _ = self.reuse_setup(tmp, REUSE_BOTH, mode='concurrent')
             env, log = self.hooked(tmp, inject='CREATE INDEX kofra_b ON kofra_u (id);')
@@ -1431,8 +1362,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assert_refused_without_ledger_row(result, script, 'SQLSTATE 42P07')
 
     def test_existing_index_whose_predicate_starts_with_a_group_is_reused(self):
-        # pg_get_indexdef wraps the whole predicate in one pair; only that
-        # outer pair is removed, so the source grouping still matches.
         with tempfile.TemporaryDirectory() as tmp:
             index = 'CREATE INDEX IF NOT EXISTS kofra_p ON kofra_t (id) WHERE (a = 1) OR (b = 2);\n'
             script, _ = self.reuse_setup(tmp, index, mode='online')
@@ -1444,9 +1373,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             self.assertEqual(self.index_oid('kofra_p'), before)
 
     def test_a_live_cutover_schema_takes_the_shipped_later_stages_online(self):
-        # The production upgrade: a schema at the cutover baseline with app
-        # access granted takes every shipped later stage as an online
-        # migration over a network with round-trip latency.
         later = sorted(f.name for f in (BRIDGE / "pg").glob("[0-9][0-9][0-9][0-9]_*.sql")
                        if f.name[:4] > STAGES[-1])
         self.assertTrue(later, "a stage ships after the cutover baseline")
@@ -1502,7 +1428,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             shim.chmod(0o755)
             env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}")
             self.assertIn("Schema matches D1", self.migrate("--verify", env=env).stdout)
-            # Online migration batches still need psql 15 (SHOW_ALL_RESULTS).
             self.assertIn("requires psql 15", self.migrate(env=env, ok=False).stderr)
 
     def test_fresh_schema_verifies_and_passes_the_trigger_fixture(self):
@@ -1538,8 +1463,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                     finally:
                         psql(f"ALTER ROLE kofra_app {scope}RESET {name}")
         self.assertIn("Schema matches D1", self.migrate("--verify").stdout)
-        # Every role's default, and a server-level extension setting this
-        # session sees only as a placeholder.
         def reloaded(name, expected):
             # pg_reload_conf() only signals: wait until a new session sees it.
             for _ in range(100):
@@ -1569,10 +1492,7 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                         psql(statement)
                     if value is not None:
                         reloaded(value[0], "")
-        # A removed extension setting leaves an empty placeholder: no longer
-        # a refusal.
         self.assertIn("Schema matches D1", self.migrate("--verify").stdout)
-        # An explicit pgaudit.log = 'none' logs nothing: accepted.
         psql("ALTER SYSTEM SET pgaudit.log = 'none'")
         psql("SELECT pg_reload_conf()")
         try:
@@ -1585,7 +1505,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
 
     def test_import_mode_applies_the_statement_triggers_before_activation(self):
         self.migrate("--to", "0001", "--import-mode")
-        # What the importer leaves: its marker and the copied usage rows.
         self.owner_sql("CREATE TABLE _velmora_import_incomplete (ready boolean PRIMARY KEY CHECK (ready));"
                        "INSERT INTO usage_global(id) VALUES (1), (2);")
         applied = self.migrate("--import-mode").stdout
@@ -1622,7 +1541,6 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                 result = self.migrate("--verify", ok=False)
                 self.assertIn("triggers missing/changed", result.stderr)
                 self.assertIn(name, result.stderr)
-                # Undo by replaying the shipped definition in the same way.
                 self.owner_sql("BEGIN;" + RESTORE[name] + "COMMIT;")
                 self.assertIn("Schema matches D1", self.migrate("--verify").stdout)
 

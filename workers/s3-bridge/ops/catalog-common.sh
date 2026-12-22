@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Shared checks for catalog-export.sh and catalog-import.sh.
 
 # Wrangler 4.161.0 turns a remote R2 GET's HTTP 404 into null, then emits
 # this exact error line. If the Wrangler pin changes, re-check this line.
 # https://github.com/cloudflare/workers-sdk/blob/wrangler%404.161.0/packages/wrangler/src/cfetch/internal.ts#L276-L280
 # https://github.com/cloudflare/workers-sdk/blob/wrangler%404.161.0/packages/wrangler/src/r2/object.ts#L153-L156
-# Call only after a failed Wrangler GET. Strip ANSI colour before matching.
 catalog_wrangler_get_is_404() {
   LC_ALL=C sed -E $'s/\033\\[[0-9;]*m//g' "$1" |
     grep -Fx '✘ [ERROR] The specified key does not exist.' >/dev/null

@@ -26,14 +26,10 @@ use velmora_bridge::ingress::{ByteBudget, Pressure};
 use velmora_bridge::jobtable::{JobTable, Ran, JOB_BEAT_MS, JOB_MAX_AGE_MS, JOB_QUIET_MS};
 use velmora_bridge::{JobOutcome, UnixMs};
 
-/// Name of the dev-only variable that abandons post jobs.
 pub const DEV_ABANDON_JOB_N: &str = "DEV_ABANDON_JOB_N";
 
-/// How long a job runs before the dev knob abandons it: it then holds
-/// its bytes and is in the middle of its posts.
 const ABANDON_AFTER: Duration = Duration::from_secs(2);
 
-/// The least time between two lines about a full budget, per isolate.
 const WATCH_EVERY_MS: i64 = 60_000;
 
 thread_local! {
@@ -43,9 +39,6 @@ thread_local! {
     static ABANDON: Cell<Abandon> = const { Cell::new(Abandon { every: 0, seen: 0 }) };
 }
 
-/// `dev` is the validated environment. Outside dev the value is never
-/// read (always off). In dev, absent, empty or `0` is off, a count from
-/// 1 to 1000 is every n-th post job and anything else is refused.
 pub fn abandon_from_var(dev: bool, raw: Option<&str>) -> Result<u32, String> {
     if !dev {
         return Ok(0);
@@ -59,7 +52,6 @@ pub fn abandon_from_var(dev: bool, raw: Option<&str>) -> Result<u32, String> {
     }
 }
 
-/// Counts post jobs and picks every n-th.
 #[derive(Clone, Copy)]
 struct Abandon {
     every: u32,
@@ -80,7 +72,6 @@ impl Abandon {
     }
 }
 
-/// Sets the dev knob of this isolate, when its bridge is built.
 pub fn set_abandon(every: u32) {
     ABANDON.with(|c| c.set(Abandon { every, seen: 0 }));
 }
@@ -116,9 +107,6 @@ pub async fn run(
 ) -> Option<JobOutcome> {
     let running = TABLE.with(|t| t.run(now, job));
     if !(post && abandon_this_one()) {
-        // The job is marked for as long as this invocation runs: were
-        // it cancelled, the timer would not fire again and the mark
-        // would go stale.
         let clock = || UnixMs(worker::Date::now().as_millis() as i64);
         let beat = || worker::Delay::from(Duration::from_millis(JOB_BEAT_MS as u64));
         return match running.marked(now, clock, beat).await {
@@ -146,9 +134,6 @@ pub async fn run(
         Either::Left((outcome, _)) => outcome,
         Either::Right(((), running)) => {
             worker::console_log!("dev: a post job is abandoned");
-            // As a cancelled invocation leaves it: never polled again
-            // and never dropped. The invocation ends, so nothing the
-            // job began goes on either.
             std::mem::forget(running);
             Some(JobOutcome::Retry {
                 delay_secs: velmora_bridge::jobs::INFRA_RETRY_SECS,
@@ -157,9 +142,6 @@ pub async fn run(
     }
 }
 
-/// Drops the jobs of invocations that are gone. `Some(line)` when there
-/// were any.
-///
 /// The drop runs in another invocation than the one that made the job,
 /// so every destructor on a job's path runs outside its request. One
 /// that lets a JavaScript exception out ends the whole Wasm instance,
@@ -192,11 +174,9 @@ pub fn reap(budget: &ByteBudget, isolate: i64, now: UnixMs) -> Option<String> {
     })
 }
 
-/// What [`Watch`] reads of an isolate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
     pub now: UnixMs,
-    /// `ByteBudget::refused`.
     pub refused: u64,
     pub in_use: u64,
     pub jobs_in_use: u64,
@@ -208,9 +188,6 @@ pub struct Reading {
     pub dropped_total: u64,
 }
 
-/// Says when the budget of an isolate stays full: a line when charges
-/// were refused after their full wait since the last line, at most one
-/// per [`WATCH_EVERY_MS`]. Held in memory, nothing is stored.
 pub struct Watch {
     last_at: Option<i64>,
     last_refused: u64,
@@ -257,7 +234,6 @@ impl Watch {
     }
 }
 
-/// The line about a full budget, when one is due.
 pub fn watch_line(budget: &ByteBudget, isolate: i64, now: UnixMs) -> Option<String> {
     let (running_jobs, oldest_job, dropped_total) =
         TABLE.with(|t| (t.len(), t.oldest(), t.reaped()));
@@ -276,12 +252,6 @@ pub fn watch_line(budget: &ByteBudget, isolate: i64, now: UnixMs) -> Option<Stri
     WATCH.with(|w| w.borrow_mut().line(isolate, &reading))
 }
 
-/// Says what the shared budget cost the requests and the jobs of an
-/// isolate since the last line: how many charges waited for room, for
-/// how long, and how many were refused, each kind apart. A line when a
-/// count moved, at most one per [`WATCH_EVERY_MS`]; every figure is
-/// what was added since the line before, so the lines of an isolate
-/// sum to its totals. Held in memory, nothing is stored.
 pub struct PressureWatch {
     last_at: Option<i64>,
     last: Pressure,
@@ -329,7 +299,6 @@ impl PressureWatch {
     }
 }
 
-/// The line about what waiting for the budget cost, when one is due.
 pub fn pressure_line(budget: &ByteBudget, isolate: i64, now: UnixMs) -> Option<String> {
     PRESSURE.with(|w| w.borrow_mut().line(isolate, now, budget.pressure()))
 }
@@ -338,10 +307,6 @@ pub fn pressure_line(budget: &ByteBudget, isolate: i64, now: UnixMs) -> Option<S
 mod tests {
     use super::*;
 
-    /// A job dropped for its age is dropped outside its request. Before
-    /// 0.7.1, wasm-streams' reader called `releaseLock()` in its
-    /// destructor without catching what it throws there, which ended
-    /// the Wasm instance (see [`reap`]).
     #[test]
     fn the_stream_reader_drop_does_not_throw() {
         let lock = include_str!("../../../Cargo.lock");
@@ -374,7 +339,6 @@ mod tests {
             let err = abandon_from_var(true, Some(raw)).unwrap_err();
             assert_eq!(err, "invalid DEV_ABANDON_JOB_N");
         }
-        // Outside dev the value is never read.
         for raw in [None, Some("5"), Some("garbage")] {
             assert_eq!(abandon_from_var(false, raw), Ok(0));
         }
@@ -407,7 +371,6 @@ mod tests {
     #[test]
     fn a_full_budget_is_said_once_a_minute_and_only_while_charges_are_refused() {
         let mut watch = Watch::new();
-        // Nothing was refused: nothing is said.
         assert_eq!(watch.line(7, &reading(1_000, 0)), None);
         assert_eq!(
             watch.line(7, &reading(2_000, 3)).as_deref(),
@@ -417,13 +380,10 @@ mod tests {
                  oldest_job_age_s=90 dropped_total=1"
             )
         );
-        // More are refused within the minute: said when it is over, with
-        // all of them.
         assert_eq!(watch.line(7, &reading(30_000, 5)), None);
         assert_eq!(watch.line(7, &reading(61_999, 9)), None);
         let line = watch.line(7, &reading(62_000, 9)).expect("a minute on");
         assert!(line.contains(" refused=6 refused_total=9 "), "{line}");
-        // The budget has room again: silence.
         assert_eq!(watch.line(7, &reading(500_000, 9)), None);
     }
 
@@ -440,7 +400,6 @@ mod tests {
     fn what_waiting_cost_is_said_once_a_minute_as_what_was_added() {
         let mut watch = PressureWatch::new();
         let mut p = Pressure::default();
-        // Nothing waited: nothing is said.
         assert_eq!(watch.line(7, UnixMs(1_000), p), None);
         p.request_waits = 2;
         p.request_wait_ms = 700;
@@ -452,7 +411,6 @@ mod tests {
                  request_refused=0 job_waits=0 job_wait_ms=0 job_refused=1 too_large=0"
             )
         );
-        // More within the minute: said when it is over, all of it, once.
         p.request_waits = 5;
         p.too_large = 1;
         assert_eq!(watch.line(7, UnixMs(61_999), p), None);
@@ -462,7 +420,6 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with(" job_refused=0 too_large=1"), "{line}");
-        // Nothing moved since: silence.
         assert_eq!(watch.line(7, UnixMs(500_000), p), None);
     }
 }

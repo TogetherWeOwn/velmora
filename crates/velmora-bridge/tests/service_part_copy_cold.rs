@@ -1,7 +1,3 @@
-//! UploadPartCopy from a source that is no longer in the cache or the
-//! safety store: the range comes back from Usenet, verified, within the
-//! isolate's byte budget.
-
 mod nntp_support;
 mod service_support;
 
@@ -12,7 +8,6 @@ use velmora_bridge::*;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
 const BUCKET: &str = "bkt-part-copy-cold";
-/// The smallest extent cap a two-part source allows.
 const CAP: usize = 5 * MIB;
 
 type ColdRig = Rig<TcpConnector>;
@@ -53,8 +48,6 @@ async fn complete(rig: &ColdRig, signer: &Signer, key: &str, id: &str, etags: &[
     .expect(200);
 }
 
-/// What a copy reads from: the rig, its provider, and a source of two
-/// full-size extents with their plaintext.
 struct Source {
     rig: ColdRig,
     server: TestNntpServer,
@@ -63,8 +56,6 @@ struct Source {
     extents: Vec<ExtentRow>,
 }
 
-/// A source of two full-size extents that are only on Usenet (with
-/// their parity, if `parity`), under a byte budget of `budget`.
 async fn cold_source(budget: u64, parity: bool) -> Source {
     cold_source_with(budget, parity, |_| {}).await
 }
@@ -123,7 +114,6 @@ async fn cold_source_with(
         .unwrap();
     let (bucket, signer) = rig.standard(BUCKET).await;
 
-    // A source of two full-size extents, posted, then gone from both stores.
     let halves = [pattern(1, CAP), pattern(2, CAP)];
     let id = create(&rig, &signer, "src").await;
     let mut etags = Vec::new();
@@ -172,7 +162,6 @@ async fn cold_source_with(
         }
     }
     assert!(rig.bridge.cache.keys().is_empty());
-    // Only recovery records are left: no ciphertext is held anywhere.
     assert!(rig
         .bridge
         .safety
@@ -189,8 +178,6 @@ async fn cold_source_with(
     }
 }
 
-/// Copies all but the first byte of the first extent and the first byte
-/// of the second into a new object, and reads that back.
 async fn copy_across(src: &Source) {
     let Source {
         rig,
@@ -300,22 +287,12 @@ async fn copy_part_without_a_provider_slot_reports_slot_wait() {
     );
 }
 
-/// A range that takes all but one byte of a part from one cold extent and
-/// its last byte from the next, which is cold and full-size. Reading that
-/// extent back needs twice its size; beside the piece already held that
-/// is more than the budget has. It is read on its own first.
 #[tokio::test(flavor = "current_thread")]
 async fn a_range_that_ends_in_a_cold_full_size_extent_fits_the_budget() {
-    // The shipped ratio: the budget is three extents.
     let src = cold_source(3 * CAP as u64, false).await;
     copy_across(&src).await;
 }
 
-/// The same range where the budget has room for the read of the second
-/// extent beside the piece already held, but not for that and a rebuild
-/// from its parity, and the extent lost as many articles as it has parity. It is
-/// read on its own first as well: the rebuild fits when nothing else is
-/// held.
 #[tokio::test(flavor = "current_thread")]
 async fn a_range_that_ends_in_a_cold_extent_to_rebuild_fits_the_budget() {
     let budget = 20 * MIB as u64;
@@ -346,8 +323,6 @@ async fn a_range_that_ends_in_a_cold_extent_to_rebuild_fits_the_budget() {
     copy_across(&src).await;
 }
 
-/// A GET whose cold read fails on the catalogue (the provider slot it
-/// takes) logs the stage, the variant and the class of that failure.
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_cold_read_logs_its_stage_variant_and_code() {
     use std::rc::Rc;
@@ -375,7 +350,6 @@ async fn a_failed_cold_read_logs_its_stage_variant_and_code() {
     assert_eq!(observed.log_fields(), "stage=lookup err=Sql code=sql_other");
 }
 
-/// Runs every queued job in due order, moving the clock to each due time.
 async fn pump(rig: &ColdRig) {
     let clock = &rig.bridge.clock;
     let mut queue: Vec<(UnixMs, Job)> = Vec::new();
@@ -401,10 +375,6 @@ async fn pump(rig: &ColdRig) {
     }
 }
 
-/// Under `COLD_FILL=reread`, the same range over two released extents
-/// last read long ago: the prewarm of the second still leaves it in the
-/// cache, so the read beside the first piece needs room for its piece
-/// only.
 #[tokio::test(flavor = "current_thread")]
 async fn a_prewarm_fills_the_cache_even_when_a_first_cold_read_would_not() {
     use velmora_bridge::config::{ColdFill, COLD_FILL_REREAD_MS};
@@ -439,7 +409,6 @@ async fn a_prewarm_fills_the_cache_even_when_a_first_cold_read_would_not() {
         .clock
         .advance_secs(u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap() + 60);
     copy_across(&src).await;
-    // Only the prewarmed extent was cached.
     assert!(!rig.bridge.cache.contains(&src.extents[0].id.cache_key()));
     assert!(rig.bridge.cache.contains(&src.extents[1].id.cache_key()));
 }

@@ -31,28 +31,26 @@ use velmora_s3_proto::{ErrorCode, StoredChecksum, UploadValidator};
 
 use super::common::{
     authenticate_write_observed, catalog_error, check_precondition_observed, checksum_json,
-    conditional_gate, discard_before_retry, from_proto, hold_precondition, internal, local_error,
-    local_fault, metadata_json, restore_gate_authed, restore_gate_observed, s3_error,
-    send_post_jobs, store_streamed, writes_refused,
+    conditional_gate, discard_before_retry, discard_quota_refusal, from_proto, hold_precondition,
+    internal, local_error, local_fault, metadata_json, quota_refused, restore_gate_authed,
+    restore_gate_observed, s3_error, send_post_jobs, store_streamed, writes_refused,
 };
 use super::slices::{store_slices, SliceError, SliceSink};
+use super::timing::{Hops, REQUEST_HEADER};
 use crate::crypto::unwrap_bdk;
-use crate::ingress::{upload_lengths, SealedUpload, UploadLengths, UploadReadError};
+use crate::ingress::{upload_lengths, SealedUpload, Spawner, UploadLengths, UploadReadError};
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
     BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector, PublishOutcome,
     StreamMeta,
 };
-use crate::recovery::{id_after, write_generation};
+use crate::recovery::{id_after, write_generation, write_generation_laps};
 use crate::types::{
     Body, Bucket, CommitGeneration, ExtentId, ExtentRow, ExtentState, GenerationId, GenerationRow,
     GenerationState, Precondition, S3Request, S3Response, SafetyState, WriteId,
 };
 
-/// How often a PUT is published before it answers `SlowDown`: once
-/// under the id it minted, then under ids minted after whatever was
-/// newer on the key.
 const COMMIT_ATTEMPTS: u32 = 4;
 
 /// Key mode of a per-extent random file key.
@@ -73,24 +71,38 @@ pub(super) async fn put_object<
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
-) -> S3Response {
-    match put(bridge, req, observed).await {
+    background: Option<Spawner>,
+) -> S3Response
+where
+    Bridge<C, B, N, J, K, T>: 'static,
+{
+    match put(bridge, req, observed, background).await {
         Ok(resp) | Err(resp) => resp,
     }
 }
 
 async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
-    bridge: &Bridge<C, B, N, J, K, T>,
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
-) -> Result<S3Response, S3Response> {
+    background: Option<Spawner>,
+) -> Result<S3Response, S3Response>
+where
+    Bridge<C, B, N, J, K, T>: 'static,
+{
+    let mut hops = Hops::begin(
+        req.headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case(REQUEST_HEADER) && v.trim() == "1"),
+        bridge.clock.now(),
+    );
     let authed = authenticate_write_observed(bridge, &req, observed).await?;
+    hops.lap("auth", bridge.clock.now());
     let (bucket, key) = authed.object()?;
     // `If-None-Match: *` or `If-Match`, held to by the batch that
     // publishes; any other conditional header is refused here.
     let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
     restore_gate_authed(bridge, &authed, observed).await?;
-    // CopyObject is this request shape with a source header and no body.
     if authed.headers.get("x-amz-copy-source").is_some() {
         let declared = crate::ingress::declared_length(&req.headers).map_err(|e| e.response())?;
         return super::copy::copy_object(bridge, &authed, declared, req.body, condition, observed)
@@ -102,8 +114,8 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
     if let Some(condition) = &condition {
         check_precondition_observed(bridge, &bucket.id, key, condition, observed).await?;
     }
+    hops.lap("gate", bridge.clock.now());
     let metadata = UploadMetadata::from_headers(&authed.headers).map_err(s3_error)?;
-    // For aws-chunked bodies every length below is the decoded one.
     let lengths =
         upload_lengths(&req.headers, bridge.cfg.max_put_bytes).map_err(|e| e.response())?;
     let len = lengths.decoded;
@@ -147,6 +159,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         .await
         .inspect_err(observed.on_error(Stage::Budget))
         .map_err(|e| e.response())?;
+    hops.lap("budget", bridge.clock.now());
     let SealedUpload { decoded, sealed } = store_streamed(
         &bridge.safety,
         req.body,
@@ -165,8 +178,8 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         UploadReadError::Ingress(e) => e.response(),
         UploadReadError::Proto(e) => s3_error(e),
     })?;
-    // Nothing of the body is held any more.
     drop(charge);
+    hops.lap("blob", bridge.clock.now());
 
     let now = bridge.clock.now();
     let mut generation_rand = [0u8; 8];
@@ -239,7 +252,8 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             observed,
         )
         .await?;
-        let record = write_generation(
+        hops.lap("hold", bridge.clock.now());
+        let record = write_generation_laps(
             &bridge.catalog,
             &bridge.safety,
             &bridge.kek,
@@ -247,6 +261,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             bucket,
             &commit.generation,
             &commit.extents,
+            &mut |name| hops.lap(name, bridge.clock.now()),
         )
         .await
         .map_err(|error| {
@@ -260,8 +275,15 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             .inspect_err(observed.on_error(Stage::Commit))
             .map_err(catalog_error)?
         {
-            (PublishOutcome::Applied, version) => break (commit.generation.id.clone(), version),
+            (PublishOutcome::Applied, version) => {
+                hops.lap("commit", bridge.clock.now());
+                break (commit.generation.id.clone(), version);
+            }
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::QuotaRefused(record, reason), _) => {
+                discard_quota_refusal(bridge, &commit.generation, record, observed).await?;
+                return Err(quota_refused(reason));
+            }
             (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));
@@ -274,6 +296,7 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         // no longer held. Nothing was published, so the record goes, and
         // the PUT is tried again under an id that sorts after everything
         // on the key; its condition is judged again first.
+        hops.lap("refused", bridge.clock.now());
         discard_before_retry(
             bridge,
             &commit.generation,
@@ -303,9 +326,22 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
             e.generation_id = Some(id.clone());
         }
         commit.generation.id = id;
+        hops.lap("retry", bridge.clock.now());
     };
 
-    send_post_jobs(bridge, &generation_id, vec![extent_id], commit.now).await;
+    // The commit includes the outbox row. Only its wake-up can run
+    // after the response, with the dispatcher covering a lost task.
+    let sender = Rc::clone(bridge);
+    let notify = async move {
+        send_post_jobs(&sender, &generation_id, vec![extent_id], now).await;
+    };
+    if let Some(spawn) = background {
+        spawn(Box::pin(notify));
+        hops.lap("scheduled", bridge.clock.now());
+    } else {
+        notify.await;
+        hops.lap("jobs", bridge.clock.now());
+    }
 
     let checksum = match checksum {
         Some((algorithm, value)) => Some(
@@ -325,10 +361,10 @@ async fn put<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: 
         .put_response(),
     );
     super::versioning::with_version(&mut response, &version);
+    hops.answer(&mut response, bridge.clock.now());
     Ok(response)
 }
 
-/// A body above one extent, after authentication and the length check.
 struct SlicedUpload<'a> {
     bucket: &'a Bucket,
     key: &'a str,
@@ -401,7 +437,6 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     // to this request from here on, the catalogue names what it stored.
     match bridge.catalog.open_intents(&write, &ids, started).await {
         Ok(Guard::Applied(())) => {}
-        // A replay started after this request passed the gate.
         Ok(Guard::Lost) => {
             restore_gate_observed(bridge, observed).await?;
             return Err(writes_refused());
@@ -599,6 +634,11 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         {
             (PublishOutcome::Applied, stamp) => break stamp,
             (PublishOutcome::Refused(record) | PublishOutcome::Fenced(record), _) => record,
+            (PublishOutcome::QuotaRefused(record, reason), _) => {
+                discard_quota_refusal(bridge, &commit.generation, record, observed).await?;
+                give_up(bridge, &write).await;
+                return Err(quota_refused(reason));
+            }
             (PublishOutcome::FencedOverloaded(_), _) => {
                 observed.mark_fault(Stage::Commit, Fault::named("FencedOverloaded"));
                 return Err(s3_error(ErrorCode::SlowDown));

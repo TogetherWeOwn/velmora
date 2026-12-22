@@ -1,14 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/wire.rs. License: MIT.
-// Copied verbatim except: this header; the `restore` subresource is removed from the
-// accepted query keys (S3 STANDARD semantics); object keys over 1024 bytes or with C0
-// controls / U+FFFE / U+FFFF (not representable in XML 1.0) are rejected; the
-// CRC32C/CRC64NVME/SHA1 checksum headers and the aws-chunked headers are accepted;
-// the SDK's `x-id` operation hint is accepted as a query parameter;
-// `x-amz-bucket-object-lock-enabled: false` is accepted (Object Lock is not offered);
-// the ListObjects V1 `marker` and the V2 `fetch-owner` query keys are accepted;
-// `Headers::validate_features` is replaced by `Headers::check_features`, which names
-// the header it refuses and accepts the no-op headers listed there.
 
 use super::{ErrorCode, Policy, Result};
 
@@ -133,7 +124,6 @@ impl Target {
     pub(crate) fn validate_features(&self) -> Result<()> {
         for (key, _) in &self.query {
             let key = std::str::from_utf8(key).map_err(|_| ErrorCode::InvalidRequest)?;
-            // No STS/session, policy/ACL/object-lock/encryption or unknown knobs.
             if !matches!(
                 key,
                 "X-Amz-Algorithm"
@@ -162,8 +152,6 @@ impl Target {
                     | "part-number-marker"
                     | "max-parts"
                     | "max-uploads"
-                    // Bucket versioning; the router answers `NotImplemented`
-                    // where the catalogue has none.
                     | "versioning"
                     | "versions"
                     | "versionId"
@@ -413,8 +401,6 @@ impl Headers {
     }
 }
 
-/// `x-amz-*` headers some handler or the verifier acts on, beyond those
-/// [`Headers::check_features`] holds to a value.
 const UNDERSTOOD_HEADERS: [&str; 17] = [
     "x-amz-date",
     "x-amz-content-sha256",

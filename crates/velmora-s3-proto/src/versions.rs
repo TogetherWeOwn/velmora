@@ -1,8 +1,4 @@
-//! ListObjectVersions (`GET /bucket?versions`): request parsing, the
-//! delimiter fold over version rows the caller fetches in order, and the XML.
-//! Modelled on the ListObjects V1 page in `listing`. Pure: no I/O.
-
-use crate::listing::{url_encode, xml_character, NS};
+use crate::listing::{listing_field, xml_character, NS};
 use crate::{decimal, iso_date_ms, xml, xml_response, ErrorCode, Response, Result, Target};
 
 const MAX_KEYS: u32 = 1000;
@@ -27,7 +23,6 @@ enum Entry {
 }
 
 impl Entry {
-    /// Where a page that ends on this entry resumes.
     fn marker(&self) -> (&str, Option<&str>) {
         match self {
             Self::Version(v) => (&v.key, Some(&v.version_id)),
@@ -36,13 +31,6 @@ impl Entry {
     }
 }
 
-/// One ListObjectVersions page. The caller loops: query rows with
-/// `key starts_with prefix()` after the marker position (`key_marker()` and
-/// `version_id_marker()`), key ascending then newest version first, `push`
-/// each while `wants_more()` (rows under `skip_prefix()` may be left out:
-/// they would be ignored), then `finish(exhausted)`, where `exhausted` means
-/// the scan reached the end of the prefix range (false = the caller's query
-/// budget ran out, which yields a valid truncated page).
 #[derive(Clone, Debug)]
 pub struct ListObjectVersions {
     bucket: String,
@@ -52,17 +40,13 @@ pub struct ListObjectVersions {
     version_id_marker: Option<String>,
     url_encoding: bool,
     max_keys: u32,
-    /// CommonPrefix already emitted (or named by the key-marker).
     skip: Option<String>,
-    /// The group of the last row scanned, when that row was skipped.
     last_skipped: Option<String>,
     scanned: usize,
     entries: Vec<Entry>,
 }
 
 impl ListObjectVersions {
-    /// `prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`,
-    /// `encoding-type`. An empty marker is an absent one.
     pub fn parse(target: &Target) -> Result<Self> {
         let max_keys = target
             .one("max-keys")?
@@ -84,7 +68,6 @@ impl ListObjectVersions {
         if version_id_marker.is_some() && key_marker.is_none() {
             return Err(ErrorCode::InvalidArgument);
         }
-        // Echoed back as is: a version id XML cannot carry is no version id.
         if version_id_marker
             .as_deref()
             .is_some_and(|v| !v.chars().all(xml_character))
@@ -111,28 +94,21 @@ impl ListObjectVersions {
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
-    /// The delimiter the page folds at; None = no folding.
     pub fn delimiter(&self) -> Option<&str> {
         (!self.delimiter.is_empty()).then_some(self.delimiter.as_str())
     }
     pub fn key_marker(&self) -> Option<&str> {
         self.key_marker.as_deref()
     }
-    /// Only ever set together with `key_marker()`.
     pub fn version_id_marker(&self) -> Option<&str> {
         self.version_id_marker.as_deref()
     }
-    /// CommonPrefix already emitted, or the key-marker when it is one;
-    /// rows under it are skipped, so the caller may seek past it.
     pub fn skip_prefix(&self) -> Option<&str> {
         self.skip.as_deref()
     }
-    /// False once the page holds `max-keys` entries plus one lookahead.
     pub fn wants_more(&self) -> bool {
         self.max_keys > 0 && self.entries.len() <= self.max_keys as usize
     }
-    /// Rows the page can still take: what is missing to `max-keys`
-    /// entries plus the one lookahead.
     pub fn wanted(&self) -> u32 {
         (self.max_keys + 1).saturating_sub(self.entries.len() as u32)
     }
@@ -175,7 +151,6 @@ impl ListObjectVersions {
         self.last_skipped = None;
         let entry = match common {
             Some(p) => {
-                // Every later version of every key in the group folds in.
                 self.skip = Some(p.clone());
                 Entry::CommonPrefix(p)
             }
@@ -190,26 +165,14 @@ impl ListObjectVersions {
         let overflow = self.entries.len() > max;
         let budget = !overflow && !exhausted && max > 0;
         if budget && self.scanned == 0 {
-            // A truncated page that scanned nothing would loop the client forever.
             return Err(ErrorCode::InternalError);
         }
         let truncated = overflow || budget;
         if overflow {
-            // Only delivered entries are consumed; the lookahead comes again.
             self.entries.pop();
         }
-        // XML 1.0 cannot represent every valid UTF-8 object key. Require URL
-        // encoding for those pages; do not replace/control-normalize key bytes.
         let url_encoding = self.url_encoding;
-        let field = |s: &str| -> Result<String> {
-            if url_encoding {
-                Ok(xml(&url_encode(s)))
-            } else if s.chars().all(xml_character) {
-                Ok(xml(s))
-            } else {
-                Err(ErrorCode::InvalidArgument)
-            }
-        };
+        let field = |s: &str| listing_field(s, url_encoding);
         let mut out = format!(
             "<ListVersionsResult xmlns=\"{NS}\"><Name>{}</Name><Prefix>{}</Prefix><KeyMarker>{}</KeyMarker><VersionIdMarker>{}</VersionIdMarker>",
             xml(&self.bucket),
@@ -226,8 +189,6 @@ impl ListObjectVersions {
                     .ok_or(ErrorCode::InternalError)?
                     .marker(),
             };
-            // A page that names its own marker would loop the client;
-            // a caller that seeks past `skip_prefix` never gets here.
             if self.key_marker.as_deref() == Some(key)
                 && self.version_id_marker.as_deref() == version
             {
@@ -280,9 +241,6 @@ impl ListObjectVersions {
         Ok(xml_response(out))
     }
 
-    /// The key-marker when it is exactly one CommonPrefix under the
-    /// request's prefix and delimiter, i.e. a resumed page's `NextKeyMarker`
-    /// after a CommonPrefix.
     fn marker_group(&self) -> Option<String> {
         let marker = self.key_marker.as_deref()?;
         let d = self.delimiter.as_str();

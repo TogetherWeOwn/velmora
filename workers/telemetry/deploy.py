@@ -16,6 +16,13 @@ HERE = Path(__file__).resolve().parent
 WRANGLER = HERE.parent / "s3-bridge/node_modules/.bin/wrangler"
 PRODUCTION = "velmora-telemetry"
 STAGE = re.compile(r"ts-velmora-[a-z0-9]{1,41}-telemetry")
+# Wrangler gets only these settings, never the rest of the job's environment.
+WRANGLER_SETTINGS = (
+    "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
 
 
 class DeployError(Exception):
@@ -25,6 +32,8 @@ class DeployError(Exception):
 def api(path, method="GET", missing_ok=False):
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
     token = os.environ["CLOUDFLARE_API_TOKEN"]
+    if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[!-~]+", token):
+        raise DeployError("Invalid Cloudflare account ID or API token.")
     request = Request(
         f"https://api.cloudflare.com/client/v4/accounts/{account}/{path}",
         method=method, headers={"Authorization": f"Bearer {token}"},
@@ -88,9 +97,10 @@ def has_release_message(script, version, message):
 
 
 def wrangler(name, *args):
+    environment = {key: os.environ[key] for key in WRANGLER_SETTINGS if key in os.environ}
     result = subprocess.run(
         [str(WRANGLER), *args, "--config", str(HERE / "wrangler.toml"), "--name", name],
-        env={**os.environ, "WRANGLER_SEND_METRICS": "false"},
+        env={**environment, "WRANGLER_SEND_METRICS": "false"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         timeout=180,
     )

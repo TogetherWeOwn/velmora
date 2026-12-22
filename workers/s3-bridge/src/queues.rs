@@ -32,18 +32,12 @@ use worker::{console_error, MessageBuilder, Queue, QueueContentType};
 /// Queues' `sendBatch` limit.
 const MAX_BATCH: usize = 100;
 
-/// Name of the dev-only drop counter variable.
 pub const DEV_DROP_NOTIFY_N: &str = "DEV_DROP_NOTIFY_N";
 
-/// Sends still to be dropped. Read once when the isolate builds its bridge,
-/// so it counts down across the isolate's requests.
 #[derive(Debug, Default)]
 pub struct DropNotify(AtomicU32);
 
 impl DropNotify {
-    /// `dev` is the validated environment. Outside dev the value is never
-    /// read (always 0). In dev, absent or empty is 0 and anything other than
-    /// a non-negative integer is refused.
     pub fn from_var(dev: bool, raw: Option<&str>) -> std::result::Result<Self, String> {
         if !dev {
             return Ok(DropNotify::default());
@@ -57,7 +51,6 @@ impl DropNotify {
         Ok(DropNotify(AtomicU32::new(n)))
     }
 
-    /// `true` = drop this send (and count it).
     fn take(&self) -> bool {
         // A compare-exchange loop rather than `fetch_update`, which newer
         // toolchains deprecate while its replacement is above the MSRV.
@@ -80,12 +73,8 @@ impl DropNotify {
     }
 }
 
-/// Most queues of one kind a deployment may bind (`POST_Q`, `POST_Q2`,
-/// ... and `VERIFY_Q`, `VERIFY_Q2`, ...).
 pub const MAX_QUEUES: usize = 8;
 
-/// The binding name of queue `index` (from 0) of the kind `first` names:
-/// `POST_Q`, then `POST_Q2`, `POST_Q3`, ...
 pub fn binding_name(first: &str, index: usize) -> String {
     match index {
         0 => first.into(),
@@ -93,10 +82,6 @@ pub fn binding_name(first: &str, index: usize) -> String {
     }
 }
 
-/// How many queues of the kind `first` names are bound, given which
-/// binding names exist: `first`, `first2`, ... counted up to the first
-/// name that is not bound. A name bound after a gap is refused with that
-/// name: the queues after a gap would silently get no jobs.
 pub fn bound_queues(
     first: &str,
     is_bound: impl Fn(&str) -> bool,
@@ -119,27 +104,15 @@ pub fn bound_queues(
 }
 
 pub struct QueueSink {
-    /// Never empty.
     post: Vec<Queue>,
-    /// Never empty.
     verify: Vec<Queue>,
-    /// The queue of the jobs that name no extent ([`AUX_Q`]), when
-    /// bound.
     aux: Option<Queue>,
     drop_notify: DropNotify,
 }
 
-/// The binding of the queue for jobs that name no extent: gc, sweep,
-/// eviction and recovery copy. Optional: without it they go to the first
-/// verify queue, as before. There they wait in front of that queue's
-/// verify and release jobs, which then fall hours behind the other
-/// verify queues' whenever many recovery-copy jobs are sent.
 pub const AUX_Q: &str = "AUX_Q";
 
 impl QueueSink {
-    /// `post` and `verify` hold the queues of each kind in binding order,
-    /// at least one each: an empty list is refused, with the name of the
-    /// first binding of the kind. `aux` is the queue bound as [`AUX_Q`].
     pub fn new(
         post: Vec<Queue>,
         verify: Vec<Queue>,
@@ -172,32 +145,26 @@ impl QueueSink {
         match lane {
             Lane::Post(shard) => &self.post[shard],
             Lane::Verify(shard) => &self.verify[shard],
-            // `lane` names it only when it is bound.
             Lane::Aux => self.aux.as_ref().unwrap_or(&self.verify[0]),
         }
     }
 }
 
-/// The queue a job is sent to: the kind and the queue's index in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Post(usize),
     Verify(usize),
-    /// The queue of the jobs that name no extent.
     Aux,
 }
 
-/// How many queues of each kind are bound, at least one each.
 #[derive(Clone, Copy, Debug)]
 struct Shards {
     post: usize,
     verify: usize,
-    /// The queue for jobs that name no extent is bound.
     aux: bool,
 }
 
 impl Shards {
-    /// Every lane, post queues first.
     fn lanes(self) -> impl Iterator<Item = Lane> {
         (0..self.post)
             .map(Lane::Post)
@@ -218,8 +185,6 @@ fn shard(extent: &str, queues: usize) -> usize {
     for b in extent.bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    // Mixed once more (the finalizer of MurmurHash3): a change in the
-    // last byte of the id alone reaches only some bits of FNV-1a.
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
@@ -228,10 +193,6 @@ fn shard(extent: &str, queues: usize) -> usize {
     (h % queues.max(1) as u64) as usize
 }
 
-/// Post jobs go to a post queue. Every other job goes to a verify queue:
-/// an extent's by its id (a wake-up goes where its job would). The rest
-/// (gc, sweep, eviction, recovery copy) go to their own queue when it is
-/// bound, and to the first verify queue when it is not.
 fn lane(job: &Job, shards: Shards) -> Lane {
     match job {
         Job::Extent {
@@ -261,7 +222,6 @@ fn check_delay(delay_secs: u32) -> Result<()> {
     Ok(())
 }
 
-/// The jobs of each lane that has any, in lane order.
 fn batches(jobs: &[Job], shards: Shards) -> Vec<(Lane, Vec<&Job>)> {
     shards
         .lanes()
@@ -273,8 +233,6 @@ fn batches(jobs: &[Job], shards: Shards) -> Vec<(Lane, Vec<&Job>)> {
         .collect()
 }
 
-/// The outcome of sends that were all made: a queue that refused its
-/// batch did not keep the others from getting theirs.
 fn first_error<E>(sends: Vec<std::result::Result<(), E>>) -> Result<()> {
     match sends.into_iter().find_map(|sent| sent.err()) {
         Some(_) => Err(BridgeError::Queue("send failed".into())),
@@ -286,14 +244,8 @@ fn send_err(_: worker::Error) -> BridgeError {
     BridgeError::Queue("send failed".into())
 }
 
-/// Longest wait for one queue to say what it holds. A queue that takes
-/// longer is not known, and the dispatcher goes on.
 const METRICS_TIMEOUT_MS: u64 = 5_000;
 
-/// What one queue says it holds, from two values of its metrics: the
-/// number of messages it can deliver now and the time the oldest was
-/// sent, in ms.
-///
 /// The queues were seen to leave a message that waits out a delay out
 /// of the count while they name its time. A job the dispatcher sends
 /// has no delay, and the queues that take them always hold delayed
@@ -315,8 +267,6 @@ fn oldest_of(count: Option<f64>, oldest_ms: Option<f64>) -> Oldest {
     }
 }
 
-/// The oldest message in the queues of one kind. One queue that is not
-/// known makes the kind unknown: the message of a row may be in it.
 fn oldest_in(queues: impl IntoIterator<Item = Oldest>) -> Oldest {
     let mut oldest = Oldest::Empty;
     for queue in queues {
@@ -330,9 +280,6 @@ fn oldest_in(queues: impl IntoIterator<Item = Oldest>) -> Oldest {
     oldest
 }
 
-/// The realtime metrics of one queue (`metrics()` of the binding).
-/// `None` for a runtime without them, a call that failed and an answer
-/// in another shape.
 async fn metrics(queue: &Queue) -> Option<(Option<f64>, Option<f64>)> {
     let binding: &JsValue = queue.as_ref();
     let call = Reflect::get(binding, &JsValue::from_str("metrics")).ok()?;
@@ -352,7 +299,6 @@ async fn metrics(queue: &Queue) -> Option<(Option<f64>, Option<f64>)> {
     Some((count, oldest_ms))
 }
 
-/// What one queue holds, or unknown after [`METRICS_TIMEOUT_MS`].
 async fn oldest_of_queue(queue: &Queue) -> Oldest {
     let asked = Box::pin(metrics(queue));
     let limit = Box::pin(worker::Delay::from(Duration::from_millis(
@@ -365,8 +311,6 @@ async fn oldest_of_queue(queue: &Queue) -> Oldest {
 }
 
 impl JobSink for QueueSink {
-    /// One metrics call per post and verify queue, all at once. A kind
-    /// that is not known is said in the log, by its name alone.
     async fn backlog(&self) -> Backlog {
         let (post, verify) = futures_util::future::join(
             join_all(self.post.iter().map(oldest_of_queue)),
@@ -448,7 +392,6 @@ mod tests {
         aux: false,
     };
 
-    /// A wake-up waits in the queue its job would be sent to.
     #[test]
     fn a_wake_up_uses_the_queue_of_its_job() {
         let many = Shards {
@@ -465,15 +408,11 @@ mod tests {
         ));
     }
 
-    /// A queue is empty, holds messages from a known time on, or is not
-    /// known; a count without a time, and garbage, are not known.
     #[test]
     fn a_queue_says_what_it_holds_or_is_not_known() {
         const SENT: f64 = 1_762_992_000_123.0;
         let at = Oldest::At(UnixMs(1_762_992_000_123));
         assert_eq!(oldest_of(Some(3.0), Some(SENT)), at);
-        // Nothing to deliver: empty, also when messages that wait out
-        // a delay are named by their time, or the time is none.
         for oldest_ms in [None, Some(SENT), Some(0.0), Some(f64::NAN)] {
             assert_eq!(oldest_of(Some(0.0), oldest_ms), Oldest::Empty);
         }
@@ -486,8 +425,6 @@ mod tests {
             (Some(f64::NAN), None),
             (Some(f64::NAN), Some(SENT)),
             (Some(f64::INFINITY), Some(SENT)),
-            // A queue that names the epoch for its oldest message, or
-            // a time that is none.
             (Some(3.0), Some(0.0)),
             (Some(3.0), Some(-1.0)),
             (Some(3.0), Some(f64::NAN)),
@@ -502,8 +439,6 @@ mod tests {
         }
     }
 
-    /// The oldest message of a kind is the oldest of its queues, and
-    /// one queue that is not known makes the kind unknown.
     #[test]
     fn a_kind_is_as_old_as_its_oldest_queue() {
         let at = |ms| Oldest::At(UnixMs(ms));
@@ -532,16 +467,13 @@ mod tests {
         }
     }
 
-    /// The jobs that name no extent.
     fn other_jobs() -> Vec<Job> {
         let mut jobs = vec![
             Job::Gc { v: JOB_VERSION },
-            // The sweep of a write deletes blobs and posts nothing.
             Job::Sweep {
                 v: JOB_VERSION,
                 write: WriteId::new("w_0000000000000000"),
             },
-            // The recovery copy shares the verify lane; a job is bounded.
             Job::RecoveryCopy {
                 v: JOB_VERSION,
                 pass: velmora_bridge::UnixMs(1),
@@ -576,7 +508,6 @@ mod tests {
         let mut post = [0u32; 4];
         let mut verify = [0u32; 2];
         for n in 0..4000u32 {
-            // The shape of a real id: a prefix and hex digits.
             let id = format!("x_{:026x}", u128::from(n) * 0x9e37_79b9_7f4a_7c15_f39c);
             let Lane::Post(p) = lane(&job_of(&id, OutboxStage::Post), shards) else {
                 panic!("a post job left the post queues");
@@ -593,13 +524,11 @@ mod tests {
                 }
             }
         }
-        // Even within a fifth of the mean.
         assert!(post.iter().all(|n| (800..=1200).contains(n)), "{post:?}");
         assert!(
             verify.iter().all(|n| (1600..=2400).contains(n)),
             "{verify:?}"
         );
-        // Ids that differ in the last character only still spread.
         let mut tail = [0u32; 4];
         for c in "0123456789abcdef".chars() {
             tail[shard(&format!("x_00000000000000000000000{c}"), 4)] += 1;
@@ -617,7 +546,6 @@ mod tests {
         for job in other_jobs() {
             assert_eq!(lane(&job, shards), Lane::Aux);
         }
-        // An extent's jobs stay where they were.
         assert_eq!(
             lane(&extent_job(OutboxStage::Post), shards),
             lane(
@@ -632,7 +560,6 @@ mod tests {
             lane(&extent_job(OutboxStage::Verify), shards),
             Lane::Verify(_)
         ));
-        // Their batch is sent apart from the verify queues' batches.
         let mut jobs = other_jobs();
         jobs.push(extent_job(OutboxStage::Verify));
         let sent = batches(&jobs, shards);
@@ -674,7 +601,6 @@ mod tests {
         );
         for n in 0..64 {
             assert_eq!(shard(&format!("x_{n:x}"), 1), 0);
-            // Never out of range, and no division by zero.
             assert_eq!(shard(&format!("x_{n:x}"), 0), 0);
             assert!(shard(&format!("x_{n:x}"), MAX_QUEUES) < MAX_QUEUES);
         }
@@ -696,7 +622,6 @@ mod tests {
             with(&["POST_Q2"]),
             Err("binding POST_Q2 without POST_Q".into())
         );
-        // Names above the most this build reads are not looked at.
         assert_eq!(with(&["POST_Q", "POST_Q10"]), Ok(1));
     }
 
@@ -811,7 +736,6 @@ mod tests {
         }
         assert!(DropNotify::from_var(true, Some(" 1 ")).unwrap().take());
         for raw in ["-1", "x", "1.5", "4294967296"] {
-            // The refusal names the variable, never the value.
             let err = DropNotify::from_var(true, Some(raw)).unwrap_err();
             assert_eq!(err, "invalid DEV_DROP_NOTIFY_N");
         }
@@ -819,7 +743,6 @@ mod tests {
 
     #[test]
     fn drop_counter_is_ignored_outside_dev() {
-        // Prod never drops, whatever the variable says, and never refuses.
         for raw in [None, Some("1"), Some("1000"), Some("garbage")] {
             let d = DropNotify::from_var(false, raw).unwrap();
             assert_eq!(d.remaining(), 0, "{raw:?}");

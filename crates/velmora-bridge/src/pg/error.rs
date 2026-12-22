@@ -1,4 +1,4 @@
-use crate::BridgeError;
+use crate::{BridgeError, CustomerQuotaRefusal};
 
 pub(super) fn statement_failed() -> BridgeError {
     BridgeError::Sql("pg: statement failed".into())
@@ -25,10 +25,6 @@ pub(super) fn before_catalogue(error: tokio_postgres::Error) -> BridgeError {
 /// `statement failed`, not a refusal.
 pub(super) const SINGLE_SYNC_58000_BEFORE_FORWARD: bool = false;
 
-/// SQLSTATEs a catalogue or prelude statement itself raises, by the C1
-/// classification table. Any other code inside a single-Sync transaction
-/// (a connection class, an internal error, a proxy's code) is `statement
-/// failed`, whatever `classify` would say.
 pub(super) fn server_statement_code(code: &str) -> bool {
     code.starts_with("23")
         || code.starts_with("22")
@@ -55,6 +51,15 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
     match code {
         "23514" if constraint == Some("tx_guard_ok") => BridgeError::GuardFailed,
         "23514" if constraint == Some("tx_closed_ok") => BridgeError::CatalogueClosed,
+        "23514" if constraint == Some("customer_bucket_limit") => {
+            BridgeError::CustomerQuota(CustomerQuotaRefusal::BucketLimit)
+        }
+        "23514" if constraint == Some("customer_storage_limit") => {
+            BridgeError::CustomerQuota(CustomerQuotaRefusal::StorageLimit)
+        }
+        "23514" if constraint == Some("customer_quota_usage_ready") => {
+            BridgeError::CustomerQuota(CustomerQuotaRefusal::UsageNotReady)
+        }
         "VL001" => BridgeError::Sql("pg: constraint violation".into()),
         c if c.starts_with("23") => BridgeError::Sql("pg: constraint violation".into()),
         "55P03" | "57014" | "53300" | "53400" | "40001" | "40P01" => overloaded(),
@@ -66,7 +71,9 @@ pub(super) fn classify(code: &str, constraint: Option<&str>) -> BridgeError {
 /// not at startup, while finishing, or on a lock-free query.
 pub(super) fn without_guard(error: BridgeError) -> BridgeError {
     match error {
-        BridgeError::GuardFailed | BridgeError::CatalogueClosed => statement_failed(),
+        BridgeError::GuardFailed | BridgeError::CatalogueClosed | BridgeError::CustomerQuota(_) => {
+            statement_failed()
+        }
         other => other,
     }
 }

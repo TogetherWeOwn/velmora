@@ -3,7 +3,7 @@
 //!
 //! All four authenticate exactly like an object request. To a caller
 //! whose signature verified, a bucket that does not exist and one the key
-//! holds no grant on are indistinguishable (`NoSuchBucket`), so none of
+//! holds no grant on are indistinguishable, so none of
 //! them tells a caller which names exist; a caller that did not
 //! authenticate learns nothing about buckets at all.
 //! None of them changes state: buckets are created and deleted with the
@@ -18,8 +18,6 @@ use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{RespBody, S3Request, S3Response};
 
-/// `HEAD /bucket`: 200 for a key with a grant on the bucket (restic's
-/// `BucketExists`, rclone's bucket check).
 pub(super) async fn head_bucket<
     C: Catalog,
     B: BlobStore,
@@ -46,7 +44,6 @@ pub(super) async fn head_bucket<
     }
 }
 
-/// `GET /bucket?location`: the configured region.
 pub(super) async fn get_bucket_location<
     C: Catalog,
     B: BlobStore,
@@ -62,8 +59,6 @@ pub(super) async fn get_bucket_location<
     if let Err(resp) = authenticate_observed(bridge, &req, observed).await {
         return resp;
     }
-    // The region is validated at config load (ASCII letters, digits, `-`),
-    // so it needs no XML escaping.
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</LocationConstraint>",
         bridge.cfg.region
@@ -95,8 +90,6 @@ pub(super) async fn create_bucket_signed<
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> S3Response {
-    // `authenticate` verifies the signature and, for PUT, requires a
-    // read-write grant on an existing bucket.
     match authenticate_observed(bridge, &req, observed).await {
         Ok(_) => S3Response::error(
             409,
@@ -117,7 +110,7 @@ pub(super) async fn create_bucket_signed<
 /// A key that may write the bucket learns `BucketNotEmpty` while the
 /// bucket could not be deleted anyway, as S3 clients expect of a bucket
 /// that still holds objects; an empty one is `AccessDenied`, and a bucket
-/// the key holds no grant on is `NoSuchBucket` like everywhere else.
+/// the key holds no grant on gets the same answer as an absent bucket.
 pub(super) async fn delete_bucket_signed<
     C: Catalog,
     B: BlobStore,
@@ -130,8 +123,6 @@ pub(super) async fn delete_bucket_signed<
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> S3Response {
-    // `authenticate` verifies the signature and, for DELETE, requires a
-    // read-write grant on an existing bucket.
     let authed = match authenticate_observed(bridge, &req, observed).await {
         Ok(authed) => authed,
         Err(resp) => return resp,
@@ -150,8 +141,6 @@ pub(super) async fn delete_bucket_signed<
     }
 }
 
-/// `409 BucketNotEmpty`. A bucket goes only while nothing of it is on
-/// record, see [`Catalog::delete_bucket`].
 pub(super) fn bucket_not_empty() -> S3Response {
     S3Response::error(
         409,
@@ -161,8 +150,6 @@ pub(super) fn bucket_not_empty() -> S3Response {
     )
 }
 
-/// `true` when the request carries SigV4 credentials (header or presigned
-/// query) rather than the admin bearer.
 pub(super) fn is_sigv4(req: &S3Request) -> bool {
     let header = req.headers.iter().any(|(n, v)| {
         n.eq_ignore_ascii_case("authorization") && v.trim_start().starts_with("AWS4-HMAC-SHA256")

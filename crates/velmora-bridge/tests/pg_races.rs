@@ -1,6 +1,3 @@
-//! Contended catalogue outcomes through the production adapter on PostgreSQL.
-//! These are not SQL reimplementations of the paths under test.
-
 #![cfg(feature = "testkit-pg")]
 
 mod pg_commit_fault;
@@ -112,6 +109,140 @@ async fn rows(c: &SqlCatalog<TestSql>, query: &str, params: &[SqlValue]) -> Vec<
 }
 
 #[tokio::test]
+async fn customer_quota_rolls_back_the_losing_publication_across_buckets() {
+    let Some(mut c) = catalogue() else { return };
+    c.enable_customer_quotas(5, None).unwrap();
+    c.sql
+        .fixture_exec(
+            "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
+             VALUES ('fixture', 'workspace-fixture', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let buckets = [bucket(&c, 1).await, bucket(&c, 2).await];
+    let puts = [put(&buckets[0], "object", 1), put(&buckets[1], "object", 2)];
+    let results = join_all(
+        puts.iter()
+            .map(|put| c.commit_generation(put, None, Recorded::for_test(&put.generation.id))),
+    )
+    .await;
+    let (winner, loser) = match results.as_slice() {
+        [Ok(PublishOutcome::Applied), Ok(PublishOutcome::QuotaRefused(_, velmora_bridge::CustomerQuotaRefusal::StorageLimit))] => {
+            (0, 1)
+        }
+        [Ok(PublishOutcome::QuotaRefused(_, velmora_bridge::CustomerQuotaRefusal::StorageLimit)), Ok(PublishOutcome::Applied)] => {
+            (1, 0)
+        }
+        other => panic!("expected exactly one write at the quota: {other:?}"),
+    };
+    assert!(c
+        .live_object(&buckets[loser].id, "object")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Overwriting an unversioned object replaces the prior bytes in the
+    // same transaction, so the existing object can be changed at the cap.
+    assert!(publish(&c, &put(&buckets[winner], "object", 3), None).await);
+    assert_eq!(
+        c.live_object(&buckets[winner].id, "object")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .etag,
+        "\"etag-3\""
+    );
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+#[tokio::test]
+async fn customer_bucket_quota_leaves_retries_and_other_tenants_independent() {
+    use velmora_bridge::idem::{Once, OnceOutcome, Rid, Scope, StoredAnswer};
+    use velmora_mgmt_types::key_hash;
+    let Some(mut c) = catalogue() else { return };
+    c.enable_customer_quotas(5, Some(UnixMs(2))).unwrap();
+    c.sql
+        .fixture_exec(
+            "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
+             VALUES ('fixture', 'workspace-fixture', 2, 2), ('other', 'workspace-other', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    c.sql
+        .fixture_exec(
+            "INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, created_at) \
+             SELECT t.id || '-' || n, t.id || '-' || n, t.id, ?1, 1, 1 \
+             FROM tenants t CROSS JOIN generate_series(1, 99) n",
+            &[SqlValue::Blob(vec![0])],
+        )
+        .await
+        .unwrap();
+    let new_bucket = |id, owner: &str| Bucket {
+        id: BucketId::mint([id; 8]),
+        name: format!("managed-bucket-{id}"),
+        owner: owner.to_owned(),
+        bdk_wrapped: vec![0],
+        kek_version: 1,
+        disposable: false,
+        created_at: NOW,
+    };
+    let request = |owner: &str, name: &str| {
+        let scope = Scope::new(owner, None, &key_hash(name));
+        let fingerprint = key_hash(name);
+        Once {
+            rid: Rid::from_bytes(fingerprint[..16].try_into().unwrap()),
+            scope,
+            fingerprint,
+            answer: StoredAnswer::new(201, "{}").unwrap(),
+        }
+    };
+    let last = new_bucket(100, "fixture");
+    let last_request = request("fixture", &last.name);
+    assert_eq!(
+        c.bucket_create_once(&last_request, &last).await.unwrap(),
+        OnceOutcome::Applied
+    );
+    let extra = new_bucket(101, "fixture");
+    let extra_request = request("fixture", &extra.name);
+    assert!(matches!(
+        c.bucket_create_once(&extra_request, &extra).await,
+        Err(BridgeError::CustomerQuota(
+            velmora_bridge::CustomerQuotaRefusal::BucketLimit
+        ))
+    ));
+    assert!(matches!(
+        c.bucket_create_once(&last_request, &last).await,
+        Ok(OnceOutcome::Replay(_))
+    ));
+    assert_eq!(
+        rows(
+            &c,
+            "SELECT count(*) FROM buckets WHERE owner = 'fixture'",
+            &[]
+        )
+        .await,
+        vec![vec![SqlValue::Int(100)]]
+    );
+    let other = new_bucket(102, "other");
+    assert_eq!(
+        c.bucket_create_once(&request("other", &other.name), &other)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+    let extra = new_bucket(103, "other");
+    assert_eq!(
+        c.bucket_create_once(&request("other", &extra.name), &extra)
+            .await
+            .unwrap(),
+        OnceOutcome::Applied
+    );
+}
+
+#[tokio::test]
 async fn u1_lost_commit_acknowledgements_are_not_guard_refusals() {
     let Some(c) = catalogue() else { return };
     let b = bucket(&c, 5).await;
@@ -173,7 +304,6 @@ async fn s1_stale_etag_refuses_a_higher_generation() {
     assert!(publish(&c, &initial, None).await);
     let condition = Precondition::Etag(initial.generation.etag.clone());
     assert!(publish(&c, &winner, Some(&condition)).await);
-    // The generation ID is newer, so only the stale condition can refuse it.
     assert!(
         !publish(&c, &later, Some(&condition)).await,
         "higher generation bypassed the stale ETag guard"
@@ -199,8 +329,6 @@ async fn s1_conditional_put_has_no_wrong_outcomes_at_eight_contenders() {
         };
         let writes: Vec<_> = (1..=C)
             .map(|i| {
-                // Only the mixed case needs a highest-ID first contender:
-                // that unconditional request must also work if a match wins first.
                 let offset = if key == "mixed" { C + 1 - i } else { i };
                 put(&b, key, base + offset)
             })
@@ -223,8 +351,6 @@ async fn s1_conditional_put_has_no_wrong_outcomes_at_eight_contenders() {
         if key == "missing" {
             assert!(successes.is_empty() && current.is_none());
         } else if key == "mixed" {
-            // An ETag match may commit before an unconditional write. When
-            // the unconditional write runs first, every match must lose.
             assert!(matches!(successes.len(), 1 | 2), "{key}: {successes:?}");
             assert_eq!(successes[0], &writes[0].generation.id);
             assert_eq!(current.unwrap().0.id, writes[0].generation.id);
@@ -364,8 +490,6 @@ async fn s2_eight_takeover_contenders_leave_one_owner_and_fence_stale_writes() {
         result: VerifyResult::Ok,
         kind: VerifyKind::Body,
     };
-    // The old holder records a full pass immediately before the takeover,
-    // in the same millisecond. It is still fresh even after updated_at moves.
     assert!(matches!(
         c.record_verification(&stale_verify, &pass(t2, "bb")).await,
         Ok(VerifyRecord::Stored)
@@ -556,7 +680,6 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
                 assert_eq!(upload.state, UploadState::Aborted);
                 assert!(upload.completed_generation_id.is_none());
                 assert_eq!(aborted.unwrap(), Guard::Applied(()));
-                // A replacement can win before Abort, but none may return a SQL error.
                 for result in replaced {
                     let _ = result.unwrap();
                 }
@@ -651,8 +774,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
         let now = NOW.plus_ms(32 * 86_400_000);
         let cutoff = NOW.plus_ms(1);
         let started_at = if started_before_cutoff { NOW } else { now };
-        // An older, still-running restore must block GC even when the
-        // separate guard for restores since the cutoff doesn't apply.
         let mark = c
             .restore_begin(NOW, started_at)
             .await
@@ -669,8 +790,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
         let gc = [gc];
         let claim = || c.gc_orphan_claim(&gc, now, cutoff);
         let replay = || c.replay_publish(&gen, &placements, now);
-        // The writer lock serializes these transactions. Exercise both
-        // serial orders explicitly, rather than relying on wake order.
         let ((claimed, status), published) = if replay_first {
             let published = replay().await;
             (claim().await, published)
@@ -691,8 +810,6 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
     }
 }
 
-/// When there is no earlier generation, replay can publish a damaged
-/// object. This is why restore must set the marker before replay starts.
 #[tokio::test]
 async fn without_the_replay_marker_an_earlier_claim_can_leave_a_damaged_object() {
     use velmora_bridge::replay::ReplayPublish;
@@ -814,8 +931,6 @@ async fn catalogue_reads_report_live_heads_and_health_and_clean_stale_selftests(
         ["fixture-provider"]
     );
 
-    // A marker from an earlier broken run is detected and removed, even
-    // though the current self-test's batch rolls back normally.
     c.sql
         .fixture_exec(
             "INSERT INTO meta(k,v) VALUES ('guard_selftest_marker',1)",

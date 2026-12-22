@@ -1,12 +1,3 @@
-//! The fast article paths must give the bytes the plain ones give.
-//!
-//! `encode_body` / `encode_segment` (one byte at a time through
-//! `io::Write`) are the reference encoders; `encode_body_vec` /
-//! `encode_segment_vec` are the vector forms the posting path uses. The
-//! decoder is checked against a byte-at-a-time model written out here.
-//! Golden digests pin the wire bytes themselves, so a change that moved
-//! both forms together would still fail.
-
 use sha2::{Digest, Sha256};
 use velmora::article::{assemble_article, assemble_article_with};
 use velmora::error::Error;
@@ -15,7 +6,6 @@ use velmora::yenc::{
     SegmentParams, LINE_LENGTH,
 };
 
-/// The four input bytes whose `+42` value is NUL, LF, CR or `=`.
 const CRITICAL: [u8; 4] = [214, 224, 227, 19];
 
 struct XorShift(u64);
@@ -37,7 +27,6 @@ impl XorShift {
         out
     }
 
-    /// Bytes where about one in `one_in` is critical (`one_in == 0`: none).
     fn bytes_with_critical(&mut self, len: usize, one_in: u64) -> Vec<u8> {
         let mut out = self.bytes(len);
         for b in &mut out {
@@ -63,7 +52,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn assert_body_matches(data: &[u8], what: &str) {
     let mut want = Vec::new();
     let want_crc = encode_body(&mut want, data).unwrap();
-    // A prefix already in the buffer must stay as it is.
     let mut got = b"prefix".to_vec();
     let got_crc = encode_body_vec(&mut got, data);
     assert_eq!(got_crc, want_crc, "crc differs: {what}");
@@ -85,9 +73,6 @@ fn body_encoders_agree_on_every_short_length_and_density() {
 
 #[test]
 fn body_encoders_agree_with_a_critical_byte_at_every_column() {
-    // One critical byte at each position of the first three lines, alone
-    // and next to a second one, over clean filler: every way an escape can
-    // meet a line end (`=` is never stranded in the last column).
     for len in [LINE_LENGTH * 3 + 5, 4096 + 300] {
         for at in 0..LINE_LENGTH * 3 {
             for critical in CRITICAL {
@@ -167,8 +152,6 @@ fn segment_encoders_refuse_the_same_parameters_and_append_nothing() {
 
 #[test]
 fn golden_wire_bytes() {
-    // Digests of the wire bytes, taken from the reference encoder before
-    // the vector form existed. Both forms must still produce them.
     let data = XorShift(0x1234_5678_9abc_def1).bytes(716_800);
     let cases = [
         (
@@ -208,7 +191,6 @@ fn article_assembly_forms_agree() {
         assemble_article_with(headers, 16, |out| encode_segment_vec(out, &params, &data)).unwrap();
     assert!(got == want);
 
-    // The same framing refusals, with the same text.
     for bad in [&b"a\rb\r\n"[..], b"a\nb\r\n", b"line\r", b"\n", b"ok\r\n\r"] {
         let want = assemble_article(headers, bad).unwrap_err().to_string();
         let got = assemble_article_with(headers, 0, |out| {
@@ -219,18 +201,12 @@ fn article_assembly_forms_agree() {
         .to_string();
         assert_eq!(got, want, "{bad:?}");
     }
-    // A body writer's own error comes back untouched.
     let err = assemble_article_with(headers, 0, |_| Err(Error::Malformed("mine".into())))
         .unwrap_err()
         .to_string();
     assert!(err.contains("mine"), "{err}");
 }
 
-// ---------------------------------------------------------------------------
-// Decoder against a byte-at-a-time model
-// ---------------------------------------------------------------------------
-
-/// One body line decoded one byte at a time (the decoder's scalar rules).
 fn model_line(line: &[u8], room: usize, out: &mut Vec<u8>) -> Result<(), &'static str> {
     let start = out.len();
     let mut i = 0;
@@ -252,8 +228,6 @@ fn model_line(line: &[u8], room: usize, out: &mut Vec<u8>) -> Result<(), &'stati
     Ok(())
 }
 
-/// Random body lines over an alphabet heavy in `=`, with no line breaks
-/// inside a line and no line that could be read as a `=y` keyword line.
 fn hostile_lines(rng: &mut XorShift) -> Vec<Vec<u8>> {
     let count = rng.next() % 6;
     (0..count)
@@ -264,7 +238,7 @@ fn hostile_lines(rng: &mut XorShift) -> Vec<Vec<u8>> {
                     let roll = rng.next();
                     match roll % 9 {
                         0 | 1 => b'=',
-                        2 => b'}', // `=}` decodes to `=`-like values
+                        2 => b'}',
                         _ => {
                             let b = (roll >> 24) as u8;
                             if b == b'\n' || b == b'\r' {
@@ -291,8 +265,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
     let mut refused = 0;
     for round in 0..40_000 {
         let lines = hostile_lines(&mut rng);
-        // Destination sizes around the decoded length, to cross the
-        // "exceeds destination" edge both ways.
         let mut full = Vec::new();
         let mut full_ok = true;
         for line in &lines {
@@ -308,7 +280,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
             _ => (rng.next() % 300) as usize,
         };
 
-        // The model, with the decoder's destination rule.
         let mut model = Vec::new();
         let mut model_result = Ok(());
         for line in &lines {
@@ -319,9 +290,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
             }
         }
 
-        // An article with no size or CRC in the trailer, so only the line
-        // decoding decides. `size=` in the header is the model's length
-        // when it fits (a larger one is refused before any line is read).
         let declared = if full_ok {
             full.len()
         } else {
@@ -334,8 +302,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
         }
         article.extend_from_slice(b"=yend\r\n");
 
-        // The destination is a window of a larger buffer: a store past
-        // either end of it shows in the guard bytes around it.
         const GUARD: usize = 32;
         let mut whole = vec![0x3Cu8; GUARD + dst_len + GUARD];
         whole[GUARD..GUARD + dst_len].fill(0xA5);
@@ -371,7 +337,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
                 accepted += 1;
             }
             (Ok(()), Err(err)) => {
-                // Only the length check after the lines may refuse here.
                 assert_ne!(model.len(), declared, "round {round}: {err}");
                 assert!(dst[..model.len()] == model[..], "round {round}");
                 assert!(
@@ -385,8 +350,6 @@ fn decoder_matches_the_byte_model_on_hostile_lines() {
                     err.to_string().contains(reason),
                     "round {round}: {err} vs {reason}"
                 );
-                // Lines before the bad one are in place; nothing lands
-                // past the end of what the bad line managed to decode.
                 assert!(dst[..model.len()] == model[..], "round {round}");
                 assert!(
                     dst[model.len()..].iter().all(|&b| b == 0xA5),
@@ -412,8 +375,6 @@ fn decoder_checks_the_crc_over_all_lines() {
     assert_eq!(part.written, data.len());
     assert!(dst == data);
 
-    // Flip one plain encoded byte in the middle of the body (not part of an
-    // escape pair or a line end): the CRC must catch it.
     let at = (article.len() / 2..article.len())
         .find(|&at| {
             article[at - 1..=at + 1]

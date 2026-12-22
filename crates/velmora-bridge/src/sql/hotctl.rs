@@ -3,9 +3,9 @@
 
 use super::uploads::{guarded, text, Cols};
 use super::SqlCatalog;
-use crate::hotctl::{HIT_KEY, MISS_KEYS, REUSE_HOURS};
+use crate::hotctl::{Counters, HIT_KEY, MISS_KEYS, UNSURE_KEY};
 use crate::ports::{Guard, Sql, SqlValue, MAX_SQL_PARAMS};
-use crate::types::{BridgeError, ExtentId, HotShape, Result, UnixMs};
+use crate::types::{BridgeError, HotShape, Result, UnixMs};
 
 macro_rules! evictable_bytes {
     () => { "hot_cache_bytes + CASE WHEN safety_state IN ('held', 'releasing') THEN 0 ELSE hot_safety_bytes END" };
@@ -19,22 +19,6 @@ pub(super) const HOT_SHAPE: &str =
     "(hot_cache_bytes > 0 OR (hot_safety_bytes > 0 AND safety_state NOT IN ('held', 'releasing')))"
 );
 
-// `first` means no LRU timestamp, not necessarily no previous customer
-// GET. Release can seed the existing recency field from creation time.
-const GHOST: &str = "INSERT INTO meta(k, v) SELECT CASE \
-    WHEN last_read_at IS NULL THEN ?22 \
-    WHEN last_read_at >= ?2 THEN ?12 \
-    WHEN last_read_at >= ?3 THEN ?13 \
-    WHEN last_read_at >= ?4 THEN ?14 \
-    WHEN last_read_at >= ?5 THEN ?15 \
-    WHEN last_read_at >= ?6 THEN ?16 \
-    WHEN last_read_at >= ?7 THEN ?17 \
-    WHEN last_read_at >= ?8 THEN ?18 \
-    WHEN last_read_at >= ?9 THEN ?19 \
-    WHEN last_read_at >= ?10 THEN ?20 \
-    WHEN last_read_at >= ?11 THEN ?21 \
-    ELSE ?23 END, cipher_size FROM extents WHERE id = ?1 \
-    ON CONFLICT(k) DO UPDATE SET v = meta.v + excluded.v";
 const COUNTER_ADD: &str = "INSERT INTO meta(k, v) VALUES (?1, ?2) \
     ON CONFLICT(k) DO UPDATE SET v = meta.v + excluded.v";
 // An absent row is a valid initial version. Check it inside the same
@@ -60,23 +44,19 @@ pub(super) async fn shape<S: Sql>(c: &SqlCatalog<S>) -> Result<HotShape> {
     })
 }
 
-pub(super) async fn ghost<S: Sql>(c: &SqlCatalog<S>, extent: &ExtentId, now: UnixMs) -> Result<()> {
-    let mut bind = vec![text(extent.as_str())];
-    bind.extend(REUSE_HOURS.map(|h| SqlValue::Int(now.0.saturating_sub(i64::from(h) * 3_600_000))));
-    bind.extend(MISS_KEYS[..REUSE_HOURS.len()].iter().map(|&key| text(key)));
-    bind.push(text(MISS_KEYS[crate::hotctl::FIRST]));
-    bind.push(text(MISS_KEYS[crate::hotctl::OLDER]));
-    c.sql.exec(GHOST, &bind).await?;
-    Ok(())
-}
-
-pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, hit_bytes: u64) -> Result<()> {
-    if hit_bytes != 0 {
-        let bytes =
-            i64::try_from(hit_bytes).map_err(|_| BridgeError::Invalid("hot hit counter"))?;
-        c.sql
-            .exec(COUNTER_ADD, &[text(HIT_KEY), SqlValue::Int(bytes)])
-            .await?;
+pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, counters: &Counters) -> Result<()> {
+    let mut stmts = Vec::new();
+    let counts = [(HIT_KEY, counters.hit), (UNSURE_KEY, counters.unsure)]
+        .into_iter()
+        .chain(MISS_KEYS.into_iter().zip(counters.miss));
+    for (key, bytes) in counts {
+        if bytes != 0 {
+            let bytes = i64::try_from(bytes).map_err(|_| BridgeError::Invalid("hot counter"))?;
+            stmts.push((COUNTER_ADD, vec![text(key), SqlValue::Int(bytes)]));
+        }
+    }
+    if !stmts.is_empty() {
+        c.sql.batch(stmts).await?;
     }
     Ok(())
 }
@@ -85,8 +65,6 @@ fn state_key(k: &str) -> bool {
     k == "hot_cap_target" || k.starts_with("hot_ctl_")
 }
 
-// Keep one bind per key on both dialects: the PG adapter rewrites the
-// numbered markers, and no packed bind needs a separate size bound.
 fn load_sql(arity: usize) -> String {
     let placeholders = (1..=arity)
         .map(|i| format!("?{i}"))
@@ -99,14 +77,13 @@ pub(super) async fn load<S: Sql>(c: &SqlCatalog<S>, keys: &[&str]) -> Result<Vec
     if keys.len() > MAX_SQL_PARAMS
         || keys
             .iter()
-            .any(|k| !state_key(k) && *k != HIT_KEY && !MISS_KEYS.contains(k))
+            .any(|k| !state_key(k) && ![HIT_KEY, UNSURE_KEY].contains(k) && !MISS_KEYS.contains(k))
     {
         return Err(BridgeError::Invalid("hot controller load keys"));
     }
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    // One snapshot for all counters. IN uses the primary key point lookups.
     let params = keys.iter().map(|&key| text(key)).collect::<Vec<_>>();
     let sql = load_sql(keys.len());
     let mut result = vec![None; keys.len()];
@@ -142,19 +119,12 @@ pub(super) async fn store<S: Sql>(
     Ok(matches!(guarded(c, stmts).await?, Guard::Applied(())))
 }
 
-/// The hot controller uses shared SQL; list its actual texts and wire
-/// parameter types for PostgreSQL typed PREPARE and execution coverage.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);
     const T: SqlValue = SqlValue::Text(String::new());
-    let mut ghost = vec![T];
-    ghost.extend(std::iter::repeat_n(I, REUSE_HOURS.len()));
-    ghost.extend(std::iter::repeat_n(T, MISS_KEYS.len()));
-
     let mut statements = vec![
         (HOT_SHAPE.to_owned(), vec![]),
-        (GHOST.to_owned(), ghost),
         (COUNTER_ADD.to_owned(), vec![T, I]),
         (STORE_GUARD.to_owned(), vec![SqlValue::Null]),
         (STORE_GUARD.to_owned(), vec![I]),

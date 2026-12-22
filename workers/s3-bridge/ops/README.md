@@ -61,13 +61,22 @@ extents from Usenet.
 
 Limits to know:
 
-- A write that failed after its record was stored can become visible
-  after a replay: one whose catalogue batch failed (the client got a
-  500 and cannot know the outcome), or one that was refused and whose
-  record could not be removed. It becomes visible only in its place in
-  the order: every write and delete that was acknowledged on the key
-  after it sorts after it and stays on top. It is visible after a replay
-  only when nothing was acknowledged on the key after it.
+- A write that failed after its record was stored can come back in a
+  replay: one whose catalogue batch failed (the client got a 500 and
+  cannot know the outcome), or one that was refused and whose record
+  could not be removed. Later acknowledged writes and deletes on the
+  key sort above that record.
+  - Without versioning, a later acknowledged write replaces it.
+  - With versioning `Enabled`, replay can publish it as an older
+    version. If listed, it can be requested by `versionId`. Once the
+    entries above it are removed by `versionId`, a GET without one
+    targets it. Either read can fail if its content is unavailable.
+  - Over a saved catalogue, the replay must reach the record (check
+    the restore point and the margin, an hour by default). Even then,
+    a newer current object makes replay skip an absent older version
+    (`superseded`). With versioning, a newer live version or delete
+    marker can also block publication (`unpublishable`, or `duplicate`
+    if replay finds a live twin).
   - A DeleteObject of such a key, also when nothing is live on it,
     leaves a tombstone above the record, so the delete holds in a
     replay. The exception is a record of a write that failed before the
@@ -85,9 +94,16 @@ Limits to know:
   stored on the key before it, whatever became of that record's own
   request (a DeleteObject that found nothing left to delete, a batch
   that failed). A request whose id sorts lower (its Worker's clock is
-  behind) is refused and tries again under a later id; a record such an
-  attempt leaves behind sorts below what was acknowledged and changes
-  nothing. None of this depends on the clocks of Worker instances.
+  behind) is refused. The bridge deletes the refused attempt's record
+  before it tries again under a later id (it keeps one that a replay has
+  already published as a version), so its own retry leaves no
+  unpublished record behind. If the record cannot be deleted, the
+  request answers 500 without trying again (see the limit on refused
+  publications below). The record stays below everything acknowledged
+  afterwards, also below the client's retry of the same bytes, which is
+  a new write. With versioning `Enabled`, replay can therefore add
+  a version below the client's retry. None of this depends on the
+  clocks of Worker instances.
 - An extent restored from its article plan record alone (no pinned
   copy) is assumed posted: the record is written before the first POST,
   so a replay cannot tell an extent that was fully posted from one whose
@@ -144,14 +160,14 @@ Limits to know:
   came between the two attempts does not remove it.
 - The record of a publication that the catalogue refused is deleted
   again, three tries in all. If the store fails every one, the record
-  stays and a replay publishes it in its place in the order, as in the
-  first limit above. A refused PUT or copy answers 500 then. A
-  CompleteMultipartUpload goes on and can answer that the upload does
-  not exist (it was aborted): after a replay the key then holds an
-  object that the client was told was not made, in place of the object
-  the key held before, unless a write or delete was acknowledged on the
-  key afterwards. Compare the replay's object list with what is expected
-  and delete or overwrite such an object by hand.
+  stays and replay can publish it as in the first limit above.
+  A refused PUT or copy answers 500 then. A CompleteMultipartUpload
+  can report that the upload does not exist (it was aborted). After
+  replay, the object the client was told was not made can be current
+  or, with versioning `Enabled`, listed below a later write or delete.
+  Compare the replay's object and version lists with what is expected.
+  Delete such a version by its `versionId` by hand,
+  or, in a bucket without versioning, overwrite or delete the object.
 - If a bucket was made again under the name of a lost one before the
   replay, the two have different ids and data keys. The replay does not
   touch the new bucket: it skips the records of the old one and lists
@@ -341,8 +357,10 @@ Disabled keys move like active ones.
 named has `owner` `<tenant id>` and every key named has that
 `principal`, in one catalogue transaction. Grants on a moved bucket
 held by keys of its old owner that do not move are removed in the same
-transaction (those keys get `404 NoSuchBucket` from then on), so no
-grant crosses owners after the call. The S3 path does no extra
+transaction, so no grant crosses owners after the call. Those keys
+get the same response as for an absent bucket. Managed S3 keys get
+`403 AccessDenied` and legacy keys get `404 NoSuchBucket`.
+The S3 path does no extra
 catalogue read for a moved bucket: the owner check uses the rows it
 reads anyway.
 
@@ -793,8 +811,8 @@ fails the job before the deploy). Step 2 in production:
 5. Run the job `deploy (production)` of that push run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
    same commit with the toolchain of that day, which is not the bundle
-   that serves. The rerun smokes the archived release on staging before
-   touching production. (`workflow_dispatch` does not deploy.)
+   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   tip of `main` from a fresh build.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,
    and the deploy message carries the same commit as the version that
@@ -1118,14 +1136,16 @@ layout](#record-layout): first check the other variables read by the deploy
 config generator (including the `VELMORA_*` variables) against the serving
 version with `wrangler versions view <id> --json`. Use the next normal
 `main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
-push run while its bundle artifact is still available. `workflow_dispatch`
-does not deploy. Read the `management entry in the generated config:` log
+push run while its bundle artifact is still available, or run
+`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 
 ### Console downloads
 
-Console download links are off by default. Before enabling them, verify the
+Console download links, and the upload and delete links the confirmed
+service token can also ask for (`objects:presign_write`), are off by default.
+Before enabling them, verify the
 console's production service binding to `MgmtEntry`, set `VELMORA_MGMT_ENTRY=on`,
 and configure a customer S3 host in `VELMORA_S3_HOSTS`. The first customer host
 must use HTTPS on a custom domain and serve uploaded HTML and SVG with a
@@ -1355,7 +1375,7 @@ deployed Worker has passed.
 |---|---|---|
 | `open_writes` | requests under way, and dead ones younger than a day | nothing to do |
 | `waiting_writes`, `oldest_waiting_at` | writes that are due for the sweep: bytes in `SAFETY` that no object uses | the sweep is off, a replay is unfinished, the catalogue is rolled back, the cron could not send the jobs (it logs `dispatch: the sweep of unpublished writes was not sent`), or the jobs fail (each failed job logs `alert: intent sweep: a job failed and is tried again: class=…`, with the class `catalog`, `blob`, `crypto` or `internal`, and is tried again; a job of any kind that did not end or was dropped logs `job table: a job did not end and was given up` or `job table: a running job was dropped`, which does not name the sweep) |
-| `kept_writes`, `kept_slices`, `oldest_kept_at` | writes with a recovery record and without an object in the catalogue: the request died between the two, its publication was refused and the record could not be removed, or the database was restored to a point before the commit and the restore was not noticed | run the restore steps above with a `since_ms` no later than `oldest_kept_at`. The replay reads only the records from `since_ms` (less the margin) on: it publishes those, and its first step removes their rows. A `kept` row whose record is older than that stays, and so does the figure |
+| `kept_writes`, `kept_slices`, `oldest_kept_at` | writes with a recovery record and without an object in the catalogue: the request died between the two, its publication was refused and the record could not be removed, or the database was restored to a point before the commit and the restore was not noticed | run the restore steps above with a `since_ms` no later than `oldest_kept_at`. The replay reads only the records from `since_ms` (less the margin) on: it publishes those, a refused one too (the first limit under "What a restore gives back"), and its first step removes their rows. A `kept` row whose record is older than that stays, and so does the figure |
 | `anomalies` | how often a write was marked `kept`, ever; it does not go down | see `kept_writes` |
 
 These figures describe the catalogue as it is now. In a catalogue that
@@ -1777,7 +1797,10 @@ the records after the branch's restore point.
 (`versionId`) and the removal of a delete marker store no R2 record.
 A replay of the records after a restore point can therefore publish a
 version that was deleted for good after that point, or bring back a
-marker that was removed. This must have a record before the GC of
+marker that was removed, under any later write of its key. A replay also drops every delete marker under
+a newer version of its key, since an older tombstone changes nothing:
+after the versions above it are deleted by `versionId`, the replayed
+key serves the version the marker hid. This must have a record before the GC of
 deleted versions is enabled (#382); until then, check the versions of
 a replayed bucket against what its owner expects.
 
@@ -2562,7 +2585,8 @@ answers itself. A request the runtime ends (an exception, error 1101,
 or a limit) gets no point: those are in the Worker's own invocation
 figures, not here. A point has
 the method, the status class, `s3` or `admin` (or `sub`: a failed
-sub-request of a large GET), and the colo as text,
+sub-request of a large GET; or `probe`: the internal probe's own reads,
+see "Customer-experience probe"), and the colo as text,
 and the status, latency in ms, request bytes, response bytes and the
 sampling weight as numbers; sum the weight to estimate request counts.
 A run of reads from Usenet (cache misses) is a point of kind `cold`,
@@ -2750,6 +2774,15 @@ colo still in `blob5`:
   the assembled size once planned); `unknown` if it was not available,
   including UploadPart, which does not know the whole object size. This does not disclose the exact object size or indicate that a
   range fanned out.
+- `blob8`: the serving tier of the response's first piece, which sets
+  `double2` for a GET: `cache` (R2 cache hit), `safety` (R2 safety copy),
+  `cold` (Usenet read, verify, optional cache fill) or `list` (a
+  catalogue-only answer: listings and bucket location, CORS and versioning reads). Points of other operations (PUT, HEAD, fan-out
+  parents and children) carry no tier and keep five blobs. When a tier is
+  present, `blob6` and `blob7` are empty strings unless the request
+  failed, so `blob6 != ''` still selects failures only. A cache copy the
+  catalogue does not count reads as `cold`, because the cold path is tried
+  first. A range GET reports the tier of its first piece.
 
 With `GRANT_REFUSAL_REASONS=on` (off when unset or set to anything else),
 child grant refusals set `stage` `grant`, `err` `<Reason>` and `code`
@@ -2796,6 +2829,21 @@ GROUP BY minute, method, stage
 ORDER BY minute DESC, method, stage
 ```
 
+To see where small GET latency goes, group by serving tier (public S3
+GETs of at most 1 MiB; `double2` is latency in ms, `double4` bytes out):
+
+```sql
+SELECT blob8 AS tier, blob5 AS colo,
+       SUM(_sample_interval * double5) AS requests,
+       quantileExactWeighted(0.95)(double2, _sample_interval * double5) AS p95_ms
+FROM velmora_requests
+WHERE timestamp >= NOW() - INTERVAL '1' DAY
+  AND index1 = 'req' AND blob2 = 'GET' AND blob4 = 's3'
+  AND double1 IN (200, 206) AND double4 <= 1048576 AND blob8 != ''
+GROUP BY tier, colo
+ORDER BY requests DESC
+```
+
 The empty-stage filter omits older points. To include 503s (for example,
 byte-budget exhaustion), use `blob3 = '5xx'` instead of `double1 = 500`.
 To inspect failures inside admitted sub-requests, query `blob4 = 'sub'`
@@ -2805,6 +2853,42 @@ point, including later sub-range failures on the front request, do
 not change its HTTP status or that point.
 
 [ae-sql]: https://developers.cloudflare.com/analytics/analytics-engine/sql-api/
+
+### Customer-experience probe
+
+`.github/workflows/cx-probe.yml` runs `tools/cx_probe.py` (both land in a
+follow-up change to the one that adds the route) every half hour
+on a GitHub-hosted runner in the US East, in the protected `production`
+environment. Each run signs 30 GETs and 6 HEADs of one 28-byte object
+(`velmora-cx-probe/fixture.txt`) with a read-only key on the primary S3
+host: about 1,440 GETs a day, so about 144 ENAM points a day at
+`METRICS_SAMPLE = 10`. It only reads. It has no state, creates nothing,
+and has nothing to clean up.
+
+The Worker writes the route `probe` (`blob4`) for a verified request on the
+bucket `velmora-cx-probe` (`PROBE_BUCKET` in `crates/velmora-bridge/src/metrics.rs`).
+A request that fails authentication is never marked, and the bucket name
+is unique, so tenant traffic cannot take the route. Every verified
+method on that bucket is marked. The bucket holds the fixture and
+nothing else, and no member data. If the probe only partly runs in a
+window (fewer than 100 ENAM GET points a day), the verdict is
+`INCONCLUSIVE`; with no probe ENAM point at all in the window the
+readback falls back to tenant traffic.
+
+Set up once (operator, admin token on the primary host; the `ro` key is the
+only value stored, as the `production` environment secrets
+`VELMORA_CX_PROBE_KEY_ID` and `VELMORA_CX_PROBE_SECRET`):
+
+1. `PUT /velmora-cx-probe` with the bearer, then a short-lived `rw` key
+   (`POST /_admin/keys`, `{"buckets":["velmora-cx-probe"],"perm":"rw"}`).
+2. Put `fixture.txt` (the exact bytes `cx_probe.BODY`) with that key,
+   then revoke it (`DELETE /_admin/keys/<id>`).
+3. Make the `ro` key the same way and store it as the two secrets.
+
+To stop the probe, disable the workflow first, then revoke the `ro` key
+(a revoked key under a running workflow fails the job every half hour).
+To roll the whole probe back, also delete the object (with a short-lived
+`rw` key), then the bucket, and remove the two secrets.
 
 ### CX readback
 
@@ -2818,20 +2902,38 @@ Analytics query.
 CF_API_TOKEN=... CF_ACCOUNT_ID=... python3 -I ops/cx_readback.py --days 7 --json cx.json
 ```
 
+- The internal probe (above) has its own route, `probe` in `blob4`, so
+  every figure on the `s3` route leaves it out. Its ENAM GET p95 becomes
+  the ENAM verdict once the window holds 100 ENAM GET points a day (fewer
+  is `INCONCLUSIVE`); with no served ENAM probe GET, the verdict uses
+  tenant tiers or the cold-run range below. The probe's object is read again and again, so its
+  p95 is a warm p95. Its failures are listed in the report, and its 5xx
+  are not in the customer error rates. Its `req.error.v1` points carry
+  `blob10 = probe`.
 - Latency is `double2` of 200/206 GETs and 200 HEADs on the `s3` route:
   the Worker's time to hand over the response head, without the
   client's round trip to the colo. ENAM is a fixed list of colo codes.
   Points carry no S3 operation, so GET includes bucket listings.
-- Points carry no cache tier either. Warm GET p95 is a range. `cold`
-  points are counted over the window widened by six hours on both
+- GET points carry the serving tier in `blob8` (`cache`, `safety`,
+  `cold`, `list`). Once tiers cover at least 95% of tenant GET weight,
+  tenant warm GET p95 uses only `cache` and `safety` points. Coverage
+  excludes untiered zero-byte GETs. Each tier-based verdict needs at
+  least 20 points in its own sample. The report adds a per-tier
+  table for responses of at most 1 MiB (p50/p95, slow share over 500 ms,
+  share of all slow requests) and a verdict `small_get_p95_ms_noncold`:
+  p95 of all-colo GETs of at most 1 MiB served by `cache`, `safety` or
+  `list`, target at most 500 ms. Fewer tiered points than that make the
+  verdict `NO TIER DATA`/`INCONCLUSIVE`, not a pass. Days recorded before
+  the tier shipped keep the old method: warm GET p95 is a range, with
+  `cold` points counted over the window widened by six hours on both
   sides, as a run is recorded when its read ends, so a day can be read
   only from 06:00 UTC the next day. A GET whose cold read starts more
-  than six hours after its response head is not covered. Each cold run could sit behind a sampled
-  point, so it drops the heaviest point weight: from the slow end for
-  the low figure, from the fast end for the high one.
-  Only a high figure within the target passes, only a low figure above
-  it fails, and anything else is `INCONCLUSIVE`. A latency query that
-  hits the row cap gets `TRUNCATED`, not a verdict.
+  than six hours after its response head is not covered. Each cold run
+  could sit behind a sampled point, so it drops the heaviest point
+  weight: from the slow end for the low figure, from the fast end for
+  the high one. Only a high figure within the target passes, only a low
+  figure above it fails, and anything else is `INCONCLUSIVE`. A latency
+  query that hits the row cap gets `TRUNCATED`, not a verdict.
 - 2xx points are sampled (`METRICS_SAMPLE`), so a quiet day has few
   latency points; the report gives the count.
 - Error rates leave refused fan-out children out of the denominator,
@@ -2903,6 +3005,42 @@ To look up an ID a member quotes:
 4. The `req` record gives the operation, status, duration, bytes and error
    class. Other lines from the same invocation (`cold read:`, budget lines)
    share its ray ID.
+
+## Where a PutObject spends its time
+
+A signed PutObject (not a copy, and not a body above one extent) that
+carries the request header `x-kofra-timing: 1` is answered with a
+`Server-Timing` header of whole milliseconds. Any other value of the header
+asks for nothing. It is sent on success only, after the request was
+authenticated, and it holds durations and nothing else. The header need not
+be signed. The public entry point adds its own timing to successful
+responses even without this header.
+
+| Hop       | What it covers                                                                              |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `auth`    | the signature, the key, the bucket, its grant and the replay flag (one catalogue read)      |
+| `gate`    | the restore gate, and for a conditional PUT the check of its condition (a catalogue read)   |
+| `budget`  | the wait for room in the byte budget before the body is read                                |
+| `blob`    | reading the body, sealing it and storing it in `SAFETY` (the first R2 write)                |
+| `hold`    | a conditional PUT's hold on the key (a catalogue write); 0 for any other PUT                |
+| `floor`   | raising the key's floor in the catalogue (a catalogue write)                                |
+| `record`  | sealing and storing the generation's recovery record in `SAFETY` (the second R2 write)      |
+| `refused` | only after a refused commit: the transaction the key's newer id or condition refused        |
+| `retry`   | only after a refused commit: removing the record and minting the next id                    |
+| `commit`  | the catalogue transaction that publishes the generation                                     |
+| `scheduled` | scheduling the queue notification under `waitUntil` after the outbox commit                 |
+| `jobs`    | sending the notification inline when the host has no background runner                      |
+| `total`   | the handler, from the first hop to the answer; the edge and the network are outside it      |
+
+The Worker answers after the safety copy, recovery record and catalogue
+transaction are durable. `scheduled` measures only the handoff. A failed
+send clears the sent mark for the dispatcher, and a lost task is retried
+when the mark ages out.
+
+After a refused commit the attempt starts again at `hold`, so `hold`,
+`floor` and `record` appear once per attempt. A hop that does no I/O reads as
+0 ms: the runtime clock only moves at I/O. Subtract `total` from the client's
+wall time to see what the network and the edge cost.
 
 ## KEK
 
@@ -3092,7 +3230,39 @@ health watch.
 
 The management plane serves `/usage` and `/usage/days` with `usage:read`.
 `TENANT_STORAGE_LIMIT_BYTES` is the default allocation reported for every
-managed tenant. It is set in bytes and does not impose a write-path limit.
+managed tenant. With `TENANT_QUOTAS=on`, the PostgreSQL catalogue enforces
+this allowance for published objects and retained object versions across
+the tenant's buckets. Managed customer bucket creation is capped at 100.
+If an operator assignment or a pre-existing tenant exceeds 100 buckets,
+publications return `403 BucketQuotaExceeded` until the bucket count is
+back within the limit. Open multipart parts are outside the published
+storage total.
+Set `TENANT_QUOTAS=from:<Unix milliseconds>` to enforce both limits for
+tenants created at or after the cutoff. Existing tenants created before
+the cutoff keep their current policy. The legacy operator path and the
+dedicated ops canary tenant are outside both rollout modes.
+
+Regardless of the quota setting, for managed S3 keys an absent bucket and a bucket
+outside the key's grants both return `403 AccessDenied`. A signed
+request with a grant on its own bucket proceeds normally.
+
+Apply the customer-quota migration before enabling the switch. Rehearse
+over-quota PUT, COPY and multipart completion and a successful overwrite
+at capacity on staging with `TENANT_QUOTAS=on` and the isolated PostgreSQL
+catalogue and allocation configured. Before activating in production,
+verify `seeded: true` from `GET /_admin/ops-snapshot` and check existing customer
+usage against both limits. Confirm that readiness before every release with
+quotas enabled. Unseeded counters temporarily refuse publication with
+`503 ServiceUnavailable`. A scoped customer's deletes can still free
+space at the limit. Set the protected production variable
+`VELMORA_TENANT_QUOTAS=on` only when every managed tenant is within both
+limits. If an existing tenant is above its allowance, pick a cutoff before
+creating the first tenant in the rollout. Confirm the catalogue creation
+times place the existing tenant before the cutoff and the new tenant on
+or after it. After the Worker that accepts this mode is live, activate with
+`VELMORA_TENANT_QUOTAS=from:<Unix milliseconds>`.
+Rollback by setting it to `off` through the same release workflow.
+
 Billing plans and download allowances are owned by the caller. The
 `downloads` snapshot shows bytes recorded since the start of the current UTC
 calendar month.
@@ -3121,15 +3291,7 @@ and some usage could be missing. If metering is interrupted or the Worker is
 rolled back across this change, hold billing for the affected interval
 until it has been reconciled.
 
-## S3 release staging
-
-The main push workflow packages the Worker entry module and Wasm once.
-The production job checks their SHA-256 manifest, deploys those modules
-to a per-attempt workers.dev staging Worker, and expects an unsigned
-root GET to return 403 with the S3 `AccessDenied` code. After the smoke
-passes, the job deletes the staging Worker and checks the same module
-digest and main tip before starting production. Both deployments
-disable Wrangler bundling. The run summary records both digests.
+## S3 release and preview staging
 
 When a production health check reports a Worker exception with HTTP 200
 or 206, check Workers Analytics for `scriptThrewException` by Worker
@@ -3138,15 +3300,8 @@ body fails. Compare the failure signature before and after deployment,
 and compare the shipped-file digests and version settings with the
 rollback target before attributing the exception to the release.
 
-When the main push run fails a test job, `ci-ok` fails and the
-production job is skipped, so main is ahead of the live Worker. Before
-merging a code change, confirm that the commit on main has the same tree
-as the pull request head that passed CI, and find the failing test. If
-the failure is unrelated to the change, release main with a separate
-documentation-only pull request, so the deployed change can still be
-attributed to one release. Do not re-run the failed main run.
-
-The staging script uses the empty D1 database `velmora-release-stage`,
+The preview staging script (`tools/staging_smoke.py`, run by
+`preview.yml`) uses the empty D1 database `velmora-release-stage`,
 the R2 buckets `velmora-release-stage-safety` and
 `velmora-release-stage-cache`, and the producer queues
 `velmora-release-stage-post` and `velmora-release-stage-verify`. Keep
@@ -3163,6 +3318,216 @@ staging catalogue and scoped test key.
 Use production smoke to verify supported operations and expected access
 controls. A deliberate 501 on the public endpoint counts against the
 customer error target even when it comes from a disposable test bucket.
+
+### Empty recovery site
+
+Use `ops/recovery_stage.py` when the recovery test needs an empty PostgreSQL
+catalogue and live queue consumers. It renders configuration and checks
+shutdown receipts offline. The preview database, shared preview buckets
+and production backup drill are unsuitable for this case. Run from
+`workers/s3-bridge` with matching source settings and an independently
+verified two-module release digest.
+
+```bash
+umask 077
+work=$(mktemp -d)
+stamp=$(date -u +%Y%m%d)$(openssl rand -hex 6)
+python3 -I ops/recovery_stage.py plan "$stamp" > "$work/site.json"
+```
+
+Keep one inventory throughout the run. Before allocating anything, confirm
+an isolated account, spare capacity, test-only backbones, expiry and a
+cleanup owner. Verify every planned name is unused. Use the private staging
+runner to provision only these resources. Fill in the account ID, Workers
+subdomain, tenant byte allowance and pool IDs from the verified inventory.
+Names and ID syntax alone cannot prove ownership or capacity.
+
+1. Prepare empty private SAFETY and CACHE buckets, four queues without
+   consumers, and a fresh PostgreSQL instance with its own roles. Follow
+   `pg/README.md` for fresh schema setup, verification and app access.
+   Use uncached writer and reader pools on that database. Leave both restore
+   IDs null until restoring. Keep the source pool IDs for rollback.
+2. Render the fenced config first. Run the pinned Wrangler dry run in a
+   clean environment with an empty env file. Verify the outgoing module
+   digest again, excluding Wrangler's README. Do this for every phase.
+
+```bash
+python3 -I ops/recovery_stage.py render "$work/site.json" "$release" "$digest" > "$work/fenced.json"
+touch "$work/empty.env"
+node_modules/.bin/wrangler deploy --dry-run --env-file "$work/empty.env" \
+  -c "$work/fenced.json" --outdir "$work/out"
+rm "$work/out/README.md"
+test "$(python3 -I tools/release_digest.py "$work/out")" = "$digest"
+```
+
+3. Use only a verified staging deployment path. Inject fresh `ADMIN_TOKEN`,
+   `VELMORA_KEK_1`, both management token hashes and `NNTP_PROVIDERS` as
+   secrets. Keep them stable through restore. Require TLS, two independent
+   test backbones and a private group matching the generated `NEWSGROUPS`.
+   Confirm the actual version, traffic, signed host and bindings after
+   each change. The Worker uses strict validation and catalogue permits.
+   There is no cron. Confirm zero consumers while fenced. When serving,
+   [recover a refused notification](#recover-a-refused-notification-without-cron)
+   with one private dispatch.
+4. Only on the empty source, render with `--phase seed`. No keys may exist.
+   Run the first [usage recount](#usage-counters-and-metrics) manually
+   until the snapshot shows seeded counters and zero live objects. Stop
+   on no progress. Then `--phase serve` enables quotas, management and
+   three consumers. Check the private provisioner's binding to `MgmtEntry`
+   with `GET /v1/readiness` before provisioning. Record the three new
+   consumer IDs against their queue IDs. Verify one attachment per lane to
+   this Worker, none on the DLQ. Keep admission closed until these checks
+   pass. Never add consumers separately after Wrangler has attached them.
+   Start each serve from verified zero attachments. If attachment fails
+   partway, detach and drain the recorded subset as below before trying
+   serve again.
+
+#### Check storage without billing traffic
+
+This site uses PostgreSQL permits and storage quotas. It deliberately has
+no `PERMIT_GATE` Durable Object for [tenant traffic](#tenant-billing-traffic).
+Readiness can pass while authorized `GET /v1/tenants/{t}/usage` and
+`/usage/days` for that tenant return 503 `service_unavailable` on a traffic
+read. The aggregate needs download totals even to return storage. Traffic
+flush and coverage errors can appear in logs. Do not retry those reports,
+infer zero traffic or use this site for billing. Stop if the caller needs
+traffic reporting. Never substitute a shared binding.
+
+Through the private management entry, check the tenant's
+`limits.storage_bytes` and page through `GET /v1/tenants/{t}/usage/buckets`
+with `usage:read`. Compare each bucket's `stored_bytes` and `object_count`
+with the ledger and reconcile site totals with seeded
+`GET /_admin/ops-snapshot` counters. Repeat after restore, rollback and
+deletion. For a quota check, fill a disposable allocation exactly and try
+another key. Require 403 `StorageQuotaExceeded`, absence of that key and
+unchanged counts. A 503 on a required operation stops the drill.
+
+#### Recover a refused notification without cron
+
+A successful PUT can leave a committed extent when the POST queue refuses
+its notification. Keep the acknowledged write. Do not repeat the upload.
+
+1. Pause new client work. Stay in **serve** with replay complete, healthy
+   consumers and no concurrent shutdown or dispatcher. Record the expected
+   generation and extent from `GET /_admin/objects/{bucket}/{key}`, the
+   outbox and `last_dispatch_at` from `GET /_admin/status`, and the four
+   queue inventories including delayed and in-flight work. On the isolated
+   catalogue check the matching `outbox` row by `extent_id` and
+   `generation_id`. For a refused send require `stage = 'post'`, due
+   `next_at` in Unix ms, no lease and null `sent_at`. A fresh sent mark
+   suppresses immediate resend for one hour, extended by backlog up to
+   24 hours. Never clear it or advance the clock.
+2. After queue recovery, allow **one** invocation for the single expected
+   stalled extent. Stop on unrelated work, missing evidence or insufficient
+   capacity. Dispatch is site-wide. It can select 20 batches of 100 due
+   rows and also runs maintenance. Use a single-use private runner bound
+   as `SITE` to this site's verified default Worker entry. Confirm the
+   runtime supports scheduled delivery through that binding first.
+   `MgmtEntry` cannot dispatch. Without that private capability, stop.
+   Record the attempt before calling and disable automatic retries.
+
+   ```js
+   await env.SITE.scheduled({ scheduledTime: Date.now(), cron: "*/5 * * * *" });
+   ```
+
+   The cron string is event metadata. Install no schedule or HTTP trigger.
+   Remove the private caller after the attempt, including on failure.
+3. Check for an advancing dispatch timestamp and durable stage change.
+   Allow at most 180 seconds total for this one-extent check, including
+   the 120-second verification delay. Check after dispatch and after the
+   recorded due time. A handler return, queue ack or timestamp alone
+   cannot prove completion. On no progress, timeout, ambiguity, retry
+   exhaustion or dead letters, stop with clients held. Preserve the row,
+   queues and safety copy for reconciliation. Never loop the dispatch.
+4. Require the original generation exactly once, every expected extent
+   `done`, no lease, and matching GET bytes even after repeated delivery.
+   Require `dead` zero and no `post`, `verify` or `release` counts in the
+   status outbox (zero stages are omitted). Confirm zero POST, VERIFY,
+   AUX and DLQ backlog, including delayed messages and in-flight work.
+   A delayed verification can be invisible in queue depth. Check these
+   conditions before deleting samples. Then follow the shutdown sequence.
+
+#### Stop a serving site before maintenance
+
+Use this sequence on **either** branch, including rollback and teardown.
+Wrangler 4.161.0 skips an empty consumer list. Deploying a fenced config
+leaves existing consumers attached, and maintenance can acknowledge a
+delivery without doing the work.
+
+1. Serialize changes to the site. Stop clients, retries, dispatch and
+   management writes. Hold admission closed independently of the Worker.
+   Record the acknowledged object and access ledger, pending outbox work,
+   backlog including delayed messages, dead letters and delivery leases.
+   Preserve queued work. Do not purge queues or infer completion from an ack.
+2. Have the private runner compare its saved creation and serving receipts
+   with fresh, complete observations. Both JSON files below contain
+   `account_id`, `worker` and `queues` keyed by all four planned names.
+   Use the following fields per queue (IDs are the recorded hex IDs).
+
+   | File | Each queue | Additional top-level fields |
+   | --- | --- | --- |
+   | `owned.json` | `queue_id`, `consumer_id` (null for no owned consumer, including DLQ) | None |
+   | `observed.json` | `queue_id`, `backlog`, `in_flight`, `consumers` | `clients_stopped` (boolean), `active_writes` |
+
+   Supply nonnegative counts, including the DLQ backlog. Normalize each
+   verified default Worker attachment to `{"type":"worker","script":"<worker>","consumer_id":"<id>"}`.
+   Use `[]` only for confirmed absence. Never omit other attachments, assume
+   zero for unknown activity or reconstruct ownership from names.
+
+   ```bash
+   python3 -I ops/recovery_stage.py shutdown "$work/site.json" "$work/owned.json" "$work/observed.json"
+   ```
+
+3. Exit 3 means **stop the transition**. With the serving version still
+   active, have the runner recheck ownership and explicitly detach each
+   listed pair using `DELETE /accounts/{account_id}/queues/{queue_id}/consumers/{consumer_id}`.
+   Journal each result. Wait for in-flight deliveries, background tasks,
+   write transactions and leases to finish. Re-list and rerun the check.
+   On interruption or ambiguous failure keep admission closed and start
+   again from fresh observations. Only remaining matching IDs are listed.
+   Invalid input or an unexpected attachment gives exit 2 and no plan.
+   Stop on timeout, missing evidence or a change of ownership.
+4. Require exit 0 and `drained: true` **before** deploying maintenance on
+   the current pools. This checks supplied observations only. Pending and
+   dead-letter counts may remain. Reconcile them against the ledger and
+   retention window. Verify zero attachments again, no writers or jobs in
+   flight, and a refused signed test write (503, unchanged catalogue)
+   before changing either binding. During final teardown after revocation,
+   expect 403 for the retired signer and verify the maintenance fence
+   separately with a refused admin recount (503). Keep admission closed
+   throughout.
+
+#### Restore, return or dismantle
+
+1. Restore only this site's backup to a separate database. Follow the
+   PostgreSQL restore procedure above on that database. Apply any pending
+   migrations, require `ops/pg-migrate.sh <file> --verify` to pass and
+   `--pending` to be empty, then run `ops/pg-restore-arm.sql` as the
+   migration role. Confirm `restore_state` is `replaying` on the target
+   alone **before** pointing either binding at it. Verify the two new
+   uncached pool origins and roles.
+2. Add the restore pair to the inventory. Switch both bindings together
+   under `--restored` with the default fence. Keep the same catalogue ID,
+   buckets, queues, keys and KEK. Verify the pair, write fence and zero
+   attachments. Replay from the backup start under maintenance. Require
+   clean completion and `restore_state` of `complete`. Never seed a restore.
+   Only then use `--restored --phase serve` once. Record and verify the
+   attachments as for source serve. Keep clients stopped while checking
+   acknowledged object counts, bytes, duplicates, expected denials and
+   pending work. Stop and reconcile any discrepancy before cleanup.
+3. For rollback, repeat the full stop sequence on the restored site.
+   Return only if the original holds every acknowledged change and there
+   are no divergent writes. Otherwise stay fenced. Switch both bindings
+   back under the source fence, verify, then use source serve once and
+   repeat the attachment, content and denial checks.
+4. Only after recovery checks pass, finish owned multipart cleanup,
+   delete test objects, verify absence, revoke test keys and verify denial.
+   Repeat the stop sequence. Resolve remaining work before dismantling.
+   Disconnect the private caller, remove the Worker, then owned queues,
+   pools, disposable databases, test backups and buckets. Preserve the
+   independent backup. Verify absence by ID, record retained copies and
+   retry only unresolved owned resources. The scheduled sweep covers
+   Workers only.
 
 ## Deferred part stamps
 
@@ -3229,12 +3594,54 @@ at its end and reads back that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
 
+The replay's findings stay in `replay-evidence.jsonl`: each id an answer
+lists, once, synced before the call counts as progress. The file is mode
+0600 in the 0700 `--work` directory, and the drill refuses to read or
+extend one that group or others can read. It holds extent and
+generation ids, recovery blob names and bucket owners, never a bucket
+name or an object key. Teardown deletes the branch, the Worker and the
+run's secrets but keeps this file and `state.json`, so the findings
+outlive the run; no link can be added once the branch is gone. A pass
+with no `exit` line was cut off and proves nothing, and `state.json`
+shows no `replay_exit` until a pass ends.
+`unlisted` counts the ids a total had beyond the 100 a call lists, per
+pass (one piece can count in both passes); they stay unresolved.
+`held_missing` names extents, not versions, so after the last pass the
+drill links each one to every version that uses it on the restored
+branch (`generation_extents`, with the version's state and its bucket's
+owner) and appends that to the same file, synced per batch. It links
+only on the branch keyed to this run's catalogue once the replay has
+ended, and links made before a later pass do not count. Anything else
+stays unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links`
+says why (`stopped`), every piece not linked stays unresolved, and the
+replay's own exit status alone decides the run. Delete the directory
+once the findings are dealt with.
+
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
 `kofra_migrate` (used only to log in once on the new branch with the
 inherited password and set a fresh one there: production passwords
 never change), the Cloudflare account and token in the environment, and
 for a production drill also `kofra_ro`'s file and the KEK escrow file.
+
+Before reserving a drill bucket or taking a release lock, run the local
+preflight from the same checkout that will run the drill. Copy the
+`S3 release modules SHA-256` value from the matching production build
+summary. The artifact ZIP has a different digest.
+
+```
+python3 ops/dr_drill.py preflight --release <pre-merge release dir> \
+  --expect-digest <release module digest>
+```
+
+The command reports the repo-local Wrangler version and the module digest.
+It needs `psql` on `PATH` and the lockfile dependencies installed with
+`npm ci` in the Worker directory. It takes no credentials and creates no
+cloud resources. Both `rehearse` and `drill` repeat the local checks before
+creating a run directory. `drill` requires `--expect-digest` and checks the
+archive again just before using it with the production escrow. Pass the
+same digest to `rehearse` to verify its archive as well.
 
 ### Staging rehearsal
 
@@ -3270,9 +3677,9 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
    again and replays from the restore point: the same calls, sums and
-   exit status as `catalog-replay.sh`, but the answers (which can name
-   buckets and objects) are reduced to counts in memory and never
-   written to a file. The
+   exit status as `catalog-replay.sh`. The log and `state.json` hold
+   counts only; the ids an answer lists (never a bucket or object name)
+   go to `replay-evidence.jsonl` (see above). The
    restored branch has the source branch's (rotated) passwords, so the
    fresh ones are set with those. A replay whose only finding is
    `held_missing` runs again from 0, as step 4 of the Restore asks;
@@ -3302,6 +3709,7 @@ settled. It needs `VELMORA_DRILL_PRODUCTION=yes`.
 ```
 VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
   --planetscale-env <file> --release <pre-merge release dir> \
+  --expect-digest <release module digest> \
   --pg-app <file> --pg-migrate <file> --pg-ro <file> \
   --kek-file <escrow file> --safety-bucket <production SAFETY bucket> \
   --cache-bucket velmora-release-stage-cache
@@ -3342,14 +3750,372 @@ and goes at teardown.
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
 and token, so a `PGSERVICE` or a Wrangler name override in the
-operator's shell cannot point it at production. Only counts leave the run:
-the replay's answers can name buckets and objects, so they are reduced
-to counts and list lengths in memory and never written.
+operator's shell cannot point it at production. The log and `state.json`
+hold counts only. The replay's answers can name buckets and objects:
+no bucket name or object key is written anywhere, and the ids they list
+go only to the private `replay-evidence.jsonl` described above, which
+outlives teardown.
 
 Cost: one PS-10 branch per restore for about an hour, two for a
 rehearsal (plus the probe below). The drill copy is temporary under the
 same rules as a release restore proof: fresh credentials, counts and
 ids only, deleted and read back the same day.
+
+### Comparing a catalogue with the ledger and the records
+
+`pg_inventory.py` compares one catalogue snapshot with the writes a
+ledger confirmed and with the recovery records, offline. It names no
+bucket, key, account or access key.
+
+```
+python3 ops/pg_inventory.py --pg-env <kofra_ro.env> --ledger <ledger.jsonl> \
+  --records <records.jsonl> [--offsite <offsite.jsonl>]
+```
+
+Inputs, all private to the operator, cut in this order:
+
+1. `--ledger`: what confirmed the writes recorded, up to the moment T.
+   Never read it from the catalogue.
+2. `--pg-env`: a `kofra_ro` connection to a catalogue that no longer
+   changes, such as a branch restored to T. Never point it at the live
+   database. The tool reads everything (facts, key floors, write
+   intents, revocation rows, article plans) in one
+   read-only `REPEATABLE READ` transaction, so all of it comes from one
+   snapshot.
+3. `--records`: the complete, opened listing of the safety bucket,
+   listed after T. See the listing formats below.
+4. `--offsite` (optional): the names the off-site copy holds, of the
+   same families. A name in both copies verifies no contents.
+
+A recovery listing is one pass over the safety bucket, with its rows in
+the order the bucket lists names. Its header names the format, and its
+closing row counts exactly the kinds that format holds:
+
+| Format | Holds | Best result |
+| --- | --- | --- |
+| `velmora-recovery-listing/2` | Generation records, tombstones, segments, article plans (`art/`) and key revocations (`rk/`). | `confirmed` |
+| `velmora-recovery-listing/1` | Generation records, tombstones and segments. | `unknown` |
+
+`pg_inventory.py` and `link_ledger.py` refuse a listing, and compare
+nothing, when:
+
+- it has no closing row, or the closing row counts other kinds than its
+  format holds, or another number of rows than were read;
+- it lists a name twice, lists names out of order, or names one
+  generation or tombstone id under two names;
+- an object in it names one field twice;
+- it holds a kind its format does not, such as a plan record in a `/1`
+  listing;
+- a recovery integer is outside the JSON safe range or its bridge
+  field's range (times are signed, sizes and offsets unsigned, counts
+  and sequence numbers unsigned 32-bit, key mode unsigned 8-bit), or
+  a head's total extent count overflows 32 bits;
+- a segment in it is sealed and not opened.
+
+A `/1` listing is read but never passes. It cannot show plan or
+revocation records, so the report has `listing_lacks.plan` and
+`listing_lacks.revocation`, and `collect_again` names what is missing.
+Collect the whole listing again as `/2`, in one pass. Rows from a
+second pass cannot be added to an old listing, because the closing row
+counts one pass.
+
+Each input's `cutoff_ms` is the operator's clock when it was cut, and a
+listing cut before the ledger is refused. Ids and recorded times come
+from Worker clocks that can be 30 days off either way, so no timestamp
+includes or excludes a record. A record's time is only compared with
+the rows the same request stored at the same clock reading.
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `confirmed` | 0 | The snapshot agrees with the confirmed facts. All comparisons passed. Settled records can lack a matching row (see below). |
+| `unknown` | 2 | The snapshot cannot settle a fact. Nothing is shown wrong, and nothing is confirmed. |
+| `wrong` | 3 | Intact evidence contradicts the snapshot: a confirmed write it lacks, a missing or mismatched record, a record whose content is not the snapshot's, a revoked key that still has access, a piece of another account, an open upload that names a piece of another bucket. |
+| `damaged` | 4 | A record cannot be read, such as a format-2 record whose segments fail. That object's recovery is not judged. |
+| refused | 1 | An input is unreadable, cut short, or out of order. Nothing is compared. |
+
+`wrong` outranks `damaged`, which outranks `unknown`. The report counts
+each item once per finding, with its bytes. `bytes_unknown` counts the
+items whose size nothing records; they are never counted as zero.
+`settled` counts records that other evidence explained, such as a
+record under a newer version of its key in a bucket without
+versioning, which can never commit, and pieces the bridge took out of
+their upload (`discarded_piece`, below).
+
+**Verifying a generation's content requires a matching version row.** An older retry
+without a row can be settled under a newer unversioned write.
+`records_under_a_newer_version` explains why it cannot commit. It
+does not verify that retry's content. Its generation id must still
+match its path. A mismatch is `recovery_wrong_version`, even then.
+
+A generation record's bucket must be the snapshot's bucket of its version,
+whoever owns it: the same id, wrapped bucket key (compared by SHA-256,
+never shown), key version, `disposable` and creation time. The bridge
+sets them only when it creates the bucket. A difference is
+`recovery_wrong_bucket`, with the fields that differ: the record is
+not the evidence of that version. Replay does not refuse it for this.
+It checks only the bucket's id, skips a record whose bucket name
+another id holds, and keeps a bucket row that already exists, so a
+record that differs in creation time alone restores into that bucket.
+The record's headers, user metadata and checksum must be the snapshot's
+(`recovery_stale` names them). Each extent
+a generation record holds (format 1, or the opened segments of format 2)
+must match the snapshot's piece: its plaintext and ciphertext digests,
+media header, wrapped file key and sizes. A difference is
+`recovery_wrong_content`, with the fields that differ. A plan record's
+articles must expand to the snapshot's plan. They are compared by the
+check digest a packed plan carries (`plan.rs` `check_of`), computed from
+the snapshot's article rows when the plan is not packed. A seeded plan's
+packed form and parity addendum must equal the snapshot's, and the
+record's articles must match its own packed form. Each failed check is
+counted under `recovery_wrong_plan`. An explicit packed form is never in
+the record: the replay packs the rows again. The tool trusts the check
+digest a packed form claims; the bridge checks it again when it expands
+the plan.
+
+**Record times.** A tombstone is stored at its delete's clock reading,
+and its id is minted at or above it. The delete marker it is, or the
+generation its delete retired (`deleted_by`), holds the same reading.
+Any other time is `recovery_wrong_tombstone`, and its deletion is also
+`recovery_missing.tombstone` when a replay needs the record (below). A
+tombstone whose marker or retired generation is on another bucket or
+key, or whose id is a version that is no delete marker, is
+`recovery_wrong_tombstone` too: a matching time on another key proves
+nothing. A revocation record and the key's
+`mgmt_keys` row hold one reading when one request revoked it, and a
+retry rewrites both at its own. Two revokes that race can leave either
+reading in either place, so a difference is `revocation_time_unproven`.
+
+**Tombstones a replay needs.** In a bucket without versioning, a
+replay deletes the key for any newer tombstone, so a later delete
+covers an earlier one. With versioning, the tool replays the key's
+records as a replay into the bucket set `Enabled` does
+([Restores](#bucket-versioning)): every version, then each tombstone
+whose id is above all it listed. Deleting a key's entries by their ids,
+newest first, shows each entry below in turn, so the tool compares the
+replay with every version and marker the snapshot lists, markers under
+a newer version too. A replay drops such a marker: once the versions
+above it are deleted, the replayed key reads the version under it
+where the source answered `NoSuchKey`. A missing tombstone is
+`recovery_missing.tombstone` when the snapshot lists its marker, or
+when it changes a replay that already differs from the snapshot. A
+removed marker is `marker_removal_unrecorded` even under a later write:
+a restore from a branch saved before the removal keeps it, and the same
+rows fit a history where the branch was saved after it. Its tombstone
+puts back only what the snapshot no longer lists, so its loss is not
+`wrong`. A difference no record can hold is `unknown`, never
+`confirmed`.
+
+**Owner mapping.** A version's owner is the snapshot's: the account of
+its bucket. A generation record names the owner its bucket had when the
+record was written, and a reassignment moves the bucket afterwards with
+an `m/oc/` record that this listing does not hold. So a record that
+names another owner of the same bucket (same bucket id) is
+`owner_unconfirmed`. A record of another bucket, or whose layout path
+and contents name two owners, is `wrong`. The bridge stores every
+account's records under one layout (`RECORD_LAYOUT`): `m/` when flat, or
+`m/x/t_0000000000000000/` when `tenant`. Neither path names an owner, so
+only another `m/x/<tenant>/` directory can disagree with a record's
+contents. The synthetic owners in the
+tests prove how the tool reads a mapping, never who owns anything in
+production.
+
+**Keys and revoked access.** The ledger confirms each access key with
+the account it acts for, its status, its key version and whether its
+secret is held wrapped (`key`). A key the snapshot holds for another
+account, or without its wrapped secret, is `wrong`. The tool reads the
+wrap's form only, never whether it opens: that needs the KEK. A wrap is
+the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
+(`crypto.rs` `wrap_secret`). The secret of a key the admin or management
+plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
+scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
+of another form is `missing_wrapped_key`. One the ledger
+never confirmed is `missing_from_ledger.key`. A revocation is
+confirmed only by the key's `mgmt_keys` row with the key absent. A
+missing key proves absence, not revocation. A key revoked by its row
+but present, or with a grant, is `wrong`.
+
+**Open uploads.** No version places the parts of an open multipart
+upload until Complete, so the upload alone holds them. The bridge stages
+every piece of a part in the upload's own bucket (`uploads.rs`
+`part_statements`), and only such a piece is held: it is not
+`orphaned_piece`. The tool checks a part's first piece (`upload_parts`)
+and each further piece (`upload_part_extents`) on its own. A piece in
+any other bucket, of another account or the same one, is
+`foreign_upload_piece`, `wrong`: the upload cannot complete with it,
+and such a reference holds nothing. That piece is also `orphaned_piece`
+unless a version, or an open upload of its own bucket, holds it. An
+aborted or completed upload holds nothing: a completed upload's pieces
+are its version's. A held piece the ledger never confirmed is
+`missing_from_ledger.piece`.
+
+**Parts taken out of an upload.** A part sent again under its number,
+an abort, and a Complete that leaves a part out each take pieces out of
+their upload. The batch that does so queues a `delete_safety` and a
+`shred_key` row (`gc`) for each piece (`uploads.rs`
+`gc_staged_parts`), and the safety copy stays until garbage collection
+deletes it, no sooner than `ORPHAN_GRACE_MS` later. A staged piece that no version
+or open upload holds, with an open `delete_safety` row and a shred
+still queued (an open `shred_key` row) or run (a closed one, and no
+wrapped file key), is `discarded_piece`: counted under `settled`, apart
+from the findings. A closed `shred_key` row does not show that the key
+went. Garbage collection closes it in the batch that removes the key,
+and a replay closes the open rows of each piece it publishes again
+without running them (`replay.rs`), so a version places that piece. A
+closed row beside a key still held, on a piece no version places, is
+a history no writer leaves. Nothing else proves a discard: not a piece's
+age, its staged state, a `delete_safety` row alone, one marked done
+while the safety copy is still held, a closed `shred_key` row beside a
+key still held, or another kind of cleanup row. Such a piece stays
+`orphaned_piece`. A discarded piece whose shred ran has no key, so it is
+also `missing_wrapped_key` until garbage collection deletes its safety
+copy. A piece that a version the ledger confirms
+places is never discarded: its version was lost. Garbage collection
+keeps a discarded part while the key of its upload carries an
+unpublished mark (`gc.rs` `dropped_parts`, point 7). For a part sent
+again or a further piece, whose upload no row still names, any key of
+the bucket that had an upload counts. Such a piece is
+`discard_unproven`.
+
+Each unknown, the histories it cannot tell apart, and the evidence that
+settles it:
+
+| Finding | Cannot tell apart | Settled by |
+| --- | --- | --- |
+| `unpublished_record` | A save still committing, or one lost or refused (`unpublished_floor`, `open_intent`, `no_trace`). With `floor_above`, a later write raised the floor, so this save can no longer commit. Nothing shows that the later write succeeded. With versioning `Enabled`, replay can add it below later versions unless the saved catalogue already blocks it. | The ledger confirms the save: `wrong`, it was lost. A newer version of the key in a bucket without versioning: settled. |
+| `floor_without_record` | A raised floor whose record was never stored, or one the listing lacks. | The write committed in the snapshot, or a fresh listing. |
+| `open_write` | Stored slices whose request still runs, or died. `no_generation`: no generation id yet. | Nothing in this snapshot. Rerun later. |
+| `tombstone_unconfirmed` | A delete whose batch failed, or one that commits after T (`live_version_below`). A tombstone stored after T, or a lost floor (`above_floor`). A bucket made after T, or one the snapshot lost (`bucket_absent`). | The ledger confirms the delete: `wrong`. The delete committed in the snapshot. For `bucket_absent`, the ledger confirms the bucket: `wrong`, the snapshot lost it. |
+| `owner_unconfirmed` | The record's owner had the bucket when the record was written and it moved since, or the record is wrong (`record_names_another_owner`). | The owner change record that moved the bucket to the snapshot's owner. Without one, the record is wrong. |
+| `revocation_unconfirmed` | The key is present: its revocation failed, is pending, or came after T. Its grants are counted and not confirmed. | A revocation row beside the present key: `wrong`. The key absent with its row: confirmed. |
+| `revocation_unproven` | The key is absent and no row records its revocation: revoked before T, or created and revoked after. A missing key proves only absence. | The key's `mgmt_keys` revocation row, or the ledger's revocation. A key from before the management plane has neither. |
+| `revocation_time_unproven` | Two revokes of the key that raced, or a wrong record or row. | Nothing: a revoked key is never revoked again, so neither is rewritten. |
+| `tombstone_time_unproven` | A tombstone minted above its clock reading whose delete retired nothing, such as a delete that found nothing left, or a wrong record. A delete from before `deleted_by` (migration 0017) names no tombstone, so its tombstone lands here too when minted above its reading. | Nothing offline: no row holds its time. |
+| `plan_unconfirmed` | A plan record at another revision than the snapshot's (a repost after T, or a rewrite pending or lost), one of a piece the snapshot lacks, or an unposted plan without its record. | The snapshot's plan at the record's revision. The same articles confirm it, others are `wrong`. |
+| `segment_without_head` | Segments of a failed Complete, or of a head stored after the listing. | A fresh listing that holds the head. |
+| `offsite_only` | A record only the off-site copy holds: removed when its publication was refused, or lost. | Its version in the snapshot: `wrong`, the safety copy lost it. |
+| `listing_lacks.*` | A `/1` listing: whether the snapshot's plans and revocations have their records. It counts the snapshot's plans or revocations. | A `/2` listing of the same bucket. |
+| `missing_from_ledger.*` | A row committed after the ledger was cut, or never confirmed. | A ledger cut after that commit. |
+| `floor_above_ledger` | A floor raised over the one the ledger confirmed: a write or delete in flight at T, refused, or a delete another delete beat to the key (`record_listed`), or one that stopped before its record (`no_record`). A delete that finds nothing stores nothing. | A ledger cut after that write or delete. A floor below the ledger's stays `wrong`. |
+| `marker_removal_unrecorded` | A delete marker removed by a `versionId` delete or replaced while `Suspended` (the row stays, without its flag). No record holds a removal, as [Known limit of record replay](#bucket-versioning) says: a replay of the records puts the marker back unless a newer entry hides it, and a restore from a branch saved before the removal keeps it under any later write. Its bytes are the versions listed below it. | Nothing offline: no input tells when the branch was saved. After a restore, compare the key's versions with the source and delete by `versionId` each marker the source no longer lists. |
+| `replay_differs` | A version deleted for good or replaced while `Suspended`, which a replay publishes again (`version_removed`); a null version or marker, which a replay into the bucket set `Enabled` lists under its own id (`null_version`); a marker under a newer version, which a replay drops (`marker_dropped`); a stored tombstone that replay adds as a marker without a snapshot row (`marker_added`, zero bytes, no proof the delete committed); or a difference none of these names (`other`, bytes unknown). Its bytes are that entry's, or for `marker_dropped` the versions listed below the marker. | Nothing offline. Restore the bucket from a branch, or check its versions after a replay. |
+| `discard_unproven` | A part taken out of its upload, or one a Complete still in flight names in a record a replay would publish. | An acknowledged write or delete of the key, which takes the mark away. The record in a fresh listing, and the ledger's answer for its version. |
+
+### Judging the links against the ledger
+
+The drill's own link summary can look clean while the restored
+catalogue lost a version, so after a drill compare its evidence with
+an independent ledger, offline:
+
+```
+python3 tools/link_ledger.py --work <drill dir> --ledger <ledger.jsonl> \
+  --records <records.jsonl>
+```
+
+Inputs, all private to the operator:
+
+- `--work`: the drill's run directory, after the replay ended and the
+  links were written. It needs `state.json` and `replay-evidence.jsonl`.
+- `--ledger`: the confirmation ledger in `pg_inventory.py`'s format,
+  written by whatever confirmed the writes, never read from the
+  catalogue.
+- `--records`: the opened recovery listing in `pg_inventory.py`'s
+  format, complete and cut after the ledger. A generation absent from
+  the ledger is `pending`. It may have committed after the cutoff,
+  still be in flight or have failed. Check a later independent ledger
+  for confirmation.
+  A `/1` listing gives at most `unknown`, with `listing_lacks` and
+  `collect_again`, as above.
+
+It prints one JSON line of counts and names nothing:
+
+| Result | Exit | Meaning |
+| --- | --- | --- |
+| `confirmed` | 0 | Every missing piece links to exactly the versions the ledger confirms. |
+| `unknown` | 2 | The evidence cannot settle it yet: a drill or replay that did not finish (`drill_unfinished`, `replay_unfinished`), unlinked pieces, writes the ledger does not confirm (`pending`), a piece two accounts claim (`ambiguous_owner`), or a linked version's record of another owner of the same bucket (`owner_unconfirmed`). |
+| `wrong` | 3 | Intact evidence shows a wrong link: a lost or extra version, a stale state, a version of an account that no evidence names as the piece's owner (`foreign_account`), a piece no record explains (`unknown_piece`), a linked version without its record (`record_missing`) or with a record that omits the linked piece or names another bucket, key or id, or any record whose path and contents name two accounts or two ids (`record_mismatch`). Recovery is wrong. |
+| `damaged` | 4 | The records listing is damaged evidence. Recovery is not judged. |
+| `refused` | 1 | An input is missing or cannot be read or decoded (see below), the ledger or listing is truncated, repeated, out of order, ambiguous, or older than the ledger, or the ledger places a piece without saying whose it is. |
+
+A replay passes only when both of its own records say it ended clean.
+`drill_unfinished`: `state.json` does not hold `replay_exit` 0, so the
+drill stopped, failed or still runs, or the run has no `state.json`.
+The latest pass in `replay-evidence.jsonl` must start for the catalogue
+in `state.json` and end with exit 0 under the same positive integer pass
+number. If either number is missing or `null`, an earlier success cannot
+confirm the latest pass. As with an exit alone or another catalogue's
+pass, the report shows `replay_unfinished` and `null` totals, even when
+the saved piece count is zero.
+If interrupted, finish the replay before running `link_ledger.py` again.
+
+A clean last pass can follow one that found missing pieces. The tool
+checks the piece count across passes against `replay_links` in
+`state.json`. If the counts disagree or the summary is missing, the
+report stays unconfirmed (`incomplete_evidence` or `unlinked`). Check
+that the state and the full evidence file came from the same run.
+
+An incomplete piece list makes `pieces` and the link totals JSON `null`.
+If the list is complete but some links are missing, `pieces` still
+counts the list. The totals `linked_versions`, `affected.versions` and
+`affected.bytes` stay `null` until the links are known. A verified empty
+list reports zero.
+
+An input that cannot be read is refused, with exit 1 and the line
+`{"result": "refused", "reason": "an input cannot be read or decoded"}`:
+a ledger or listing that is missing, a directory, or not UTF-8, a
+`state.json` that is not JSON, or a `replay-evidence.jsonl` readable by
+group or others. The line names no path and quotes no input, so find
+the input by checking each one.
+
+A piece's possible owners come from the ledger and intact pending
+records that name it. A record whose generation id or named account
+disagrees with its path supplies no owner or pending link.
+A piece belongs to one account, so two candidates mean one source
+is wrong, and the tool cannot say which: `ambiguous_owner`,
+whichever record is listed first. The ledger's piece facts, or a fresh
+listing without the stray record, settle it. A record's path names no
+account under the bridge's layouts (see Owner mapping above).
+
+`damaged` means a format-2 record's segment is missing, truncated,
+from another record, or fails its head's digest. `damaged_record`
+counts such records. A damaged pending record leaves its pieces
+unknown. A piece only it could explain is `unattributed_piece`,
+not `unknown_piece`. That piece may be that
+record's own, so it says nothing against recovery. A wrong link stays
+`wrong` even beside damage, because it comes from intact evidence:
+the ledger, or an intact record. When `damaged_record` is in the
+findings, recovery has not been judged, whatever else the result says.
+List the records again from the safety bucket, open every segment, and
+rerun `link_ledger.py` before calling recovery right or wrong.
+`pg_inventory.py` run against the restored branch names the failing
+check, under `recovery_unreadable`. A segment that is still damaged in a
+fresh listing means a recovery record cannot restore its object: treat
+it as a durability fault, not as a drill result.
+
+### Checks CI omits
+
+CI's worker build runs `python3 -I -m unittest discover` in `tools`,
+`ops` and `ops/canary` with no PostgreSQL and no boundary records. It
+skips every class that needs them: `Catalogue` and `Histories` in
+`test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
+`LedgerLinkTest` in `test_dr_drill.py`, and `test_pg_inventory_boundary.py`.
+It never runs `segment_boundary.sh`. Run them before a change to
+`pg_inventory.py`, `link_ledger.py` or their tests, on a disposable
+local cluster that serves nothing else:
+
+```
+export VELMORA_TEST_PG_MIGRATE=1 PGHOST=<socket dir> PGPORT=<port> PGUSER=postgres PGDATABASE=postgres
+(cd ops && python3 -m unittest test_pg_inventory test_pg_inventory_integrity)
+(cd tools && python3 -m unittest test_dr_drill)
+bash ops/segment_boundary.sh
+```
+
+`segment_boundary.sh` writes records across the segment split with the
+bridge's writer, runs the boundary tests on them, then removes each
+check in a copy and requires the tests to fail. A mutant counts as
+caught when every test ran, none errored or was skipped, and at least
+one failed an assertion. A crash or a skipped test is reported, and the
+script exits nonzero.
 
 ### New branches answer on their own host
 

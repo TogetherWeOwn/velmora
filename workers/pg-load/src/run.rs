@@ -21,7 +21,6 @@ use velmora_bridge::{
 const WRITE_POOL_SLOTS: usize = 5;
 const MAX_LOGICAL_WRITES: usize = 64;
 const SAMPLE_MS: u64 = 250;
-// At most one missed nominal tick between reported samples.
 const MAX_SAMPLE_GAP_MS: u64 = 2 * SAMPLE_MS;
 const READ_SLOTS: usize = 3;
 const READ_TIMEOUT_MS: f64 = 20_000.0;
@@ -109,7 +108,6 @@ pub struct Report {
     in_five_percent_each_minute: bool,
     family: BTreeMap<Family, FamilyResult>,
     write_pool: PoolStats,
-    // All six WP1 overload SQLSTATEs are mapped to the same public error.
     overloaded_upper_bound_on_55p03: u64,
     advisory_sampling_period_ms: u64,
     advisory_sampling_ticks: u64,
@@ -201,8 +199,6 @@ async fn reads<C: DrillConnect, R: Runtime>(
     let at = |i: u64| start + (i * 60_000 / u64::from(rate)) as f64;
     let mut next = 0;
     let mut active = FuturesUnordered::new();
-    // The timetable is fixed. When slots fill the next due probe waits in
-    // the timetable (bounded by the phase's request count) instead of shed.
     while next < total || !active.is_empty() {
         let now = runtime.monotonic_ms();
         if now >= deadline {
@@ -247,7 +243,7 @@ async fn reads<C: DrillConnect, R: Runtime>(
             until(runtime, wake).await;
             None
         } else if now >= deadline {
-            active.next().await // retain late in-flight results (or explicit timeout)
+            active.next().await
         } else {
             let timer = until(runtime, wake);
             pin_mut!(timer);
@@ -332,7 +328,6 @@ async fn writes<C: PgConnect, R: Runtime>(w: Writes<'_, C, R>) -> WritesResult {
     }
     loop {
         let now = w.rt.monotonic_ms();
-        // Arrivals advance even when all writer admission slots are busy.
         if now < deadline {
             while arrivals
                 .peek()
@@ -414,7 +409,7 @@ async fn writes<C: PgConnect, R: Runtime>(w: Writes<'_, C, R>) -> WritesResult {
             .peek()
             .map_or(deadline, |(_, job)| w.start + job.at_ms as f64);
         let done = if expired {
-            active.next().await // drain; count late acknowledgements separately
+            active.next().await
         } else if active.is_empty() {
             until(w.rt, at).await;
             None
@@ -516,8 +511,6 @@ async fn sample_advisory<F: std::future::Future<Output = Result<Vec<f64>, String
             Either::Left((result, _)) => result,
             Either::Right(_) => break,
         };
-        // Both sides of the deadline race leave a missing sample. Coverage
-        // already checks the count and the gap through the phase end.
         let received_ms = (runtime.monotonic_ms() - start).max(dispatched_ms);
         if received_ms > duration as f64 {
             break;
@@ -543,8 +536,6 @@ async fn sample_advisory<F: std::future::Future<Output = Result<Vec<f64>, String
 fn sampler_coverage(samples: &[SampleWindow], duration: u64) -> (bool, f64) {
     let mut previous_dispatch = 0.0_f64;
     let mut max_gap = 0.0_f64;
-    // The server sampled somewhere in each dispatch-to-receipt window.
-    // Use the worst case between windows, not the gap between arrivals.
     for sample in samples {
         max_gap = max_gap.max(sample.received_ms - previous_dispatch);
         previous_dispatch = sample.dispatched_ms;
@@ -623,7 +614,6 @@ pub(crate) async fn claim_target(client: &Client, run_id: &str) -> Result<(), St
         .map_err(|e| fixture::sql_error("begin marker claim", e))?;
     let result = finish_claim(client, run_id).await;
     if result.is_err() {
-        // Keep the original failure; the caller closes a broken connection.
         let _ = client.batch_execute("ROLLBACK").await;
     }
     result
