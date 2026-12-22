@@ -1,6 +1,7 @@
 use super::*;
 
-const SIX_HOURS: i64 = 6 * 60 * 60 * 1000;
+const HOUR: i64 = 60 * 60 * 1000;
+const SIX_HOURS: i64 = 6 * HOUR;
 const QUOTA: usize = JOB_COPIES / 4;
 
 fn held(key: &str) -> (String, u32) {
@@ -221,8 +222,12 @@ async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
     let key = generation(SIX_HOURS, "_expired");
     let missing = "m/art/x_missing";
     let missed_hint = "m/art/x_missed_hint";
-    w.generation(&key, &["x_missing", "x_missed_hint"]).await;
+    let replaced = "m/art/x_replaced";
+    w.generation(&key, &["x_missing", "x_missed_hint", "x_replaced"])
+        .await;
     let expected = w.record(missed_hint, b"plan from a lost hint").await;
+    let newer = w.record(replaced, b"plan after a repair").await;
+    w.e2.set(replaced, b"plan before it");
     save_held(&w, [held(&key)]).await;
     rest(&w, UnixMs(NOW - WALK_SOON_MS)).await;
     let now = UnixMs(NOW);
@@ -234,7 +239,9 @@ async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
     assert_eq!(report.timing.held_repaired, 1);
     assert_eq!(report.timing.held_walk_requested, 0);
     assert_eq!(w.e2.get(missed_hint), Some(expected));
+    assert_eq!(w.e2.get(replaced), Some(newer));
     assert!(put_at(w.e2, missed_hint).unwrap() < put_at(w.e2, &key).unwrap());
+    assert!(put_at(w.e2, replaced).unwrap() < put_at(w.e2, &key).unwrap());
     assert!(w.e2.get(missing).is_none());
     assert!(time_at(&w, WANT_KEY).await.is_none());
     assert!(saved(&w).await.is_none());
@@ -278,6 +285,47 @@ async fn expired_hold_with_unreadable_plan_drops_only_after_requesting_the_walk(
             assert_eq!(time_at(&w, WANT_KEY).await, Some(next.0.to_string()));
             assert!(!held_map(&w).await.contains_key(&held_key));
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn holds_a_slice_leaves_are_all_over_there_by_the_next_early_walk() {
+    const SEEN: i64 = 4;
+    for (expired, recent) in [(2 * QUOTA, 0), (1, QUOTA)] {
+        let w = World::with_parallel_fresh(true);
+        let (mut holds, mut keys, mut plans) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..expired + recent {
+            let age = if i < expired { SIX_HOURS } else { 2 * HOUR };
+            let key = generation(age, &format!("_{i:03}"));
+            let ids: Vec<_> = (0..8).map(|n| format!("x_{i:03}_{n}")).collect();
+            let named: Vec<_> = ids.iter().map(String::as_str).collect();
+            w.generation(&key, &named).await;
+            plans.extend(ids.iter().map(|id| format!("m/art/{id}")));
+            holds.push(held(&key));
+            keys.push(key);
+        }
+        save_held(&w, holds).await;
+        rest(&w, UnixMs(NOW - SEEN * PASS_INTERVAL_MS)).await;
+
+        for i in -SEEN..=WALK_SOON_MS / PASS_INTERVAL_MS {
+            if i == 0 {
+                for plan in &plans {
+                    w.record(plan, b"plan from a lost hint").await;
+                }
+            }
+            let at = UnixMs(NOW + i * PASS_INTERVAL_MS);
+            w.clock.set(at);
+            pass(&w, at).await;
+        }
+        let left = keys
+            .iter()
+            .chain(&plans)
+            .filter(|key| w.e2.get(key).is_none());
+        assert_eq!(
+            left.count(),
+            0,
+            "{expired} expired and {recent} recent holds"
+        );
     }
 }
 
