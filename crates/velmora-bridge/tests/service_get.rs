@@ -1995,13 +1995,7 @@ async fn a_slow_goodbye_between_extents_closes_every_connection() {
         let quit = (provider == "p1").then(|| quit.take()).flatten()?;
         Some(Box::pin(async move { quit.await.unwrap() }))
     });
-    slow_goodbye_closes_connections(
-        "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
-         VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
-         DO UPDATE SET cooldown_until = excluded.cooldown_until",
-        Some(goodbye),
-    )
-    .await;
+    slow_goodbye_closes_connections(COOL_P1, Some(goodbye)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2011,6 +2005,16 @@ async fn a_slow_goodbye_within_an_extent_closes_every_connection() {
         None,
     )
     .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_in_use_next_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_hangs_is_closed_during_a_goodbye() {
+    idle_through_a_goodbye(false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2100,6 +2104,99 @@ fn short_idle_sleeper() -> Sleeper {
     })
 }
 
+const COOL_P1: &str =
+    "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
+     VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
+     DO UPDATE SET cooldown_until = excluded.cooldown_until";
+
+fn one_connection_each(p: ProviderConfig) -> Vec<ProviderConfig> {
+    let p0 = ProviderConfig { max_conns: 1, ..p };
+    let p1 = ProviderConfig {
+        id: "p1".into(),
+        post: false,
+        ..p0.clone()
+    };
+    vec![p0, p1]
+}
+
+/// The second extent is read from p0 alone, and p0's idle time ends while
+/// p1 says goodbye. No slot can be had when p0 `renews`.
+async fn idle_through_a_goodbye(renews: bool) {
+    const IDLE_MS: u32 = (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let idle = Rc::new(tokio::sync::Notify::new());
+        let idled = Rc::clone(&idle);
+        let hangs = Rc::new(Cell::new(false));
+        let hung = Rc::clone(&hangs);
+        let timers = timed_sleeper(move |ms| match ms == READ_RENEW_SECS * 1000 {
+            true if hung.get() => 1,
+            _ => 60_000,
+        });
+        let sleeper: Sleeper = Rc::new(move |ms| match ms {
+            IDLE_MS => {
+                let idled = Rc::clone(&idled);
+                Box::pin(async move { idled.notified().await })
+            }
+            _ => timers(ms),
+        });
+        let cold = cold_rig_from(one_connection_each, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(135, 1_500_000), pattern(136, 300_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, COOL_P1.to_owned()));
+        let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+        let leaving = Rc::new(Cell::new(false));
+        let mut p1 = Some((Rc::clone(&leaving), async move { quit.await.unwrap() }));
+        before_quit(move |provider| {
+            let (leaving, quit) = (provider == "p1").then(|| p1.take()).flatten()?;
+            leaving.set(true);
+            Some(Box::pin(quit))
+        });
+
+        let target = path(BUCKET, "goodbye");
+        let req = cold
+            .signer
+            .sign(rig.now(), Method::Get, &target, &[], &[], Vec::new());
+        let bridge = Rc::clone(&rig.bridge);
+        let answer = tokio::task::spawn_local(async move {
+            Resp::collect(bridge.handle(req.into_request()).await).await
+        });
+        eventually("p1 says goodbye", || leaving.get()).await;
+        match renews {
+            true => {
+                *sql.fail_matching.borrow_mut() =
+                    Some(("UPDATE provider_permits SET token = token + 1", 0));
+            }
+            false => {
+                hangs.set(true);
+                sql.hang_exec_matching
+                    .set(Some("UPDATE provider_permits SET lease_until = ?5 + CASE"));
+            }
+        }
+        rig.bridge.clock.advance_ms(IDLE_MS.into());
+        idle.notify_waiters();
+        if !renews {
+            eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
+            sql.hang_exec_matching.set(None);
+            hangs.set(false);
+        }
+        goodbye.send(()).unwrap();
+
+        let answer = answer.await.unwrap();
+        answer.expect(200);
+        assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
+        assert!(answer.body == parts.concat());
+        assert_eq!(rig.bridge.nntp.live(), 0);
+        assert_eq!(rig.bridge.budget.in_use(), 0);
+    };
+    local.run_until(test).await;
+}
+
 /// `scene` costs p1 its connection before the second extent is read. The
 /// first slot given back then stalls, and p1 says `goodbye` when told to.
 async fn slow_goodbye_closes_connections(
@@ -2108,16 +2205,8 @@ async fn slow_goodbye_closes_connections(
 ) {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let two = |p: ProviderConfig| {
-            let p0 = ProviderConfig { max_conns: 1, ..p };
-            let p1 = ProviderConfig {
-                id: "p1".into(),
-                post: false,
-                ..p0.clone()
-            };
-            vec![p0, p1]
-        };
-        let cold = cold_rig_from(two, Some(short_idle_sleeper()), Some(local_spawner())).await;
+        let sleeper = Some(short_idle_sleeper());
+        let cold = cold_rig_from(one_connection_each, sleeper, Some(local_spawner())).await;
         let rig = &cold.rig;
         let parts = [pattern(133, 1_500_000), pattern(134, 1_500_000)];
         for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
