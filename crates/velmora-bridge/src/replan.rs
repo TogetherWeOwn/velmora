@@ -1,37 +1,7 @@
-//! A fresh article plan for a scrub repair that no provider can post.
-//!
-//! Verify repairs a loss by posting the article again, under its stored
-//! message-id, to the network that lost it ([`crate::verify`]). For a
-//! network that only takes reads there is no provider to post it to. The
-//! same message-id posted elsewhere does not reach it either, because the
-//! networks that still have the article take it for a duplicate. Such an
-//! extent gets a second plan of the same sealed bytes, under message-ids
-//! that no network has seen, which the providers that do post can send.
-//!
-//! The plan the extent has stays its plan, read by every reader, until the
-//! new one is proven. All of it runs in the extent's verify job, under its
-//! lease, and only after that job has found the loss once more:
-//! - The safety copy is read and must be the extent's sealed bytes. The
-//!   new plan is drawn from it and put on record before any article of it
-//!   is sent, so a job that dies is followed by one that sends the same
-//!   message-ids, each asked for first.
-//! - Every backbone that counts is asked for the bytes of every article of
-//!   the new plan, with the waits of any missing article. What it answers
-//!   is recorded under the new revision, which nothing else looks at yet.
-//! - Once `REQUIRED_BACKBONES` of them have passed that read, the recovery
-//!   record of the new plan is stored, and one guarded batch makes it the
-//!   extent's plan. The row stays in verify: the release is decided there,
-//!   on the new plan, by the rules of any other.
-//!
-//! There is at most one replacement per revision. A round that does not
-//! prove it starts over with the same one, within the attempts of the row.
-//! An article is sent again only when the provider it goes to lacks it.
-//! The plan that was replaced stays in the record, and [`Action::Undo`]
-//! puts it back while the safety copy is pinned.
-//!
-//! `SCRUB_REPLAN` lets verify do this for the repairs it is at. A row that
-//! ran out of attempts before is not taken up by that, nor by a deploy:
-//! an operator names it ([`Action::Arm`], `SCRUB_REPLAN_RECOVERY`).
+//! A second article plan for a scrub repair that no provider can post (#519):
+//! the same sealed bytes under message-ids no network has seen, by the
+//! providers that do post. The extent keeps its plan until the new one was
+//! read in full from `REQUIRED_BACKBONES` networks (ops/README.md, Scrub).
 
 use serde::{Deserialize, Serialize};
 use velmora::rng::SystemRng;
@@ -103,7 +73,8 @@ impl PlanForm {
 pub enum Step {
     /// Nothing drawn yet.
     Armed,
-    /// Drawn: some of its articles may have been sent.
+    /// Drawn, and on record before any article of it is sent: a job after
+    /// a dead one sends the same message-ids, each asked for first.
     Planned(PlanForm),
     /// Every article was accepted.
     Posted(PlanForm),
@@ -323,8 +294,9 @@ where
     }
 
     /// The end of a verify round in which a backbone that nobody posts to
-    /// lacked an article, or the next step of one that came this far.
-    /// `reached` is where the next job resumes.
+    /// lacked an article, or the next step of one that came this far. There
+    /// is one replacement per revision: a round that does not prove it
+    /// starts over with the same one. `reached` is where the next job resumes.
     pub(crate) async fn replan_round(
         &self,
         lease: &Lease,

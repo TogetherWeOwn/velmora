@@ -1,8 +1,7 @@
-//! The catalogue of a replacement plan ([`crate::replan`]).
-//!
-//! The record of a replacement is one row of `scan_cursors`, keyed by the
-//! extent and the revision it replaces. Every write is a batch that finds
-//! the record as the caller read it, so of two callers one writes.
+//! The catalogue of a replacement plan ([`crate::replan`]). Its record is a
+//! row of `scan_cursors`, keyed by the extent and the revision it replaces.
+//! Every write is a batch that finds the record as the caller read it, so
+//! of two callers one writes.
 
 use super::outbox::{held, unlease, ADVANCE};
 use super::uploads::{guarded, int, ms, text, Cols, Stmt};
