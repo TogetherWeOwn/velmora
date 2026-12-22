@@ -74,6 +74,10 @@ pub(super) fn retain(
 }
 
 impl Known {
+    fn holds(&self, key: &str) -> bool {
+        self.plans.contains_key(&format!("{PREFIX}{key}"))
+    }
+
     pub(super) fn forget_hold(&mut self, key: &str) {
         self.forget(&format!("{PREFIX}{key}"));
     }
@@ -161,7 +165,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known: &mut Known,
     ) -> Walked {
         self.load_known(known, span).await;
-        let keys: Vec<(String, i64)> = known
+        let mut keys: Vec<(String, i64)> = known
             .plans
             .keys()
             .filter_map(|entry| {
@@ -184,17 +188,19 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if after.pass >= pass.0 && !after.key.is_empty() {
             return Walked::End;
         }
+        let has_expired = |written: i64| pass.0.saturating_sub(written) >= MAX_AGE_MS;
         let start = keys.partition_point(|(key, _)| *key <= after.key);
-        let mut last = None;
+        keys.rotate_left(start);
+        let mut done = 0;
         let mut outage = false;
-        for (key, written) in keys[start..].iter().chain(&keys[..start]) {
+        for (key, written) in &keys {
             if budget.copies >= QUOTA || self.spent(budget.started) {
                 break;
             }
             let first = budget.copies == 0;
             let remaining = QUOTA - budget.copies;
             budget.copies += 1;
-            let expired = pass.0.saturating_sub(*written) >= MAX_AGE_MS;
+            let expired = has_expired(*written);
 
             let waiting = known.waiting(key).filter(|_| !expired);
             if let Some(plan) = waiting {
@@ -203,7 +209,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                     counts.pending += 1;
                     counts.plan_blocked += 1;
                     budget.timing.plan_waits += 1;
-                    last = Some(key);
+                    done += 1;
                     continue;
                 }
             }
@@ -215,41 +221,29 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if matches!(read, Read::Is(Copied::Gone)) {
                 known.forget(key);
                 known.forget_hold(key);
-                last = Some(key);
+                done += 1;
                 continue;
             }
             if expired {
-                let mut repaired = None;
                 if let Read::Generation {
                     bytes,
                     named: Named::Plans(plans),
                 } = &read
                 {
-                    if plans.len() < QUOTA {
-                        if plans.len() >= remaining {
-                            // Take this record first in the next slice.
-                            break;
-                        }
-                        repaired = self.repair_expired(key, bytes, plans, budget, counts).await;
+                    if plans.len() < remaining {
+                        let repaired = self.repair_expired(key, bytes, plans, budget, counts).await;
                         if matches!(repaired, Some(Copied::Done | Copied::Same)) {
                             counts.records += 1;
                             counts.bytes += bytes.len() as u64;
                             counts.copied += u64::from(repaired == Some(Copied::Done));
                             counts.same += u64::from(repaired == Some(Copied::Same));
                             budget.timing.held_repaired += 1;
+                            known.forget(key);
+                            known.forget_hold(key);
                         }
                     }
                 }
-                if !matches!(repaired, Some(Copied::Done | Copied::Same)) {
-                    if !self.ask_for_held_walk(known).await {
-                        // Keep the hold and leave the rotation before it.
-                        break;
-                    }
-                    budget.timing.held_walk_requested += 1;
-                }
-                known.forget(key);
-                known.forget_hold(key);
-                last = Some(key);
+                done += 1;
                 continue;
             }
             let mut place = Place::first(Phase::Held, pass);
@@ -292,13 +286,28 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if chunk.finished == 0 {
                 known.keep_for_retry(key, place.plans as usize, of);
             }
-            last = Some(key);
+            done += 1;
             outage = chunk.outage;
             if oversized || outage {
                 break;
             }
         }
-        if let Some(key) = last {
+        // Once a hold has expired, later slices can take longer than the walk
+        // to settle what this one left. An expired hold goes only when that
+        // walk is asked for.
+        let unrepaired = keys[..done]
+            .iter()
+            .filter(|(key, written)| has_expired(*written) && known.holds(key));
+        let left: Vec<_> = unrepaired.chain(&keys[done..]).collect();
+        let late = keys.iter().any(|(_, written)| has_expired(*written));
+        if late && !left.is_empty() && self.ask_for_held_walk(known).await {
+            for (key, _) in left.iter().filter(|(_, written)| has_expired(*written)) {
+                known.forget(key);
+                known.forget_hold(key);
+            }
+            budget.timing.held_walk_requested += left.len() as u64;
+        }
+        if let Some((key, _)) = keys[..done].last() {
             let mark = Rotation {
                 pass: pass.0,
                 key: key.clone(),
