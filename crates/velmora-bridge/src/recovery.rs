@@ -465,7 +465,7 @@ pub async fn discard_generation<B: BlobStore>(safety: &B, refused: &Unpublished)
     safety.delete_record(refused).await
 }
 
-mod b64 {
+pub(crate) mod b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -480,7 +480,7 @@ mod b64 {
     }
 }
 
-mod opt_b64 {
+pub(crate) mod opt_b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};

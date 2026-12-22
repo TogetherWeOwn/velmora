@@ -15,6 +15,7 @@
 //! | `health` | provider load, failures and cooldown |
 //! | `intents` | slices of a multi-extent write: record, publish guard, fence, sweep |
 //! | `recovery` | tombstone-ordered delete, upload extent rows |
+//! | `replan` | the replacement plan of a scrub repair |
 //! | `replay` | recovery replay: extents, article plans, publication |
 //!
 //! An extent is in service while a live generation references it through
@@ -88,6 +89,7 @@ mod publish;
 mod read;
 mod reassign;
 mod recovery;
+mod replan;
 mod replay;
 mod scrub;
 #[cfg(feature = "tenancy-catalogue")]
@@ -130,6 +132,7 @@ use crate::ports::{
     UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
@@ -1574,6 +1577,37 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn scrub_drop_put_intent(&self, key: &str) -> Result<()> {
         scrub::drop_put_intent(self, key).await
     }
+    async fn replan_facts(&self, extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        replan::facts(self, extent).await
+    }
+    async fn replan_save(
+        &self,
+        l: &Lease,
+        rev: u32,
+        texts: (&str, &str),
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::save(self, l, rev, texts, now).await
+    }
+    async fn replan_passes(
+        &self,
+        extent: &ExtentId,
+        plan: &PlanForm,
+        counting: &[String],
+    ) -> Result<u32> {
+        replan::passes(self, extent, plan, counting).await
+    }
+    async fn replan_cut_over(&self, l: &Lease, cut: &ReplanCut<'_>, now: UnixMs) -> Result<bool> {
+        replan::cut_over(self, l, cut, now).await
+    }
+    async fn replan_move(
+        &self,
+        extent: &ExtentId,
+        row: &ReplanMove<'_>,
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::move_row(self, extent, row, now).await
+    }
     async fn scrub_repin_landed(&self, extent: &ExtentId, at: UnixMs) -> Result<bool> {
         scrub::repin_landed(self, extent, at).await
     }
@@ -1839,7 +1873,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 411, "background inventory entry count");
+        assert_eq!(statements.len(), 421, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
@@ -1851,6 +1885,7 @@ mod pg_manifest_tests {
 pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
     [
         outbox::pg_statements(),
+        replan::pg_statements(),
         replay::pg_statements(),
         gc::pg_statements(),
         gc_full::pg_statements(),

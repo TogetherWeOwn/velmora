@@ -2462,6 +2462,51 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
+**A repair no provider can post (`SCRUB_REPLAN`, `SCRUB_REPLAN_RECOVERY`).** Verify repairs a loss by posting the article again to the network that lost it. A network that only takes reads has no provider to post to, and the same message-id posted elsewhere does not reach it, because the networks that still have the article take it for a duplicate. Verify then reads the loss again round after round until the row is out of attempts and `dead`, with the safety copy still held (`scrub-unpostable`, then `scrub-stalled`). For such an extent verify can replace the article plan (`src/replan.rs` in the bridge crate): the sealed bytes of the safety copy, checked against the extent's SHA-256, are posted under new message-ids by the providers that do post. The extent keeps its plan until every article of the new one was read in full from `REQUIRED_BACKBONES` networks that count. One guarded batch then replaces the plan, and verify decides the release on it by the usual rules. The safety copy is held up to that release.
+
+Both switches are off by default and a deploy starts nothing. Neither changes the release rule, so neither needs the durability fence.
+
+- `SCRUB_REPLAN=on` lets verify do this for the scrub repairs that are in verify and those to come. A row that is already `dead` stays so.
+- `SCRUB_REPLAN_RECOVERY=<n>` (0 to 8) lets an operator arm up to `n` dead rows a call, by name. Verify works on those and no others.
+
+A row has the attempts of any verify row for all of it. It posts one plan at most, and sends an article again only when the provider it goes to answers that it lacks it. The replaced plan stays on record in `scan_cursors` (`replan:<extent>:<plan_rev>`).
+
+*Dead rows, one and then a few.* Do this only when Engineering has approved the rows.
+
+1. Set `VELMORA_SCRUB_REPLAN_RECOVERY` to `1` and deploy. This changes no row.
+2. List the rows, read-only, and keep the output:
+
+   ```sql
+   SELECT e.id AS extent, o.generation_id AS generation, e.plan_rev,
+          encode(e.cipher_sha256, 'hex') AS cipher_sha256
+     FROM outbox o JOIN extents e ON e.id = o.extent_id
+    WHERE o.stage = 'dead' AND o.last_error = 'missing-pending' AND e.safety_state = 'held'
+      AND e.scrub_result IN ('repairing', 'stalled', 'unrecoverable') AND e.plan IS NOT NULL
+    ORDER BY o.updated_at, e.id;
+   ```
+
+3. Write one of them to a file and ask what would be done. This changes nothing:
+
+   ```json
+   {"action": "inspect", "extents": [{"extent": "<extent>", "generation": "<generation>",
+     "plan_rev": 1, "cipher_sha256": "<64 hex digits>"}]}
+   ```
+
+   ```sh
+   curl -sS -X POST -H @<bearer header file> --data @<file> '<base-url>/_admin/replan'
+   ```
+
+   Go on only with the outcome `ready`. Any other outcome names what keeps the row from it, such as `no-safety-copy`, `no-unpostable-loss` or `another-generation`. Leave that row as it is and report it.
+4. Send the same file with `"action": "arm"`. The outcome is `armed`. A second call answers `running` and changes nothing, so a call without an answer can be sent again.
+5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The row is done, and its extent released, when the outcome is `replaced` and `stage` is `done`. Read its object back from Usenet with `POST /_admin/drill/<bucket>/<key>`.
+6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every row of the last one is `done`.
+
+Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its old plan and its copy. A row armed again goes on with the articles it has already posted. It does not post others.
+
+*Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, name the row with `"action": "undo"` and the `plan_rev` of the plan that was replaced. That works while the safety copy is held, that is, until the release (`released` afterwards). The row is then `dead` again, and `arm` proves and uses the same new plan. Send `undo` again after a call without an answer.
+
+An older Worker can take over at any point. It reads a replaced plan as any packed plan. A row it finds halfway ends its round and starts over on the plan the extent has. The new plan's recovery record is written just before the batch that makes it the extent's plan, and the old one's just after an `undo`. A job or call that ends between the two leaves a record one revision ahead of the catalogue. That record names a plan that was read in full, and the next job or the next `undo` brings the two together. A catalogue restored from an export from before the replacement has the old plan, which the networks that did not lose it still serve.
+
 **Watching it.** One row:
 
 ```sql
@@ -2481,7 +2526,7 @@ Each run logs one `scrub: checked=... ended=...` line. `refetched=` counts artic
 | `scrub-repair <extent> source=<usenet\|parity\|cache\|safety> lacking=[<backbones>]` | A loss seen twice; the extent is held again and its outbox row is in verify. | Nothing: verify posts what a backbone lacks and the release follows. |
 | `scrub-incident <backbone> <lost>/<checked>` | At least 8 extents and more than 12% of checks of the same kind on this backbone failed. At most one re-pin per run triggered by a confirmed loss on a blocked backbone, until 8 clean checks. A re-pin triggered elsewhere must still pass full verification on unresolved copies, including blocked backbones. A BODY incident requires clean BODY checks. | Inspect provider outages, purges and throttling. `last_incident` names blocked backbones; `incident_body_by` identifies those that need BODY recovery evidence. |
 | `scrub-stalled <extent> ... safety copy <intact\|written again\|missing, not written>` | A re-pinned extent is still held when its repair should have ended (minimum age + every verify wait + one confirm interval). "intact" / "written again": the copy is pinned in R2. "missing, not written": the copy is gone and could not be written back; it is tried again after `SCRUB_CONFIRM_SECS`. | Look at the extent's outbox row: no provider that posts to the backbone that lacks the article, or a backbone that refuses the stored message-id. For "missing, not written", check the SAFETY bucket now: until the copy is back, the extent has one copy fewer. |
-| `scrub-unpostable <extent> lacking=[...]` | A confirmed loss on a backbone no enabled provider posts to. The extent is still re-pinned (unless the run is past its re-pins or under an incident there): verify cannot post it to that backbone, so with two backbones that count it stays pinned (then `scrub-stalled`). | Give that backbone a provider with `post: true`, or wait for a fresh article plan (follow-up). |
+| `scrub-unpostable <extent> lacking=[...]` | A confirmed loss on a backbone no enabled provider posts to. The extent is still re-pinned (unless the run is past its re-pins or under an incident there): verify cannot post it to that backbone, so with two backbones that count it stays pinned (then `scrub-stalled`). | Give that backbone a provider with `post: true`, or let verify replace the article plan (`SCRUB_REPLAN`, above). |
 | `scrub-repair-copy-missing <extent>` | Re-pinned, but the safety copy could not be written back (twice). | The watch looks again after `SCRUB_CONFIRM_SECS` and tries to write it from Usenet or the cache. Check the SAFETY bucket if it repeats. |
 | `scrub-no-progress ended=... checked=0` | Due checks were deferred or repair reconstruction had no slot, and no scheduled check finished. | Inspect provider health, permit usage and pending due work. |
 | `scrub-deferred <extent>` | The read of that extent broke off twice in a row while every backbone answers `STAT`; or, for a loss seen before (`suspect` or `unrecoverable`, kept on record through the break), a look broke off and the last look of it that ended is more than two `SCRUB_CONFIRM_SECS` old (its looks since broke off, or the scrub did not reach it: paused, or runs that ended early). | Look at the providers' health; an interrupted scheduled check stays due for the next run. |

@@ -473,7 +473,7 @@ fn parity_shards(cipher: &[u8], rows: &[u16]) -> Option<Vec<Vec<u8>>> {
 /// ciphertext. `None` = one of them is not the shard the addendum
 /// describes (its length, its SHA-256): the addendum is not of this
 /// ciphertext, and nothing of it may be posted.
-fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     let shards = parity_shards(cipher, &parity.rows)?;
     let same = shards.len() == parity.articles.len()
         && shards.iter().zip(&parity.articles).all(|(shard, a)| {
@@ -482,8 +482,8 @@ fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     same.then_some(shards)
 }
 
-struct DrawnParity {
-    addendum: Vec<u8>,
+pub(crate) struct DrawnParity {
+    pub(crate) addendum: Vec<u8>,
     shards: Vec<Vec<u8>>,
 }
 
@@ -863,7 +863,7 @@ where
         })
     }
 
-    fn draw_parity(
+    pub(crate) fn draw_parity(
         &self,
         extent: &ExtentRow,
         cipher: &[u8],

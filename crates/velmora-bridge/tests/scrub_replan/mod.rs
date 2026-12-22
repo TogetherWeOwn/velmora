@@ -3,6 +3,11 @@
 //! enters through `relay`, which counts for nothing, and reaches the two
 //! when the test carries it there.
 
+use std::future::Future;
+
+use serde_json::{json, Value};
+use velmora_bridge::replay::ReplayCursor;
+
 use super::*;
 
 const VARS: [(&str, &str); 18] = [
@@ -38,6 +43,10 @@ fn settings(set: &[(&str, &str)]) -> velmora_bridge::config::BridgeConfig {
         found.next().map(|(_, v)| (*v).to_owned())
     };
     velmora_bridge::config::BridgeConfig::from_vars(vars).unwrap()
+}
+
+fn ids(rows: &[ArticleRow]) -> Vec<String> {
+    rows.iter().map(|row| row.message_id.clone()).collect()
 }
 
 struct Relayed {
@@ -115,18 +124,155 @@ impl Relayed {
         for (key, seed) in keys {
             objs.push(self.released(key, *seed).await);
         }
+        self.lose_on_beta(&objs).await;
+        objs
+    }
+
+    async fn lose_on_beta(&self, objs: &[Obj]) {
         self.w.advance_secs(31 * DAY_SECS);
-        for o in &objs {
+        for o in objs {
             self.w.hide(1, o, 0).await;
         }
-        let n = u32::try_from(keys.len()).unwrap();
+        let n = u32::try_from(objs.len()).unwrap();
         assert_eq!(self.w.scrub().await.suspect, n);
         self.w.advance_secs(3600);
         assert_eq!(self.w.scrub().await.repaired, n);
-        for o in &objs {
+        for o in objs {
             assert_eq!(self.w.safety_state(o).await, "held");
         }
+    }
+
+    /// `lost_on_beta`, and every repair ran out of attempts.
+    async fn dead(&self, keys: &[(&str, u8)]) -> Vec<Obj> {
+        let objs = self.lost_on_beta(keys).await;
+        for o in &objs {
+            assert_eq!(self.finish(o, &[0, 1]).await, "dead");
+            assert_eq!(self.w.result(o).await, "stalled");
+        }
         objs
+    }
+
+    /// The switches as a deploy with `set` leaves them.
+    fn switch(&mut self, set: &[(&str, &str)]) {
+        let read = settings(set).scrub;
+        let scrub = &mut cfg_mut(&mut self.w).scrub;
+        (scrub.replan, scrub.replan_recovery) = (read.replan, read.replan_recovery);
+    }
+
+    async fn target(&self, o: &Obj) -> Value {
+        let catalogue = &self.w.bridge().catalog;
+        let job = catalogue.job_extent(&o.extent, &o.generation).await;
+        json!({
+            "extent": o.extent.as_str(),
+            "generation": o.generation.as_str(),
+            "plan_rev": 1,
+            "cipher_sha256": hex(&job.unwrap().unwrap().extent.cipher_sha256),
+        })
+    }
+
+    /// What `/_admin/replan` answers: the outcome of each row, or the code
+    /// of the refusal.
+    async fn admin(&self, action: &str, extents: &[Value]) -> Vec<String> {
+        let token = self.w.bridge().cfg.admin_token.expose().to_string();
+        let body = json!({ "action": action, "extents": extents }).to_string();
+        let sent = self.w.rig.send(Req {
+            method: Method::Post,
+            target: "/_admin/replan".to_owned(),
+            headers: vec![
+                ("authorization".to_owned(), format!("Bearer {token}")),
+                ("content-length".to_owned(), body.len().to_string()),
+            ],
+            body: body.into_bytes(),
+        });
+        let answer = sent.await;
+        let said: Value = serde_json::from_slice(&answer.body).unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        match answer.status {
+            200 => {
+                let rows = said["rows"].as_array().unwrap();
+                rows.iter().map(|row| text(&row["outcome"])).collect()
+            }
+            status => vec![format!("{status} {}", text(&said["error"]))],
+        }
+    }
+
+    /// Every row of the catalogue about `o` that a repair may change.
+    async fn rows(&self, o: &Obj) -> String {
+        let id = o.extent.as_str();
+        let mut found = String::new();
+        for sql in [
+            format!("SELECT * FROM outbox WHERE extent_id = '{id}'"),
+            format!(
+                "SELECT plan_rev, article_count, plan, parity, parity_count, posted_at, \
+                        reposted_at, safety_state, released_at FROM extents WHERE id = '{id}'"
+            ),
+            format!("SELECT * FROM scan_cursors WHERE k LIKE 'replan:{id}:%' ORDER BY k"),
+        ] {
+            let catalogue = &self.w.bridge().catalog.sql.inner;
+            let rows = catalogue.fixture_query(&sql, &[]).await.unwrap();
+            found.push_str(&format!("{rows:?}\n"));
+        }
+        found
+    }
+
+    async fn plan_rev(&self, o: &Obj) -> String {
+        let sql = "SELECT plan_rev FROM extents WHERE id = ?1";
+        self.w.scalar(sql, &o.extent).await
+    }
+
+    fn change(&self, sql: &str) {
+        let catalogue = &self.w.bridge().catalog.sql.inner;
+        catalogue.fixture_script(sql).unwrap();
+    }
+
+    /// Runs the row until its repair ended, and `to` get what is posted
+    /// after every job. The stage it ended in.
+    async fn finish(&self, o: &Obj, to: &[usize]) -> String {
+        for _ in 0..100 {
+            let stage = self.step(o).await;
+            if stage == "done" || stage == "dead" {
+                return stage;
+            }
+            assert!(self.w.has_safety(o), "the copy stays until the release");
+            for network in to {
+                self.carry(*network).await;
+            }
+        }
+        panic!("the row neither ended nor died");
+    }
+
+    /// The object reads back without its copies in the blob stores.
+    async fn reads_from_the_networks(&self, key: &str, o: &Obj) {
+        let safety = o.extent.safety_key();
+        let copy = self.w.bridge().safety.stored(&safety);
+        self.w.bridge().safety.inner.lose(&safety);
+        self.w.bridge().cache.inner.lose(&o.extent.cache_key());
+        self.w.read_back(key, o).await;
+        if let Some(copy) = copy {
+            put_safety_copy(&self.w, o, key, copy.bytes).await;
+        }
+    }
+
+    /// The article plan a catalogue rebuilt from the recovery records has.
+    async fn rebuilt_plan(&self, o: &Obj) -> Vec<String> {
+        let ours = self.w.bridge();
+        let other = rig_with_selected(TcpConnector::default(), ours.cfg.clone());
+        other.bridge.clock.set(ours.clock.now());
+        for name in ours.safety.keys() {
+            let blob = ours.safety.stored(&name).unwrap();
+            let meta = BlobMeta {
+                bucket: &blob.bucket,
+                extent: &blob.extent,
+                cipher_sha256: &blob.cipher_sha256,
+            };
+            let stored = other.bridge.safety.inner.put(&name, blob.bytes, &meta);
+            stored.await.unwrap();
+        }
+        let mut next = Some(ReplayCursor::start(UnixMs(0)));
+        while let Some(at) = next {
+            next = other.bridge.replay_step(at).await.unwrap().next;
+        }
+        ids(&other.bridge.catalog.articles(&o.extent).await.unwrap())
     }
 
     async fn outbox(&self, o: &Obj, column: &str) -> String {
@@ -214,33 +360,574 @@ async fn a_loss_nobody_can_post_is_read_again_until_the_row_is_dead() {
     assert_eq!(r.step(o).await, "dead", "and nothing takes it up again");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_loss_nobody_can_post_is_repaired_with_a_fresh_plan() {
-    let r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+/// With `parity` at the upload and at the repair, and the settings `set`.
+async fn repaired_with_a_fresh_plan(parity: [bool; 2], set: &[(&str, &str)]) {
+    let set = [&[("SCRUB_REPLAN", "on")], set].concat();
+    let mut r = relayed(&set).await;
+    cfg_mut(&mut r.w).parity = parity[0];
     let [o] = &r.lost_on_beta(&[("a", 202)]).await[..] else {
         panic!("one object");
     };
-    let lost = r.w.plan(o).await;
-    let mut stage = String::new();
-    for _ in 0..100 {
-        stage = r.step(o).await;
-        if stage == "done" || stage == "dead" {
-            break;
+    cfg_mut(&mut r.w).parity = parity[1];
+    let lost = ids(&r.w.all_articles(o).await);
+    let posted = r.relay.posted_count().await;
+
+    assert_eq!(
+        r.finish(o, &[0, 1]).await,
+        "done",
+        "the repair must end in a release"
+    );
+    assert_eq!(r.w.safety_state(o).await, "released");
+    let plan = ids(&r.w.all_articles(o).await);
+    assert_eq!(plan.len() > r.w.plan(o).await.len(), parity[0] || parity[1]);
+    for id in &plan {
+        assert!(!lost.contains(id), "no network has seen the message-id");
+        for server in &r.w.servers {
+            assert!(server.is_stored(id).await);
         }
-        assert!(r.w.has_safety(o), "the copy stays until the release");
+    }
+    assert_eq!(r.relay.posted_count().await, posted + plan.len());
+    assert_eq!(r.rebuilt_plan(o).await, ids(&r.w.plan(o).await));
+    r.reads_from_the_networks("a", o).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_loss_nobody_can_post_is_repaired_with_a_fresh_plan() {
+    repaired_with_a_fresh_plan([false, false], &[]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_plan_has_repair_data_when_uploads_do_or_the_old_plan_did() {
+    repaired_with_a_fresh_plan([false, true], &[]).await;
+    repaired_with_a_fresh_plan([true, true], &[]).await;
+    repaired_with_a_fresh_plan([true, false], &[]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_plan_is_released_where_the_release_needs_a_full_read() {
+    for set in [("VERIFY_MODE", "body"), ("VERIFY_SAMPLE_PERCENT", "100")] {
+        repaired_with_a_fresh_plan([false, false], &[set]).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dead_rows_are_repaired_one_and_then_a_few_as_an_operator_names_them() {
+    let mut r = relayed(&[]).await;
+    let objs = r.dead(&[("a", 203), ("b", 204), ("c", 205)]).await;
+    let mut targets = Vec::new();
+    let mut before = Vec::new();
+    for o in &objs {
+        targets.push(r.target(o).await);
+        before.push(r.rows(o).await);
+    }
+    let posted = r.relay.posted_count().await;
+
+    r.switch(&[("SCRUB_REPLAN", "on")]);
+    r.w.advance_secs(31 * DAY_SECS);
+    for o in &objs {
+        assert_eq!(r.step(o).await, "dead", "no switch takes a dead row up");
+    }
+    assert_eq!(r.admin("inspect", &targets).await, ["ready"; 3]);
+    assert_eq!(
+        r.admin("arm", &targets[..1]).await,
+        ["409 ReplanRecoveryOff"]
+    );
+    r.switch(&[("SCRUB_REPLAN_RECOVERY", "1")]);
+    for wrong in [&targets[..2], &[]] {
+        assert_eq!(r.admin("arm", wrong).await, ["400 InvalidArgument"]);
+    }
+    for (o, before) in objs.iter().zip(&before) {
+        assert_eq!(&r.rows(o).await, before, "nothing was changed");
+    }
+
+    assert_eq!(r.admin("arm", &targets[..1]).await, ["armed"]);
+    let armed = r.rows(&objs[0]).await;
+    assert_eq!(r.admin("arm", &targets[..1]).await, ["running"]);
+    assert_eq!(r.rows(&objs[0]).await, armed, "a second call does nothing");
+    assert_eq!(r.finish(&objs[0], &[0, 1]).await, "done");
+    for at in [1, 2] {
+        assert_eq!(r.rows(&objs[at]).await, before[at], "nobody named it");
+    }
+
+    r.switch(&[("SCRUB_REPLAN_RECOVERY", "2")]);
+    assert_eq!(r.admin("arm", &targets[1..]).await, ["armed"; 2]);
+    let mut fresh = 0;
+    for (o, key) in objs.iter().zip(["a", "b", "c"]) {
+        let stage = r.w.stage(o).await;
+        assert!(stage == "done" || r.finish(o, &[0, 1]).await == "done");
+        assert_eq!(r.w.safety_state(o).await, "released");
+        fresh += r.w.plan(o).await.len();
+        r.reads_from_the_networks(key, o).await;
+    }
+    assert_eq!(r.relay.posted_count().await, posted + fresh);
+    assert_eq!(r.admin("inspect", &targets).await, ["replaced"; 3]);
+    let done = r.rows(&objs[0]).await;
+    assert_eq!(r.admin("arm", &targets[..1]).await, ["replaced"]);
+    assert_eq!(r.rows(&objs[0]).await, done);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dead_row_is_armed_only_as_the_operator_saw_it_and_with_its_copy() {
+    let mut r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let [o] = &r.dead(&[("a", 206)]).await[..] else {
+        panic!("one object");
+    };
+    let target = r.target(o).await;
+    let posted = r.relay.posted_count().await;
+    let refused = async |r: &Relayed, target: &Value, outcome: &str| {
+        let before = r.rows(o).await;
+        for action in ["inspect", "arm"] {
+            let said = r.admin(action, std::slice::from_ref(target)).await;
+            assert_eq!(said, [outcome], "{action}");
+        }
+        assert_eq!(r.rows(o).await, before, "{outcome}: nothing was changed");
+    };
+
+    for (field, other, outcome) in [
+        ("extent", json!(o.generation.as_str()), "unknown-extent"),
+        ("generation", json!(o.extent.as_str()), "another-generation"),
+        ("cipher_sha256", json!("00".repeat(32)), "another-digest"),
+        ("plan_rev", json!(0), "another-plan"),
+        ("plan_rev", json!(2), "another-plan"),
+    ] {
+        let mut stale = target.clone();
+        stale[field] = other;
+        refused(&r, &stale, outcome).await;
+    }
+
+    let id = o.extent.as_str();
+    let outbox = |set: &str| format!("UPDATE outbox SET {set} WHERE extent_id = '{id}'");
+    let extent = |set: &str| format!("UPDATE extents SET {set} WHERE id = '{id}'");
+    let beta = |set: &str, then: &str| {
+        format!("UPDATE verifications SET {set} WHERE extent_id = '{id}' AND {then}")
+    };
+    let generation = |state: &str| {
+        let g = o.generation.as_str();
+        format!("UPDATE generations SET state = '{state}' WHERE id = '{g}'")
+    };
+    for (outcome, change, back) in [
+        (
+            "not-dead",
+            outbox("stage = 'verify'"),
+            outbox("stage = 'dead'"),
+        ),
+        (
+            "another-error",
+            outbox("last_error = 'blob-error'"),
+            outbox("last_error = 'missing-pending'"),
+        ),
+        (
+            "not-in-service",
+            generation("superseded"),
+            generation("live"),
+        ),
+        (
+            "not-held",
+            extent("safety_state = 'released'"),
+            extent("safety_state = 'held'"),
+        ),
+        (
+            "not-a-scrub-repair",
+            extent("scrub_result = 'ok'"),
+            extent("scrub_result = 'stalled'"),
+        ),
+        (
+            "corrupt",
+            beta("result = 'corrupt'", "result = 'missing'"),
+            beta("result = 'missing'", "result = 'corrupt'"),
+        ),
+        (
+            "no-unpostable-loss",
+            beta("result = 'error'", "result = 'missing'"),
+            beta("result = 'missing'", "result = 'error'"),
+        ),
+        (
+            "record-unreadable",
+            format!("INSERT INTO scan_cursors(k, v) VALUES ('replan:{id}:1', '{{}}')"),
+            format!("DELETE FROM scan_cursors WHERE k = 'replan:{id}:1'"),
+        ),
+    ] {
+        r.change(&change);
+        refused(&r, &target, outcome).await;
+        r.change(&back);
+    }
+
+    cfg_mut(&mut r.w).providers[1].post = true;
+    refused(&r, &target, "no-unpostable-loss").await;
+    cfg_mut(&mut r.w).providers[1].post = false;
+    cfg_mut(&mut r.w).providers[2].post = false;
+    refused(&r, &target, "no-provider-posts").await;
+    cfg_mut(&mut r.w).providers[2].post = true;
+
+    let name = o.extent.safety_key();
+    let copy = r.w.bridge().safety.stored(&name).unwrap().bytes;
+    assert!(r.w.bridge().safety.corrupt(&name, |b| b.truncate(9)));
+    refused(&r, &target, "no-safety-copy").await;
+    r.w.bridge().safety.lose(&name);
+    refused(&r, &target, "no-safety-copy").await;
+    put_safety_copy(&r.w, o, "a", copy).await;
+
+    assert_eq!(r.relay.posted_count().await, posted);
+    assert_eq!(r.admin("arm", &[target]).await, ["armed"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_posted_until_the_copy_is_back_and_has_its_bytes() {
+    for lost in [true, false] {
+        let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+        let [o] = &r.dead(&[("a", 207)]).await[..] else {
+            panic!("one object");
+        };
+        let target = [r.target(o).await];
+        let (posted, plan) = (r.relay.posted_count().await, r.w.plan(o).await);
+        assert_eq!(r.admin("arm", &target).await, ["armed"]);
+        let name = o.extent.safety_key();
+        match lost {
+            true => assert!(r.w.bridge().safety.lose(&name)),
+            false => assert!(r.w.bridge().safety.corrupt(&name, |b| b[5] ^= 1)),
+        }
+        for _ in 0..3 {
+            r.due(o).await;
+            assert_eq!(r.job(o).await, "verify");
+            assert_eq!(r.outbox(o, "last_error").await, "blob-error");
+        }
+        assert_eq!(r.relay.posted_count().await, posted);
+        assert_eq!(r.w.plan(o).await, plan);
+
+        assert_eq!(r.finish(o, &[0, 1]).await, "done", "the scrub wrote it");
+        r.reads_from_the_networks("a", o).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_plan_that_a_network_lacks_is_never_the_extents_plan() {
+    let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let [o] = &r.lost_on_beta(&[("a", 208)]).await[..] else {
+        panic!("one object");
+    };
+    let (posted, plan) = (r.relay.posted_count().await, r.w.plan(o).await);
+    assert_eq!(r.finish(o, &[0]).await, "dead", "bounded by the attempts");
+    assert_eq!(r.w.plan(o).await, plan);
+    assert_eq!(r.w.safety_state(o).await, "held");
+    let sent = r.relay.posted_count().await;
+    assert_eq!(sent, posted + plan.len(), "each article is sent once");
+    assert_eq!(r.rebuilt_plan(o).await, ids(&plan));
+    r.reads_from_the_networks("a", o).await;
+
+    r.switch(&[("SCRUB_REPLAN_RECOVERY", "1")]);
+    let target = r.target(o).await;
+    assert_eq!(r.admin("arm", &[target]).await, ["armed"]);
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+    assert_eq!(r.relay.posted_count().await, sent, "the same articles");
+    assert_ne!(ids(&r.w.plan(o).await), ids(&plan));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_article_the_posting_provider_took_and_lost_is_sent_again() {
+    let r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let [o] = &r.lost_on_beta(&[("a", 209)]).await[..] else {
+        panic!("one object");
+    };
+    let posted = r.relay.posted_count().await;
+    r.relay.discard_next_posts(1).await;
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+    let plan = ids(&r.w.plan(o).await);
+    assert_eq!(r.relay.posted_count().await, posted + plan.len());
+    let sent = nntp_support::post_starts().len();
+    assert_eq!(sent, posted + plan.len() + 1, "only the lost one twice");
+}
+
+/// Polls the job of the row until it ends or comes to the call `trip`
+/// waits for, where its Worker is gone. Whether the job ended.
+async fn run_until_cut(r: &Relayed, o: &Obj, after: u64, trip: Trip) -> bool {
+    let wire = r.w.rig.trip().clone();
+    let stage = OutboxStage::parse(&r.w.stage(o).await).unwrap();
+    let mut job = Box::pin(r.w.run(o, stage));
+    wire.arm(after, trip);
+    let ended = std::future::poll_fn(|cx| match job.as_mut().poll(cx) {
+        std::task::Poll::Ready(_) => std::task::Poll::Ready(true),
+        std::task::Poll::Pending if wire.tripped() => std::task::Poll::Ready(false),
+        std::task::Poll::Pending => std::task::Poll::Pending,
+    })
+    .await;
+    drop(job);
+    let cut = wire.tripped();
+    wire.disarm();
+    ended && !cut
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_repair_cut_off_at_any_call_goes_on_with_the_same_articles() {
+    for trip in [Trip::Stall, Trip::Lost] {
+        let r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+        let [o] = &r.lost_on_beta(&[("a", 210)]).await[..] else {
+            panic!("one object");
+        };
+        let (posted, old) = (r.relay.posted_count().await, r.w.plan(o).await);
+        let started = nntp_support::post_starts().len();
+        let (mut runs, mut cuts, mut after) = (0, 0, 0);
+        loop {
+            r.w.scrub().await;
+            // The next Worker comes when the lease ran out. How many times
+            // a row may be cut off is not what is asked here.
+            r.change("UPDATE outbox SET attempts = 0");
+            r.due(o).await;
+            let ended = run_until_cut(&r, o, after, trip).await;
+            (cuts, after) = match ended {
+                true => (cuts, 0),
+                false => (cuts + 1, after + 1),
+            };
+            runs += 1;
+            assert!(runs < 1_000, "the repair does not end");
+            r.carry(0).await;
+            r.carry(1).await;
+            if r.w.safety_state(o).await == "released" {
+                break;
+            }
+            assert!(r.w.has_safety(o), "the copy stays until the release");
+            let plan = r.w.plan(o).await;
+            if r.plan_rev(o).await == "1" {
+                assert_eq!(plan, old);
+            }
+            for row in &plan {
+                assert!(r.w.servers[0].is_stored(&row.message_id).await);
+            }
+        }
+        assert!(cuts > 20, "{trip:?}: the job was cut off {cuts} times");
+        let plan = ids(&r.w.plan(o).await);
+        assert_eq!(r.plan_rev(o).await, "2");
+        assert_eq!(r.relay.posted_count().await, posted + plan.len());
+        let sent = nntp_support::post_starts().len() - started;
+        assert_eq!(sent, plan.len(), "{trip:?}: each article is sent once");
+        assert_eq!(r.rebuilt_plan(o).await, plan);
+        r.reads_from_the_networks("a", o).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_job_that_lost_its_lease_puts_no_plan_on_record() {
+    let r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let [o] = &r.lost_on_beta(&[("a", 211)]).await[..] else {
+        panic!("one object");
+    };
+    let posted = r.relay.posted_count().await;
+    let taken = "UPDATE outbox SET lease_token = lease_token + 1";
+    let facts = "SELECT o.generation_id, o.stage, o.attempts";
+    r.w.bridge()
+        .catalog
+        .sql
+        .before_matching
+        .replace(Some((facts, 1, taken.to_owned())));
+    while r.w.bridge().catalog.sql.before_matching.borrow().is_some() {
+        r.step(o).await;
+    }
+    assert_eq!(r.w.rig.count("scan_cursors WHERE k LIKE 'replan:%'"), 0);
+    assert_eq!(r.relay.posted_count().await, posted);
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+}
+
+/// Runs `sql` when the next recovery record of a plan is written: after
+/// the plan was proven, and before it is the extent's.
+fn change_at_record(bridge: &Rc<TestBridge<TcpConnector>>, sql: String) {
+    let to = Rc::clone(bridge);
+    let hook = move |name: &str| match name.starts_with("m/art/") {
+        true => to.catalog.sql.inner.fixture_script(&sql).unwrap(),
+        false => change_at_record(&to, sql),
+    };
+    bridge.safety.before_put.replace(Some(Box::new(hook)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_is_replaced_only_while_all_it_was_proven_for_holds() {
+    let r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let [o] = &r.lost_on_beta(&[("a", 212)]).await[..] else {
+        panic!("one object");
+    };
+    let (id, g) = (o.extent.as_str(), o.generation.as_str());
+    let old = ids(&r.w.plan(o).await);
+    let outbox = |set: &str| format!("UPDATE outbox SET {set}");
+    let extent = |set: &str| format!("UPDATE extents SET {set} WHERE id = '{id}'");
+    let generation =
+        |state: &str| format!("UPDATE generations SET state = '{state}' WHERE id = '{g}'");
+    let read = |from: &str, to: &str| {
+        format!(
+            "UPDATE verifications SET result = '{to}' \
+             WHERE result = '{from}' AND backbone = 'beta' AND plan_rev = 2"
+        )
+    };
+    let record = |v: &str| format!("UPDATE scan_cursors SET v = {v} WHERE k = 'replan:{id}:1'");
+    for (change, back) in [
+        (outbox("lease_token = lease_token + 1"), String::new()),
+        (outbox("lease_until = 1"), String::new()),
+        (
+            extent("safety_state = 'released'"),
+            extent("safety_state = 'held'"),
+        ),
+        (
+            extent("scrub_result = 'ok'"),
+            extent("scrub_result = 'repairing'"),
+        ),
+        (extent("plan_rev = 7"), extent("plan_rev = 1")),
+        (generation("superseded"), generation("live")),
+        (read("ok", "missing"), read("missing", "ok")),
+        (record("v || ' '"), record("TRIM(v)")),
+    ] {
+        change_at_record(&r.w.rig.bridge, change.clone());
+        let mut runs = 0;
+        while r.w.bridge().safety.before_put.borrow().is_some() {
+            runs += 1;
+            assert!(runs < 100, "{change}: no plan comes to be recorded");
+            r.change("UPDATE outbox SET attempts = 0");
+            assert_eq!(r.step(o).await, "verify");
+            r.carry(0).await;
+            r.carry(1).await;
+        }
+        if !back.is_empty() {
+            r.change(&back);
+        }
+        assert_eq!(ids(&r.w.plan(o).await), old, "{change}");
+        assert_eq!(r.plan_rev(o).await, "1", "{change}");
+        assert!(r.w.has_safety(o));
+    }
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+    assert_eq!(r.plan_rev(o).await, "2");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replaced_plan_is_put_back_while_the_copy_is_held() {
+    let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let [o] = &r.dead(&[("a", 213)]).await[..] else {
+        panic!("one object");
+    };
+    let target = [r.target(o).await];
+    let old = r.w.plan(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["not-replaced"]);
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    while r.plan_rev(o).await == "1" {
+        assert_eq!(r.step(o).await, "verify");
         r.carry(0).await;
         r.carry(1).await;
     }
-    assert_eq!(stage, "done", "the repair must end in a release");
-    assert_eq!(r.w.safety_state(o).await, "released");
-    let plan = r.w.plan(o).await;
-    for row in &plan {
-        assert!(lost.iter().all(|a| a.message_id != row.message_id));
-        for server in &r.w.servers {
-            assert!(server.is_stored(&row.message_id).await);
+    let fresh = ids(&r.w.plan(o).await);
+    let posted = r.relay.posted_count().await;
+    assert_eq!(r.rebuilt_plan(o).await, fresh);
+
+    let lease = |until: &str| format!("UPDATE outbox SET lease_until = {until}");
+    r.change(&lease("9000000000000000"));
+    let leased = r.rows(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["leased"]);
+    assert_eq!(r.rows(o).await, leased, "a job is at the row");
+    r.change(&lease("NULL"));
+
+    assert_eq!(r.admin("undo", &target).await, ["undone"]);
+    let undone = r.rows(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["undone"]);
+    assert_eq!(r.rows(o).await, undone, "a second call does nothing");
+    assert_eq!(
+        (r.w.plan(o).await, r.plan_rev(o).await),
+        (old.clone(), "1".to_owned())
+    );
+    assert_eq!(r.w.stage(o).await, "dead");
+    assert_eq!(r.w.safety_state(o).await, "held");
+    assert_eq!(r.rebuilt_plan(o).await, ids(&old));
+    r.reads_from_the_networks("a", o).await;
+
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+    assert_eq!(ids(&r.w.plan(o).await), fresh, "the plan proven before");
+    assert_eq!(r.relay.posted_count().await, posted, "nothing sent again");
+    let done = r.rows(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["released"]);
+    assert_eq!(r.rows(o).await, done);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_undo_cut_off_anywhere_leaves_a_record_that_a_second_one_finishes() {
+    let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let [o] = &r.dead(&[("a", 215)]).await[..] else {
+        panic!("one object");
+    };
+    let target = [r.target(o).await];
+    let old = ids(&r.w.plan(o).await);
+    let wire = r.w.rig.trip();
+    let mut fresh = Vec::new();
+    for trip in [Trip::Fail, Trip::Lost] {
+        for after in 0.. {
+            if r.plan_rev(o).await == "1" {
+                assert_eq!(r.admin("arm", &target).await, ["armed"]);
+                while r.plan_rev(o).await == "1" {
+                    assert_eq!(r.step(o).await, "verify");
+                    r.carry(0).await;
+                    r.carry(1).await;
+                }
+                fresh = ids(&r.w.plan(o).await);
+            }
+            wire.arm(after, trip);
+            let said = r.admin("undo", &target).await;
+            let cut = wire.tripped();
+            wire.disarm();
+            if !cut {
+                assert_eq!(said, ["undone"]);
+                break;
+            }
+            if r.plan_rev(o).await == "2" {
+                assert_eq!(r.rebuilt_plan(o).await, fresh, "{trip:?} {after}");
+                continue;
+            }
+            assert_eq!(r.admin("undo", &target).await, ["undone"]);
+            assert_eq!(r.rebuilt_plan(o).await, old, "{trip:?} {after}");
         }
+        assert_eq!(r.plan_rev(o).await, "1");
     }
-    r.w.bridge().safety.inner.lose(&o.extent.safety_key());
-    r.w.bridge().cache.inner.lose(&o.extent.cache_key());
-    r.w.read_back("a", o).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn what_an_operator_did_for_one_loss_does_not_count_for_the_next() {
+    let r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+    let objs = r.dead(&[("a", 216)]).await;
+    let o = &objs[0];
+    let target = [r.target(o).await];
+    let posted = r.relay.posted_count().await;
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    let lost = r.w.plan(o).await[0].message_id.clone();
+    r.w.servers[1].unhide(&lost).await;
+    assert_eq!(r.finish(o, &[]).await, "done", "beta has it again");
+    assert_eq!(r.plan_rev(o).await, "1");
+
+    r.w.align_clocks(o).await;
+    r.lose_on_beta(&objs).await;
+    assert_eq!(r.admin("arm", &target).await, ["not-dead"]);
+    assert_eq!(r.finish(o, &[0, 1]).await, "dead", "nobody armed this one");
+    assert_eq!(r.relay.posted_count().await, posted);
+    assert_eq!(r.admin("arm", &target).await, ["armed"]);
+    assert_eq!(r.finish(o, &[0, 1]).await, "done");
+    assert_eq!(r.plan_rev(o).await, "2");
+
+    r.w.align_clocks(o).await;
+    r.lose_on_beta(&objs).await;
+    let held = r.rows(o).await;
+    assert_eq!(r.admin("undo", &target).await, ["released"]);
+    assert_eq!(
+        r.rows(o).await,
+        held,
+        "the plan before it lost an article too"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_repair_switched_off_halfway_leaves_the_plan_as_it_was() {
+    let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let [o] = &r.lost_on_beta(&[("a", 214)]).await[..] else {
+        panic!("one object");
+    };
+    let (posted, old) = (r.relay.posted_count().await, r.w.plan(o).await);
+    while r.relay.posted_count().await == posted {
+        assert_eq!(r.step(o).await, "verify");
+    }
+    r.switch(&[]);
+    let sent = r.relay.posted_count().await;
+    assert_eq!(r.finish(o, &[0, 1]).await, "dead");
+    assert_eq!(r.w.plan(o).await, old);
+    assert_eq!(r.w.safety_state(o).await, "held");
+    assert_eq!(r.relay.posted_count().await, sent);
 }

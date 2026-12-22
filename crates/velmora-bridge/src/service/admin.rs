@@ -21,6 +21,7 @@
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
 //! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
+//! | `POST /_admin/replan` `{action, extents: [{extent, generation, plan_rev, cipher_sha256}]}` | `200` `{action, rows}`, a row per extent named (8 at most) with its `outcome`: `inspect` changes nothing, `arm` gives a dead scrub repair that no provider can post its attempts again for a fresh article plan, `undo` puts the replaced plan back while the safety copy is held ([`crate::replan`]); `409` `ReplanRecoveryOff` for `arm` while `SCRUB_REPLAN_RECOVERY` is 0; `400` for more rows than it allows |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
 //!
 //! Secrets: the access key secret exists in the `POST /_admin/keys`
@@ -78,6 +79,7 @@ use crate::ports::{
 use crate::recovery::{
     delete_blob, revoked_key_id, valid_key_id, write_key_revocation, REVOKED_KEY_PREFIX,
 };
+use crate::replan::{Action, Target};
 use crate::replay::{ReplayCursor, ReplayPhase, ReplayReport};
 use crate::service::INTERRUPTED_RETRIES;
 use crate::types::{
@@ -416,6 +418,10 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             let report = bridge.catalog.pack_plans(limit).await.or_internal()?;
             Ok(ok(&json!(report)))
         }
+        "/replan" if post => {
+            let body: ReplanBody = read_json(bridge, req).await?;
+            replan(bridge, &body).await
+        }
         "/restore" if post => {
             if bridge.cfg.maintenance != Maintenance::Restore {
                 return Err(fail(
@@ -454,11 +460,51 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             Ok(ok(&json!({ "counters": "off" })))
         }
         "/status" | "/gc-dry-run" | "/buckets" | "/keys" | "/restore" | "/pack-plans"
-        | "/ops-snapshot" | "/usage/buckets" | "/cost" | "/usage/recount" | "/usage/off" => {
-            Err(wrong_method())
-        }
+        | "/replan" | "/ops-snapshot" | "/usage/buckets" | "/cost" | "/usage/recount"
+        | "/usage/off" => Err(wrong_method()),
         _ => Err(not_found()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplanBody {
+    action: Action,
+    extents: Vec<Target>,
+}
+
+/// The rows are taken one after another. A call that fails has done the
+/// rows before: sent again, it says so of them and goes on.
+async fn replan<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    body: &ReplanBody,
+) -> Admin<S3Response> {
+    let allowed = match body.action {
+        Action::Arm => bridge.cfg.scrub.replan_recovery,
+        Action::Inspect | Action::Undo => crate::config::MAX_SCRUB_REPLAN_ROWS,
+    };
+    if body.action != Action::Inspect {
+        mutable(bridge).await?;
+    }
+    if allowed == 0 {
+        return Err(fail(
+            409,
+            "ReplanRecoveryOff",
+            "Dead rows are armed only while SCRUB_REPLAN_RECOVERY is above 0.",
+        ));
+    }
+    if body.extents.is_empty() || body.extents.len() > allowed as usize {
+        return Err(fail(
+            400,
+            "InvalidArgument",
+            "Name at least one extent, and no more than one call may take.",
+        ));
+    }
+    let mut rows = Vec::with_capacity(body.extents.len());
+    for target in &body.extents {
+        rows.push(bridge.replan_row(body.action, target).await.or_internal()?);
+    }
+    Ok(ok(&json!({ "action": body.action, "rows": rows })))
 }
 
 const SNAPSHOT_HOURS: u32 = 48;

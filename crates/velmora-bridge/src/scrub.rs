@@ -1628,7 +1628,7 @@ where
         }
     }
 
-    fn posts_to(&self, name: &str) -> bool {
+    pub(crate) fn posts_to(&self, name: &str) -> bool {
         self.cfg
             .providers
             .iter()
