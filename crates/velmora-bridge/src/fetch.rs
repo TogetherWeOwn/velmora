@@ -203,6 +203,13 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             return Ok(());
         }
         self.kept = None;
+        // After a timer that fired late the permit may have run out, which
+        // no renewal undoes, or run out while a renewal is under way.
+        let left = self.ms_until_last(0);
+        if left == 0 && self.permit.class.renew_secs().is_some() {
+            self.session = None;
+            return Err(Stop::NoPermit);
+        }
         if let Some(lease) = lease {
             if !self.catalog.renew(lease, now).await? {
                 return Err(Stop::Fenced);
@@ -225,7 +232,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
                         }
                         renewed
                     });
-                    let limit = core::pin::pin!(async { sleep(secs * 1000).await });
+                    let limit = core::pin::pin!(async { sleep(left.min(secs * 1000)).await });
                     match select(renewal, limit).await {
                         Either::Left((renewed, _)) => renewed,
                         // Given up. If it lands after all, the slot is
