@@ -26,11 +26,19 @@
 //! read in flight does not take an address away from the jobs, and the
 //! jobs never take the last one from the reads.
 //!
-//! Before a slot is taken on such a provider, every slot of it that has
-//! expired is freed. A renewal carries the time its caller read before
-//! the round trip, so one that arrives late could otherwise extend a
-//! slot that had expired by the time another holder was let in, and put
-//! a holder too many on the provider. A freed slot cannot be renewed.
+//! # Late renewals
+//!
+//! Before a slot is taken on a provider with `max_ips` or in a pool,
+//! every slot there that has expired is freed. A renewal carries the time
+//! its caller read before the round trip, so one that arrives late could
+//! otherwise extend a slot that had expired by the time another holder
+//! was let in, and put one too many there. A freed slot cannot be renewed.
+//!
+//! An older Worker frees no slots of a pool, so a renewal also looks for
+//! itself. An expiry less the lifetime of its class is the time of the
+//! last acquire or renewal: if that is past the end of this lease on
+//! another slot of the pool, this lease has ended and its place may be
+//! taken. The slots a gate has seized carry no such time.
 //!
 //! # Lifetimes
 //!
@@ -191,8 +199,8 @@ pub(super) async fn acquire_permit<S: Sql>(
         _ => (SqlValue::Null, 0),
     };
     let opt = |n: Option<u32>| n.map_or(SqlValue::Null, |n| SqlValue::Int(i64::from(n)));
-    if p.max_ips.is_some() {
-        free_expired(c, p, now).await?;
+    if p.max_ips.is_some() || pool != SqlValue::Null {
+        free_expired(c, p, &pool, now).await?;
     }
     let params = [
         text(&p.id),
@@ -271,10 +279,14 @@ async fn acquire_drill<S: Sql>(
     Ok(None)
 }
 
-async fn free_expired<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig, now: UnixMs) -> Result<()> {
-    c.sql
-        .exec_locking(PERMITS, REAP_EXPIRED, &[text(&p.id), ms(now)])
-        .await?;
+async fn free_expired<S: Sql>(
+    c: &SqlCatalog<S>,
+    p: &ProviderConfig,
+    pool: &SqlValue,
+    now: UnixMs,
+) -> Result<()> {
+    let params = [text(&p.id), ms(now), pool.clone()];
+    c.sql.exec_locking(PERMITS, REAP_EXPIRED, &params).await?;
     Ok(())
 }
 
@@ -312,6 +324,7 @@ pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt
         SqlValue::Int(ttl_ms(PermitClass::Background)),
         ms(now),
         SqlValue::Int(ttl_ms(PermitClass::Read)),
+        SqlValue::Int(SEIZED_UNTIL_MS),
     ]);
     Ok((RENEW_PERMIT, params))
 }
@@ -337,11 +350,15 @@ const LIVE_GATES: &str = "SELECT DISTINCT holder FROM provider_permits \
 const ACQUIRE_DRILL: &str = "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3,                    pool = NULL, background = 0                  WHERE provider_id = ?1 AND slot = (SELECT slot FROM provider_permits                    WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5                    ORDER BY slot LIMIT 1)                  RETURNING slot, token";
 
 const REAP_EXPIRED: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
-             WHERE provider_id = ?1 AND lease_until > 0 AND lease_until < ?2";
+             WHERE (provider_id = ?1 OR pool = ?3) AND lease_until > 0 AND lease_until < ?2";
 
 const RENEW_PERMIT: &str = "UPDATE provider_permits \
          SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
-         WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5";
+         WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5 \
+           AND NOT EXISTS (SELECT 1 FROM provider_permits AS other \
+             WHERE other.pool = provider_permits.pool AND other.lease_until < ?7 \
+               AND other.lease_until - CASE other.background WHEN 1 THEN ?4 ELSE ?6 END \
+                 > provider_permits.lease_until)";
 
 const RELEASE_PERMIT: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
              WHERE provider_id = ?1 AND slot = ?2 AND token = ?3";
@@ -362,8 +379,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (SEED_SLOTS_PG.to_owned(), vec![T, I]),
         (LIVE_GATES.to_owned(), vec![I]),
         (ACQUIRE_DRILL.to_owned(), vec![T, T, I, I, I]),
-        (REAP_EXPIRED.to_owned(), vec![T, I]),
-        (RENEW_PERMIT.to_owned(), vec![T, I, I, I, I, I]),
+        (REAP_EXPIRED.to_owned(), vec![T, I, T]),
+        (RENEW_PERMIT.to_owned(), vec![T, I, I, I, I, I, I]),
         (RELEASE_PERMIT.to_owned(), vec![T, I, I]),
         (TAKE_ASC_PG.to_owned(), vec![T, T, I, I, I, T, I, I, I, I]),
         (

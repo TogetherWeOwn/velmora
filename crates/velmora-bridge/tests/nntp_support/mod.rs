@@ -1232,6 +1232,11 @@ impl Catalog for MemCatalog {
         let mut all = self.slots.borrow_mut();
         let pool_full = match (&p.pool, p.pool_max_conns) {
             (Some(pool), Some(max)) => {
+                for s in all.values_mut().flatten() {
+                    if s.pool.as_ref() == Some(pool) && s.until < now.0 {
+                        s.until = 0;
+                    }
+                }
                 let held = all
                     .values()
                     .flatten()

@@ -1143,13 +1143,16 @@ async fn an_acquire_under_every_limit_is_one_statement() {
         .unwrap();
     assert_eq!(slots[0][0], SqlValue::Int(4));
 
-    p.id = "p2".into();
+    // Only a limit that others share needs its expired slots freed first.
     p.max_ips = None;
-    c.seed_permits(core::slice::from_ref(&p)).await.unwrap();
-    let before = sent();
-    let granted = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
-    assert!(granted.unwrap().is_some());
-    assert_eq!(sent(), (before.0 + 1, before.1));
+    for (id, pool, frees) in [("p2", p.pool.clone(), 1), ("p3", None, 0)] {
+        (p.id, p.pool) = (id.into(), pool);
+        c.seed_permits(core::slice::from_ref(&p)).await.unwrap();
+        let before = sent();
+        let granted = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
+        assert!(granted.unwrap().is_some());
+        assert_eq!(sent(), (before.0 + 1, before.1 + frees));
+    }
 }
 
 fn with_drill(mut p: ProviderConfig, drill_conns: u32) -> ProviderConfig {
