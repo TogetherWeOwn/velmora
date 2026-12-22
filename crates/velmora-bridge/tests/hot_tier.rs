@@ -3369,6 +3369,9 @@ mod open_write {
         Cursor,
         /// The renewal of a drill permit of an account in another pool.
         Renewal,
+        /// The renewal of a read permit of the GETs' own account, which has no
+        /// pool. It is late: on their clock, that permit has expired.
+        LateRenewal,
     }
 
     /// Keeps the write open until a row in `write_gate` lets it commit.
@@ -3380,12 +3383,12 @@ mod open_write {
         CREATE TRIGGER hold_write AFTER INSERT OR UPDATE ON scan_cursors FOR EACH ROW \
             WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write(); \
         CREATE TRIGGER hold_write AFTER UPDATE ON provider_permits FOR EACH ROW \
-            WHEN (NEW.provider_id LIKE 'other%' AND NEW.lease_until > OLD.lease_until) \
+            WHEN (NEW.holder = 'other' AND NEW.lease_until > OLD.lease_until) \
             EXECUTE FUNCTION hold_write()";
 
-    /// Cold GETs while an unrelated catalogue write is open. They end before it
-    /// does, so no time limit is involved: each serves its bytes, or its own
-    /// error, and everything it records is there.
+    /// Cold GETs while a catalogue write that they do not need is open. They end
+    /// before it does, so no time limit is involved: each serves its bytes, or
+    /// its own error, and everything it records is there.
     async fn cold_gets_beside_an_open_write(open: Open, fills: bool, gated: bool) {
         if !TestSql::postgres_selected() {
             return;
@@ -3397,8 +3400,10 @@ mod open_write {
                 cfg.cold_fill = config::ColdFill::Reread;
             }
             for p in &mut cfg.providers {
-                p.pool = Some("bundle".into());
-                p.pool_max_conns = Some(p.max_conns);
+                if open != Open::LateRenewal {
+                    p.pool = Some("bundle".into());
+                    p.pool_max_conns = Some(p.max_conns);
+                }
             }
         })
         .await;
@@ -3417,14 +3422,24 @@ mod open_write {
             let id = [SqlValue::Text(x.id.as_str().into())];
             db.fixture_exec(unproven, &id).await.unwrap();
         }
-        let mut other = hot.bridge().cfg.providers[0].clone();
-        (other.id, other.pool, other.drill_conns) = ("other".into(), Some("elsewhere".into()), 1);
-        let drill = cat.acquire_permit(&other, ports::PermitClass::Drill, "drill", hot.rig.now());
-        let drill = drill.await.unwrap().unwrap();
+        let mut account = hot.bridge().cfg.providers[0].clone();
+        let class = match open {
+            Open::LateRenewal => ports::PermitClass::Read,
+            _ => {
+                (account.id, account.pool) = ("other".into(), Some("elsewhere".into()));
+                account.drill_conns = 1;
+                ports::PermitClass::Drill
+            }
+        };
+        let permit = cat.acquire_permit(&account, class, "other", hot.rig.now());
+        let permit = permit.await.unwrap().unwrap();
         db.fixture_script(HOLD_WRITE).unwrap();
-        let later = hot.rig.now().plus_ms(1);
+        // The renewal has read its clock just before the permit expires.
+        let life = i64::from(ports::READ_PERMIT_SECS) * 1000;
+        let read_at = hot.rig.now().plus_ms(life - 1);
+        hot.bridge().clock.advance_ms(life + 1);
         let write = {
-            let (bridge, drill, now) = (Rc::clone(&hot.rig.bridge), drill.clone(), later);
+            let (bridge, permit) = (Rc::clone(&hot.rig.bridge), permit.clone());
             tokio::task::spawn_local(async move {
                 let cat = &bridge.catalog;
                 match open {
@@ -3432,7 +3447,7 @@ mod open_write {
                         .set_evict_cursor(&EvictCursor::Start)
                         .await
                         .map(|()| true),
-                    Open::Renewal => cat.renew_permit(&drill, now).await,
+                    Open::Renewal | Open::LateRenewal => cat.renew_permit(&permit, read_at).await,
                 }
             })
         };
@@ -3465,7 +3480,7 @@ mod open_write {
             }
         }
         let left = [
-            "SELECT count(*) FROM provider_permits WHERE lease_until > 0 AND provider_id = 'p0'",
+            "SELECT count(*) FROM provider_permits WHERE lease_until > 0 AND holder <> 'other'",
             "SELECT count(*) FROM provider_health WHERE failures > 0",
         ];
         for sql in left {
@@ -3495,7 +3510,7 @@ mod open_write {
         if open == Open::Cursor {
             assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
         }
-        cat.release_permit(&drill).await.unwrap();
+        cat.release_permit(&permit).await.unwrap();
         assert_eq!(writer_lock_holders(db).await, [[SqlValue::Int(0)]]);
     }
 
@@ -3519,6 +3534,8 @@ mod open_write {
         an_open_permit_write_fails_no_direct_get_with_gate_permits: Renewal, false, true;
         an_open_permit_write_fails_no_filled_get_with_catalogue_permits: Renewal, true, false;
         an_open_permit_write_fails_no_direct_get_with_catalogue_permits: Renewal, false, false;
+        an_open_late_renewal_fails_no_filled_get_beside_a_free_slot: LateRenewal, true, false;
+        an_open_late_renewal_fails_no_direct_get_beside_a_free_slot: LateRenewal, false, false;
     }
 }
 

@@ -1508,4 +1508,37 @@ mod renewal_beside_an_acquire {
         let older = ["pool", "background pool"].map(|limit| format!("{limit}, {both}"));
         assert_eq!(broken, older);
     }
+
+    /// A provider without a pool or an address limit, while the late renewal of
+    /// one slot is not committed yet: each other slot is given out, and the next
+    /// caller is refused, before that renewal ends.
+    #[tokio::test]
+    async fn an_acquire_does_not_wait_for_a_late_renewal() {
+        if !TestSql::postgres_selected() || TestSql::compares_transports() {
+            return;
+        }
+        for (class, free) in [
+            (PermitClass::Read, 2),
+            (PermitClass::Background, 1),
+            (PermitClass::Drill, 1),
+        ] {
+            let c = catalog();
+            let p = with_drill(provider("p", 3), 2);
+            c.seed_permits(std::slice::from_ref(&p)).await.unwrap();
+            let first = c.acquire_permit(&p, class, "first", T0).await.unwrap();
+            let first = first.unwrap();
+            let ends = i64::from(class.permit_secs()) * 1000;
+            let now = T0.plus_ms(ends + 1);
+            let ask = || async {
+                let mut given = 0;
+                while c.acquire_permit(&p, class, "second", now).await?.is_some() {
+                    given += 1;
+                }
+                let ended = c.sql.fixture_query("SELECT 1 FROM gate", &[]).await?;
+                Ok(given == free && ended.is_empty())
+            };
+            let renewal = renew(&c, &first, T0.plus_ms(ends - 1));
+            assert_eq!(in_order(&c, renewal, ask).await, (true, true), "{class:?}");
+        }
+    }
 }
