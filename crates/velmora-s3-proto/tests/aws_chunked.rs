@@ -1,14 +1,10 @@
-//! aws-chunked uploads through the public API: `verify` then
-//! `UploadValidator::push_body`/`finish`, for the three streaming variants,
-//! with requests and chunk chains signed here.
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use velmora_s3_proto::mutation::UploadMetadata;
 use velmora_s3_proto::*;
 
-const NOW: i64 = 1369353600; // 2013-05-24T00:00:00Z
+const NOW: i64 = 1369353600;
 const DATE: &str = "20130524T000000Z";
 const SCOPE: &str = "20130524/us-east-1/s3/aws4_request";
 const HOST: &str = "s3.us-east-1.amazonaws.com";
@@ -65,7 +61,6 @@ fn key() -> Vec<u8> {
     k
 }
 
-/// A signed request: header list (with Authorization) and its signature.
 fn request(fields: &[(&str, &str)], payload: &str) -> (Vec<(String, String)>, String) {
     let mut all: Vec<(String, String)> = vec![
         ("host".into(), HOST.into()),
@@ -110,8 +105,6 @@ fn chunk_sig(previous: &str, data: &[u8]) -> String {
     hex(&hmac(&key(), sts.as_bytes()))
 }
 
-/// Signed aws-chunked body: `chunks`, then the final chunk, then an
-/// optional signed trailer `name:value`.
 fn signed_body(seed: &str, chunks: &[&[u8]], trailer: Option<(&str, &str)>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut previous = seed.to_owned();
@@ -168,8 +161,6 @@ fn crc32c_b64(data: &[u8]) -> String {
     STANDARD.encode((!c).to_be_bytes())
 }
 
-/// Runs the request through verify and the validator, feeding the body
-/// in `piece`-byte reads. Returns the decoded bytes and the receipt.
 fn upload(all: &[(String, String)], body: &[u8], piece: usize) -> Result<(Vec<u8>, DecodedUpload)> {
     let target = Target::parse("/bucket/key", &policy()).unwrap();
     let h = headers(all);
@@ -232,7 +223,6 @@ fn signed_trailer_round_trip_and_tampering() {
         Some(&(ChecksumAlgorithm::Crc32c, crc.clone()))
     );
 
-    // A flipped data byte breaks its chunk signature.
     let mut bad = body.clone();
     let i = bad.len() / 3;
     bad[i] ^= 1;
@@ -240,7 +230,6 @@ fn signed_trailer_round_trip_and_tampering() {
         upload(&all, &bad, 333).unwrap_err(),
         ErrorCode::SignatureDoesNotMatch
     );
-    // A correctly signed trailer whose checksum does not match the data.
     let wrong = crc32c_b64(b"other");
     let body = signed_body(
         &seed,
@@ -275,7 +264,6 @@ fn tampered_chunk_signature_is_signature_does_not_match() {
         upload(&all, &bad, 7).unwrap_err(),
         ErrorCode::SignatureDoesNotMatch
     );
-    // The chain is bound to this request: another seed fails too.
     let other = signed_body(&"0".repeat(64), &[&d], None);
     assert_eq!(
         upload(&all, &other, 7).unwrap_err(),
@@ -326,7 +314,6 @@ fn unsigned_trailer_checksums() {
     );
     let bad = unsigned_body(&[d], "x-amz-checksum-crc64nvme:AAAAAAAAAAA=");
     assert_eq!(upload(&all, &bad, 4).unwrap_err(), ErrorCode::BadDigest);
-    // Other algorithms by trailer, and Content-MD5 over the decoded bytes.
     for (alg, name, value) in [
         (
             "x-amz-checksum-sha256",
@@ -348,7 +335,6 @@ fn unsigned_trailer_checksums() {
         );
         let body = unsigned_body(&[&d[..10], &d[10..]], &format!("{alg}:{value}"));
         upload(&all, &body, 5).unwrap();
-        // Content-MD5 is signed, so a mismatch needs a fresh signature.
         let (all, _) = request(
             &[
                 ("content-encoding", "aws-chunked"),
@@ -370,7 +356,6 @@ fn framing_must_agree_with_the_signed_payload() {
         let (all, _) = request(fields, payload);
         upload(&all, &body, 3).unwrap_err()
     };
-    // Streaming payload without aws-chunked, and the reverse.
     assert_eq!(
         refused(&[("x-amz-decoded-content-length", "3")], UNSIGNED_TRAILER),
         ErrorCode::InvalidRequest
@@ -382,12 +367,10 @@ fn framing_must_agree_with_the_signed_payload() {
         ),
         ErrorCode::InvalidRequest
     );
-    // No decoded length.
     assert_eq!(
         refused(&[("content-encoding", "aws-chunked")], UNSIGNED_TRAILER),
         ErrorCode::InvalidRequest
     );
-    // Decoded length over the policy limit.
     assert_eq!(
         refused(
             &[
@@ -398,8 +381,6 @@ fn framing_must_agree_with_the_signed_payload() {
         ),
         ErrorCode::EntityTooLarge
     );
-    // A trailer on the no-trailer variant, an unknown trailer, a trailer
-    // and a header checksum together, the signed trailer variant without one.
     for (fields, payload) in [
         (vec![("x-amz-trailer", "x-amz-checksum-crc32")], SIGNED),
         (vec![("x-amz-trailer", "x-amz-meta-a")], UNSIGNED_TRAILER),
@@ -426,13 +407,11 @@ fn framing_must_agree_with_the_signed_payload() {
         f.extend(fields.iter().copied());
         assert_eq!(refused(&f, payload), ErrorCode::InvalidRequest, "{f:?}");
     }
-    // HTTP chunked without aws-chunked is not accepted.
     let (all, _) = request(
         &[("transfer-encoding", "chunked")],
         &hex(&Sha256::digest(d)),
     );
     assert_eq!(upload(&all, d, 3).unwrap_err(), ErrorCode::InvalidRequest);
-    // Presigned URLs have no seed for a chunk chain.
     let target = Target::parse(
         "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=00",
         &policy(),
@@ -528,13 +507,11 @@ fn unsigned_stream_needs_a_checksum() {
         ("content-encoding", "aws-chunked"),
         ("x-amz-decoded-content-length", "3"),
     ];
-    // No trailer and no checksum header: nothing would protect the bytes.
     let (all, _) = request(&base, UNSIGNED_TRAILER);
     assert_eq!(
         upload(&all, &body, 3).unwrap_err(),
         ErrorCode::InvalidRequest
     );
-    // A checksum header (no trailer) is enough, and it is checked.
     let crc32 = STANDARD.encode(crc32fast::hash(d).to_be_bytes());
     let mut fields = base.to_vec();
     fields.push(("x-amz-checksum-crc32", &crc32));

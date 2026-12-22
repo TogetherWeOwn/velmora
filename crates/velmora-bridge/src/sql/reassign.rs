@@ -1,12 +1,3 @@
-//! Reassignment of buckets and keys to another owner
-//! ([`crate::reassign`]).
-//!
-//! Every statement is a point lookup or a short range on a primary key
-//! or on `access_keys(principal)`: one bucket or key per statement, the
-//! grants of one key by the prefix of the grants' primary key, the keys
-//! of one principal by its index. None reads `grants` by bucket, which
-//! has no index of its own.
-
 use super::intents::guard_stamp;
 use super::objects::{text, Cols};
 use super::replay::guard_no_replay;
@@ -86,7 +77,6 @@ fn raise_seq<S: Sql>(c: &SqlCatalog<S>, seq: i64) -> Stmt {
     )
 }
 
-/// See [`crate::ports::Catalog::assign_owner`]. One guarded batch.
 pub(super) async fn assign_owner<S: Sql>(
     c: &SqlCatalog<S>,
     change: &OwnerChangeRecorded,
@@ -114,7 +104,6 @@ pub(super) async fn assign_owner<S: Sql>(
     guarded(c, stmts).await
 }
 
-/// See [`crate::ports::Catalog::owner_change_register`].
 pub(super) async fn owner_change_register<S: Sql>(
     c: &SqlCatalog<S>,
     change: &OwnerChangeRecorded,
@@ -205,7 +194,6 @@ pub(super) async fn owner_change_voids<S: Sql>(
         let mut r = Cols::new(row);
         let key = r.text()?;
         let made = r.ms()?;
-        // A key that names no record is no mark of one.
         if let Some(name) = void_record(&key) {
             out.push((name, made));
         }
@@ -220,7 +208,6 @@ pub(super) async fn owner_change_void_done<S: Sql>(c: &SqlCatalog<S>, name: &str
         .map(|_| ())
 }
 
-/// See [`crate::ports::Catalog::owner_change_forget`].
 pub(super) async fn owner_change_forget<S: Sql>(
     c: &SqlCatalog<S>,
     name: &str,
@@ -238,7 +225,6 @@ pub(super) async fn owner_change_forget<S: Sql>(
         ])
         .await
     {
-        // The next call looks again.
         Ok(_) | Err(BridgeError::GuardFailed) => Ok(()),
         Err(e) => Err(e),
     }
@@ -292,7 +278,6 @@ const DROP_OLD_OWNER_GRANTS: &str = "DELETE FROM grants WHERE bucket_id = ?1 \
                WHERE principal = (SELECT owner FROM buckets WHERE id = ?1) \
                  AND principal <> ?2)";
 
-/// The key's grants on buckets whose owner is not `?2`.
 const DROP_CROSS_GRANTS: &str = "DELETE FROM grants WHERE access_key_id = ?1 \
              AND NOT EXISTS (SELECT 1 FROM buckets b \
                WHERE b.id = grants.bucket_id AND b.owner = ?2)";
@@ -312,17 +297,14 @@ const SEQ_RAISE_PG: &str = "INSERT INTO meta(k, v) VALUES (?1, ?2) \
 
 const COMMIT_LOGGED: &str = "SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1)";
 
-/// The withdrawal mark, unless the commit of the change is logged.
 const VOID_UNLESS_LOGGED: &str = "INSERT INTO meta(k, v) SELECT ?1, ?2 \
              WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = ?3) \
              ON CONFLICT(k) DO NOTHING";
 
-/// A range of the primary key: the unfinished withdrawals.
 const VOIDS: &str = "SELECT k, v FROM meta WHERE k > ?1 AND k < ?2 ORDER BY k LIMIT ?3";
 
 const META_DELETE: &str = "DELETE FROM meta WHERE k = ?1";
 
-/// Every statement, for the planner checks of the tests.
 #[doc(hidden)]
 pub fn statements_for_plan_check() -> Vec<(&'static str, &'static str)> {
     vec![

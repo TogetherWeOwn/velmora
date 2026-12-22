@@ -1,8 +1,3 @@
-"""Tests of report.py's rows-written check: python3 -I -m unittest discover -s bench -p 'test_*.py'
-
-testdata/run is a full local run of main (counts.json, and d1.json without
-its statement lists) in which the native meter and D1 agree on every label.
-"""
 import contextlib
 import io
 import json
@@ -14,7 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import report  # noqa: E402
+import report
 
 
 def labels(pairs):
@@ -35,14 +30,12 @@ class RowsWrittenCheck(unittest.TestCase):
         self.assertIn("within the tolerance (1 row)", report.check_line(chk))
 
     def test_differences_add_up_across_labels(self):
-        # +1 and -1 on two labels cancel in the totals but are 2 rows off.
         chk = report.rows_written_check(labels({"a": (3, 2), "b": (2, 3)}))
         self.assertFalse(chk["ok"])
         self.assertEqual(chk["rows_off"], 2)
         self.assertEqual(chk["native"], chk["d1"])
 
     def test_replay_with_the_counters_off_fails(self):
-        # The replay without the usage counters: lower on most labels.
         chk = report.rows_written_check(labels({"stage:big:post": (1914, 1814), "setup": (6, 6)}))
         self.assertFalse(chk["ok"])
         self.assertIn("FAILED", report.check_line(chk))
@@ -55,8 +48,6 @@ class RowsWrittenCheck(unittest.TestCase):
 
 
 class ReportRun(unittest.TestCase):
-    """report.py on a run directory: the report is written, then the run
-    fails when the check fails."""
 
     def fixture(self, name="run"):
         tmp = Path(tempfile.mkdtemp())
@@ -124,7 +115,6 @@ class ReportRun(unittest.TestCase):
 
 
 class PgCheck(unittest.TestCase):
-    """The PostgreSQL run's native meter against the server's own count."""
 
     LABELS = {"put": {"pg_reads": 100, "pg_write_txns": 50}, "get": {"pg_reads": 30, "pg_write_txns": 0}}
     COUNTS = {"fixture_calls": 5, "pg_session_resets": 120, "pg_session_connects": 8}
@@ -148,8 +138,6 @@ class PgCheck(unittest.TestCase):
         self.assertTrue(chk["ok"], chk)
 
     def test_a_missed_call_class_fails(self):
-        # The real mistake: the meter misses one transaction per read call
-        # (130 reads here), as an unmetered statement per call would.
         chk = report.pg_check(self.COUNTS, self.LABELS, self.stats(self.native() + 130))
         self.assertFalse(chk["ok"])
         self.assertIn("FAILED", report.check_line(chk))

@@ -22,7 +22,6 @@ use crate::ids::{
 };
 use crate::position::{Day, ObjectPosition};
 
-/// The most bytes in a request body.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 /// The most bytes in an answer the plane keeps for a replay
@@ -33,12 +32,11 @@ pub const MAX_STORED_ANSWER_BYTES: usize = 16 * 1024;
 /// `409 grant_limit_reached`.
 pub const MAX_GRANTS: usize = 64;
 
-/// The most seconds a presigned URL is valid.
 pub const MAX_PRESIGN_EXPIRES_S: u32 = 900;
 
-/// The checks of a request after it parsed.
+pub const MAX_PART_NUMBER: u32 = 10_000;
+
 pub trait Validate {
-    /// `Err` with the code of the refusal.
     fn validate(&self) -> Result<(), Code>;
 }
 
@@ -66,11 +64,6 @@ fn safe(n: u64) -> Result<(), Code> {
     check(n <= MAX_SAFE_INTEGER)
 }
 
-// ---------------------------------------------------------------------------
-// Grants
-// ---------------------------------------------------------------------------
-
-/// What a grant lets a key do in its bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -100,7 +93,6 @@ pub struct GrantIn {
 }
 
 impl GrantIn {
-    /// A grant of `access` on `bucket_id`, and nothing more.
     pub fn new(bucket_id: impl Into<String>, access: Access) -> GrantIn {
         GrantIn {
             bucket_id: bucket_id.into(),
@@ -136,10 +128,6 @@ pub struct Grant {
     pub bucket_name: Option<String>,
     pub access: Access,
 }
-
-// ---------------------------------------------------------------------------
-// Tenants
-// ---------------------------------------------------------------------------
 
 /// The initial release serves no data-location jurisdiction. This is
 /// also what an absent `jurisdiction` means.
@@ -280,7 +268,6 @@ pub enum TenantAccess {
 #[serde(rename_all = "snake_case")]
 pub enum SuspensionMode {
     ReadOnly,
-    /// The tenancy design's `locked`.
     Blocked,
 }
 
@@ -356,10 +343,6 @@ impl Validate for TenantRestore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Principals
-// ---------------------------------------------------------------------------
-
 /// `POST …/principals`: create, or find, the principal of `owner_ref`.
 ///
 /// One principal that is not `revoked` per `owner_ref`. A create that
@@ -399,10 +382,6 @@ pub struct Principal {
     pub grants: Vec<Grant>,
 }
 
-// ---------------------------------------------------------------------------
-// Buckets
-// ---------------------------------------------------------------------------
-
 /// `POST …/buckets`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -416,7 +395,6 @@ impl Validate for BucketCreate {
     }
 }
 
-/// A bucket and its current storage counters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bucket {
     pub id: String,
@@ -425,10 +403,6 @@ pub struct Bucket {
     pub stored_bytes: u64,
     pub object_count: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Keys
-// ---------------------------------------------------------------------------
 
 /// The kind of a key in an answer. Lists and reads never show a
 /// principal or the tenant's internal key.
@@ -494,6 +468,33 @@ pub struct Key {
     pub seq: u64,
 }
 
+/// Immutable limits on one managed S3 key. The bucket grant is still
+/// required and can only reduce the access available through this key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyScope {
+    pub prefixes: Vec<String>,
+    pub expires_at_ms: u64,
+    pub operations: KeyOperations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyOperations {
+    /// Put, get and delete an object.
+    Objects,
+    /// Also list objects (V2).
+    ObjectsAndList,
+    /// Also head an object and start, write, complete, abort and list uploads.
+    Multipart,
+}
+
+// An omitted scope preserves the existing contract. Explicit null must
+// never silently turn a scoped create into an unrestricted one.
+fn key_scope<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<KeyScope>, D::Error> {
+    KeyScope::deserialize(d).map(Some)
+}
+
 /// `POST …/keys`. `keys:write` on the standard token when every grant is
 /// `ro`; `keys:write_rw` on the confirmed token otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,11 +504,28 @@ pub struct KeyCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub grants: Vec<GrantIn>,
+    #[serde(
+        default,
+        deserialize_with = "key_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<KeyScope>,
 }
 
 impl Validate for KeyCreate {
     fn validate(&self) -> Result<(), Code> {
         check(self.name.as_deref().is_none_or(valid_key_name))?;
+        if let Some(scope) = &self.scope {
+            check(self.grants.len() == 1 && !scope.prefixes.is_empty())?;
+            safe(scope.expires_at_ms)?;
+            for prefix in &scope.prefixes {
+                check(
+                    prefix.len() > 1
+                        && prefix.ends_with('/')
+                        && !prefix.chars().any(char::is_control),
+                )?;
+            }
+        }
         validate_grants(&self.grants)
     }
 }
@@ -519,6 +537,8 @@ impl Validate for KeyCreate {
 pub struct KeyCreated {
     #[serde(flatten)]
     pub key: Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<KeyScope>,
     pub secret_access_key: Option<String>,
 }
 
@@ -591,14 +611,9 @@ impl KeyUpdate {
             name: self.name.as_deref(),
             grants: grants.as_deref(),
         };
-        // A struct of strings and enums: serializing it cannot fail.
         serde_json::to_vec(&body).unwrap_or_default()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Objects
-// ---------------------------------------------------------------------------
 
 /// `POST …/objects/list`: a read, though it is a `POST` (it keeps no
 /// record, and needs no `Idempotency-Key`). The acting principal needs a
@@ -630,7 +645,6 @@ impl Validate for ObjectList {
     }
 }
 
-/// One object of a listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectEntry {
     pub key: String,
@@ -647,31 +661,74 @@ pub struct ObjectPage {
     pub next: Option<String>,
 }
 
-/// The operation of a presigned URL: a read only, in this contract.
+/// The operation of a presigned URL. Every one but `GetObject` writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresignOp {
     GetObject,
+    PutObject,
+    CreateMultipart,
+    UploadPart,
+    CompleteMultipart,
+    AbortMultipart,
+    DeleteObjects,
 }
 
-/// `POST …/objects/presign`. Each call mints a new URL, and no URL is
-/// ever stored, so it takes no `Idempotency-Key`. The bucket must belong
-/// to the tenant. The URL is signed with the tenant's internal key and
-/// redeems against that key's current access to the object.
+impl PresignOp {
+    /// The ops that change the bucket: they take `objects:presign_write`.
+    pub fn writes(self) -> bool {
+        self != PresignOp::GetObject
+    }
+}
+
+/// Each URL uses the tenant internal key and its current grants. For DeleteObjects,
+/// the caller supplies the keys in the unsigned body and computes Content-MD5.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presign {
     pub bucket_id: String,
-    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub op: PresignOp,
     pub expires_s: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<u32>,
 }
 
 impl Validate for Presign {
     fn validate(&self) -> Result<(), Code> {
+        use PresignOp::*;
+        let (key, upload_id, part_number) = match self.op {
+            GetObject | PutObject | CreateMultipart => (true, false, false),
+            UploadPart => (true, true, true),
+            CompleteMultipart | AbortMultipart => (true, true, false),
+            DeleteObjects => (false, false, false),
+        };
         check(valid_bucket_id(&self.bucket_id))?;
-        check(valid_object_key(&self.key))?;
+        check(match &self.key {
+            Some(k) => key && valid_object_key(k),
+            None => !key,
+        })?;
+        check(match &self.upload_id {
+            Some(id) => upload_id && valid_upload_id(id),
+            None => !upload_id,
+        })?;
+        check(match self.part_number {
+            Some(n) => part_number && (1..=MAX_PART_NUMBER).contains(&n),
+            None => !part_number,
+        })?;
         check((1..=MAX_PRESIGN_EXPIRES_S).contains(&self.expires_s))
     }
+}
+
+/// An `upload_id` of a multipart upload: 1 to 256 printable ASCII
+/// characters, none of `&`, `=`, `?`.
+fn valid_upload_id(s: &str) -> bool {
+    s.len() <= 256
+        && !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_graphic() && !b"&=?".contains(&c))
 }
 
 /// A presigned URL: a bearer credential until it expires. Its `Debug`
@@ -690,10 +747,6 @@ impl fmt::Debug for Presigned {
             .finish()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Usage
-// ---------------------------------------------------------------------------
 
 /// The upload allowance of a rolling 24 hours.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,10 +811,6 @@ pub struct BucketUsage {
     pub object_count: u64,
     pub as_of_ms: u64,
 }
-
-// ---------------------------------------------------------------------------
-// Events and pages
-// ---------------------------------------------------------------------------
 
 /// The event types the plane writes today. A caller passes a type it does
 /// not know on: the list grows without a breaking change.

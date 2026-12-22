@@ -1,13 +1,9 @@
-//! Runs a queue attempt in the job table and writes its optional observation.
-
 use std::future::Future;
 
 use velmora_bridge::{metrics::job_point, trace::observe_job, Clock, JobOutcome};
 
 use crate::{jobs, metrics};
 
-/// The observation lives in the same future as the job. A duplicate or
-/// abandoned attempt cannot write another job's point.
 pub(crate) async fn run_in_table(
     clock: impl Clock + 'static,
     post: bool,

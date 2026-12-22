@@ -13,22 +13,14 @@ name = "velmora_bridge"
 path = "src/lib.rs"
 
 [features]
-# Native test doubles (`testkit`): rusqlite-backed `Sql`, in-memory blobs,
-# fixed clock, fake job sink, test KEK. Never enabled in the Worker build.
 testkit = ["dep:rusqlite", "tenancy-catalogue"]
-# The management catalogue and the management entry point (`mgmt`). The
-# S3 Worker enables it; the entry point stays off until `MGMT_ENTRY=on`.
 tenancy-catalogue = ["dep:velmora-mgmt-types"]
 pg = ["dep:tokio-postgres", "dep:bytes"]
 worker-upload-sha256 = ["velmora-s3-proto/worker-upload-sha256"]
-# Native/drill-only negative control. Never enable in the S3 Worker.
 pg-test-unlocked = ["pg"]
 pg-test-record = ["pg"]
 testkit-pg = ["testkit", "pg", "tokio-postgres/runtime", "dep:tokio", "dep:native-tls", "dep:postgres-native-tls"]
 
-# Every dependency the bridge lanes need is declared here once (the manifest
-# is frozen with the contract). Engine features stay off: the Worker crate
-# enables `worker-transport`, native tests enable `native-tls`.
 [dependencies]
 velmora = { version = "0.1.0", path = "../velmora", default-features = false }
 velmora-s3-proto = { version = "0.1.0", path = "../velmora-s3-proto" }
@@ -42,8 +34,6 @@ hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
 sha2 = "0.11"
 md5 = "0.8"
-# The drill hands a running MD5 from one request to the next; `md5` has no
-# state that can leave the process.
 md_5 = { package = "md-5", version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
 zeroize = "1"
@@ -68,7 +58,6 @@ postgres-native-tls = { version = "0.5", optional = true }
 tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
 
 [dev-dependencies]
-# Self dev-dependency: integration tests get the testkit feature.
 velmora-bridge = { version = "0.1.0", path = ".", features = ["testkit"] }
 velmora = { version = "0.1.0", path = "../velmora", default-features = false, features = ["native-tls"] }
 velmora-test-nntp = { version = "0.1.0", path = "../velmora-test-nntp" }

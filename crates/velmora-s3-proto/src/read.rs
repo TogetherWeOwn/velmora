@@ -1,10 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/read.rs. License: MIT.
-// Copied verbatim except: this header; for S3 STANDARD semantics `plan_read` loses its
-// `available` parameter and the `!available -> InvalidObjectState` branch, emits
-// `x-amz-storage-class: STANDARD`, and two doc comments drop cold-archive wording;
-// `StoredChecksum::algorithm()` is added for the commit renderers, and
-// `ObjectMetadata::matches_if_range` for `If-Range`.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -67,7 +62,6 @@ impl StoredChecksum {
         })
     }
 
-    /// Load the aggregate from a committed generation or completion receipt.
     pub fn composite_sha256_from_value(value: String) -> Result<Self> {
         let (digest, part_count) = value.split_once('-').ok_or(ErrorCode::InvalidDigest)?;
         digest_value(digest, ChecksumAlgorithm::Sha256.size())?;
@@ -113,6 +107,20 @@ pub struct ObjectMetadata {
     checksum: Option<StoredChecksum>,
 }
 
+pub(crate) fn validate_content_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if headers.into_iter().any(|(name, value)| {
+        !super::wire::persistent_metadata(name)
+            || !super::wire::valid_header_name(name)
+            || name.bytes().any(|c| c.is_ascii_uppercase())
+            || !super::wire::valid_header_value(value)
+    }) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 impl ObjectMetadata {
     pub fn new(
         generation: String,
@@ -122,18 +130,14 @@ impl ObjectMetadata {
         content_headers: Vec<(String, String)>,
         checksum: Option<StoredChecksum>,
     ) -> Result<Self> {
-        if generation.is_empty()
-            || !valid_tag(&etag)
-            || !crate::civil::in_range(modified)
-            || content_headers.iter().any(|(k, v)| {
-                !super::wire::persistent_metadata(k)
-                    || !super::wire::valid_header_name(k)
-                    || k.bytes().any(|c| c.is_ascii_uppercase())
-                    || !super::wire::valid_header_value(v)
-            })
-        {
+        if generation.is_empty() || !valid_tag(&etag) || !crate::civil::in_range(modified) {
             return Err(ErrorCode::InvalidArgument);
         }
+        validate_content_headers(
+            content_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
         Ok(Self {
             generation,
             length,
@@ -153,11 +157,6 @@ impl ObjectMetadata {
         &self.etag
     }
 
-    /// Whether an `If-Range` validator names this representation, so
-    /// its `Range` applies: only the exact strong ETag does. A date is
-    /// never taken as a match: two generations written in the same
-    /// second share a Last-Modified, and a range of the new one would be
-    /// joined to a download begun on the old.
     pub fn matches_if_range(&self, validator: &str) -> bool {
         validator == self.etag
     }
@@ -181,7 +180,6 @@ impl Conditions {
         }
     }
 
-    /// The `x-amz-copy-source-if-*` conditions of a copy request.
     pub fn from_copy_source(headers: &Headers) -> Self {
         let get = |name| headers.get(name).map(str::to_owned);
         Self {
@@ -351,8 +349,6 @@ pub struct ReadPlan {
 }
 
 /// Call only after authentication/authorization and resolving the exact G.
-/// Preconditions and range validation precede any body fetch. HEAD never
-/// downloads.
 pub fn plan_read(
     metadata: &ObjectMetadata,
     head: bool,

@@ -1,7 +1,3 @@
-//! `/_admin/*` and S3 CreateBucket through `Bridge::handle`, over the SQL
-//! catalogue (SQLite with the production schema) and the in-process NNTP
-//! server.
-
 mod nntp_support;
 
 use std::cell::{Cell, RefCell};
@@ -28,23 +24,13 @@ const TOKEN: &str = "admin-token-fixture-0123456789abcdef";
 type TestBridge =
     Bridge<SqlCatalog<RacingSql>, MemBlobStore, TcpConnector, FakeJobs, TestKek, FixedClock>;
 
-/// A part of a statement's text, and what happens just before a query
-/// with it runs.
 type Meanwhile = (&'static str, Box<dyn Fn()>);
 
-/// The SQLite catalogue, plus one test hook: with `race` set, the next
-/// safety-state compare-and-set finds that another writer moved every
-/// extent to that state first.
 struct RacingSql {
     inner: RusqliteSql,
     race: RefCell<Option<&'static str>>,
-    /// The next `n` statements whose text contains the string fail, as
-    /// a catalogue that did not answer.
     fail: RefCell<Option<(&'static str, u32)>>,
-    /// Run before every query whose text contains the string: what
-    /// another request of the isolate does at that moment.
     meanwhile: RefCell<Option<Meanwhile>>,
-    /// Statements and batches run so far: each is one D1 query.
     statements: Cell<u64>,
 }
 
@@ -88,9 +74,6 @@ impl Sql for RacingSql {
     }
 }
 
-/// Connections the fixture server gives its one account: enough for a
-/// drill over the drill connections of two providers beside what the
-/// providers' own slots allow.
 const SERVER_CONNS: usize = 8;
 
 struct Fx {
@@ -103,7 +86,6 @@ struct Resp {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    /// `Debug` of the response, as a log line would render it.
     debug: String,
 }
 
@@ -117,7 +99,6 @@ impl Resp {
     }
 }
 
-/// A committed single-extent object.
 struct Obj {
     extent: ExtentId,
     generation: GenerationId,
@@ -144,8 +125,6 @@ impl Fx {
         Fx::with_providers(environment, maintenance, |_| {}).await
     }
 
-    /// The fixture, with `edit` applied to its provider list (one
-    /// provider, `p0`, on the fixture server).
     async fn with_providers(
         environment: Environment,
         maintenance: Maintenance,
@@ -154,8 +133,6 @@ impl Fx {
         Fx::build(environment, maintenance, edit, None).await
     }
 
-    /// The fixture with a host timer: `sleeper` is made with the
-    /// bridge's clock.
     async fn with_sleeper(sleeper: impl FnOnce(FixedClock) -> Sleeper + 'static) -> Fx {
         let sleeper: Box<dyn FnOnce(FixedClock) -> Sleeper> = Box::new(sleeper);
         Fx::build(Environment::Dev, Maintenance::Off, |_| {}, Some(sleeper)).await
@@ -280,8 +257,6 @@ impl Fx {
         }
     }
 
-    /// One request through the router. `auth` is the whole
-    /// `Authorization` header value.
     async fn send(
         &self,
         method: &str,
@@ -328,7 +303,6 @@ impl Fx {
         }
     }
 
-    /// An authenticated admin request.
     async fn admin(&self, method: &str, path: &str, body: Option<Value>) -> Resp {
         let auth = format!("Bearer {TOKEN}");
         let body = body.map(|b| b.to_string());
@@ -355,7 +329,6 @@ impl Fx {
         n
     }
 
-    /// A disposable bucket, made through the API.
     async fn bucket(&self, name: &str) -> Bucket {
         let body = json!({ "name": name, "disposable": true });
         let r = self.admin("POST", "/buckets", Some(body)).await;
@@ -363,7 +336,6 @@ impl Fx {
         self.bucket_row(name).await.expect("the bucket exists")
     }
 
-    /// A bucket for real data, written directly.
     async fn real_bucket(&self, name: &str) -> Bucket {
         let id = BucketId::mint([self.next(); 8]);
         let bdk = DataKey::generate(&mut SystemRng).unwrap();
@@ -386,14 +358,11 @@ impl Fx {
         self.bridge.catalog.bucket_by_name(name).await.unwrap()
     }
 
-    /// What a finished PUT leaves: the sealed extent in both blob stores
-    /// and one committed generation.
     async fn put(&self, bucket: &Bucket, key: &str, plain: &[u8]) -> Obj {
         let mut extents = self.put_extents(bucket, key, &[plain]).await;
         extents.remove(0)
     }
 
-    /// [`Self::put`] for an object of several extents, one per piece.
     async fn put_extents(&self, bucket: &Bucket, key: &str, pieces: &[&[u8]]) -> Vec<Obj> {
         let b = &self.bridge;
         let now = b.clock.now();
@@ -473,7 +442,6 @@ impl Fx {
         objs
     }
 
-    /// Runs the object's jobs until its outbox row is `stage`.
     async fn drive(&self, o: &Obj, until: OutboxStage) {
         let b = &self.bridge;
         for _ in 0..20 {
@@ -520,7 +488,6 @@ impl Fx {
         }
     }
 
-    /// Every value stored in the tables the admin API writes, as bytes.
     async fn stored_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for table in ["buckets", "access_keys", "grants", "meta"] {
@@ -549,12 +516,10 @@ impl Fx {
     }
 }
 
-/// Three articles' worth of plaintext.
 fn plaintext() -> Vec<u8> {
     nntp_support::marked_plaintext(2 * 1024 * 1024 + 4321)
 }
 
-/// Every admin route, with a body where the route reads one.
 fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     vec![
         ("GET", "/_admin/status", None),
@@ -586,10 +551,6 @@ fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         ("GET", "/_admin", None),
     ]
 }
-
-// ---------------------------------------------------------------------------
-// Authentication
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn ops_tenant_bootstraps_only_the_fixed_active_tenant() {
@@ -653,18 +614,15 @@ async fn admin_without_or_with_a_wrong_bearer_is_refused() {
             assert_eq!(r.status, 403, "{method} {target} with a wrong token");
             assert!(!r.text().contains(TOKEN));
         }
-        // The token without the scheme is not a bearer credential.
         let r = fx.send(method, target, Some(&bare), body).await;
         assert_eq!(r.status, 401, "{method} {target} with a bare token");
     }
 
-    // None of the refused requests did anything.
     assert_eq!(fx.stored_bytes().await, before);
     assert!(fx.bucket_row("probe").await.is_none());
     assert!(fx.has_cache(&o) && fx.has_safety(&o));
     assert_eq!(fx.bridge.nntp.connects(), 0);
 
-    // The right token opens the same routes.
     assert_eq!(fx.get("/status").await.status, 200);
     assert_eq!(fx.get("/objects/scratch/k").await.status, 200);
 }
@@ -717,18 +675,11 @@ async fn unknown_routes_and_methods_are_refused() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Buckets
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn real_bucket_is_made_only_when_asked_for() {
-    // This test describes the open gate; closing it must revisit it.
     const { assert!(REAL_DATA_READY) }
     let fx = Fx::new().await;
 
-    // Leaving the flag out, or sending something that is not a boolean,
-    // makes no bucket of either kind.
     let r = fx
         .admin("POST", "/buckets", Some(json!({ "name": "real-data" })))
         .await;
@@ -741,8 +692,6 @@ async fn real_bucket_is_made_only_when_asked_for() {
     }
     assert!(fx.bucket_row("real-data").await.is_none());
 
-    // S3 CreateBucket makes real buckets only, and only with the admin
-    // token.
     for auth in [None, Some("Bearer wrong")] {
         let r = fx.send("PUT", "/real-s3", auth, None).await;
         assert_eq!(r.status, 403, "PUT /real-s3 with {:?}", auth.is_some());
@@ -770,8 +719,6 @@ async fn create_bucket_wraps_a_fresh_data_key() {
     assert!(a.disposable && b.disposable);
     assert_ne!(a.id, b.id);
 
-    // Each bucket has its own key, stored wrapped under the active KEK
-    // and bound to the bucket id.
     assert_eq!(a.bdk_wrapped.len(), 73);
     assert_ne!(a.bdk_wrapped, b.bdk_wrapped);
     assert_eq!((a.kek_version, b.kek_version), (1, 1));
@@ -779,7 +726,6 @@ async fn create_bucket_wraps_a_fresh_data_key() {
     assert!(unwrap_bdk(kek, 1, &a.id, &a.bdk_wrapped).is_ok());
     assert!(unwrap_bdk(kek, 1, &b.id, &b.bdk_wrapped).is_ok());
     assert!(unwrap_bdk(kek, 1, &b.id, &a.bdk_wrapped).is_err());
-    // The key works: an object sealed under it opens again.
     let o = fx.put(&a, "k", b"payload").await;
     assert!(fx.has_safety(&o));
 
@@ -823,10 +769,6 @@ async fn create_bucket_wraps_a_fresh_data_key() {
     assert_eq!(fx.scalar("SELECT COUNT(*) FROM buckets", &[]).await, "2");
 }
 
-// ---------------------------------------------------------------------------
-// Access keys
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn key_secret_appears_exactly_once() {
     let fx = Fx::new().await;
@@ -846,7 +788,6 @@ async fn key_secret_appears_exactly_once() {
     assert_eq!(secret.len(), 40);
     assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
 
-    // Once in the response body, and nowhere else the response is shown.
     assert_eq!(count(&created.body, secret.as_bytes()), 1);
     assert!(!created.debug.contains(&secret));
     assert!(created
@@ -857,7 +798,6 @@ async fn key_secret_appears_exactly_once() {
         .headers
         .contains(&("cache-control".to_string(), "no-store".to_string())));
 
-    // The catalogue holds it only wrapped under the KEK.
     assert_eq!(count(&fx.stored_bytes().await, secret.as_bytes()), 0);
     let row = fx
         .bridge
@@ -877,7 +817,6 @@ async fn key_secret_appears_exactly_once() {
         assert_eq!(grant, Some(Perm::Rw));
     }
 
-    // No later response, error or success, ever shows it again.
     let later = [
         fx.get("/status").await,
         fx.get("/objects/scratch/missing").await,
@@ -919,13 +858,11 @@ async fn key_secret_appears_exactly_once() {
         assert_eq!(count(&r.body, secret.as_bytes()), 0);
         assert!(!r.debug.contains(&secret));
     }
-    // The refused requests created no key.
     assert_eq!(
         fx.scalar("SELECT COUNT(*) FROM access_keys", &[]).await,
         "1"
     );
 
-    // A second key is a different key, and read-only stays read-only.
     let second = fx
         .admin(
             "POST",
@@ -945,17 +882,12 @@ async fn key_secret_appears_exactly_once() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Dev routes, maintenance, status
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn dev_routes_are_refused_outside_dev() {
     let dev = Fx::new().await;
     let r = dev.post("/dev/guard-selftest").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json(), json!({ "rolled_back": true }));
-    // Dropping queue sends is the queue adapter's business: no route.
     assert_eq!(dev.post("/dev/suppress-notify?n=1").await.status, 404);
 
     let prod = Fx::with(Environment::Prod, Maintenance::Off).await;
@@ -975,7 +907,6 @@ async fn dev_routes_are_refused_outside_dev() {
         "0",
         "the self-test did not run"
     );
-    // Everything else still answers in prod.
     let r = prod.get("/status").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["environment"], "prod");
@@ -1013,7 +944,6 @@ async fn restore_maintenance_refuses_mutations() {
     );
     assert!(fx.has_cache(&o));
 
-    // Reads still work.
     let r = fx.get("/status").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["maintenance"], "restore");
@@ -1063,16 +993,11 @@ async fn status_reports_outbox_dispatch_and_memory() {
     assert_eq!(r["job_budget_bytes"], BUDGET);
 }
 
-// ---------------------------------------------------------------------------
-// Object status, evict, drill
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn evict_with_safety_is_refused_on_a_real_bucket() {
     let fx = Fx::new().await;
     let bucket = fx.real_bucket("real").await;
     let o = fx.put(&bucket, "a/doc.bin", &plaintext()).await;
-    // Posted and verified: even then the pinned copy of real data stays.
     fx.drive(&o, OutboxStage::Release).await;
     assert_eq!(fx.safety_state(&o).await, "held");
 
@@ -1089,7 +1014,6 @@ async fn evict_with_safety_is_refused_on_a_real_bucket() {
     assert!(fx.has_safety(&o));
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // The cache is only a cache: it can go, the pinned copy cannot.
     let r = fx.post("/evict/real/a/doc.bin").await;
     assert_eq!(r.status, 200);
     assert_eq!(
@@ -1113,7 +1037,6 @@ async fn evict_keeps_the_only_copy_of_an_unposted_extent() {
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
 
-    // Not posted yet: the pinned copy is the only copy, disposable or not.
     let r = fx.post("/evict/scratch/k?include_safety=1").await;
     assert_eq!(r.status, 200);
     assert_eq!(
@@ -1124,13 +1047,11 @@ async fn evict_keeps_the_only_copy_of_an_unposted_extent() {
     assert!(fx.has_safety(&o));
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // Posted but not yet read back from any backbone: still kept.
     fx.drive(&o, OutboxStage::Verify).await;
     let r = fx.post("/evict/scratch/k?include_safety=1").await;
     assert_eq!(r.json()["safety_kept"], 1);
     assert!(fx.has_safety(&o));
 
-    // The object is intact: its jobs still run to the end.
     fx.drive(&o, OutboxStage::Done).await;
     assert_eq!(fx.safety_state(&o).await, "released");
 }
@@ -1140,7 +1061,6 @@ async fn evict_gives_up_a_verified_pinned_copy_on_a_disposable_bucket() {
     let fx = Fx::new().await;
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
-    // Verified on a backbone, release not yet run: the copy is still held.
     fx.drive(&o, OutboxStage::Release).await;
     assert_eq!(fx.safety_state(&o).await, "held");
     assert!(fx.has_safety(&o));
@@ -1152,19 +1072,14 @@ async fn evict_gives_up_a_verified_pinned_copy_on_a_disposable_bucket() {
         json!({ "evicted": 1, "safety_deleted": 1, "safety_kept": 0, "cache_kept": 0 })
     );
     assert!(!fx.has_cache(&o) && !fx.has_safety(&o));
-    // The catalogue knows the copy is gone before anyone looks for it.
     assert_eq!(fx.safety_state(&o).await, "deleted");
 
-    // The pending release job finds nothing left to do and finishes.
     fx.drive(&o, OutboxStage::Done).await;
     assert_eq!(fx.safety_state(&o).await, "deleted");
-    // The object is still whole on Usenet.
     let drill = fx.post("/drill/scratch/k").await.json();
     assert_eq!(drill["match"], true);
 }
 
-/// The drill reads like a cold read: never from a provider that does not
-/// read (`read: false`), even one listed first that holds the articles.
 #[tokio::test]
 async fn drill_skips_a_provider_that_does_not_read() {
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, |providers| {
@@ -1195,7 +1110,6 @@ async fn object_status_evict_and_drill_after_release() {
         velmora_bridge::config::HotCtlMode::Shadow;
     let bucket = fx.bucket("slice").await;
     let plain = plaintext();
-    // A key with a reserved character, as a client would percent-encode it.
     let o = fx.put(&bucket, "a/big file.bin", &plain).await;
     let path = "slice/a/big%20file.bin";
 
@@ -1212,7 +1126,6 @@ async fn object_status_evict_and_drill_after_release() {
         (&json!("held"), &json!("present"))
     );
     assert_eq!(x["backbones"], json!([]));
-    // The status view never shows key material.
     let wrapped = hex(&bucket.bdk_wrapped);
     assert!(!status.text().contains(&wrapped) && !status.text().contains("wrapped"));
 
@@ -1233,7 +1146,6 @@ async fn object_status_evict_and_drill_after_release() {
     );
     assert!(backbone["at"].as_i64().is_some_and(|at| at > T0.0));
 
-    // Evict: after this the object exists on Usenet only.
     let r = fx.post(&format!("/evict/{path}?include_safety=1")).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["evicted"], 1);
@@ -1241,15 +1153,12 @@ async fn object_status_evict_and_drill_after_release() {
     let v = fx.get(&format!("/objects/{path}")).await.json();
     assert_eq!(v["extents"][0]["cache"], "absent");
 
-    // Drill: read back from Usenet, decrypted and compared.
     let connects = fx.bridge.nntp.connects();
     let slots = "SELECT group_concat(slot || ':' || token || ':' || background) \
                  FROM (SELECT * FROM provider_permits ORDER BY slot)";
     let before = fx.scalar(slots, &[]).await;
     let r = fx.post(&format!("/drill/{path}")).await;
     assert_eq!(r.status, 200);
-    // It ran inside a request, so the slot it took was a read's: the
-    // short permit, and the short calls.
     let after = fx.scalar(slots, &[]).await;
     let taken: Vec<&str> = after
         .split(',')
@@ -1263,7 +1172,6 @@ async fn object_status_evict_and_drill_after_release() {
         .parse()
         .unwrap();
     let mut v = r.json();
-    // The two that are not the same from run to run.
     let state = v.as_object_mut().unwrap().remove("state");
     let generation = v.as_object_mut().unwrap().remove("generation");
     assert!(state.is_some_and(|s| s.is_string()));
@@ -1288,8 +1196,6 @@ async fn object_status_evict_and_drill_after_release() {
             "running": digests,
             "match": true,
             "retries": 0,
-            // No provider has drill connections: one connection, taken
-            // from the provider's own, whatever the request asks for.
             "sockets": 1,
             "sessions": 1,
             "rebuilt": 0,
@@ -1308,7 +1214,6 @@ async fn object_status_evict_and_drill_after_release() {
         vec![None; velmora_bridge::hotctl::MISS_BUCKETS],
         "drill reads are not customer misses"
     );
-    // It filled no cache and restored no pinned copy.
     assert!(fx.bridge.cache.keys().is_empty());
     assert!(fx.bridge.safety.keys().iter().all(|k| k.starts_with("m/")));
     assert_eq!(fx.bridge.nntp.live(), 0);
@@ -1316,7 +1221,6 @@ async fn object_status_evict_and_drill_after_release() {
     let held = "SELECT COUNT(*) FROM provider_permits WHERE holder IS NOT NULL";
     assert_eq!(fx.scalar(held, &[]).await, "0");
 
-    // An article that is gone is reported, not papered over.
     let id = fx
         .scalar("SELECT message_id FROM articles WHERE idx = 1", &[])
         .await;
@@ -1334,10 +1238,6 @@ async fn object_status_evict_and_drill_after_release() {
 
 type Hook = Rc<dyn Fn(u32) -> futures_util::future::LocalBoxFuture<'static, ()>>;
 
-/// A sleeper for the drill's waits: each one moves the bridge's clock
-/// on by its length, counts in `polls`, checks that the drill holds no
-/// budget while it waits, and then runs `hook` with the poll's number.
-/// Any other sleep is a timer that watches over a call: it never fires.
 fn drill_sleeper(
     polls: Rc<Cell<u32>>,
     weak: Rc<RefCell<std::rc::Weak<TestBridge>>>,
@@ -1361,7 +1261,6 @@ fn drill_sleeper(
     }
 }
 
-/// The fixture with [`drill_sleeper`].
 async fn drill_fx(
     polls: &Rc<Cell<u32>>,
     hook: impl FnOnce(Rc<RefCell<std::rc::Weak<TestBridge>>>) -> Hook,
@@ -1377,19 +1276,10 @@ async fn drill_fx(
     fx
 }
 
-/// A drill rebuilds an article that no provider has from the extent's
-/// parity, as a cold read does, and says so. When the rebuild finds no
-/// room in the byte budget, the next try waits for the read and the
-/// rebuild together and has the rebuild's room in hand: with room for
-/// the read alone it does not read the extent again only to be refused
-/// its rebuild again.
 #[tokio::test]
 async fn a_drill_rebuilds_a_lost_article_from_parity() {
     use velmora_bridge::ingress::CHARGE_POLL_MS;
     for crowded in [false, true] {
-        // What another request of the isolate holds, and what it holds
-        // from the drill's first wait on: one byte too many for the read
-        // and the rebuild together, until someone waits for the budget.
         let other: Rc<RefCell<Option<ingress::Charge>>> = Rc::default();
         let then = Rc::new(Cell::new(0u64));
         let taken: Rc<RefCell<Option<ingress::Charge>>> = Rc::default();
@@ -1435,11 +1325,8 @@ async fn a_drill_rebuilds_a_lost_article_from_parity() {
         let r = fx.post("/evict/scratch/k?include_safety=1").await;
         assert_eq!(r.status, 200);
 
-        // Whole on Usenet: nothing is rebuilt.
         let v = fx.post("/drill/scratch/k").await.json();
         assert_eq!((&v["match"], &v["rebuilt"]), (&json!(true), &json!(0)));
-        // What the drill holds to read the extent, over its one socket,
-        // and what the rebuild of one article takes beside it.
         let cipher = fx.scalar("SELECT cipher_size FROM extents", &[]).await;
         let cipher: u64 = cipher.parse().unwrap();
         let read =
@@ -1450,13 +1337,9 @@ async fn a_drill_rebuilds_a_lost_article_from_parity() {
         let stored = fx.bridge.catalog.stored_plan(&o.extent).await.unwrap();
         fx.server.hide(&stored.rows[1].message_id).await;
         if crowded {
-            // Room for the read, none for the rebuild beside it.
             let rest = fx.bridge.budget.try_charge(BUDGET - read);
             *other.borrow_mut() = Some(rest.expect("the budget is free"));
             then.set(BUDGET - read - need + 1);
-            // And on the drill's second try, between its charge and its
-            // rebuild, the other request takes all that is free: only
-            // room the drill has in hand is left for the rebuild.
             let (plans, bridge) = (Cell::new(0u32), weak.clone());
             let held = taken.clone();
             let take = move || {
@@ -1475,8 +1358,6 @@ async fn a_drill_rebuilds_a_lost_article_from_parity() {
         let v = r.json();
         assert_eq!((&v["match"], &v["rebuilt"]), (&json!(true), &json!(1)));
         assert_eq!(v["plaintext_sha256"], hex(&sha256(&o.plain)));
-        // One try that lacked the room, one that had it: the extent is
-        // not read a third time.
         assert_eq!(v["retries"], u32::from(crowded));
         assert_eq!(polls.get(), u32::from(crowded));
         fx.bridge.catalog.sql.meanwhile.borrow_mut().take();
@@ -1485,7 +1366,6 @@ async fn a_drill_rebuilds_a_lost_article_from_parity() {
         assert_eq!(fx.bridge.budget.in_use(), 0);
         assert_eq!(fx.bridge.nntp.live(), 0);
 
-        // Two of three lost with one parity article: not on Usenet.
         fx.server.hide(&stored.rows[2].message_id).await;
         let v = fx.post("/drill/scratch/k").await.json();
         assert_eq!(v["match"], false);
@@ -1493,10 +1373,6 @@ async fn a_drill_rebuilds_a_lost_article_from_parity() {
     }
 }
 
-/// A drill whose read a provider broke off is begun again after a short
-/// wait, as a cold read is: one bad moment of a provider or a proxy does
-/// not fail a read-back of a large object. One that keeps breaking off
-/// ends as `SlowDown` after the same number of tries as a cold read.
 #[tokio::test]
 async fn a_drill_reads_an_extent_again_after_a_broken_session() {
     for heals in [true, false] {
@@ -1506,8 +1382,6 @@ async fn a_drill_reads_an_extent_again_after_a_broken_session() {
         let o = fx.put(&bucket, "k", &plaintext()).await;
         fx.drive(&o, OutboxStage::Done).await;
 
-        // The first read breaks off on its first article, and on both of
-        // its reconnects: the provider is out of that pass.
         let breaks = match heals {
             true => 3,
             false => usize::MAX,
@@ -1529,7 +1403,6 @@ async fn a_drill_reads_an_extent_again_after_a_broken_session() {
                 assert_eq!(polls.get(), service::INTERRUPTED_RETRIES);
             }
         }
-        // Usenet only: nothing was written to the cache.
         assert_eq!(fx.bridge.cache.keys(), cached);
         assert_eq!(fx.bridge.nntp.live(), 0);
         assert_eq!(fx.bridge.budget.in_use(), 0);
@@ -1537,9 +1410,6 @@ async fn a_drill_reads_an_extent_again_after_a_broken_session() {
     }
 }
 
-/// While every slot of the providers is held, a drill waits for one, as
-/// a cold read does, holding no budget; it answers `SlowDown` once
-/// `COLD_WAIT_MS` has passed.
 #[tokio::test]
 async fn a_drill_waits_for_a_slot_then_slows_down() {
     for frees in [true, false] {
@@ -1550,8 +1420,6 @@ async fn a_drill_waits_for_a_slot_then_slows_down() {
             Rc::new(move |poll| {
                 let (held, weak) = (held.clone(), weak.clone());
                 Box::pin(async move {
-                    // The other holder gives its slots back on the third
-                    // poll, or keeps them, renewed, for good.
                     let bridge = weak.borrow().upgrade().expect("fixture is alive");
                     let permits: Vec<Permit> = held.borrow().clone();
                     for permit in &permits {
@@ -1608,9 +1476,6 @@ async fn a_drill_waits_for_a_slot_then_slows_down() {
     }
 }
 
-/// A provider that refuses the login is not asked again within the
-/// drill: one refused login, not one per try. While the provider that
-/// has the articles has no free slot, the drill waits for it.
 #[tokio::test]
 async fn a_drill_asks_a_refusing_provider_once() {
     let polls = Rc::new(Cell::new(0u32));
@@ -1628,8 +1493,6 @@ async fn a_drill_asks_a_refusing_provider_once() {
         Rc::new(move |poll| {
             let (held, weak) = (held.clone(), weak.clone());
             Box::pin(async move {
-                // The reader that has the articles is free from the
-                // fourth poll on.
                 let bridge = weak.borrow().upgrade().expect("fixture is alive");
                 let permits: Vec<Permit> = held.borrow().clone();
                 for permit in &permits {
@@ -1663,7 +1526,6 @@ async fn a_drill_asks_a_refusing_provider_once() {
     {
         held.borrow_mut().push(permit);
     }
-    // The verify jobs asked p1 too, and were refused: a clean record.
     let p1 = &fx.bridge.cfg.providers[0];
     fx.bridge
         .catalog
@@ -1684,10 +1546,6 @@ async fn a_drill_asks_a_refusing_provider_once() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// A pass that did not ask a provider (it refused the login earlier in
-/// the drill) never makes the drill say the bytes are gone: that
-/// provider may hold what the others lack. The drill answers `SlowDown`,
-/// not `match: false`.
 #[tokio::test]
 async fn a_drill_that_skipped_a_refusing_provider_is_never_a_mismatch() {
     let polls = Rc::new(Cell::new(0u32));
@@ -1706,7 +1564,6 @@ async fn a_drill_that_skipped_a_refusing_provider_is_never_a_mismatch() {
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
     fx.drive(&o, OutboxStage::Done).await;
-    // p0, the reader with the right login, lacks one article.
     let id = fx
         .scalar("SELECT message_id FROM articles WHERE idx = 1", &[])
         .await;
@@ -1723,12 +1580,8 @@ async fn a_drill_that_skipped_a_refusing_provider_is_never_a_mismatch() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// Sizes of the extents of [`drill_object`].
 const PIECES: [usize; 3] = [700_001, 1_500_003, 300_007];
 
-/// An object of three extents under `scratch/k`, posted, verified and
-/// released, then evicted: it exists on Usenet only. Returns its extents
-/// and its plaintext.
 async fn drill_object(fx: &Fx) -> (Vec<Obj>, Vec<u8>) {
     let bucket = fx.bucket("scratch").await;
     let whole = nntp_support::marked_plaintext(PIECES.iter().sum());
@@ -1744,8 +1597,6 @@ async fn drill_object(fx: &Fx) -> (Vec<Obj>, Vec<u8>) {
     (objs, whole)
 }
 
-/// The blobs of extents in either store: cached ciphertext and pinned
-/// safety copies. The manifests under `m/` are not counted.
 fn blobs(fx: &Fx) -> usize {
     let pinned = fx.bridge.safety.keys();
     fx.bridge.cache.keys().len() + pinned.iter().filter(|k| !k.starts_with("m/")).count()
@@ -1755,7 +1606,6 @@ fn md5_hex(bytes: &[u8]) -> String {
     hex(&md5::compute(bytes).0)
 }
 
-/// Every row a drill could have changed, as one string.
 async fn object_rows(fx: &Fx) -> String {
     let mut out = String::new();
     for sql in [
@@ -1775,9 +1625,6 @@ async fn object_rows(fx: &Fx) -> String {
     out
 }
 
-/// A drill of a byte range reads the extents the bytes are in, whole,
-/// and hashes the bytes of the range only. It writes nothing: no blob in
-/// either store, and no row of the object.
 #[tokio::test]
 async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
     let fx = Fx::new().await;
@@ -1794,7 +1641,6 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
         )
     };
 
-    // From inside the first extent to inside the second.
     let (first, last) = (650_000usize, 800_000usize);
     let r = fx
         .post(&format!("/drill/scratch/k?range={first}-{last}"))
@@ -1810,11 +1656,8 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
     assert_eq!(v["articles"].to_string(), expected);
     assert_eq!(v["plaintext_sha256"], hex(&sha256(piece)));
     assert_eq!(v["plaintext_md5"], md5_hex(piece));
-    // A range past byte 0 that was handed no state hands none on: it
-    // would stand for these bytes alone.
     assert_eq!((&v["running"], &v["state"]), (&Value::Null, &Value::Null));
 
-    // To the end: the last extent alone. A last byte past the end is the end.
     let from = PIECES[0] + PIECES[1];
     for range in [format!("{from}-"), format!("{from}-99999999999")] {
         let v = fx
@@ -1835,7 +1678,6 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
         assert_eq!(v["articles"].to_string(), expected);
     }
 
-    // One byte, the last of an extent; and the whole object.
     let at = PIECES[0] - 1;
     let v = fx
         .post(&format!("/drill/scratch/k?range={at}-{at}"))
@@ -1848,7 +1690,6 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
     assert_eq!(v["plaintext_md5"], md5_hex(&whole));
     assert_eq!(v["plaintext_sha256"], hex(&sha256(&whole)));
 
-    // Not a range of the object.
     for range in ["5-4", "a-b", "-5", "7", "1-2-3", "+1-2", ""] {
         let r = fx.post(&format!("/drill/scratch/k?range={range}")).await;
         assert_eq!(r.status, 400, "{range}: {}", r.text());
@@ -1858,21 +1699,16 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
         .await;
     assert_eq!(r.status, 416, "{}", r.text());
 
-    // Usenet only, and read only.
     assert_eq!(blobs(&fx), 0);
     assert_eq!(object_rows(&fx).await, rows);
     assert_eq!(fx.bridge.nntp.live(), 0);
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// Ranges read one after the other, each handed the `state` of the one
-/// before, end with the MD5 and the SHA-256 of the whole object: what
-/// the caller has from the source of the bytes.
 #[tokio::test]
 async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
     let fx = Fx::new().await;
     let (_, whole) = drill_object(&fx).await;
-    // Cuts inside extents, not on their edges.
     let cuts = [0, 1_000_000, 2_300_000, whole.len()];
     let mut state: Option<String> = None;
     let mut last = Value::Null;
@@ -1884,7 +1720,6 @@ async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
         assert_eq!(r.status, 200, "{}", r.text());
         last = r.json();
         assert_eq!(last["match"], true);
-        // Of this range alone, and of everything so far.
         assert_eq!(last["plaintext_md5"], md5_hex(&whole[from..to]));
         assert_eq!(last["running"]["bytes"], to);
         assert_eq!(last["running"]["md5"], md5_hex(&whole[..to]));
@@ -1895,7 +1730,6 @@ async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
         json!({ "bytes": whole.len(), "sha256": hex(&sha256(&whole)), "md5": md5_hex(&whole) })
     );
 
-    // A state that is none is refused before anything is read.
     let connects = fx.bridge.nntp.connects();
     for state in ["x", "AAAA", &"A".repeat(600)] {
         let r = fx
@@ -1905,8 +1739,6 @@ async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
     }
     assert_eq!(fx.bridge.nntp.connects(), connects);
 
-    // Nor is the state of other bytes than those before the range: the
-    // running digests would be of no object.
     let first = fx.post("/drill/scratch/k?range=0-999999").await.json();
     let state = first["state"].as_str().expect("a state");
     for range in ["0-9", "999999-", "1000001-"] {
@@ -1923,14 +1755,9 @@ async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
     assert_eq!(r.json()["running"]["md5"], md5_hex(&whole));
 }
 
-/// A drill of many extents does not hold a request of the same isolate
-/// off until it ends: between two extents it gives its room to a charge
-/// that waits for it, and reads on after it.
 #[tokio::test]
 async fn a_drill_lets_a_waiting_request_in_between_extents() {
     use velmora_bridge::ingress::CHARGE_POLL_MS;
-    // A wait for room is a short real one; any other sleep is a timer
-    // that watches over a call, and never fires.
     let fx = Fx::with_sleeper(|_| {
         Rc::new(|ms| match ms == CHARGE_POLL_MS {
             true => Box::pin(tokio::time::sleep(std::time::Duration::from_millis(1))),
@@ -1946,7 +1773,6 @@ async fn a_drill_lets_a_waiting_request_in_between_extents() {
         drilled.set(true);
         r
     };
-    // Fits alone, and not beside the drill's charge.
     let other = async {
         let charge = fx.bridge.budget.charge(BUDGET - 1024).await;
         let_in.set(charge.is_ok() && !drilled.get());
@@ -1961,8 +1787,6 @@ async fn a_drill_lets_a_waiting_request_in_between_extents() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// A drill logs in once and reads every extent over that session: not
-/// once per extent.
 #[tokio::test]
 async fn a_drill_keeps_its_session_from_one_extent_to_the_next() {
     let fx = Fx::new().await;
@@ -1982,9 +1806,6 @@ async fn a_drill_keeps_its_session_from_one_extent_to_the_next() {
     assert_eq!(fx.bridge.nntp.live(), 0);
 }
 
-/// Two readers on the fixture server, each with `drill_conns` drill
-/// connections; `p1` is of a lower tier, as a provider kept for
-/// fallback is.
 fn two_drill_providers(drill_conns: u32) -> impl FnOnce(&mut Vec<ProviderConfig>) {
     move |providers| {
         providers[0].drill_conns = drill_conns;
@@ -2001,10 +1822,6 @@ const SLOTS: &str = "SELECT group_concat(provider_id || ':' || slot || ':' || to
                      FROM (SELECT * FROM provider_permits WHERE provider_id IN ('p0', 'p1') \
                            ORDER BY provider_id, slot)";
 
-/// With drill connections the drill reads over several sockets, on the
-/// providers of every tier at once, and takes no slot a read or a job
-/// could have had: here every such slot is held by others, and the drill
-/// neither waits nor changes one.
 #[tokio::test]
 async fn a_drill_reads_over_the_drill_connections_of_every_provider() {
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, two_drill_providers(2)).await;
@@ -2028,7 +1845,6 @@ async fn a_drill_reads_over_the_drill_connections_of_every_provider() {
     assert_eq!(v["plaintext_md5"], md5_hex(&whole));
     assert_eq!(v["plaintext_sha256"], hex(&sha256(&whole)));
     assert_eq!(v["sockets"], 4);
-    // Both providers supplied articles, whatever their tier.
     let share = v["providers"].as_object().unwrap();
     assert!(
         share.contains_key("p0") && share.contains_key("p1"),
@@ -2039,16 +1855,12 @@ async fn a_drill_reads_over_the_drill_connections_of_every_provider() {
         .map(|p| p["articles"].as_u64().unwrap())
         .sum();
     assert_eq!(supplied, v["articles"].as_u64().unwrap());
-    // Never more slots than sockets, and never more logins than slots:
-    // the connections were kept from extent to extent.
     let sessions = v["sessions"].as_u64().unwrap();
     assert!((2..=4).contains(&sessions), "{sessions}");
     let logins = u64::from(fx.bridge.nntp.connects() - connects);
     assert!((2..=sessions).contains(&logins), "{logins} of {sessions}");
 
-    // The slots of reads and jobs: not one taken, renewed or freed.
     assert_eq!(fx.scalar(SLOTS, &[]).await, before);
-    // The drill's own: at most `drill_conns` per provider, all free again.
     let drill = "SELECT provider_id || ':' || COUNT(*) || ':' || SUM(lease_until > 0) \
                  FROM provider_permits WHERE provider_id LIKE '%/drill' GROUP BY provider_id \
                  ORDER BY provider_id";
@@ -2065,7 +1877,6 @@ async fn a_drill_reads_over_the_drill_connections_of_every_provider() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// `sockets` is a number from 1 to `COLD_SOCKETS`.
 #[tokio::test]
 async fn a_drill_refuses_a_socket_count_out_of_range() {
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, two_drill_providers(2)).await;
@@ -2081,9 +1892,6 @@ async fn a_drill_refuses_a_socket_count_out_of_range() {
     assert_eq!(v["plaintext_md5"], md5_hex(&whole));
 }
 
-/// A session that a provider breaks off in the middle of a drill over
-/// several sockets costs the drill nothing but that session: the article
-/// is read again, and the digests are those of the object.
 #[tokio::test]
 async fn a_drill_over_several_sockets_outlives_a_broken_session() {
     let polls = Rc::new(Cell::new(0u32));
@@ -2104,21 +1912,14 @@ async fn a_drill_over_several_sockets_outlives_a_broken_session() {
         assert_eq!(v["plaintext_sha256"], hex(&sha256(&whole)));
         assert_eq!(fx.bridge.nntp.live(), 0);
         assert_eq!(fx.bridge.budget.in_use(), 0);
-        // The slots of the sessions that broke are free as well.
         let held = "SELECT COUNT(*) FROM provider_permits WHERE lease_until > 0";
         assert_eq!(fx.scalar(held, &[]).await, "0");
     }
     assert_eq!(blobs(&fx), 0);
 }
 
-/// A catalogue statement that fails under a drill does not make the
-/// drill a `500`. During the read the extent is read again, with the
-/// tries of a broken session; a catalogue that keeps failing, there or
-/// before the read began, is answered `503` with its class, which a
-/// caller retries.
 #[tokio::test]
 async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
-    // The article rows of an extent; the renewal of a session's slot.
     for part in ["FROM articles", "SET lease_until = ?5"] {
         for heals in [true, false] {
             let polls = Rc::new(Cell::new(0u32));
@@ -2153,8 +1954,6 @@ async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
         }
     }
 
-    // A row that cannot be read is no reason to ask again: it stays a
-    // `500`, at once, so that it is seen.
     let polls = Rc::new(Cell::new(0u32));
     let fx = drill_fx(&polls, |_| Rc::new(|_| Box::pin(async {}))).await;
     drill_object(&fx).await;
@@ -2168,8 +1967,6 @@ async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
     assert_eq!(fx.bridge.nntp.live(), 0);
     assert_eq!(fx.bridge.budget.in_use(), 0);
 
-    // Before anything is read: whether a replay is pending, the bucket,
-    // the generation, the extents.
     let fx = Fx::new().await;
     drill_object(&fx).await;
     for part in [
@@ -2189,8 +1986,6 @@ async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
     }
 }
 
-/// An empty object has an extent on Usenet too, and the drill reads it:
-/// `match` is never said of an object nothing was asked for.
 #[tokio::test]
 async fn a_drill_of_an_empty_object_reads_its_extent() {
     let fx = Fx::new().await;
@@ -2211,16 +2006,12 @@ async fn a_drill_of_an_empty_object_reads_its_extent() {
     assert_eq!(v["plaintext_sha256"], hex(&sha256(b"")));
     assert_eq!(fx.bridge.nntp.connects(), connects + 1);
 
-    // Its article gone from Usenet: not a match.
     fx.server.set_hidden(fx.server.posted_ids().await).await;
     let v = fx.post("/drill/scratch/k").await.json();
     assert_eq!(v["match"], false, "{v}");
     assert_eq!(v["plaintext_md5"], Value::Null);
 }
 
-/// A drill with several drill connections on an account that refuses
-/// the login asks it once, not once per connection: one strike, and the
-/// other provider reads the object over its own.
 #[tokio::test]
 async fn a_drill_logs_in_once_before_it_opens_more_connections() {
     let edit = |providers: &mut Vec<ProviderConfig>| {
@@ -2232,15 +2023,12 @@ async fn a_drill_logs_in_once_before_it_opens_more_connections() {
         providers.push(wrong);
     };
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, edit).await;
-    // One extent of several articles: work for several connections.
     let bucket = fx.bucket("scratch").await;
     let whole = nntp_support::marked_plaintext(2_500_000);
     let o = fx.put(&bucket, "k", &whole).await;
     fx.drive(&o, OutboxStage::Done).await;
     let r = fx.post("/evict/scratch/k?include_safety=1").await;
     assert_eq!(r.status, 200, "{}", r.text());
-    // The verify jobs asked p1 too, and were refused until it cooled:
-    // past the cooldown, a clean record.
     fx.bridge.clock.advance_secs(3600);
     let now = fx.bridge.clock.now();
     let p1 = &fx.bridge.cfg.providers[1];
@@ -2265,18 +2053,12 @@ async fn a_drill_logs_in_once_before_it_opens_more_connections() {
         "one refused login"
     );
     assert_eq!(health_of(&fx, "p1").await, (json!(false), json!(1)));
-    // The provider that took the first login was given more: as many
-    // as an extent has articles, of its four.
     let more = fx.bridge.nntp.connects_to("p0") - good;
     assert!((2..=4).contains(&more), "{more}");
     assert_eq!(fx.bridge.nntp.live(), 0);
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// Before a drill says the bytes are gone it asks every reader, also
-/// one past the retention it states: here the reader that states enough
-/// refuses the login, and the other, two days past its one day, has
-/// every article.
 #[tokio::test]
 async fn a_drill_asks_a_reader_past_its_stated_retention() {
     let edit = |providers: &mut Vec<ProviderConfig>| {
@@ -2300,9 +2082,6 @@ async fn a_drill_asks_a_reader_past_its_stated_retention() {
     assert_eq!(fx.bridge.nntp.live(), 0);
 }
 
-/// The same holds for the parity a rebuild needs: with one data article
-/// lost, the drill reads the others and a parity article from the reader
-/// that is past the retention it states, and rebuilds the lost one.
 #[tokio::test]
 async fn a_drill_rebuilds_from_a_reader_past_its_stated_retention() {
     let edit = |providers: &mut Vec<ProviderConfig>| {
@@ -2336,11 +2115,6 @@ async fn a_drill_rebuilds_from_a_reader_past_its_stated_retention() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
-/// "Not on Usenet" is said of the live object only. One that was
-/// deleted while the drill read it (here during the wait after a broken
-/// read) is asked for again: its rows and articles may have been taken
-/// away under the drill. The same article gone from the object that is
-/// still live is the mismatch it is.
 #[tokio::test]
 async fn a_drill_of_an_object_replaced_under_it_is_not_a_mismatch() {
     for replaced in [true, false] {
@@ -2365,8 +2139,6 @@ async fn a_drill_of_an_object_replaced_under_it_is_not_a_mismatch() {
             .scalar("SELECT message_id FROM articles WHERE idx = 1", &[])
             .await;
         fx.server.hide(&id).await;
-        // The first read breaks off: the drill waits, then reads again
-        // and finds the article gone.
         fx.server.drop_next_bodies(3).await;
         let r = fx.post("/drill/scratch/k").await;
         assert_eq!(polls.get(), 1);
@@ -2385,10 +2157,6 @@ async fn a_drill_of_an_object_replaced_under_it_is_not_a_mismatch() {
     }
 }
 
-/// A first login that breaks off is one of the connects a pass may
-/// spend on a provider, not one more: after three that broke, the
-/// provider is out of the pass, and the drill reads again after its
-/// wait.
 #[tokio::test]
 async fn a_drill_counts_a_broken_first_login_among_its_reconnects() {
     let polls = Rc::new(Cell::new(0u32));
@@ -2426,7 +2194,6 @@ async fn evict_keeps_the_pinned_copy_while_a_release_is_running() {
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
     fx.drive(&o, OutboxStage::Release).await;
-    // A release job has decided and is reading the copy for its last check.
     let id = [text(o.extent.as_str())];
     let sql = &fx.bridge.catalog.sql;
     sql.exec(
@@ -2454,7 +2221,6 @@ async fn evict_keeps_the_pinned_copy_when_it_loses_the_state_race() {
     fx.drive(&o, OutboxStage::Release).await;
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // Between the evict's read and its write, a release job takes the copy.
     *fx.bridge.catalog.sql.race.borrow_mut() = Some("releasing");
     let r = fx.post("/evict/scratch/k?include_safety=1").await;
     assert_eq!(r.status, 200);
@@ -2476,8 +2242,6 @@ async fn evict_keeps_the_pinned_copy_of_an_extent_being_reposted() {
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
     fx.drive(&o, OutboxStage::Release).await;
-    // Back at the post stage: the old read-back is on record, but the
-    // post job is about to read the pinned copy again.
     let id = [text(o.extent.as_str())];
     let sql = &fx.bridge.catalog.sql;
     sql.exec("UPDATE outbox SET stage = 'post' WHERE extent_id = ?1", &id)
@@ -2499,7 +2263,6 @@ async fn evict_ignores_a_read_back_from_a_backbone_no_longer_configured() {
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
     fx.drive(&o, OutboxStage::Release).await;
-    // The only read-back is from a backbone the configuration dropped.
     let sql = &fx.bridge.catalog.sql;
     sql.exec("UPDATE verifications SET backbone = 'gone'", &[])
         .await
@@ -2513,7 +2276,6 @@ async fn evict_ignores_a_read_back_from_a_backbone_no_longer_configured() {
     assert!(fx.has_safety(&o));
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // The same backbone under another spelling is still the same backbone.
     sql.exec("UPDATE verifications SET backbone = ' BB0 '", &[])
         .await
         .unwrap();
@@ -2522,8 +2284,6 @@ async fn evict_ignores_a_read_back_from_a_backbone_no_longer_configured() {
     assert!(!fx.has_safety(&o));
 }
 
-/// Status lists each provider's health by id and backbone, and nothing
-/// that identifies the account behind it.
 #[tokio::test]
 async fn status_reports_provider_health_without_credentials() {
     let fx = Fx::new().await;
@@ -2550,13 +2310,11 @@ async fn status_reports_provider_health_without_credentials() {
         (&one["healthy"], &one["reason"]),
         (&json!(true), &json!(null))
     );
-    // The limits, as configured: no address limit is `null`.
     assert_eq!(one["max_conns"], p.max_conns);
     assert!(one["max_ips"].is_null());
     assert_eq!(one["release"], true);
     assert_eq!(one["holders"], 0);
 
-    // A held slot and three failed sessions show up.
     let permit = fx
         .bridge
         .catalog
@@ -2564,7 +2322,6 @@ async fn status_reports_provider_health_without_credentials() {
         .await
         .unwrap()
         .unwrap();
-    // The first strike already shows, with its reason as a code.
     let failed = |fault| fx.bridge.catalog.provider_failed(&p.id, fault, now);
     failed(ProviderFault::SessionFailed).await.unwrap();
     let one = fx.get("/status").await.json()["providers"][0].clone();
@@ -2595,11 +2352,6 @@ async fn status_reports_provider_health_without_credentials() {
     fx.bridge.catalog.release_permit(&permit).await.unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Provider probes
-// ---------------------------------------------------------------------------
-
-/// `(healthy, failures)` of provider `id` in the status.
 async fn health_of(fx: &Fx, id: &str) -> (Value, Value) {
     let status = fx.get("/status").await.json();
     let one = status["providers"]
@@ -2612,10 +2364,6 @@ async fn health_of(fx: &Fx, id: &str) -> (Value, Value) {
     (one["healthy"].clone(), one["failures"].clone())
 }
 
-/// A provider whose strikes stay below the cooldown threshold, and that
-/// nothing picks, recovers by a probe once it has been quiet: one
-/// session, given back, and no client read. The probe asks nothing of a
-/// healthy provider.
 #[tokio::test]
 async fn a_provider_whose_strikes_nothing_clears_recovers_by_a_probe() {
     use velmora_bridge::probe::{Probed, PROBE_QUIET_MS};
@@ -2630,7 +2378,6 @@ async fn a_provider_whose_strikes_nothing_clears_recovers_by_a_probe() {
     }
     assert_eq!(health_of(&fx, "p0").await, (json!(false), json!(2)));
 
-    // Struck just now: not yet.
     assert!(b.probe_providers().await.unwrap().is_empty());
     b.clock.advance_ms(PROBE_QUIET_MS - 1);
     assert!(b.probe_providers().await.unwrap().is_empty());
@@ -2645,14 +2392,11 @@ async fn a_provider_whose_strikes_nothing_clears_recovers_by_a_probe() {
     let held = fx.get("/status").await.json()["providers"][0]["held"].clone();
     assert_eq!(held, 0, "the probe gave its slot back");
 
-    // Healthy now: nothing to ask.
     b.clock.advance_ms(PROBE_QUIET_MS);
     assert!(b.probe_providers().await.unwrap().is_empty());
     assert_eq!(b.nntp.connects(), 1);
 }
 
-/// A probe that fails is one more strike, with its reason, and the
-/// quiet time starts again; a later probe that goes well clears them.
 #[tokio::test]
 async fn a_failed_probe_is_one_more_strike() {
     use velmora_bridge::probe::{Probed, PROBE_QUIET_MS};
@@ -2678,9 +2422,6 @@ async fn a_failed_probe_is_one_more_strike() {
     assert_eq!(b.nntp.live(), 0);
 }
 
-/// Only an enabled provider is probed, and only under a slot of its
-/// own: one whose slots are all held is left as it is. A provider that
-/// only posts is asked for its login and nothing else.
 #[tokio::test]
 async fn a_probe_needs_an_enabled_provider_and_a_free_slot() {
     use velmora_bridge::probe::{Probed, PROBE_QUIET_MS};
@@ -2714,7 +2455,6 @@ async fn a_probe_needs_an_enabled_provider_and_a_free_slot() {
     {
         held.push(permit);
     }
-    // A `STAT` now would break the connection: the poster is not asked one.
     fx.server.drop_next_stats(1).await;
 
     let probed = b.probe_providers().await.unwrap();
@@ -2734,8 +2474,6 @@ async fn a_probe_needs_an_enabled_provider_and_a_free_slot() {
     }
 }
 
-/// Under `MAINTENANCE=restore`, and while a replay is not finished,
-/// nothing is probed, as the dispatcher sends nothing then either.
 #[tokio::test]
 async fn no_probe_under_restore_maintenance_or_during_a_replay() {
     for maintenance in [Maintenance::Restore, Maintenance::Off] {
@@ -2756,10 +2494,6 @@ async fn no_probe_under_restore_maintenance_or_during_a_replay() {
     }
 }
 
-/// A provider whose last strike was a refused login is probed only after
-/// the long quiet time: each probe is one more refused login on the
-/// account's record. A refused probe is that strike again, with its
-/// reason, and the long quiet time starts over.
 #[tokio::test]
 async fn a_refused_login_is_probed_after_hours_only() {
     use velmora_bridge::probe::{Probed, LOGIN_REFUSED_QUIET_MS, PROBE_QUIET_MS};
@@ -2791,10 +2525,6 @@ async fn a_refused_login_is_probed_after_hours_only() {
     assert_eq!(b.nntp.live(), 0);
 }
 
-/// The status says how each provider is reached: directly or through
-/// its proxies. When the proxies cannot be used the provider is not
-/// healthy, for the reason `proxy_failed`. Nothing of a proxy (host,
-/// port, login) is in the status.
 #[tokio::test]
 async fn status_reports_the_route_and_a_proxy_failure() {
     let fx = Fx::new().await;
@@ -2839,8 +2569,6 @@ async fn status_reports_the_route_and_a_proxy_failure() {
     }
 }
 
-/// The address limit of a provider and the number of jobs and requests
-/// that hold slots there are in the status.
 #[tokio::test]
 async fn status_reports_the_address_limit_and_its_holders() {
     let mut fx = Fx::new().await;
@@ -2856,7 +2584,6 @@ async fn status_reports_the_address_limit_and_its_holders() {
             .bridge
             .catalog
             .acquire_permit(&p, PermitClass::Read, holder, now);
-        // Two slots in the fixture: the third is refused.
         assert_eq!(permit.await.unwrap().is_some(), holder == "a");
     }
     let one = fx.get("/status").await.json()["providers"][0].clone();
@@ -2864,8 +2591,6 @@ async fn status_reports_the_address_limit_and_its_holders() {
     assert_eq!((&one["held"], &one["holders"]), (&json!(2), &json!(1)));
 }
 
-/// A `STAT` pass says the backbone lists the articles, not that it serves
-/// them: it is no reason to give up the pinned copy.
 #[tokio::test]
 async fn evict_keeps_the_pinned_copy_when_the_only_pass_is_a_stat() {
     let fx = Fx::new().await;
@@ -2880,7 +2605,6 @@ async fn evict_keeps_the_pinned_copy_when_the_only_pass_is_a_stat() {
     );
 
     let sql = &fx.bridge.catalog.sql;
-    // As a `STAT` pass is stored: its tally in `articles_present`.
     sql.exec(
         "UPDATE verifications SET kind = 'stat', articles_present = articles_ok, articles_ok = 0",
         &[],
@@ -2902,7 +2626,6 @@ async fn evict_keeps_the_pinned_copy_when_the_only_pass_is_a_stat() {
     assert!(fx.has_safety(&o));
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // Read in full again: the copy can go.
     sql.exec(
         "UPDATE verifications SET kind = 'body', articles_ok = articles_present, articles_present = 0",
         &[],
@@ -2914,9 +2637,6 @@ async fn evict_keeps_the_pinned_copy_when_the_only_pass_is_a_stat() {
     assert!(!fx.has_safety(&o));
 }
 
-/// Fewer backbones count toward a release than `REQUIRED_BACKBONES`: the
-/// Worker serves as before, the status says that the release is paused,
-/// and no pinned copy is given up, read back in full or not.
 #[tokio::test]
 async fn too_few_release_backbones_are_a_warning_and_keep_the_pinned_copy() {
     let mut fx = Fx::new().await;
@@ -2931,7 +2651,6 @@ async fn too_few_release_backbones_are_a_warning_and_keep_the_pinned_copy() {
                 REQUIRED_BACKBONES is 2; pinned copies stay held"])
     );
 
-    // Writes and reads go on, and the upload is read back in full.
     let bucket = fx.bucket("scratch").await;
     let o = fx.put(&bucket, "k", &plaintext()).await;
     fx.drive(&o, OutboxStage::Done).await;
@@ -2951,14 +2670,11 @@ async fn too_few_release_backbones_are_a_warning_and_keep_the_pinned_copy() {
     assert!(fx.has_safety(&o));
     assert_eq!(fx.safety_state(&o).await, "held");
 
-    // With the count put right, the same read-back is enough here.
     Rc::get_mut(&mut fx.bridge).unwrap().cfg.required_backbones = 1;
     let r = fx.post("/evict/scratch/k?include_safety=1").await;
     assert_eq!(r.json()["safety_deleted"], 1);
 }
 
-/// A read-back from a backbone that does not count toward a release is no
-/// reason to give up the pinned copy either.
 #[tokio::test]
 async fn evict_keeps_the_pinned_copy_when_the_read_back_is_on_a_backbone_that_does_not_count() {
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, |providers| {
@@ -2976,7 +2692,6 @@ async fn evict_keeps_the_pinned_copy_when_the_read_back_is_on_a_backbone_that_do
     let sql = &fx.bridge.catalog.sql;
     let home = fx.bridge.cfg.providers[0].backbone.clone();
 
-    // The full read-back is on the backbone that does not count.
     sql.exec("UPDATE verifications SET backbone = 'side'", &[])
         .await
         .unwrap();
@@ -2997,7 +2712,6 @@ async fn evict_keeps_the_pinned_copy_when_the_read_back_is_on_a_backbone_that_do
     );
     assert!(fx.has_safety(&o));
 
-    // On the backbone that counts: the copy can go.
     sql.exec(
         "UPDATE verifications SET backbone = ?1",
         &[SqlValue::Text(home)],
@@ -3008,10 +2722,6 @@ async fn evict_keeps_the_pinned_copy_when_the_read_back_is_on_a_backbone_that_do
     assert_eq!(r.json()["safety_deleted"], 1);
     assert!(!fx.has_safety(&o));
 }
-
-// ---------------------------------------------------------------------------
-// Packing article plans
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn pack_plans_packs_a_step_only_while_the_switch_is_on() {
@@ -3025,7 +2735,6 @@ async fn pack_plans_packs_a_step_only_while_the_switch_is_on() {
     let packed = "SELECT COUNT(*) FROM extents WHERE plan IS NOT NULL";
     assert_ne!(fx.scalar(rows, &[]).await, "0", "the plans are rows");
 
-    // Off: a Worker that cannot read a packed plan may still be running.
     let r = fx.post("/pack-plans").await;
     assert_eq!(r.status, 409, "{}", r.text());
     assert!(r.text().contains("PackedPlansOff"), "{}", r.text());
@@ -3043,18 +2752,15 @@ async fn pack_plans_packs_a_step_only_while_the_switch_is_on() {
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.json(), json!({ "looked": 1, "packed": 1, "end": false }));
     assert_eq!(fx.scalar(packed, &[]).await, "1");
-    // No limit: the dispatcher's step, which is more than what is left.
     let r = fx.post("/pack-plans").await;
     assert_eq!(r.json(), json!({ "looked": 1, "packed": 1, "end": true }));
     assert_eq!(fx.scalar(rows, &[]).await, "0");
     assert_eq!(fx.scalar(packed, &[]).await, "2");
-    // A limit of 0 or far too many is clamped, not refused.
     for path in ["/pack-plans?limit=0", "/pack-plans?limit=4000000000"] {
         let r = fx.post(path).await;
         assert_eq!(r.json(), json!({ "looked": 0, "packed": 0, "end": true }));
     }
 
-    // Both objects still pass verification and release from their plans.
     fx.drive(&a, OutboxStage::Done).await;
     fx.drive(&b, OutboxStage::Done).await;
 }
@@ -3067,13 +2773,8 @@ async fn pack_plans_is_refused_in_restore_maintenance() {
     assert_eq!(r.status, 503, "{}", r.text());
 }
 
-// ---------------------------------------------------------------------------
-// Usage counters, the dashboard reads and who may make them
-// ---------------------------------------------------------------------------
-
 const READ_TOKEN: &str = "read-token-for-the-dashboard-0123456789";
 
-/// The fixture with `edit` applied to its configuration.
 async fn fx_with(edit: impl FnOnce(&mut BridgeConfig)) -> Fx {
     let mut fx = Fx::new().await;
     edit(&mut Rc::get_mut(&mut fx.bridge).expect("one owner").cfg);
@@ -3116,12 +2817,10 @@ async fn ops_snapshot_reads_the_counters() {
     assert_eq!(r["live_objects"], 2);
     assert_eq!(r["live_bytes"], plaintext().len() as u64 + 2);
     assert_eq!(r["buckets_counted"], 1);
-    // The row that waits to be posted has been due for 90 s.
     assert_eq!(r["oldest_due_ms"]["post"], 90_000);
     assert_eq!(r["oldest_due_ms"]["verify"], Value::Null);
     assert_eq!(r["now"], fx.bridge.clock.now().0);
 
-    // The status page says where its totals come from, and agrees.
     let status = fx.get("/status").await.json();
     assert_eq!(status["usage_counters"], "on");
     assert_eq!(status["outbox"], json!({ "post": 1, "done": 1 }));
@@ -3130,7 +2829,6 @@ async fn ops_snapshot_reads_the_counters() {
         "{status}"
     );
 
-    // Nothing of an object is in the snapshot: no key, no bucket name.
     let text = fx.get("/ops-snapshot").await.text();
     for (i, private) in ["waiting", "scratch", TOKEN].iter().enumerate() {
         assert!(
@@ -3155,7 +2853,6 @@ async fn usage_buckets_pages_in_id_order() {
     let all = fx.get("/usage/buckets").await.json();
     assert_eq!(all["next_after"], Value::Null);
     assert_eq!(all["seeded"], true);
-    // A page past the last bucket is empty, and still says so.
     let past = fx.get("/usage/buckets?after=zzzz").await.json();
     assert_eq!(
         (&past["seeded"], &past["buckets"]),
@@ -3196,7 +2893,6 @@ async fn cost_serves_the_meter_report_or_says_there_is_none() {
 
     let id = BucketId::mint([9; 8]);
     let extent = ExtentId::mint([9; 13]);
-    // As the cost meter writes it: a plain object in the cache bucket.
     let write = |bytes: Vec<u8>| {
         let (fx, id, extent) = (&fx, &id, &extent);
         async move {
@@ -3215,7 +2911,6 @@ async fn cost_serves_the_meter_report_or_says_there_is_none() {
     let r = fx.get("/cost").await;
     assert_eq!((r.status, r.json()), (200, report));
 
-    // Not JSON, or far larger than a report: refused, never passed on.
     write(b"<html>".to_vec()).await;
     let r = fx.get("/cost").await;
     assert_eq!(r.status, 502);
@@ -3233,7 +2928,6 @@ async fn recount_runs_in_steps_and_off_switches_the_counters_off() {
     }
     let before = fx.get("/ops-snapshot").await.json()["counters"].clone();
 
-    // Off: the status page reads the tables again and says so.
     let r = fx.post("/usage/off").await;
     assert_eq!((r.status, r.json()), (200, json!({ "counters": "off" })));
     let status = fx.get("/status").await.json();
@@ -3241,17 +2935,14 @@ async fn recount_runs_in_steps_and_off_switches_the_counters_off() {
     assert_eq!(status["outbox"], json!({ "post": 5 }));
     assert_eq!(fx.get("/ops-snapshot").await.json()["seeded"], false);
     fx.put(&bucket, "while-off", b"z").await;
-    // The bucket figures are marked as stale while the counters are off.
     let stale = fx.get("/usage/buckets").await.json();
     assert_eq!(stale["seeded"], false);
     assert_eq!(stale["buckets"][0]["live_objects"], 5);
 
-    // One request, one bounded step: 2 of the 6 extents.
     let r = fx.post("/usage/recount?steps=1&chunk=2").await.json();
     assert_eq!((&r["started"], &r["rows"]), (&json!(true), &json!(2)));
     assert_eq!(r["finished"], Value::Null);
     assert_eq!(r["recount"]["table"], "extents");
-    // The next goes on where that one stopped, and ends.
     let r = fx.post("/usage/recount?steps=16&chunk=4").await.json();
     assert_eq!((&r["started"], &r["rows"]), (&json!(false), &json!(16)));
     assert_eq!(r["finished"]["adopted"], true);
@@ -3268,7 +2959,6 @@ async fn recount_runs_in_steps_and_off_switches_the_counters_off() {
     );
     assert_eq!(snap["last_recount"]["rows"], 18);
 
-    // A later one compares, and finds the counters right.
     let r = fx.post("/usage/recount?steps=16").await.json();
     assert_eq!(
         (&r["finished"]["adopted"], &r["finished"]["drift"]),
@@ -3283,23 +2973,19 @@ async fn the_cron_goes_on_with_a_recount_and_reports_its_end() {
     let bucket = fx.bucket("scratch").await;
     fx.put(&bucket, "k", b"abc").await;
 
-    // Nothing to do: no recount has ever run, and none is started here.
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.recount_rows, report.recount_drift), (0, None));
 
-    // One that an operator began is carried to its end.
     let r = fx.post("/usage/recount?steps=1&chunk=1").await.json();
     assert_eq!(r["recount"]["running"], true);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.recount_rows, report.recount_drift), (2, Some(0)));
     assert!(!report.recount_failed);
 
-    // The next begins a week after that one ended, not before.
     fx.bridge.clock.advance_secs(6 * 24 * 3600);
     let report = fx.bridge.dispatch().await.unwrap();
     assert_eq!((report.recount_rows, report.recount_drift), (0, None));
     fx.bridge.clock.advance_secs(24 * 3600);
-    // A counter that went wrong meanwhile is found, and left as it is.
     fx.bridge
         .catalog
         .sql
@@ -3331,7 +3017,6 @@ async fn the_read_token_opens_only_the_read_routes() {
         assert_eq!(r.status, 200, "GET {target}: {}", r.text());
         assert!(!r.text().contains(READ_TOKEN) && !r.text().contains(TOKEN));
     }
-    // Allowed and absent: the route answered, not the gate.
     assert_eq!(
         fx.send("GET", "/_admin/cost", Some(&read), None)
             .await
@@ -3339,7 +3024,6 @@ async fn the_read_token_opens_only_the_read_routes() {
         404
     );
 
-    // Every other route, and every other method on a read route.
     for (method, target, body) in routes() {
         let allowed = method == "GET"
             && matches!(
@@ -3363,12 +3047,9 @@ async fn the_read_token_opens_only_the_read_routes() {
         let r = fx.send("POST", target, Some(&read), None).await;
         assert_eq!(r.status, 403, "POST {target}");
     }
-    // Nothing was changed by any of it.
     assert!(fx.bucket_row("probe").await.is_none());
     assert_eq!(fx.get("/ops-snapshot").await.json()["seeded"], true);
 
-    // The write token still opens everything, and without a read token
-    // configured the read token is just a wrong one.
     assert_eq!(fx.post("/usage/off").await.status, 200);
     let plain = Fx::new().await;
     let r = plain.send("GET", "/_admin/status", Some(&read), None).await;
@@ -3398,7 +3079,6 @@ async fn admin_answers_only_on_its_host_when_one_is_set() {
             Rc::clone(&fx.bridge).handle(req).await.status
         }
     };
-    // The public host: as if there were no such route, token or not.
     assert_eq!(send(Some("s3.test"), Some(auth.clone())).await, 404);
     assert_eq!(send(Some("s3.test"), None).await, 404);
     assert_eq!(send(None, Some(auth.clone())).await, 404);
@@ -3406,14 +3086,12 @@ async fn admin_answers_only_on_its_host_when_one_is_set() {
         send(Some("admin.internal.evil.test"), Some(auth.clone())).await,
         404
     );
-    // Its own host: the token decides.
     assert_eq!(send(Some("admin.internal"), Some(auth.clone())).await, 200);
     assert_eq!(
         send(Some("ADMIN.internal:443"), Some(auth.clone())).await,
         200
     );
     assert_eq!(send(Some("admin.internal."), Some(auth.clone())).await, 200);
-    // A malformed port or name is not its host.
     for host in [
         "admin.internal:",
         "admin.internal:abc",
@@ -3430,10 +3108,6 @@ async fn admin_answers_only_on_its_host_when_one_is_set() {
     );
 }
 
-/// `/_admin/evict` reads eviction's last-copy rule once for the whole
-/// object, not once per extent: each extent costs the same catalogue
-/// statements as before the rule (its read stamp and its count), so a
-/// large object stays within D1's queries per invocation.
 #[tokio::test]
 async fn evict_reads_the_last_copy_rule_once_per_object() {
     let fx = Fx::new().await;

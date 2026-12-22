@@ -1,4 +1,3 @@
-# Test vectors are byte-exact fixtures: never convert line endings.
+* text=auto eol=lf
 crates/velmora/testdata/** -text
-# Golden record plaintexts are byte-exact fixtures.
 crates/velmora-bridge/tests/golden/** -text

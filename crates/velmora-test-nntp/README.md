@@ -1,6 +1,6 @@
 # velmora-test-nntp
 
-Synthetic NNTP test server + fixture corpus for velmora CI (extracted from NNTune v2). **No real Usenet is used in CI.**
+Synthetic NNTP test server + fixture corpus for velmora CI (extracted from an earlier TogetherWeOwn codebase). **No real Usenet is used in CI.**
 
 ## What it is
 
@@ -19,8 +19,6 @@ Synthetic NNTP test server + fixture corpus for velmora CI (extracted from NNTun
   Both NZB generators declare encoded article sizes in `bytes=`: `Article::raw`
   (headers, encoded body and CRLF), before NNTP dot-stuffing, status and terminator.
   Decoded lengths come from yEnc `=yend size=` / `=ypart` ranges, not NZB `bytes=`.
-  The staging E2E never touches this corpus: it ingests a secret-held real
-  NZB rebuilt into `RUNNER_TEMP` only (see `e2e/`).
 
 ## Use from integration tests
 

@@ -27,7 +27,6 @@ pub struct Object {
     pub key: String,
     pub generation: String,
     pub size: u64,
-    /// Keep authenticated metadata raw until the object is selected.
     pub etag: String,
     pub checksum: Option<String>,
     /// Annotation from an external source inventory; not bound to this generation.

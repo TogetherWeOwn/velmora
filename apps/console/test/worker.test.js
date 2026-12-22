@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { adoptAllowed, adoptEnabled, handle } from "../src/worker.js";
 import { EMPTY_SHA256, sha256Base64, sha256Hex, sign } from "../src/sigv4.js";
 import { ADMIN, EMAIL, NOW, SECRET, env, fakeUpstream, makeIssuer } from "./helpers.js";
@@ -19,7 +20,6 @@ async function call(up, path, { method = "GET", headers = {}, body, origin = ORI
   return handle(req, env(up, extraEnv), { fetchCerts: issuer.fetchCerts, now: () => NOW });
 }
 
-/** Recomputes the signature of a request velmora received. */
 async function assertSigned(c, payloadHash) {
   const auth = c.headers.authorization;
   const m = auth.match(/^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/auto\/s3\/aws4_request, SignedHeaders=([^,]+), Signature=([0-9a-f]{64})$/);
@@ -48,7 +48,6 @@ async function assertSigned(c, payloadHash) {
     now: NOW,
   });
   assert.equal(again.signature, m[4]);
-  // The secret itself is never sent.
   assert.ok(!JSON.stringify(c.headers).includes(SECRET));
 }
 
@@ -65,7 +64,6 @@ test("ListBuckets is signed with the console key and parsed", async () => {
   const c = up.calls[0];
   assert.equal(c.url.href, "https://s3.example.test/");
   assert.equal(c.headers["x-amz-date"], "20261116T120000Z");
-  // Over a service binding the callee sees only the Request's headers.
   assert.equal(c.headers.host, "s3.example.test");
   await assertSigned(c, EMPTY_SHA256);
 });
@@ -148,7 +146,6 @@ test("download body is the upstream stream, not a buffered copy", async () => {
   });
   const upstream = { calls: [], fetch: async () => new Response(stream) };
   const res = await call(upstream, "/api/download?bucket=files&key=k");
-  // Nothing beyond the first chunk was read before the client reads.
   assert.ok(pulled <= 2, `pulled ${pulled}`);
   assert.equal((await res.arrayBuffer()).byteLength, 12);
 });
@@ -251,16 +248,49 @@ test("a source replaced during the move is kept", async () => {
   assert.equal((await res.json()).error, "SourceChanged");
 });
 
-test("unfinished uploads are listed across pages", async () => {
-  const up = fakeUpstream((c) =>
-    c.url.searchParams.get("key-marker") === null
-      ? new Response("<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k1</NextKeyMarker><NextUploadIdMarker>u1</NextUploadIdMarker><Upload><Key>k1</Key><UploadId>u1</UploadId></Upload></ListMultipartUploadsResult>")
-      : new Response("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>k2</Key><UploadId>u2</UploadId></Upload></ListMultipartUploadsResult>"),
-  );
+test("unfinished uploads are listed across pages, also when one key spans two", async () => {
+  const row = (key, id) => `<Upload><Key>${key}</Key><UploadId>${id}</UploadId></Upload>`;
+  const twoPages = (idMarker) =>
+    fakeUpstream((c) => {
+      const q = c.url.searchParams;
+      if (!q.has("key-marker")) {
+        return new Response(`<Result><IsTruncated>true</IsTruncated><NextKeyMarker>k</NextKeyMarker>${idMarker}${row("k", "u1")}</Result>`);
+      }
+      // Without an upload id, velmora resumes after every upload of the key.
+      const sameKey = q.get("upload-id-marker") === "u1" ? row("k", "u2") : "";
+      return new Response(`<Result><IsTruncated>false</IsTruncated>${sameKey}${row("z", "u3")}</Result>`);
+    });
+  const up = twoPages("<NextUploadIdMarker>u1</NextUploadIdMarker>");
   const out = await (await call(up, "/api/mpu/list?bucket=files")).json();
-  assert.deepEqual(out.uploads.map((u) => u.uploadId), ["u1", "u2"]);
-  assert.equal(up.calls[1].url.searchParams.get("upload-id-marker"), "u1");
+  assert.deepEqual(out.uploads.map((u) => u.uploadId), ["u1", "u2", "u3"]);
   await assertSigned(up.calls[1], EMPTY_SHA256);
+
+  for (const idMarker of ["", "<NextUploadIdMarker></NextUploadIdMarker>"]) {
+    const cut = twoPages(idMarker);
+    const res = await call(cut, "/api/mpu/list?bucket=files");
+    assert.equal(res.status, 502, idMarker);
+    assert.equal((await res.json()).error, "IncompleteListing");
+    assert.equal(cut.calls.length, 1);
+  }
+});
+
+test("a listing velmora leaves unfinished is an error, never a short listing", async () => {
+  const page = (rows, marker = "") => `<Result><IsTruncated>true</IsTruncated>${marker}${rows}</Result>`;
+  const contents = page("<Contents><Key>a/1</Key><Size>1</Size></Contents>");
+  const parts = "<Part><PartNumber>1</PartNumber><ETag>e</ETag><Size>1</Size></Part>";
+  const uploads = "<Upload><Key>k</Key><UploadId>u</UploadId></Upload>";
+  const mpuParts = `/api/mpu/parts?bucket=files&key=a&uploadId=${"0".repeat(32)}`;
+  for (const [path, body] of [
+    ["/api/list?bucket=files&prefix=a/&recursive=1", contents],
+    [mpuParts, page(parts)],
+    [mpuParts, page(parts, "<NextPartNumberMarker>1</NextPartNumberMarker>")],
+    ["/api/mpu/list?bucket=files", page(uploads)],
+    ["/api/mpu/list?bucket=files", page(uploads, "<NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker>u</NextUploadIdMarker>")],
+  ]) {
+    const res = await call(fakeUpstream(() => new Response(body)), path);
+    assert.equal(res.status, 502, `${path} ${body}`);
+    assert.equal((await res.json()).error, "IncompleteListing");
+  }
 });
 
 test("create bucket: admin create (non-disposable) then grant of the console key", async () => {
@@ -300,8 +330,6 @@ test("session answers the verified email", async () => {
   const res = await call(fakeUpstream(() => new Response()), "/api/session");
   assert.deepEqual(await res.json(), { email: EMAIL, adopt: false });
 });
-
-// Same-origin rules.
 
 test("a mutation without Origin is refused", async () => {
   const up = fakeUpstream(() => Response.json({}));
@@ -352,14 +380,68 @@ test("pages get a strict CSP and no wildcard CORS", async () => {
   assert.equal(res.headers.get("access-control-allow-origin"), null);
 });
 
-// Review fixes.
+test("analytics instruments authenticated HTML, including a conditional navigation", async () => {
+  const token = "1".repeat(32);
+  const html = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
+  const ASSETS = {
+    async fetch(request) {
+      if (request.headers.has("if-none-match")) return new Response(null, { status: 304 });
+      return new Response(html, {
+        headers: { "content-type": "text/html; charset=utf-8", etag: '"old"', "content-length": String(html.length) },
+      });
+    },
+  };
+  const up = fakeUpstream(() => new Response());
+  const settings = { ASSETS, VELMORA_WEB_ANALYTICS_TOKEN: token };
+
+  const page = await call(up, "/", { headers: { "if-none-match": '"old"' } }, settings);
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("etag"), null);
+  assert.equal(page.headers.get("content-length"), null);
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const csp = page.headers.get("content-security-policy");
+  assert.match(csp, /script-src 'self' https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js;/);
+  assert.match(csp, /connect-src 'self' https:\/\/cloudflareinsights\.com\/cdn-cgi\/rum;/);
+  const body = await page.text();
+  assert.equal(body.match(/data-cf-beacon=/g)?.length, 1);
+  assert.ok(body.includes(`data-cf-beacon='{"token":"${token}","spa":false}'`));
+  assert.ok(body.includes('href="https://kofra.app/legal/privacy"'));
+
+  const denied = await call(up, "/", { headers: { "cf-access-jwt-assertion": "invalid" } }, settings);
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(denied.headers.get("content-security-policy"), /cloudflareinsights/);
+  assert.doesNotMatch(await denied.text(), /data-cf-beacon/);
+  const session = await call(up, "/api/session", {}, settings);
+  assert.doesNotMatch(session.headers.get("content-security-policy"), /cloudflareinsights/);
+  const invalid = await call(up, "/", {}, { ...settings, VELMORA_WEB_ANALYTICS_TOKEN: `${token}"` });
+  assert.equal(await invalid.text(), html);
+  assert.doesNotMatch(invalid.headers.get("content-security-policy"), /cloudflareinsights/);
+});
+
+test("only the release check is told which version answered", async () => {
+  const smokeId = "0123456789abcdef.access";
+  const up = fakeUpstream(() => new Response("<ListAllMyBucketsResult></ListAllMyBucketsResult>"));
+  const down = fakeUpstream(() => new Response("", { status: 500 }));
+  const settings = { SMOKE_ACCESS_CLIENT_ID: smokeId, CF_VERSION_METADATA: { id: "this-version" } };
+  const smoke = { "cf-access-jwt-assertion": await issuer.token({ type: "app", common_name: smokeId, email: undefined }) };
+  const version = async (upstream, path, headers, extra = settings) => {
+    const res = await call(upstream, path, { headers }, extra);
+    return [res.status, res.headers.get("x-console-version")];
+  };
+  for (const path of ["/", "/app.js", "/api/session", "/api/buckets"]) {
+    assert.deepEqual(await version(up, path, smoke), [200, "this-version"], path);
+    assert.deepEqual(await version(up, path, {}), [200, null], `${path} for a person`);
+  }
+  assert.deepEqual(await version(down, "/api/buckets", smoke), [502, "this-version"]);
+  assert.deepEqual(await version(up, "/api/list?bucket=files", smoke), [403, null]);
+  assert.deepEqual(await version(up, "/", smoke, { SMOKE_ACCESS_CLIENT_ID: smokeId }), [200, null]);
+});
 
 test("a query value with ( ) ! * is sent encoded exactly as it was signed", async () => {
   const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
   await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("Photos (2019)!*/"));
   const raw = up.calls[0].url.search;
   assert.match(raw, /prefix=Photos%20%282019%29%21%2A%2F/);
-  // velmora canonicalises the raw query: the signature must be over these bytes.
   const pairs = raw.slice(1).split("&").map((p) => p.split("="));
   const { canonicalQuery, uriEncode } = await import("../src/sigv4.js");
   const decoded = pairs.map(([k, v]) => [decodeURIComponent(k), decodeURIComponent(v)]);
@@ -541,5 +623,62 @@ test("the session says whether adopt is enabled at all", async () => {
   assert.equal((await (await call(up, "/api/session", {}, { ADOPT_BUCKETS: " , " })).json()).adopt, false);
   assert.equal((await (await call(up, "/api/session", {}, { ALLOW_ADOPT: "1" })).json()).adopt, true);
   assert.equal(adoptEnabled({ ALLOW_ADOPT: "yes" }), false);
+  assert.equal(up.calls.length, 0);
+});
+
+const SMOKE_ID = "0123456789abcdef.access";
+
+async function smokeCall(up, path, { method = "GET", origin } = {}, extraEnv = {}) {
+  const token = await issuer.token({ email: undefined, common_name: SMOKE_ID, type: "app" });
+  const headers = { "cf-access-jwt-assertion": token };
+  if (origin) headers.origin = origin;
+  const req = new Request(ORIGIN + path, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : "{}" });
+  return handle(req, env(up, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID, ...extraEnv }), { fetchCerts: issuer.fetchCerts, now: () => NOW });
+}
+
+test("a smoke service token reads the page, assets, session and bucket list", async () => {
+  const up = fakeUpstream(() => new Response("<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"));
+  for (const path of ["/", "/app.js", "/api/session", "/api/buckets"]) {
+    const res = await smokeCall(up, path);
+    assert.equal(res.status, 200, path);
+  }
+  assert.equal((await (await smokeCall(up, "/api/session")).json()).email, undefined);
+});
+
+test("a smoke service token cannot reach any other API route or write", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  for (const path of ["/api/list?bucket=files", "/api/download?bucket=files&key=a", "/api/head?bucket=files&key=a", "/api", "/api/", "/api/unknown", "/api/admin"]) {
+    assert.equal((await smokeCall(up, path)).status, 403, path);
+  }
+  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+    for (const path of ["/api/buckets", "/api/session", "/api/keys", "/"]) {
+      const res = await smokeCall(up, path, { method, origin: ORIGIN });
+      assert.equal(res.status, 403, `${method} ${path}`);
+    }
+  }
+  assert.equal(up.calls.length, 0);
+});
+
+test("a smoke service token is refused when the deploy configures no client id", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  const res = await smokeCall(up, "/api/session", {}, { SMOKE_ACCESS_CLIENT_ID: undefined });
+  assert.equal(res.status, 403);
+});
+
+test("a human session is not confined to the smoke routes", async () => {
+  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const res = await call(up, "/api/list?bucket=files", {}, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID });
+  assert.notEqual(res.status, 403);
+});
+
+test("a smoke service token cannot slip past the route check with odd paths or methods", async () => {
+  const up = fakeUpstream(() => new Response("{}"));
+  for (const path of ["//api/list?bucket=files", "/api//list", "/api/%6cist?bucket=files", "/api/%62uckets", "/api/session/x", "/api/buckets/x", "/apix", "/API/buckets"]) {
+    const res = await smokeCall(up, path);
+    assert.ok(res.status === 403 || res.status === 200, path);
+    assert.equal(up.calls.length, 0, path);
+  }
+  assert.equal((await smokeCall(up, "/api/download?bucket=files&key=a", { method: "HEAD" })).status, 403);
+  assert.equal((await smokeCall(up, "/api/buckets", { method: "OPTIONS" })).status, 403);
   assert.equal(up.calls.length, 0);
 });

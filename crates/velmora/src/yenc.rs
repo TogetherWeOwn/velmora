@@ -1,46 +1,17 @@
-//! yEnc encode/decode, ported from the v1 Go worker (`worker/internal/yenc`).
-//!
-//! Wire behaviour is byte-identical to v1: same headers, same 128-column
-//! lines, same escape rules, same size/crc checks. The decoder additionally
-//! has an explicit SIMD fast path — 16 bytes at a time on lanes that contain
-//! no `=` escape byte — with a scalar fallback for dirty lanes and for targets
-//! without SIMD:
-//!
-//! - `x86_64`: SSE2 (always available on x86_64).
-//! - `wasm32` with `target-feature=+simd128`: wasm simd128. Pass
-//!   `RUSTFLAGS="-C target-feature=+simd128"` when building for Workers.
-//! - everything else: scalar.
-//!
-//! Escapes are rare in practice (4 of 256 byte values), so the common case
-//! runs fully vectorised while odd lanes cost one scalar pass.
-
 use std::io;
 
 use crate::error::{Error, Result};
 
 /// Standard yEnc encoded line width in output columns. An escape `=` counts
-/// as one column, matching the v1 encoder.
+/// as one column.
 pub const LINE_LENGTH: usize = 128;
 
-// ---------------------------------------------------------------------------
-// SIMD lane helpers
-// ---------------------------------------------------------------------------
-
-/// 16-byte lane primitives. Every platform provides the same items; SIMD
-/// targets implement them with vector intrinsics. Targets without SIMD set
-/// `LANES` to false and the callers run their scalar loops only.
-///
-/// The `*_bits` functions return one bit per lane byte (bit `n` for byte
-/// `n`), so the caller knows where the first special byte sits and can copy
-/// everything before it in one vector store.
 #[cfg(target_arch = "x86_64")]
 mod simd {
     use core::arch::x86_64::*;
 
-    /// Whether this target has vector lanes at all.
     pub(super) const LANES: bool = true;
 
-    /// Bits of the lane bytes that are the `=` escape marker (decode side).
     /// (SSE2 is part of the x86_64 baseline, so no runtime detection.)
     ///
     /// # Safety
@@ -57,9 +28,6 @@ mod simd {
         }
     }
 
-    /// Copy 16 bytes applying the yEnc `-42` transform. Only valid for
-    /// lanes where [`escape_bits`] returned zero.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -73,9 +41,6 @@ mod simd {
         }
     }
 
-    /// Bits of the lane bytes whose `+42` value must be escaped when
-    /// encoding: NUL, LF, CR and `=`.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -98,9 +63,6 @@ mod simd {
         }
     }
 
-    /// Copy 16 bytes applying the yEnc `+42` transform. The caller uses
-    /// only the output bytes that come before the first critical byte.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -119,11 +81,8 @@ mod simd {
 mod simd {
     use core::arch::wasm32::*;
 
-    /// Whether this target has vector lanes at all.
     pub(super) const LANES: bool = true;
 
-    /// Bits of the lane bytes that are the `=` escape marker (decode side).
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -136,9 +95,6 @@ mod simd {
         }
     }
 
-    /// Copy 16 bytes applying the yEnc `-42` transform. Only valid for
-    /// lanes where [`escape_bits`] returned zero.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -151,9 +107,6 @@ mod simd {
         }
     }
 
-    /// Bits of the lane bytes whose `+42` value must be escaped when
-    /// encoding: NUL, LF, CR and `=`.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -176,9 +129,6 @@ mod simd {
         }
     }
 
-    /// Copy 16 bytes applying the yEnc `+42` transform. The caller uses
-    /// only the output bytes that come before the first critical byte.
-    ///
     /// # Safety
     /// Every pointer must have 16 bytes behind it: readable at `input`,
     /// writable at `output`. No alignment is needed.
@@ -192,8 +142,6 @@ mod simd {
     }
 }
 
-/// Scalar fallback: no vector lanes, so the callers never reach these and
-/// run their byte loops only. (LLVM still autovectorises parts of them.)
 #[cfg(not(any(
     target_arch = "x86_64",
     all(target_arch = "wasm32", target_feature = "simd128")
@@ -217,10 +165,6 @@ mod simd {
         unreachable!("no vector lanes on this target")
     }
 }
-
-// ---------------------------------------------------------------------------
-// Encoding
-// ---------------------------------------------------------------------------
 
 /// Describes one yEnc article segment. All framing values are caller-supplied
 /// and deterministic: this module never mints Message-IDs or subjects.
@@ -305,16 +249,6 @@ impl SegmentParams {
     }
 }
 
-/// Streams the yEnc encoding of `data` to `w` and returns the CRC32-IEEE of
-/// the raw segment bytes for the `=yend` trailer.
-///
-/// The encoded article is never held in a second article-sized buffer:
-/// encoding accumulates in one stack line buffer (`LINE_LENGTH` columns plus
-/// CRLF) flushed as it fills. Bytes whose `+42` value is NUL, LF, CR, or `=`
-/// are escaped (`=` followed by value `+64`).
-/// One stack line buffer (`LINE_LENGTH` columns plus CRLF), flushed as it
-/// fills, so the encoded article streams without a second article-sized
-/// allocation.
 struct LineBuf {
     line: [u8; LINE_LENGTH + 2],
     used: usize,
@@ -354,6 +288,8 @@ impl LineBuf {
     }
 }
 
+/// Streams the yEnc encoding of `data` to `w` and returns the CRC32-IEEE of
+/// the raw segment bytes for the `=yend` trailer.
 pub fn encode_body(w: &mut impl io::Write, data: &[u8]) -> Result<u32> {
     let mut hash = crc32fast::Hasher::new();
     hash.update(data);
@@ -363,8 +299,6 @@ pub fn encode_body(w: &mut impl io::Write, data: &[u8]) -> Result<u32> {
         let mut value = b.wrapping_add(42);
         if value == 0 || value == b'\n' || value == b'\r' || value == b'=' {
             if buf.column >= LINE_LENGTH - 1 {
-                // Never strand `=` at end of line: the escape pair must stay
-                // on one line or `decode_to` rejects it as malformed.
                 buf.flush(w)?;
             }
             buf.emit(w, b'=')?;
@@ -376,20 +310,14 @@ pub fn encode_body(w: &mut impl io::Write, data: &[u8]) -> Result<u32> {
     Ok(hash.finalize())
 }
 
-/// Input bytes handled per output reservation in [`encode_body_vec`].
 const ENCODE_BLOCK: usize = 4096;
 
-/// Most output bytes `len` input bytes can encode to, whatever column the
-/// block starts at: two columns per byte, a CRLF per line of at least
-/// `LINE_LENGTH - 1` columns, and one vector store of slack.
 const fn encoded_bound(len: usize) -> usize {
     2 * len + 2 * (2 * len / (LINE_LENGTH - 1) + 3) + 32
 }
 
 /// [`encode_body`] straight into a `Vec`, appending to `out`. The output is
-/// byte-identical to [`encode_body`] (which stays as the reference and the
-/// streaming form); this one runs 16 bytes at a time on SIMD targets and
-/// writes without a per-line `write_all`.
+/// byte-identical to [`encode_body`].
 ///
 /// Returns the CRC32 of `data`.
 pub fn encode_body_vec(out: &mut Vec<u8>, data: &[u8]) -> u32 {
@@ -409,18 +337,11 @@ pub fn encode_body_vec(out: &mut Vec<u8>, data: &[u8]) -> u32 {
     hash.finalize()
 }
 
-/// Encodes `data` into `dst` continuing a line at `*column`, and returns the
-/// bytes written. `dst` must hold at least `encoded_bound(data.len())`
-/// bytes; every write outside the vector store is bounds-checked, and the
-/// vector store is taken only with 16 writable bytes left.
 fn encode_block(data: &[u8], dst: &mut [u8], column: &mut usize) -> usize {
     let mut col = *column;
     let mut i = 0usize;
     let mut o = 0usize;
     if simd::LANES {
-        // Each round takes the clean bytes at the head of a 16-byte lane,
-        // capped at the room left on the line, then the one critical byte
-        // that stopped it (if any). `col < LINE_LENGTH` holds on entry.
         while i + 16 <= data.len() && o + 24 <= dst.len() {
             let take = (LINE_LENGTH - col).min(16);
             let input = data.as_ptr().wrapping_add(i);
@@ -440,9 +361,7 @@ fn encode_block(data: &[u8], dst: &mut [u8], column: &mut usize) -> usize {
             o += clean;
             col += clean;
             if bits != 0 {
-                // `clean < take`, so the line still has room for a column.
                 if col >= LINE_LENGTH - 1 {
-                    // Never strand `=` at end of line.
                     dst[o] = b'\r';
                     dst[o + 1] = b'\n';
                     o += 2;
@@ -561,15 +480,11 @@ pub fn encode_segment_vec(out: &mut Vec<u8>, p: &SegmentParams, data: &[u8]) -> 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Decoding
-// ---------------------------------------------------------------------------
-
 /// Decodes one yEnc article into `dst`: a single-part article, or one part of
 /// a multi-part article sized by its `=ypart` range.
 ///
 /// `article` is the raw article bytes (NNTP headers before `=ybegin` are
-/// skipped, mirroring v1). Decoded bytes are written directly into the
+/// skipped). Decoded bytes are written directly into the
 /// caller-owned destination and validated before the returned length is
 /// exposed — no second article-sized buffer is allocated.
 ///
@@ -578,7 +493,7 @@ pub fn encode_segment_vec(out: &mut Vec<u8>, p: &SegmentParams, data: &[u8]) -> 
 ///
 /// Trailer validation in this entry point (both the single-part and
 /// multi-part paths) distinguishes an *absent* `=yend size=` — which stays
-/// optional, as before — from a *present* one: a present value must be a
+/// optional — from a *present* one: a present value must be a
 /// valid non-negative decimal equal to the decoded payload length, and an
 /// empty, non-numeric, negative, or out-of-range value is rejected as
 /// [`Error::Malformed`] rather than treated as an omission. The `=yend`
@@ -632,11 +547,6 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
     let declared_size = begin_header_int(begin_line, "size=")
         .filter(|&v| v >= 0)
         .ok_or_else(|| malformed(message_id, "=ybegin missing or invalid size="))?;
-    // A part= label in second position marks a multi-part article, where
-    // =ybegin size= is the whole-file size (yEnc 1.3): the part length comes
-    // from the =ypart range instead. Position 2 (right after =ybegin) is
-    // checked rather than the whole line so a filename containing "part="
-    // cannot flip the interpretation.
     let multipart = begin_line
         .split(|&b| b == b' ' || b == b'\t')
         .nth(1)
@@ -669,19 +579,11 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
         let Some((content, terminated)) = lines.next() else {
             return Err(malformed(message_id, "missing =yend line"));
         };
-        // Match the `=yend` keyword as a whole token. A bare prefix match
-        // would take a malformed line such as `=yending` as the trailer; it
-        // declares no size= or crc32=, so a corrupted body whose length
-        // matches the header would decode with no checksum at all.
         if content == b"=yend" || content.starts_with(b"=yend ") || content.starts_with(b"=yend\t")
         {
             trailer = content;
             break;
         }
-        // Multi-part range line. It carries no encoded bytes; its begin=/end=
-        // range declares this segment's decoded length. A bare `=` never
-        // appears in valid encoded output (escapable bytes are always
-        // `=`-prefixed), so this prefix cannot collide with a body line.
         if content.starts_with(b"=ypart ") {
             if body_started {
                 return Err(malformed(message_id, "=ypart after body data"));
@@ -752,19 +654,10 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
             &format!("decoded {written} bytes, header declared size={declared_size}"),
         ));
     }
-    // `header_value` yields `None` for a non-UTF-8 line just as it does for
-    // an absent key, so one stray non-UTF-8 byte in the trailer would
-    // silently skip both the size and CRC checks below. The trailer holds
-    // only ASCII `key=value` tokens (no filename), so reject it outright.
     if std::str::from_utf8(trailer).is_err() {
         return Err(malformed(message_id, "=yend line is not valid UTF-8"));
     }
     if let Some(trailer_size_text) = header_value(trailer, "size=") {
-        // A present trailer size is not optional metadata: only its
-        // *absence* may skip this check. `header_int` would collapse a
-        // parse failure (empty, non-numeric, or overflowing value) to
-        // `None` and silently skip validation, so parse the raw token
-        // here and reject anything that is not a non-negative decimal.
         let Some(trailer_size) = trailer_size_text.parse::<i64>().ok().filter(|&v| v >= 0) else {
             return Err(malformed(
                 message_id,
@@ -778,14 +671,6 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
             ));
         }
     }
-    // Checksum scope: `pcrc32=` covers this decoded part, while `crc32=`
-    // covers the whole file. For a multipart article only the part checksum
-    // can be compared against the bytes decoded here; a whole-file `crc32=`
-    // must never be used as if it were the part checksum (and stays
-    // unverified until reassembly, which is out of scope for this decoder).
-    // For a single-part article part == whole file, so either field applies,
-    // with `crc32=` precedence (matching the stream decoder): `crc32=` is
-    // selected when present, `pcrc32=` only when `crc32=` is absent.
     let crc_text = if multipart {
         header_value(trailer, "pcrc32=")
     } else {
@@ -794,8 +679,6 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
     if let Some(crc_text) = crc_text {
         match u32::from_str_radix(crc_text, 16) {
             Ok(want) => {
-                // One pass over the decoded bytes (the same CRC32 a
-                // per-line update gives, without a call per line).
                 let got = crc32fast::hash(&dst[..written]);
                 if want != got {
                     return Err(Error::CrcMismatch {
@@ -826,11 +709,6 @@ fn malformed(message_id: &str, reason: &str) -> Error {
     Error::Malformed(format!("malformed yenc article {message_id}: {reason}"))
 }
 
-/// Decodes one raw body line (no line terminator) into `dst`, returning the
-/// decoded length. On SIMD targets each round takes the bytes at the head
-/// of a 16-byte lane that come before an `=`, then that one escape pair,
-/// and goes back to lanes; the scalar loop finishes the last partial lane
-/// (and is the whole decoder on targets without SIMD).
 fn decode_line_into(line: &[u8], dst: &mut [u8]) -> std::result::Result<usize, &'static str> {
     let mut i = 0usize;
     let mut o = 0usize;
@@ -846,10 +724,6 @@ fn decode_line_into(line: &[u8], dst: &mut [u8]) -> std::result::Result<usize, &
                 o += 16;
                 continue;
             }
-            // Copy the bytes before the first `=` one by one (a vector
-            // store here would write past the decoded bytes, and `dst` may
-            // be a window of a buffer other articles fill), then take the
-            // escape pair with the same checks as the scalar loop below.
             let clean = bits.trailing_zeros() as usize;
             for (to, from) in dst[o..o + clean].iter_mut().zip(&line[i..i + clean]) {
                 *to = from.wrapping_sub(42);
@@ -886,8 +760,6 @@ fn decode_line_into(line: &[u8], dst: &mut [u8]) -> std::result::Result<usize, &
     Ok(o)
 }
 
-/// Yields `(content, newline_terminated)` lines; a trailing `\r` is stripped
-/// from each content slice. The final chunk without `\n` is still yielded.
 fn split_lines(mut rest: &[u8]) -> impl Iterator<Item = (&[u8], bool)> + '_ {
     std::iter::from_fn(move || {
         if rest.is_empty() {
@@ -918,16 +790,6 @@ fn header_int(line: &[u8], key: &str) -> Option<i64> {
     header_value(line, key)?.parse().ok()
 }
 
-/// Byte-oriented counterpart of [`header_int`] for the `=ybegin` line only.
-///
-/// The filename after `name=` is the last field on that line and may carry
-/// legacy Latin-1/CP1252 (or otherwise non-UTF-8) bytes, so UTF-8 decoding
-/// the whole line would lose the valid ASCII control fields before it.
-/// Tokens are scanned as raw bytes and the scan stops at the `name=` token:
-/// everything from there on is filename bytes, never control fields, even
-/// when it contains tag-looking ASCII. The matched value itself must still
-/// be a plain UTF-8 decimal, so numeric validation is exactly as strict as
-/// [`header_int`].
 fn begin_header_int(line: &[u8], key: &str) -> Option<i64> {
     for token in line.split(|&b| b == b' ' || b == b'\t') {
         if token.starts_with(b"name=") {

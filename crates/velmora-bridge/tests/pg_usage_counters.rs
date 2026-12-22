@@ -1,17 +1,3 @@
-//! PostgreSQL usage counters as statement triggers (`pg/0003`).
-//!
-//! - Bulk statements write each usage row at most once per statement,
-//!   counted by `pg_stat_xact_user_tables`, and the counters are exact
-//!   after every statement.
-//! - Random portable statements give the same counters after every
-//!   statement on SQLite (the D1 triggers), on the per-row PostgreSQL
-//!   triggers of 0002 and on the statement triggers.
-//! - The failure trigger: statement level, the statement shapes it relies
-//!   on, bulk failures, and nothing left behind by a rolled-back statement.
-//!
-//! `VELMORA_TEST_PG_USAGE_STAGE=0002` runs the bulk and failure tests
-//! against the per-row triggers instead, which they must fail.
-
 #![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 
 use std::collections::BTreeSet;
@@ -30,18 +16,12 @@ const HOUR: i64 = 3_600_000;
 const T0: i64 = 1_762_992_000_000;
 
 // PostgreSQL namespace changes invalidate cached plans across sessions.
-// Let the timing test hold the schema group exclusively from setup through
-// teardown, while correctness tests can still share it with each other.
 static FIXTURE_SCHEMAS: RwLock<()> = RwLock::const_new(());
 
 fn stage_under_test() -> String {
     std::env::var("VELMORA_TEST_PG_USAGE_STAGE").unwrap_or_else(|_| LATEST.into())
 }
 
-/// A session whose open transaction the server ends after 1 s idle. A test
-/// that panics inside a transaction cannot roll it back, and the schema
-/// drop (3 s lock timeout) runs while the test runtime is blocked; the
-/// server-side timeout releases the locks first.
 async fn session(pg: &TestPostgres) -> Client {
     let db = pg.client().await.unwrap();
     db.batch_execute("SET idle_in_transaction_session_timeout = '1s'")
@@ -51,7 +31,6 @@ async fn session(pg: &TestPostgres) -> Client {
 }
 
 fn sqlstate(sql: &str, error: &tokio_postgres::Error) -> String {
-    // Synthetic SQL only; never echo a server message.
     let code = error.code().map_or("none", |code| code.code());
     format!("SQLSTATE {code}: {sql}")
 }
@@ -74,7 +53,6 @@ async fn rows(db: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
-/// Rows changed by the last statement of `sql`.
 async fn exec(db: &Client, sql: &str) -> u64 {
     let messages = db
         .simple_query(sql)
@@ -142,7 +120,6 @@ async fn sqlite_snapshot(db: &RusqliteSql) -> Vec<String> {
     out
 }
 
-/// One `usage_global` row: `name = value` for the named columns.
 async fn global(db: &Client, id: i64, cols: &str) -> Vec<i64> {
     rows(
         db,
@@ -155,10 +132,8 @@ async fn global(db: &Client, id: i64, cols: &str) -> Vec<i64> {
     .collect()
 }
 
-/// usage_global updates, usage_buckets inserts+updates, usage_hours
-/// inserts+updates so far in this transaction. Use differences within one
-/// transaction: the view also includes counts of earlier transactions that
-/// the backend has not flushed yet.
+/// Use differences within one transaction: the view also includes counts
+/// of earlier transactions that the backend has not flushed yet.
 async fn usage_writes(db: &Client) -> [i64; 3] {
     let row = rows(
         db,
@@ -191,8 +166,6 @@ fn manifest_sql(needle: &[&str]) -> String {
     normalize_statement(sql).unwrap()
 }
 
-/// A statement of the bulk workload: its rows, and the most usage writes
-/// it may cause (usage_global, usage_buckets, usage_hours).
 struct Bulk {
     sql: String,
     params: Vec<i64>,
@@ -238,15 +211,11 @@ async fn run_bulk(db: &Client, statement: &Bulk, rows_expected: u64) -> Duration
     elapsed
 }
 
-/// One transaction of single statements over `n` rows each, with row 2 of
-/// `usage_global` covering about half of every table. Every statement
-/// writes each usage row at most once, and the counters are exact after
-/// each of them.
 async fn bulk_workload(n: i64) -> Duration {
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
     let key = |i: i64| format!("k{i:07}");
-    let covered = n / 2 + 1; // keys k0000000 ..= k{n/2}
+    let covered = n / 2 + 1;
     let (h0, h1) = (T0 / HOUR, T0 / HOUR + 1);
     exec(
         &db,
@@ -313,8 +282,6 @@ async fn bulk_workload(n: i64) -> Duration {
     assert_eq!(global(&db, 1, x).await, [0, 0, n, 10 * n, 0]);
     assert_eq!(global(&db, 2, x).await, [0, 0, covered, 10 * covered, 0]);
 
-    // The app's bury, at a new hour: every row is above both attempt
-    // thresholds, so it changes all n rows, and row 1 files hour h0.
     let mut bury = Bulk::new(
         manifest_sql(&["UPDATE outbox", "SET stage = 'dead'", "attempts > 50"]),
         [2, 0, 1],
@@ -366,8 +333,6 @@ async fn bulk_workload(n: i64) -> Duration {
     elapsed
 }
 
-/// Upper-case words of `sql` without comments or identifier quotes, so a
-/// quoted or schema-qualified table name reads like a bare one.
 fn sql_words(sql: &str) -> Vec<String> {
     let mut text = String::new();
     let mut rest = sql;
@@ -423,7 +388,6 @@ async fn bulk_statements_write_each_usage_row_once() {
         return;
     }
     let _schemas = FIXTURE_SCHEMAS.read().await;
-    // Small first: the per-row triggers fail this on counts alone.
     bulk_workload(2_000).await;
     let elapsed = bulk_workload(100_000).await;
     assert!(
@@ -433,15 +397,10 @@ async fn bulk_statements_write_each_usage_row_once() {
     eprintln!("usage bulk workload, 12 statements of 100,000 rows: {elapsed:?}");
 }
 
-/// Time one statement inside a rolled-back transaction, after `prep` (not
-/// timed) in the same transaction; return the rows it changed and the
-/// elapsed time.
 async fn timed_rollback(db: &Client, prep: &str, sql: &str) -> (u64, Duration) {
     timed_rollback_replanned(db, prep, sql, false).await
 }
 
-/// [`timed_rollback`]; with `replan`, the plan cache is reset after `prep`,
-/// so the timed statement parses the trigger queries itself.
 async fn timed_rollback_replanned(
     db: &Client,
     prep: &str,
@@ -462,12 +421,6 @@ async fn timed_rollback_replanned(
     (changed, elapsed)
 }
 
-/// The fastest of three timed, rolled-back runs: other tests share the
-/// database, and their load only ever adds time. Each run starts from a
-/// reset plan cache. With `replan` the bulk statement itself parses the
-/// trigger queries; without it the single-row `warm` firing (rolled back)
-/// parses them first, right before the run, so a plan-cache reset by
-/// another session cannot swap a bulk-sized plan into a "cached" run.
 async fn fastest_rollback(
     db: &Client,
     warm: &str,
@@ -491,9 +444,6 @@ async fn fastest_rollback(
     best
 }
 
-/// The same statement with this table's usage triggers disabled (fastest
-/// of three, rolled back, after `prep` with them enabled): what the
-/// statement costs without counters.
 async fn fastest_without_usage_triggers(db: &Client, prep: &str, sql: &str) -> Duration {
     let (table, triggers): (&str, &[&str]) = if sql.contains(" extents ") {
         (
@@ -543,8 +493,6 @@ async fn fastest_without_usage_triggers(db: &Client, prep: &str, sql: &str) -> D
     best
 }
 
-/// One bulk shape: a single-row firing with an event, untimed preparation
-/// in the same transaction, and the timed statement, over the first n rows.
 struct Shape {
     warm: String,
     prep: Box<dyn Fn(i64) -> String>,
@@ -561,11 +509,7 @@ fn shape(warm: &str, bulk: impl Fn(i64) -> String + 'static) -> Shape {
 
 /// PL/pgSQL caches each trigger query with the transition-table size of
 /// the firing that parsed it, and a pooled session's first event is usually
-/// one row. Every changed trigger must stay linear with plans parsed by a
-/// single-row firing and with plans parsed by the bulk statement: 10x the
-/// rows may take at most 30x the time (quadratic is 100x), 20,000 rows at
-/// most 4 s, and the counters at most twice what the statement costs with
-/// them disabled.
+/// one row.
 #[tokio::test]
 async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_session() {
     if !TestSql::postgres_selected() {
@@ -598,8 +542,6 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
     let below = |n: i64| format!("'k{n:07}'");
     let gbelow = |n: i64| format!("'g{n:07}'");
     let h = T0 + HOUR;
-    // verify->done of a released extent at this update: a release, which
-    // looks up each extent.
     let released = move |key: &str| {
         format!(
             "UPDATE outbox SET stage = 'verify' WHERE extent_id {key}; \
@@ -653,8 +595,6 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
             format!("DELETE FROM generations WHERE id < {}", gbelow(n))
         }),
     ];
-    // The release shape reaches the per-extent lookup: every row is a
-    // release.
     let release = &shapes[4];
     exec(&db, "BEGIN").await;
     exec(&db, &(release.prep)(2_000)).await;
@@ -664,13 +604,6 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
     exec(&db, "ROLLBACK").await;
 
     let mut report = Vec::new();
-    // A trigger query keeps the transition-table size of the firing that
-    // parsed it until the plan cache is reset, and any namespace change in
-    // the database resets it (other sessions creating schemas, for one).
-    // Measure both: plans parsed by the single-row firing ("cached"), where
-    // a join of the transition tables can run as a nested loop, and plans
-    // parsed by the bulk statement itself ("replanned"), where such a join
-    // is estimated at about N*M/200 rows and crosses the JIT thresholds.
     for (mode, replan) in [("cached", false), ("replanned", true)] {
         for s in &shapes {
             let (small_rows, small) =
@@ -685,10 +618,6 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
                     && large.as_secs_f64() < 30.0 * small.as_secs_f64().max(0.01),
                 "not linear on a warm session ({mode}): 2,000 rows {small:?}, 20,000 rows {large:?}: {sql}"
             );
-            // A fixed cost that grows with the plan's estimate (JIT
-            // compilation of a blind join) inflates both sizes alike, so
-            // also bound the counters' share: at most twice what the
-            // statement costs on its own.
             let bare = fastest_without_usage_triggers(&db, &(s.prep)(20_000), &sql).await;
             report.push(format!(
                 "{mode}: 20,000 rows without usage triggers {bare:?}"
@@ -702,9 +631,6 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
     eprintln!("warm-session usage triggers:\n{}", report.join("\n"));
 }
 
-/// The byte deltas are summed with their sign over both transition tables.
-/// Negating a BIGINT-minimum cipher_size must not overflow before the
-/// unchanged row's two sides cancel.
 #[tokio::test]
 async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     if !TestSql::postgres_selected() {
@@ -726,7 +652,6 @@ async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     let x = "x_unreleased, unreleased_bytes, x_released, released_bytes";
     let min = i64::MIN;
     assert_eq!(global(&db, 1, x).await, [2, min + 8, 0, 0]);
-    // One statement: the BIGINT-minimum extent unchanged, an 8-byte release.
     let changed = db
         .execute(
             "UPDATE extents SET safety_state = CASE id WHEN 'kten' THEN 'released' ELSE safety_state END \
@@ -739,10 +664,6 @@ async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     assert_eq!(global(&db, 1, x).await, [1, min, 1, 8]);
 }
 
-// ---------------------------------------------------------------------------
-// The failure trigger
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn failure_trigger_is_statement_level_and_exact() {
     if !TestSql::postgres_selected() {
@@ -752,9 +673,6 @@ async fn failure_trigger_is_statement_level_and_exact() {
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
 
-    // Every usage trigger is a statement trigger. Only the failure trigger
-    // has a column list, so only it sees SET targets, and it fires before
-    // the stage trigger of the same statement.
     let triggers = rows(
         &db,
         "SELECT t.tgname, (t.tgtype & 1) = 1, \
@@ -791,9 +709,6 @@ async fn failure_trigger_is_statement_level_and_exact() {
         ]
     );
 
-    // The SET list is per statement. Statement-level detection of a
-    // last_error target is exact for every row only while no statement
-    // updates outbox twice (writable CTEs) or merges into it.
     let all: Vec<String> = pg_datapath_statements()
         .into_iter()
         .map(|(sql, _)| sql.to_owned())
@@ -851,9 +766,6 @@ async fn failure_trigger_is_statement_level_and_exact() {
     let f = "failures_total, h_failures, hour";
     let h = T0 / HOUR;
     exec(&db, "BEGIN").await;
-    // The app's FAIL statement keyed by one row, then the same shape over
-    // every row in one statement: each counts once per row, also when the
-    // error text is unchanged.
     let fail = manifest_sql(&["UPDATE outbox SET next_at = ?5, last_error = ?6"]);
     let before = usage_writes(&db).await;
     let changed = db
@@ -876,10 +788,8 @@ async fn failure_trigger_is_statement_level_and_exact() {
         "usage_global writes {after:?} - {before:?}"
     );
     assert_eq!(global(&db, 1, f).await, [1 + n, 1 + n, h]);
-    // Row 2 covers k0000000 (the single FAIL) and k0000000..=k0001000.
     assert_eq!(global(&db, 2, f).await, [n / 2 + 2, n / 2 + 2, h]);
 
-    // Not a target, NULL, or a changed stage: no failure.
     run_bulk(
         &db,
         &Bulk::new(format!("UPDATE outbox SET updated_at = {T0}"), [0, 0, 0]),
@@ -907,9 +817,6 @@ async fn failure_trigger_is_statement_level_and_exact() {
     assert_eq!(global(&db, 1, f).await, [1 + n, 1 + n, h]);
     assert_eq!(global(&db, 1, "posts_total, h_posts").await, [n, n]);
 
-    // A statement that sets last_error and is refused after the failure
-    // trigger ran (a primary-key change, VL002 from the stage trigger)
-    // leaves nothing for the next statement once its savepoint rolls back.
     exec(&db, "SAVEPOINT s").await;
     let error = db
         .batch_execute(
@@ -938,11 +845,6 @@ async fn failure_trigger_is_statement_level_and_exact() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Equivalence: SQLite, per-row PG and statement PG after every statement
-// ---------------------------------------------------------------------------
-
-/// xorshift64*: the same sequences on every run.
 struct Rng(u64);
 
 impl Rng {
@@ -965,7 +867,6 @@ impl Rng {
         &items[self.below(items.len())]
     }
 
-    /// Between 1 and `max` distinct items.
     fn some<'a>(&mut self, items: &'a [String], max: usize) -> Vec<&'a String> {
         let want = 1 + self.below(max.min(items.len()));
         let mut chosen: Vec<&String> = Vec::new();
@@ -986,8 +887,6 @@ fn list(keys: &[&String]) -> String {
         .join(",")
 }
 
-/// `CASE key WHEN 'k' THEN value ... ELSE otherwise END` with a random
-/// value per key.
 fn case(rng: &mut Rng, key: &str, keys: &[&String], values: &[&str], otherwise: &str) -> String {
     let mut sql = format!("CASE {key} ");
     for k in keys {
@@ -996,8 +895,6 @@ fn case(rng: &mut Rng, key: &str, keys: &[&String], values: &[&str], otherwise: 
     sql + &format!("ELSE {otherwise} END")
 }
 
-/// One updated_at per statement. Mostly the current hour; sometimes a
-/// later one (a roll: row 1 files the hour) or an earlier one.
 fn at(rng: &mut Rng, hour: &mut i64) -> i64 {
     match rng.below(10) {
         0 => *hour += 1 + rng.below(2) as i64,
@@ -1019,7 +916,6 @@ const SAFETY: [&str; 4] = ["'held'", "'releasing'", "'released'", "'deleted'"];
 const GEN_STATES: [&str; 3] = ["'live'", "'superseded'", "'deleted'"];
 const BUCKETS: [&str; 3] = ["'bA'", "'ba'", "'bm'"];
 
-/// One portable statement; `{B}` is the empty blob literal.
 fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64) -> String {
     match rng.below(17) {
         0 => {
@@ -1060,7 +956,6 @@ fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64)
             }
         }
         3 => {
-            // Released now: a later verify->done of the same hour is a release.
             let keys = rng.some(extents, 4);
             format!(
                 "UPDATE extents SET safety_state = 'released', released_at = {} WHERE id IN ({})",
@@ -1094,8 +989,6 @@ fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64)
             )
         }
         9 | 10 => {
-            // FAIL shapes: an error per row (some NULL), with or without a
-            // stage change in the same statement.
             let keys = rng.some(extents, 6);
             let error = case(
                 rng,
@@ -1184,8 +1077,6 @@ fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64)
             }
         }
         _ => {
-            // A recount moving row 2's cursors, or the counters switched
-            // off and on; zero-row statements of every kind.
             let cursor = |rng: &mut Rng, keys: &[String]| {
                 let key = rng.pick(keys).clone();
                 match rng.below(3) {
@@ -1224,7 +1115,6 @@ async fn statement_counters_equal_row_counters_after_every_statement() {
         return;
     }
     let _schemas = FIXTURE_SCHEMAS.read().await;
-    // Byte order differs from linguistic order across these keys.
     let extents: Vec<String> = [
         "eA", "eB", "eM", "eN", "ea", "eb", "em", "en", "ez", "eZ", "e_", "e0",
     ]
@@ -1250,7 +1140,6 @@ async fn statement_counters_equal_row_counters_after_every_statement() {
                      ('bA','bA','o',{B},1,0), ('ba','ba','o',{B},1,0), ('bm','bm','o',{B},1,0); \
                      UPDATE usage_global SET cur_x = 'eM0', cur_o = 'em1', cur_g = 'gM1' WHERE id = 2";
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
-        // Start in hour 0 sometimes: a roll from hour 0 drops its counts.
         let mut hour = if seed % 2 == 0 { 0 } else { T0 / HOUR };
         let mut history = Vec::new();
         for step in 0..=150 {
@@ -1268,10 +1157,6 @@ async fn statement_counters_equal_row_counters_after_every_statement() {
                 .batch_execute(&pg_sql)
                 .await
                 .unwrap_or_else(|e| panic!("seed {seed} step {step}: {}", sqlstate(&sql, &e)));
-            // The statement triggers write each usage row at most once per
-            // statement, whatever the statement's row count.
-            // Deltas within one transaction: the xact view also shows
-            // counts of earlier transactions not yet flushed.
             exec(&new_db, "BEGIN").await;
             let before = usage_writes(&new_db).await;
             exec(&new_db, &pg_sql).await;

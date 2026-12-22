@@ -1,4 +1,3 @@
-//! Model close evidence separately from shutdown and transport destruction.
 use std::{
     cell::{Cell, RefCell},
     io::{self, Cursor, Read},
@@ -52,7 +51,6 @@ impl Transport for HalfClose {
             .shutdowns_started
             .set(self.close.shutdowns_started.get() + 1);
         let result = match self.outcome {
-            // A completed write-half shutdown is not full socket closure.
             ShutdownOutcome::Success => Ok(()),
             ShutdownOutcome::Failure => Err(io::Error::other("synthetic shutdown failure")),
             ShutdownOutcome::Pending => std::future::pending().await,
@@ -65,7 +63,6 @@ impl Transport for HalfClose {
 }
 impl Drop for HalfClose {
     fn drop(&mut self) {
-        // Drop requests but cannot confirm closure; the control outlives it.
         self.close.requests.set(self.close.requests.get() + 1);
         self.close.destroyed.set(true);
     }
@@ -101,7 +98,6 @@ async fn shutdown_and_destruction_do_not_replace_independent_close_confirmation(
                     std::task::Poll::Ready(())
                 })
                 .await;
-                // Drop the polled shutdown future without completing it.
             }
         }
         assert_eq!(close.shutdowns_started.get(), 1);
@@ -122,7 +118,6 @@ async fn shutdown_and_destruction_do_not_replace_independent_close_confirmation(
             !close.confirmed.get(),
             "destruction is only a close request"
         );
-        // Model external confirmation, not a live Worker socket or pool.
         assert!(close
             .confirm(Err(io::Error::other("close failed")))
             .is_err());

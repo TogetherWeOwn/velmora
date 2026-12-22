@@ -253,8 +253,6 @@ use crate::ports::{Guard, Sql, SqlValue, MAX_SQL_INT};
 use crate::types::{BlobStoreKind, BridgeError, ExtentId, GcAction, GcRow, GcStep, Result, UnixMs};
 use std::collections::BTreeMap;
 
-/// A refused row is looked at again after this long, so it cannot keep
-/// newer work out of the bounded `gc_due` window.
 const SKIP_RETRY_MS: i64 = 60 * 60 * 1000;
 
 /// After a pass over every due row, the scan for orphaned parts starts
@@ -324,8 +322,6 @@ pub(super) async fn gc_enqueue_scrub_safety<S: Sql>(
     Ok(())
 }
 
-/// Open rows that are due, oldest first. With `disposable_only`, only rows
-/// whose extent belongs to a bucket flagged `disposable`.
 pub(super) async fn gc_due<S: Sql>(
     c: &SqlCatalog<S>,
     now: UnixMs,
@@ -404,8 +400,6 @@ pub(super) async fn gc_begin<S: Sql>(
             let stmts = vec![
                 (GUARD_GC_OPEN, ident()),
                 (apply, vec![text(row.extent_id.as_str())]),
-                // The article metadata of a packed plan is the plan, and
-                // the parity addendum beside it.
                 (
                     DROP_PLAN,
                     vec![text(row.extent_id.as_str()), text(row.action.as_str())],
@@ -452,22 +446,13 @@ pub(super) async fn gc_done<S: Sql>(c: &SqlCatalog<S>, id: i64, now: UnixMs) -> 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Orphaned upload parts
-// ---------------------------------------------------------------------------
-
-/// Where the scan for orphaned parts is (`scan_cursors`, key `orphans`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrphanCursor {
-    /// The last open row read: `(due_at, id)`.
     At(i64, i64),
-    /// A pass ended; the next one starts at this time.
     Rest(i64),
 }
 
 impl OrphanCursor {
-    /// Before every row: the lowest `due_at` the database takes as a
-    /// bound value ([`MAX_SQL_INT`]), so no row can be due earlier.
     const START: OrphanCursor = OrphanCursor::At(-MAX_SQL_INT, 0);
 
     /// A value this code did not write reads as the start: the scan
@@ -503,7 +488,6 @@ async fn orphan_cursor<S: Sql>(c: &SqlCatalog<S>) -> Result<OrphanCursor> {
     })
 }
 
-/// See [`crate::ports::Catalog::dropped_parts`].
 pub(super) async fn dropped_parts<S: Sql>(
     c: &SqlCatalog<S>,
     ids: &[ExtentId],
@@ -554,9 +538,6 @@ pub(super) async fn gc_orphans<S: Sql>(
         OrphanCursor::Rest(_) => (-MAX_SQL_INT, 0),
         OrphanCursor::At(due, id) => (due, id),
     };
-    // Two ranges of the index of open rows: the rest of the rows due at
-    // the same millisecond as the last one read (one abort queues a row
-    // for every part at once), then the rows due later.
     let rows = c
         .sql
         .query(
@@ -586,7 +567,6 @@ pub(super) async fn gc_orphans<S: Sql>(
         if orphan {
             out.push(row);
         }
-        // The pass goes on from here unless this was the last due row.
         let full = out.len() >= limit as usize;
         if read >= scan as usize || (full && i + 1 < read) {
             next = at;
@@ -601,17 +581,13 @@ pub(super) async fn gc_orphans<S: Sql>(
     Ok(out)
 }
 
-/// What `BUCKET_VERDICT` last wrote for a bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
-    /// No key an upload was begun on carried the mark at this time.
     Clean(i64),
-    /// One did.
     Marked(i64),
 }
 
 impl Verdict {
-    /// The row of the bucket in `scan_cursors`.
     fn key(bucket: &str) -> String {
         format!("orphans:bucket:{bucket}")
     }
@@ -693,7 +669,6 @@ async fn orphan_claims<S: Sql>(
             &[text(&ids)],
         )
         .await?;
-    // Extent id -> its bucket, or `None` when its upload is known.
     let mut hint: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut verdicts: BTreeMap<String, Verdict> = BTreeMap::new();
     for row in found {
@@ -704,8 +679,6 @@ async fn orphan_claims<S: Sql>(
         }
         hint.insert(id, (!known).then_some(bucket));
     }
-    // `None`: the group of the known uploads. An extent that does not
-    // exist is in no group and stays refused.
     let mut groups: BTreeMap<Option<&str>, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         if let Some(bucket) = hint.get(row.extent_id.as_str()) {
@@ -717,7 +690,6 @@ async fn orphan_claims<S: Sql>(
     // back): such a one is asked for again.
     let fresh = now.plus_ms(-ORPHAN_VERDICT_MS).0;
     let young = |at: i64| fresh < at && at <= now.0;
-    // Point 6, in every batch.
     let replay_guards = || vec![guard_no_replay(), (GUARD_NO_REPLAY_SINCE, vec![ms(cutoff)])];
     let mut failed: Option<BridgeError> = None;
     for (bucket, members) in groups {
@@ -725,12 +697,8 @@ async fn orphan_claims<S: Sql>(
         if let Some(bucket) = bucket {
             let row = Verdict::key(bucket);
             match verdicts.get(bucket) {
-                // Asked within the day, and a key was marked: refused,
-                // at the cost of nothing.
                 Some(Verdict::Marked(at)) if young(*at) => continue,
                 Some(Verdict::Clean(at)) if young(*at) => {}
-                // The uploads are read, once, and the answer is kept.
-                // What it is, the batch below finds out for itself.
                 _ => {
                     let mut ask = replay_guards();
                     ask.push((
@@ -781,11 +749,7 @@ async fn orphan_claims<S: Sql>(
         }
         let changed = match c.sql.batch(stmts).await {
             Ok(changed) => changed,
-            // A replay, a rollback, or a replay that ended too short a
-            // time ago; or a marked key in the bucket: the batch wrote
-            // nothing and every row of it is refused.
             Err(BridgeError::GuardFailed) => continue,
-            // This group is refused; the next one is still decided.
             Err(e) => {
                 failed.get_or_insert(e);
                 continue;
@@ -918,7 +882,6 @@ const ORPHAN_CLAIM_INPUTS_PG: &str = "SELECT e.id, e.bucket_id, \
                (SELECT v FROM scan_cursors WHERE k = 'orphans:bucket:' || e.bucket_id) \
              FROM extents e WHERE e.id IN (SELECT value FROM jsonb_array_elements_text(?1::jsonb) AS j(value))";
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);

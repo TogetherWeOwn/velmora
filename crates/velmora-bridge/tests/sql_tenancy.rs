@@ -1,5 +1,3 @@
-//! The tenancy catalogue contract on the selected SQLite or PostgreSQL backend.
-
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::tenancy::{DisableRecorded, TenantRecorded};
 use velmora_bridge::testkit::TestSql;
@@ -44,8 +42,6 @@ async fn outcome(
     .await
 }
 
-/// The insert's own count of changed rows decides `Created`: the first
-/// insert of a reference, and no other, on either backend.
 #[tokio::test]
 async fn only_the_insert_that_wrote_the_row_is_created() {
     let cat = catalogue();
@@ -111,7 +107,6 @@ async fn tenant_create_keeps_the_original_fields_on_retry() {
             .unwrap(),
         Some(first.clone())
     );
-    // Another id for the same reference adopts the first row.
     assert_eq!(
         create(&cat, OTHER_OWNER, "workspace-a", None, LATER)
             .await
@@ -410,7 +405,6 @@ async fn presence_lookups_answer_the_present_subset_and_are_bounded() {
     assert!(cat.tenants_present(&[]).await.unwrap().is_empty());
     assert!(cat.mgmt_token_rows_present(&[]).await.unwrap().is_empty());
 
-    // Every entry is checked, and one lookup names at most 500.
     assert!(matches!(
         cat.tenants_present(&["t_0000000000000000".into()]).await,
         Err(BridgeError::Invalid(_))

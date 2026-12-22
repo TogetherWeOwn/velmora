@@ -1,5 +1,3 @@
-//! Catalogue load driver. No production Worker imports this crate.
-
 mod fixture;
 mod probe;
 mod run;
@@ -41,9 +39,9 @@ pub enum Family {
 impl Family {
     pub fn batches(self) -> u32 {
         match self {
-            Self::PutPublish | Self::MultipartComplete => 2, // floor, then publish
+            Self::PutPublish | Self::MultipartComplete => 2,
             Self::Delete | Self::Dispatch => 3,
-            Self::Usage => 2, // start, then a bounded recount step
+            Self::Usage => 2,
             _ => 1,
         }
     }
@@ -91,9 +89,6 @@ pub fn parse_config(json: &str) -> Result<Config, &'static str> {
     {
         return Err("load configuration cannot schedule minimum reads per type in both phases");
     }
-    // A job can shift at most size - 1 batch slots into the preceding
-    // minute, and the last minute can also lose up to size - 1 tail slots.
-    // Only low rates can exceed their tolerance under that bound.
     let largest = cfg.mix.keys().map(|f| f.batches()).max().unwrap();
     let tolerance = cfg.batches_per_minute / 20;
     if 2 * (largest - 1) > tolerance {
@@ -119,8 +114,6 @@ pub struct Job {
 
 impl Config {
     pub fn plan(&self) -> Vec<Job> {
-        // Weighted fair scheduling in *batch* units. Greedily choose the
-        // smallest virtual finish time, comparing fractions as integers.
         let total = self.batches_per_minute * self.minutes;
         let mut cursor = 0;
         let mut counts: BTreeMap<_, _> = self.mix.keys().map(|&f| (f, 0)).collect();

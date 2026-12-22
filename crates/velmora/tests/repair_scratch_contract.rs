@@ -1,7 +1,3 @@
-//! Scratch-prefix contract shared by ingest, the repair Worker and the
-//! repair Container: one canonical prefix shape, safe file names, and
-//! content keys derived from file names (never from caller input alone).
-
 use velmora::par2::scratch::{
     object_key_for_file_name, scratch_prefix, validate_file_name, validate_object_key,
     validate_scratch_prefix, validate_staging_id,
@@ -77,8 +73,6 @@ fn object_keys_are_sha256_of_file_name() {
 
 #[test]
 fn staging_ids_accept_bounded_charset() {
-    // Accept: boundary lengths 16 and 128, the current 64-char hex shape,
-    // and every allowed charset class (upper, lower, digit, `-`, `_`).
     assert!(validate_staging_id(&"a".repeat(16)), "len 16 accepts");
     assert!(validate_staging_id(&"a".repeat(128)), "len 128 accepts");
     assert!(
@@ -96,14 +90,10 @@ fn staging_ids_accept_bounded_charset() {
         "mixed 16-char member accepts"
     );
 
-    // Reject: one below the minimum and one above the maximum, plus empty.
     assert!(!validate_staging_id(&"a".repeat(15)), "len 15 rejects");
     assert!(!validate_staging_id(&"a".repeat(129)), "len 129 rejects");
     assert!(!validate_staging_id(""), "empty rejects");
 
-    // Reject: bad-charset members at otherwise valid lengths. Each case is
-    // 16 chars (the minimum) with one disallowed byte, plus one 64-char
-    // member proving length does not excuse charset.
     for bad in ['!', '/', '.', ' ', '+', ':', '@', '#'] {
         let member = format!("{bad}{}", "a".repeat(15));
         assert_eq!(member.len(), 16);

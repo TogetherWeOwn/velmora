@@ -59,24 +59,15 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::rng::FillRandom;
 
-/// Record value for this format (`media_format = 1`).
 pub const FORMAT_ID: u8 = 1;
-/// Version label bound into every HKDF info string of this format.
 pub const FORMAT_LABEL: &str = "velmora.media.v1";
 
-/// File nonce bytes (`N`).
 pub const NONCE_SIZE: usize = 16;
-/// Key commitment bytes.
 pub const COMMITMENT_SIZE: usize = 32;
-/// Header bytes in front of chunk 0: `N ‖ commitment`.
 pub const HEADER_SIZE: u64 = (NONCE_SIZE + COMMITMENT_SIZE) as u64;
-/// Plaintext bytes per STREAM chunk (all but the final chunk are full).
 pub const PLAIN_CHUNK_SIZE: u64 = 64 * 1024;
-/// Poly1305 tag bytes per chunk.
 pub const TAG_SIZE: u64 = 16;
-/// Ciphertext bytes per full chunk (`65,552`).
 pub const CIPHER_CHUNK_SIZE: u64 = PLAIN_CHUNK_SIZE + TAG_SIZE;
-/// File key bytes (`K`).
 pub const KEY_SIZE: usize = 32;
 /// RFC 9497 ristretto255-SHA512 OPRF output bytes (PublicConvergent input).
 pub const OPRF_OUTPUT_SIZE: usize = 64;
@@ -99,30 +90,19 @@ fn media_error(reason: &str) -> Error {
     Error::Decrypt(format!("media: {reason}"))
 }
 
-// ---------------------------------------------------------------------------
-// Key mode, context, profile
-// ---------------------------------------------------------------------------
-
-/// How the file key `K` (and, for convergent modes, the nonce `N`) is
-/// derived. Stored out of band with the record as one byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KeyMode {
-    /// Fresh CSPRNG `K` and `N` per file.
     Random = 0x01,
-    /// `K = HMAC(vault_dedupe_key, …)`, `N` derived from `K`.
     VaultConvergent = 0x02,
-    /// `K = HKDF(OPRF output)`, `N` derived from `K`.
     PublicConvergent = 0x03,
 }
 
 impl KeyMode {
-    /// The record byte for this mode.
     pub fn as_byte(self) -> u8 {
         self as u8
     }
 
-    /// Parses a record byte; every value but `0x01..=0x03` is rejected.
     pub fn from_byte(byte: u8) -> Result<Self> {
         match byte {
             0x01 => Ok(KeyMode::Random),
@@ -156,22 +136,18 @@ impl Context {
         Ok(Context(ctx.to_owned()))
     }
 
-    /// The context string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A product's context plus the key modes it may read and write.
 #[derive(Clone, Debug)]
 pub struct Profile {
     ctx: Context,
     modes: &'static [KeyMode],
 }
 
-/// NNTune media context (`nntune/media`).
 pub const NNTUNE_CTX: &str = "nntune/media";
-/// Cloudflare Drive media context (`drive/media`).
 pub const DRIVE_CTX: &str = "drive/media";
 
 impl Profile {
@@ -190,8 +166,6 @@ impl Profile {
         })
     }
 
-    /// NNTune: `nntune/media`, Random only (Drive crypto design L11: no convergent mode
-    /// and no OPRF in NNTune).
     pub fn nntune() -> Self {
         Profile {
             ctx: Context(NNTUNE_CTX.to_owned()),
@@ -199,7 +173,6 @@ impl Profile {
         }
     }
 
-    /// Drive: `drive/media`, all three modes.
     pub fn drive() -> Self {
         Profile {
             ctx: Context(DRIVE_CTX.to_owned()),
@@ -211,12 +184,10 @@ impl Profile {
         }
     }
 
-    /// The bound context.
     pub fn ctx(&self) -> &Context {
         &self.ctx
     }
 
-    /// True when this profile allows `mode`.
     pub fn allows(&self, mode: KeyMode) -> bool {
         self.modes.contains(&mode)
     }
@@ -230,20 +201,13 @@ impl Profile {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Keys and header
-// ---------------------------------------------------------------------------
-
-/// 32-byte file key `K`, zeroized on drop. `Debug` is redacted.
 pub struct FileKey(Zeroizing<[u8; KEY_SIZE]>);
 
 impl FileKey {
-    /// Wraps existing key bytes (an unwrapped NNTune key, a Drive key).
     pub fn from_bytes(bytes: [u8; KEY_SIZE]) -> Self {
         FileKey(Zeroizing::new(bytes))
     }
 
-    /// Fresh Random-mode key from `rng` (production: [`crate::rng::SystemRng`]).
     pub fn generate<R: FillRandom>(rng: &mut R) -> Result<Self> {
         let mut key = Zeroizing::new([0u8; KEY_SIZE]);
         rng.fill_bytes(key.as_mut())?;
@@ -266,14 +230,11 @@ impl std::fmt::Debug for FileKey {
 /// stored in the trusted record; article 0 also carries them on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// File nonce `N`.
     pub nonce: [u8; NONCE_SIZE],
-    /// HKDF key commitment.
     pub commitment: [u8; COMMITMENT_SIZE],
 }
 
 impl Header {
-    /// Wire/record encoding.
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE as usize] {
         let mut out = [0u8; HEADER_SIZE as usize];
         out[..NONCE_SIZE].copy_from_slice(&self.nonce);
@@ -281,7 +242,6 @@ impl Header {
         out
     }
 
-    /// Parses the 48-byte encoding.
     pub fn from_bytes(bytes: &[u8; HEADER_SIZE as usize]) -> Self {
         let mut nonce = [0u8; NONCE_SIZE];
         let mut commitment = [0u8; COMMITMENT_SIZE];
@@ -290,7 +250,6 @@ impl Header {
         Header { nonce, commitment }
     }
 
-    /// Parses a slice that must be exactly 48 bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         let bytes: &[u8; HEADER_SIZE as usize] = bytes
             .try_into()
@@ -310,7 +269,6 @@ fn mode_info(label: &[u8], mode: KeyMode, ctx: &Context) -> Vec<u8> {
     info
 }
 
-/// `label ‖ 0x00 ‖ ctx ‖ 0x00 ‖ BE64(P) ‖ D`: the convergent-K input.
 fn content_info(label: &[u8], ctx: &Context, content: &ContentIdentity) -> Zeroizing<Vec<u8>> {
     let mut info = Vec::with_capacity(label.len() + ctx.0.len() + 2 + 8 + 32);
     info.extend_from_slice(label);
@@ -329,7 +287,6 @@ fn hkdf_expand(hk: &Hkdf<Sha256>, info: &[u8], out: &mut [u8]) {
         .expect("HKDF-SHA256 output of at most 32 bytes");
 }
 
-/// Convergent nonce: `HKDF(ikm = K, salt = "", info = convergent-nonce ‖ 0 ‖ mode ‖ ctx, L = 16)`.
 fn convergent_nonce(key: &FileKey, mode: KeyMode, ctx: &Context) -> [u8; NONCE_SIZE] {
     // salt = "": RFC 5869 treats an absent salt as HashLen zero bytes,
     // which HMAC pads identically to an empty key.
@@ -343,8 +300,6 @@ fn convergent_nonce(key: &FileKey, mode: KeyMode, ctx: &Context) -> [u8; NONCE_S
     nonce
 }
 
-/// `PRK = HKDF-Extract(salt = N, ikm)`; age uses exactly this with its
-/// 16-byte file key, velmora with the 32-byte `K`.
 fn extract(ikm: &[u8], nonce: &[u8; NONCE_SIZE]) -> Hkdf<Sha256> {
     Hkdf::<Sha256>::new(Some(nonce), ikm)
 }
@@ -364,23 +319,15 @@ fn payload_cipher(prk: &Hkdf<Sha256>) -> Stream {
     }
 }
 
-// ---------------------------------------------------------------------------
-// STREAM core (private: reachable only through Sealer and VerifiedHeader)
-// ---------------------------------------------------------------------------
-
-/// The age STREAM layer over one payload key. Deliberately private: the
-/// only ways to obtain one are [`Sealer`] and [`VerifiedHeader::verify`].
 struct Stream {
     aead: ChaCha20Poly1305,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Chunk-open calls on this thread (instrumented zero-AEAD tests).
     static AEAD_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `BE88(i) ‖ flag`.
 fn chunk_nonce(index: u64, last: bool) -> Nonce {
     let mut nonce = [0u8; 12];
     nonce[3..11].copy_from_slice(&index.to_be_bytes());
@@ -430,16 +377,10 @@ impl Stream {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Geometry
-// ---------------------------------------------------------------------------
-
-/// Chunk count `L = max(1, ceil(P / 65536))`.
 pub fn chunk_count(plaintext_size: u64) -> u64 {
     plaintext_size.div_ceil(PLAIN_CHUNK_SIZE).max(1)
 }
 
-/// Total object size `48 + P + 16·L`; `None` if it does not fit in `u64`.
 pub fn ciphertext_size(plaintext_size: u64) -> Option<u64> {
     chunk_count(plaintext_size)
         .checked_mul(TAG_SIZE)?
@@ -447,14 +388,12 @@ pub fn ciphertext_size(plaintext_size: u64) -> Option<u64> {
         .checked_add(HEADER_SIZE)
 }
 
-/// Ciphertext offset of chunk `index` (`48 + index · 65,552`).
 pub fn chunk_offset(index: u64) -> Option<u64> {
     index
         .checked_mul(CIPHER_CHUNK_SIZE)?
         .checked_add(HEADER_SIZE)
 }
 
-/// Plaintext length of chunk `index` in a `plaintext_size`-byte file.
 fn chunk_plain_len(plaintext_size: u64, index: u64) -> Option<u64> {
     let chunks = chunk_count(plaintext_size);
     if index >= chunks {
@@ -467,10 +406,6 @@ fn chunk_plain_len(plaintext_size: u64, index: u64) -> Option<u64> {
     // multiple of 64 KiB (age rule), or empty only when P = 0.
     plaintext_size.checked_sub(index.checked_mul(PLAIN_CHUNK_SIZE)?)
 }
-
-// ---------------------------------------------------------------------------
-// Convergent keys
-// ---------------------------------------------------------------------------
 
 /// Pass-1 content identity for the convergent modes: the plaintext length
 /// `P`, its SHA-256 `D`, and the SHA-256 of every 64 KiB STREAM chunk,
@@ -490,19 +425,16 @@ pub struct ContentIdentity {
 }
 
 impl ContentIdentity {
-    /// Hashes a whole in-memory plaintext.
     pub fn of(plaintext: &[u8]) -> Self {
         let mut hasher = ContentHasher::new();
         hasher.update(plaintext);
         hasher.finish()
     }
 
-    /// `P`, the plaintext length.
     pub fn plaintext_len(&self) -> u64 {
         self.plaintext_len
     }
 
-    /// `D`, the SHA-256 of the complete plaintext.
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
@@ -517,8 +449,6 @@ impl std::fmt::Debug for ContentIdentity {
     }
 }
 
-/// Streaming first pass that builds a [`ContentIdentity`]. Feed the
-/// plaintext in order, in pieces of any size.
 pub struct ContentHasher {
     whole: Sha256,
     chunk: Sha256,
@@ -534,7 +464,6 @@ impl Default for ContentHasher {
 }
 
 impl ContentHasher {
-    /// An empty hashing pass.
     pub fn new() -> Self {
         ContentHasher {
             whole: Sha256::new(),
@@ -545,12 +474,10 @@ impl ContentHasher {
         }
     }
 
-    /// Hashes the next plaintext bytes.
     pub fn update(&mut self, mut data: &[u8]) {
         self.whole.update(data);
         self.plaintext_len = self.plaintext_len.saturating_add(data.len() as u64);
         while !data.is_empty() {
-            // `in_chunk < PLAIN_CHUNK_SIZE` here, so the room fits in usize.
             let room = (PLAIN_CHUNK_SIZE - self.in_chunk) as usize;
             let take = room.min(data.len());
             self.chunk.update(&data[..take]);
@@ -564,9 +491,6 @@ impl ContentHasher {
         }
     }
 
-    /// Ends the pass. The chunk list has exactly `L = max(1, ceil(P / 64 KiB))`
-    /// entries: a full final chunk adds no empty one, and `P = 0` has the
-    /// one empty chunk.
     pub fn finish(mut self) -> ContentIdentity {
         if self.in_chunk > 0 || self.chunk_digests.is_empty() {
             self.chunk_digests
@@ -580,9 +504,6 @@ impl ContentHasher {
     }
 }
 
-/// A convergent-mode file key plus the [`ContentIdentity`] it was derived
-/// from. The [`Sealer`] checks every chunk against that identity before
-/// sealing it (two-pass TOCTOU gate, decision §2.4.3).
 pub struct ConvergentKey {
     key: FileKey,
     mode: KeyMode,
@@ -636,17 +557,14 @@ impl ConvergentKey {
         })
     }
 
-    /// The content identity `(P, D)` this key was derived from.
     pub fn content(&self) -> &ContentIdentity {
         &self.content
     }
 
-    /// The file key `K` (to wrap for the vault, or to put in a link fragment).
     pub fn file_key(&self) -> &FileKey {
         &self.key
     }
 
-    /// The convergent mode this key belongs to.
     pub fn mode(&self) -> KeyMode {
         self.mode
     }
@@ -659,13 +577,6 @@ pub fn public_oprf_input(ctx: &str, content: &ContentIdentity) -> Result<Zeroizi
     Ok(content_info(PUBLIC_K_LABEL, &ctx, content))
 }
 
-// ---------------------------------------------------------------------------
-// Writer
-// ---------------------------------------------------------------------------
-
-/// Per-chunk TOCTOU gate (decision §2.4.3): chunk `i` is sealed only if
-/// its SHA-256 equals pass-1 entry `i`; the final chunk additionally needs
-/// the running `(P, D)` to match.
 struct ContentGate {
     expected: ContentIdentity,
     hasher: Sha256,
@@ -673,8 +584,6 @@ struct ContentGate {
 }
 
 impl ContentGate {
-    /// True when chunk `index` (with this `last` flag) is exactly the
-    /// pass-1 content. Runs before the chunk is sealed.
     fn admits(&mut self, index: u64, last: bool, plaintext: &[u8]) -> bool {
         let chunks = &self.expected.chunk_digests;
         let Some(expected) = usize::try_from(index).ok().and_then(|i| chunks.get(i)) else {
@@ -767,7 +676,6 @@ impl Sealer {
         self.header
     }
 
-    /// The key mode this writer seals under.
     pub fn mode(&self) -> KeyMode {
         self.mode
     }
@@ -814,7 +722,6 @@ impl Sealer {
         sealed
     }
 
-    /// Seals a whole in-memory plaintext: `header ‖ chunk 0 … chunk L-1`.
     pub fn seal_to_vec(mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let total = ciphertext_size(plaintext.len() as u64)
             .and_then(|n| usize::try_from(n).ok())
@@ -833,10 +740,6 @@ impl Sealer {
         Ok(out)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Reader
-// ---------------------------------------------------------------------------
 
 /// Random-access byte source for ciphertext (fetch buffers, cache files…),
 /// addressed in object coordinates (header at offset 0).
@@ -882,10 +785,6 @@ pub(crate) fn read_exact_at(
     if dst.is_empty() {
         return Ok(());
     }
-    // The offset of the last byte read must be representable; reject
-    // before issuing any source request that would need a wrapped offset.
-    // `dst.len() as u64` is lossless (usize never exceeds 64 bits) and
-    // `dst` is non-empty here, so the subtraction cannot underflow.
     off.checked_add(dst.len() as u64 - 1)
         .ok_or_else(range_overflow)?;
     let mut pos = off;
@@ -911,9 +810,6 @@ pub(crate) fn read_exact_at(
     Ok(())
 }
 
-/// A header whose commitment (and, in convergent modes, derived nonce) has
-/// been checked against `(K, mode, ctx)`. The payload key exists only in
-/// here, and only this type can create a [`ChunkReader`].
 pub struct VerifiedHeader {
     stream: Stream,
     header: Header,
@@ -959,7 +855,6 @@ impl VerifiedHeader {
         })
     }
 
-    /// Like [`VerifiedHeader::verify`], taking the record's raw mode byte.
     pub fn verify_record(
         profile: &Profile,
         mode_byte: u8,
@@ -969,12 +864,10 @@ impl VerifiedHeader {
         Self::verify(profile, KeyMode::from_byte(mode_byte)?, key, header)
     }
 
-    /// The verified header.
     pub fn header(&self) -> &Header {
         &self.header
     }
 
-    /// The verified key mode.
     pub fn mode(&self) -> KeyMode {
         self.mode
     }
@@ -990,7 +883,6 @@ impl VerifiedHeader {
     }
 }
 
-/// Authenticated ranged reader over one verified object.
 #[derive(Debug)]
 pub struct ChunkReader<'a> {
     verified: &'a VerifiedHeader,
@@ -998,14 +890,11 @@ pub struct ChunkReader<'a> {
 }
 
 impl ChunkReader<'_> {
-    /// Plaintext length `P`.
     pub fn plaintext_size(&self) -> u64 {
         self.plaintext_size
     }
 
-    /// Total object length `48 + P + 16·L`.
     pub fn ciphertext_size(&self) -> u64 {
-        // Checked in `VerifiedHeader::reader`.
         ciphertext_size(self.plaintext_size).unwrap_or(u64::MAX)
     }
 
@@ -1066,7 +955,6 @@ impl ChunkReader<'_> {
         Ok(sealed)
     }
 
-    /// Reads one sealed chunk and opens it; returns the verified plaintext.
     fn open_chunk(
         &self,
         src: &(impl ReadAt + ?Sized),
@@ -1100,7 +988,6 @@ impl ChunkReader<'_> {
         }
         let keep = (dst.len() as u64).min(self.plaintext_size - off) as usize;
         let dst = &mut dst[..keep];
-        // `keep <= P - off`, so this cannot overflow.
         let range_end = off + keep as u64;
         let first = off / PLAIN_CHUNK_SIZE;
         let last = (range_end - 1) / PLAIN_CHUNK_SIZE;
@@ -1144,18 +1031,10 @@ impl ChunkReader<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests that need the private STREAM layer (age CCTV vectors, AEAD counts)
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Sequential age v1 payload decoder over velmora's STREAM primitives
-    /// (`extract`, `payload_cipher`, `chunk_nonce`, `Stream::open`), for the
-    /// C2SP CCTV vectors. age has no trusted length, so the final chunk is
-    /// the one followed by end of input.
     fn age_open(file_key: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         if body.len() < NONCE_SIZE {
             return Err(media_error("missing nonce"));
@@ -1194,9 +1073,6 @@ mod tests {
         hay.windows(needle.len()).position(|w| w == needle)
     }
 
-    /// C2SP CCTV age vectors (Go reference), every `stream_*` case, pinned
-    /// at CCTV `b88c4b2` (see testdata/README.md). Accept/reject and the
-    /// payload SHA-256 must match.
     #[test]
     fn cctv_age_stream_vectors() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/cctv-age");
@@ -1250,8 +1126,6 @@ mod tests {
         AEAD_OPENS.with(|n| n.get())
     }
 
-    /// Wrong key, mode, ctx or commitment: zero AEAD calls and zero chunk
-    /// reads (the verifier never touches a source).
     #[test]
     fn rejected_header_makes_zero_aead_calls() {
         let profile = Profile::drive();
@@ -1346,10 +1220,6 @@ mod tests {
         );
     }
 
-    /// age forbids an empty final chunk after data. With `P` an exact
-    /// multiple of 64 KiB the full chunk is final, so an AEAD-valid empty
-    /// chunk appended after it is trailing data, and a full chunk sealed
-    /// non-final plus an empty final one does not open at all.
     #[test]
     fn empty_final_chunk_after_full_chunk_is_rejected() {
         let profile = Profile::nntune();
@@ -1380,7 +1250,6 @@ mod tests {
         assert!(reader.read_at(&split, &mut dst, 0).is_err());
     }
 
-    /// Scripted byte source: returns `script` counts in order, recording calls.
     struct Scripted {
         script: Vec<usize>,
         calls: std::cell::Cell<usize>,
@@ -1396,8 +1265,6 @@ mod tests {
 
     #[test]
     fn over_returning_source_is_rejected_not_trusted() {
-        // A source returning more than requested would panic the `dst[n..]`
-        // slicing; the guard must reject it as corrupt input instead.
         let src = Scripted {
             script: vec![usize::MAX],
             calls: Default::default(),
@@ -1442,28 +1309,14 @@ mod tests {
         assert_eq!(chunk_nonce(0, false).as_slice(), &[0u8; 12]);
     }
 
-    // -----------------------------------------------------------------------
-    // `age` crate oracle (decision §4): rage seals, velmora must open, and
-    // velmora's writer must reproduce rage's chunks byte for byte under the
-    // same file key and `N` (so rage opens velmora's payload). The vectors
-    // are rage output frozen by `testdata/age-oracle/gen_age_vectors.py`:
-    // the `age` crate itself cannot be a dev-dependency (cargo-deny and OSV
-    // refuse its dependency tree). age's file key is 16 bytes, velmora's
-    // `K` 32, so both sides use age's key as the HKDF input (any length is
-    // valid); keys and nonces come from the vectors, never from literals.
-    // -----------------------------------------------------------------------
-
     use crate::rng::SystemRng;
 
-    /// Same pattern as `plaintext()` in `gen_age_vectors.py`.
     fn oracle_plaintext(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
             .collect()
     }
 
-    /// The Random-mode writer, keyed by age's file key instead of a
-    /// [`FileKey`]: [`Sealer::with_nonce`] without the 32-byte key type.
     fn age_keyed_sealer(file_key: &[u8], nonce: [u8; NONCE_SIZE]) -> Sealer {
         let prk = extract(file_key, &nonce);
         Sealer {
@@ -1479,7 +1332,6 @@ mod tests {
         }
     }
 
-    /// The reader side, keyed the same way.
     fn age_keyed_reader(file_key: &[u8], nonce: [u8; NONCE_SIZE]) -> VerifiedHeader {
         let prk = extract(file_key, &nonce);
         VerifiedHeader {
@@ -1512,7 +1364,6 @@ mod tests {
             let nonce: [u8; NONCE_SIZE] = hex(&field("nonce").unwrap()).try_into().unwrap();
             let plaintext = oracle_plaintext(len);
 
-            // velmora's writer reproduces rage's payload `N ‖ chunks`.
             let object = age_keyed_sealer(&file_key, nonce)
                 .seal_to_vec(&plaintext)
                 .unwrap();
@@ -1530,7 +1381,6 @@ mod tests {
                 "len {len}"
             );
 
-            // velmora's reader opens those (rage-identical) bytes.
             let verified = age_keyed_reader(&file_key, nonce);
             let reader = verified.reader(len as u64).unwrap();
             let mut opened = vec![0u8; len];
@@ -1539,7 +1389,6 @@ mod tests {
             let expected: [u8; 32] = Sha256::digest(&plaintext).into();
             assert_eq!(reader.verify_all(&object).unwrap(), expected, "len {len}");
 
-            // Short vectors carry the whole age file: open rage's own bytes.
             if let Some(age_file) = field("age file").map(|h| hex(&h)) {
                 let at = find(&age_file, b"\n--- ").unwrap() + 1;
                 let at = at + find(&age_file[at..], b"\n").unwrap() + 1;
@@ -1554,19 +1403,10 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Multi-key ChaCha20-Poly1305 fixture (decision §4): a chunk that opens
-    // under the payload keys of two file keys sharing `N` (partitioning
-    // oracle / invisible salamanders). The commitment binds the header to
-    // one `K`, so the second key must be refused before any AEAD call.
-    // -----------------------------------------------------------------------
-
     use chacha20::cipher::{KeyIvInit, StreamCipher};
 
-    /// Arithmetic mod the Poly1305 prime `p = 2^130 - 5`.
     #[allow(clippy::needless_range_loop)]
     mod p1305 {
-        /// Little-endian u64 limbs; reduced values are below `p`.
         pub type Fe = [u64; 3];
 
         pub const P: Fe = [0xffff_ffff_ffff_fffb, u64::MAX, 3];
@@ -1580,7 +1420,6 @@ mod tests {
             false
         }
 
-        /// `a - b` for `a >= b`.
         pub fn sub_raw(a: Fe, b: Fe) -> Fe {
             let mut out = [0u64; 3];
             let mut borrow = false;
@@ -1593,8 +1432,6 @@ mod tests {
             out
         }
 
-        /// Reduces a 384-bit value: `2^130 ≡ 5 (mod p)` folds the bits
-        /// above 130 back in until none remain.
         fn reduce(mut w: [u64; 6]) -> Fe {
             loop {
                 let hi = [
@@ -1636,7 +1473,6 @@ mod tests {
             reduce(w)
         }
 
-        /// `a - b` for reduced `b`.
         pub fn sub(a: Fe, b: Fe) -> Fe {
             add(a, sub_raw(P, b))
         }
@@ -1655,7 +1491,6 @@ mod tests {
             reduce(w)
         }
 
-        /// `a^(p-2)`: the inverse of a non-zero `a` (Fermat).
         pub fn inv(a: Fe) -> Fe {
             let exp = sub_raw(P, [2, 0, 0]);
             let mut out = [1, 0, 0];
@@ -1682,8 +1517,6 @@ mod tests {
         assert_eq!(p1305::add(top, [1, 0, 0]), [0, 0, 0], "p - 1 + 1 = 0");
     }
 
-    /// Poly1305 `(r, s)` of final chunk 0 under `key`: ChaCha20 block 0 of
-    /// the payload key, exactly as ChaCha20-Poly1305 derives it.
     fn poly1305_key(key: &FileKey, nonce: &[u8; NONCE_SIZE]) -> (p1305::Fe, p1305::Fe) {
         let mut payload_key = Zeroizing::new([0u8; KEY_SIZE]);
         hkdf_expand(
@@ -1700,37 +1533,26 @@ mod tests {
         (p1305::from_u128(r), p1305::from_u128(le(&block[16..32])))
     }
 
-    /// Opens final chunk 0 with the raw STREAM layer of `key` (no header
-    /// check), returning the plaintext.
     fn open_chunk0(key: &FileKey, nonce: &[u8; NONCE_SIZE], sealed: &[u8]) -> Result<Vec<u8>> {
         let mut buf = sealed.to_vec();
         let stream = payload_cipher(&extract(key.expose_secret(), nonce));
         Ok(stream.open(0, true, &mut buf)?.to_vec())
     }
 
-    /// A sealed final chunk 0 (`ct ‖ tag`, 32-byte ciphertext) valid under
-    /// the payload keys of both `k1` and `k2` with the same `N`. The
-    /// Poly1305 equation is solved for the first ciphertext block (Len,
-    /// Grubbs and Ristenpart, "Partitioning Oracle Attacks", USENIX
-    /// Security 2021); the tag then comes from sealing under `k1`.
     fn two_key_chunk(nonce: &[u8; NONCE_SIZE], k1: &FileKey, k2: &FileKey) -> Vec<u8> {
         use p1305::{add, inv, mul, sub};
         let (r1, s1) = poly1305_key(k1, nonce);
         let (r2, s2) = poly1305_key(k2, nonce);
         let stream1 = payload_cipher(&extract(k1.expose_secret(), nonce));
-        // Sealing zeros yields chunk 0's keystream under k1.
         let keystream1 = stream1.seal(0, true, &[0u8; 32]).unwrap();
-        // Poly1305 blocks (each + 2^128): c0, c1, le64(|AD| = 0) ‖ le64(|C| = 32).
         let pad = [0, 0, 1];
         let lengths = add([0, 32, 0], pad);
         let cube = |r| mul(mul(r, r), r);
         for y in 0u64..4096 {
             let c1 = add([y, 0, 0], pad);
-            // h(r) = c0·r³ + c1·r² + lengths·r; solve h(r1) + s1 = h(r2) + s2 for c0.
             let rest = |r| add(mul(c1, mul(r, r)), mul(lengths, r));
             let rhs = add(sub(s2, s1), sub(rest(r2), rest(r1)));
             let c0 = mul(rhs, inv(sub(cube(r1), cube(r2))));
-            // c0 must be a 16-byte block plus the 2^128 pad bit.
             if c0[2] != 1 {
                 continue;
             }
@@ -1739,7 +1561,6 @@ mod tests {
             ciphertext.extend_from_slice(&c0[1].to_le_bytes());
             ciphertext.extend_from_slice(&y.to_le_bytes());
             ciphertext.resize(32, 0);
-            // The k1 plaintext is ct ⊕ keystream; sealing it gives ct ‖ tag1.
             let plaintext: Vec<u8> = ciphertext
                 .iter()
                 .zip(&keystream1)
@@ -1747,7 +1568,6 @@ mod tests {
                 .collect();
             let sealed = stream1.seal(0, true, &plaintext).unwrap();
             assert_eq!(sealed[..32], ciphertext[..]);
-            // Equal mod p is not always equal mod 2^128: keep a y where it is.
             if open_chunk0(k2, nonce, &sealed).is_ok() {
                 return sealed;
             }
@@ -1755,9 +1575,6 @@ mod tests {
         panic!("no two-key chunk in 4096 tries");
     }
 
-    /// The two-key chunk opens under both payload keys at the STREAM layer,
-    /// yet [`VerifiedHeader::verify`] refuses the second file key in every
-    /// mode, with zero AEAD calls.
     #[test]
     fn two_key_chunk_is_refused_before_any_aead_call() {
         let profile = Profile::drive();
@@ -1768,7 +1585,6 @@ mod tests {
             .header();
         let chunk = two_key_chunk(&header.nonce, &k1, &k2);
 
-        // The fixture really is multi-key: both keys open it, differently.
         let p1 = open_chunk0(&k1, &header.nonce, &chunk).expect("opens under k1");
         let p2 = open_chunk0(&k2, &header.nonce, &chunk).expect("opens under k2");
         assert_ne!(p1, p2);

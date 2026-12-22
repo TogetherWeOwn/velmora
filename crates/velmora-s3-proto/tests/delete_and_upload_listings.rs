@@ -1,11 +1,7 @@
-//! DeleteObjects documents, and the ListMultipartUploads and ListParts
-//! pages: what is parsed, what is refused, and what the XML says.
-
 use velmora_s3_proto::multipart_listing::{ListParts, ListUploads, PartEntry, UploadEntry};
 use velmora_s3_proto::mutation::{delete_result, parse_delete, DeleteOutcome};
 use velmora_s3_proto::*;
 
-/// 2026-11-13T00:00:00Z.
 const T0: i64 = 1_794_528_000_000;
 
 fn policy() -> Policy {
@@ -13,7 +9,6 @@ fn policy() -> Policy {
 }
 
 fn policy_with(control_xml_bytes: usize) -> Policy {
-    // Fixture values only.
     Policy::new(
         "s3.example.test".into(),
         "auto".into(),
@@ -40,7 +35,6 @@ fn text(resp: &Response) -> String {
     String::from_utf8(resp.body.clone()).unwrap()
 }
 
-/// The text of every `<tag>…</tag>` in `xml`, in order.
 fn values(xml: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut out = Vec::new();
@@ -63,10 +57,6 @@ fn delete_xml(keys: usize) -> String {
     xml
 }
 
-// ---------------------------------------------------------------------------
-// DeleteObjects
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_delete_document_names_its_keys_in_order() {
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -85,7 +75,6 @@ fn a_delete_document_names_its_keys_in_order() {
 #[test]
 fn a_delete_document_that_is_not_one_is_refused() {
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
-    // More keys than one request may name.
     assert_eq!(malformed(&delete_xml(1001)), ErrorCode::MalformedXML);
     // The caller's own limit holds too, and S3's caps it.
     assert_eq!(
@@ -96,13 +85,11 @@ fn a_delete_document_that_is_not_one_is_refused() {
         parse_delete(delete_xml(1001).as_bytes(), &policy(), 5000).unwrap_err(),
         ErrorCode::MalformedXML
     );
-    // No key at all.
     assert_eq!(malformed("<Delete></Delete>"), ErrorCode::MalformedXML);
     assert_eq!(
         malformed("<Delete><Quiet>true</Quiet></Delete>"),
         ErrorCode::MalformedXML
     );
-    // Not XML, cut short, or another document.
     assert_eq!(malformed(""), ErrorCode::MalformedXML);
     assert_eq!(malformed("not xml"), ErrorCode::MalformedXML);
     assert_eq!(
@@ -113,8 +100,6 @@ fn a_delete_document_that_is_not_one_is_refused() {
         malformed("<Remove><Object><Key>k</Key></Object></Remove>"),
         ErrorCode::MalformedXML
     );
-    // What this service does not do is refused, never ignored: an empty
-    // key, an unknown element, a second Quiet.
     for xml in [
         "<Delete><Object><Key></Key></Object></Delete>",
         "<Delete><Object><Key>k</Key></Object><Other/></Delete>",
@@ -129,8 +114,6 @@ fn a_delete_document_that_is_not_one_is_refused() {
         malformed("<Delete><Quiet>maybe</Quiet><Object><Key>k</Key></Object></Delete>"),
         ErrorCode::InvalidArgument
     );
-    // A condition on one of the keys (delete it only if it is this
-    // object) is not evaluated, and says so.
     for condition in [
         "<ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>",
         "<LastModifiedTime>Fri, 15 Jan 2027 08:00:00 GMT</LastModifiedTime>",
@@ -149,13 +132,9 @@ fn a_delete_document_that_is_not_one_is_refused() {
             );
         }
     }
-    // A document over the size limit of the policy.
     assert!(parse_delete(delete_xml(10).as_bytes(), &policy_with(64), 1000).is_err());
 }
 
-/// The count of elements is capped while the document is read, not after
-/// a tree of it is built: 1000 versioned entries and `Quiet` fit, and one
-/// element more is refused whatever it is.
 #[test]
 fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
     let entries = "<Object><Key>k</Key><VersionId>v</VersionId></Object>".repeat(1000);
@@ -165,16 +144,12 @@ fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
     assert_eq!(request.version_ids.len(), 1000);
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
 
-    // A few unknown elements are an invalid request ...
     let few = format!("<Delete>{}</Delete>", "<a></a>".repeat(5));
     assert_eq!(malformed(&few), ErrorCode::InvalidRequest);
-    // ... and past the cap the document is refused as malformed, before
-    // the unknown element is looked at.
     let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(3002));
     assert_eq!(malformed(&unknown), ErrorCode::MalformedXML);
     let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(1501));
     assert_eq!(malformed(&nested), ErrorCode::MalformedXML);
-    // The cap follows the caller's maximum.
     let three = format!(
         "<Delete>{}</Delete>",
         "<Object><Key>k</Key></Object>".repeat(3)
@@ -211,7 +186,6 @@ fn a_delete_result_has_one_entry_per_key_in_request_order() {
          <Deleted><Key>a</Key></Deleted></DeleteResult>"
     );
 
-    // Quiet: only what failed.
     let xml = text(&delete_result(&keys, &outcomes, true).unwrap());
     assert_eq!(values(&xml, "Key"), ["b &amp; &lt;c&gt;"]);
     assert!(!xml.contains("<Deleted>"));
@@ -220,7 +194,6 @@ fn a_delete_result_has_one_entry_per_key_in_request_order() {
         "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>"
     ));
 
-    // An outcome for every key, or no document.
     assert_eq!(
         delete_result(&keys, &outcomes[..2], false).unwrap_err(),
         ErrorCode::InternalError
@@ -309,10 +282,6 @@ fn a_versioned_delete_result_names_versions_and_markers() {
     assert!(!xml.contains("<Deleted>"));
 }
 
-// ---------------------------------------------------------------------------
-// ListMultipartUploads
-// ---------------------------------------------------------------------------
-
 fn upload(key: &str, id: &str) -> UploadEntry {
     UploadEntry {
         key: key.to_string(),
@@ -321,8 +290,6 @@ fn upload(key: &str, id: &str) -> UploadEntry {
     }
 }
 
-/// Every upload of `rows` (sorted by key and id) that the page asks for
-/// next, `batch` at a time, as a catalogue would answer.
 fn run(mut page: ListUploads, rows: &[UploadEntry], batch: usize) -> String {
     let mut exhausted = false;
     while page.wants_more() {
@@ -387,7 +354,6 @@ fn uploads_list_by_key_and_id_with_the_fields_of_the_request() {
     );
     assert!(!xml.contains("NextKeyMarker") && !xml.contains("CommonPrefixes"));
 
-    // A prefix narrows the listing and is echoed.
     let xml = run(
         ListUploads::parse(&target("/bkt?uploads&prefix=dir%2F")).unwrap(),
         &rows(),
@@ -411,7 +377,6 @@ fn a_delimiter_folds_keys_into_common_prefixes() {
          <CommonPrefixes><Prefix>e/</Prefix></CommonPrefixes>"
     ));
 
-    // Under a prefix the fold starts after it.
     let xml = run(
         ListUploads::parse(&target("/bkt?uploads&delimiter=%2F&prefix=e%2F")).unwrap(),
         &rows(),
@@ -421,8 +386,6 @@ fn a_delimiter_folds_keys_into_common_prefixes() {
     assert!(values(&xml, "UploadId").is_empty());
 }
 
-/// Follows the markers of each page until the listing ends; returns the
-/// upload ids and common prefixes of all pages, in order.
 fn walk(query: &str, rows: &[UploadEntry], batch: usize) -> (Vec<String>, usize) {
     let mut seen = Vec::new();
     let mut marker = String::new();
@@ -432,7 +395,6 @@ fn walk(query: &str, rows: &[UploadEntry], batch: usize) -> (Vec<String>, usize)
         assert!(pages < 50, "the listing does not end");
         let page = ListUploads::parse(&target(&format!("/bkt?uploads{query}{marker}"))).unwrap();
         let xml = run(page, rows, batch);
-        // Uploads and prefixes are rendered in one sequence.
         let mut rest = xml.as_str();
         while let Some(i) = rest
             .find("<Upload>")
@@ -464,7 +426,6 @@ fn walk(query: &str, rows: &[UploadEntry], batch: usize) -> (Vec<String>, usize)
 
 #[test]
 fn the_markers_of_a_truncated_page_continue_the_listing() {
-    // Two uploads of one key are split across pages by the upload id.
     let page = ListUploads::parse(&target("/bkt?uploads&max-uploads=1")).unwrap();
     let xml = run(page, &rows(), 10);
     assert_eq!(values(&xml, "UploadId"), ["01"]);
@@ -480,7 +441,6 @@ fn the_markers_of_a_truncated_page_continue_the_listing() {
     assert_eq!(values(&xml, "UploadId"), ["02"]);
     assert!(xml.contains("<KeyMarker>a.txt</KeyMarker><UploadIdMarker>01</UploadIdMarker>"));
 
-    // Every page size and every batch size gives the whole listing once.
     let all = ["01", "02", "03", "04", "05", "06", "07"];
     let folded = ["01", "02", "dir/", "e/", "07"];
     for max in 1..=8 {
@@ -493,8 +453,6 @@ fn the_markers_of_a_truncated_page_continue_the_listing() {
         }
     }
 
-    // A key marker without an upload id marker starts after every upload
-    // of that key; an upload id marker alone is ignored.
     let page = ListUploads::parse(&target("/bkt?uploads&key-marker=a.txt")).unwrap();
     assert_eq!(page.after(), Some(("a.txt", None)));
     let xml = run(page, &rows(), 10);
@@ -504,10 +462,6 @@ fn the_markers_of_a_truncated_page_continue_the_listing() {
     assert_eq!(values(&run(page, &rows(), 10), "UploadId").len(), 7);
 }
 
-/// A key marker names a group to skip only when it is a common prefix of
-/// this listing: the prefix, then a part that ends at the first
-/// delimiter. The prefix itself, or less than one delimiter after it,
-/// names no group, and nothing under the prefix is left out.
 #[test]
 fn a_key_marker_skips_a_group_only_when_it_ends_at_the_first_delimiter() {
     let skip = |query: &str| {
@@ -515,20 +469,15 @@ fn a_key_marker_skips_a_group_only_when_it_ends_at_the_first_delimiter() {
         page.skip_prefix().map(str::to_owned)
     };
     for (query, skipped) in [
-        // The marker is one group under the prefix.
         ("&delimiter=%2F&key-marker=dir%2F", Some("dir/")),
         (
             "&prefix=dir%2F&delimiter=%2F&key-marker=dir%2Fa%2F",
             Some("dir/a/"),
         ),
         ("&prefix=d&delimiter=--&key-marker=dir--", Some("dir--")),
-        // The marker is the prefix itself.
         ("&prefix=dir%2F&delimiter=%2F&key-marker=dir%2F", None),
         ("&prefix=dir--&delimiter=--&key-marker=dir--", None),
-        // Less than one delimiter follows the prefix.
         ("&prefix=dir&delimiter=--&key-marker=dir-", None),
-        // A key, a deeper group, another prefix, no delimiter, or an
-        // upload id marker beside it.
         ("&prefix=dir%2F&delimiter=%2F&key-marker=dir%2Fa", None),
         (
             "&prefix=dir%2F&delimiter=%2F&key-marker=dir%2Fa%2Fb%2F",
@@ -547,7 +496,6 @@ fn a_key_marker_skips_a_group_only_when_it_ends_at_the_first_delimiter() {
 
 #[test]
 fn a_page_cut_short_by_the_caller_is_truncated_and_continues() {
-    // The caller stops after two rows without reaching the end.
     let mut page = ListUploads::parse(&target("/bkt?uploads")).unwrap();
     for row in &rows()[..2] {
         page.push(row.clone()).unwrap();
@@ -559,12 +507,9 @@ fn a_page_cut_short_by_the_caller_is_truncated_and_continues() {
     ));
     assert!(xml.contains("<IsTruncated>true</IsTruncated>"));
 
-    // A truncated page that read nothing would send the client in a loop.
     let page = ListUploads::parse(&target("/bkt?uploads")).unwrap();
     assert_eq!(page.finish(false).unwrap_err(), ErrorCode::InternalError);
 
-    // Rows out of order, outside the prefix or past the page are a bug of
-    // the caller, not a listing.
     let mut page = ListUploads::parse(&target("/bkt?uploads&prefix=dir%2F")).unwrap();
     assert_eq!(
         page.push(upload("z", "07")).unwrap_err(),
@@ -583,12 +528,10 @@ fn a_page_cut_short_by_the_caller_is_truncated_and_continues() {
 
 #[test]
 fn page_sizes_and_encodings_of_an_upload_listing() {
-    // max-uploads=0 lists nothing and is not truncated.
     let page = ListUploads::parse(&target("/bkt?uploads&max-uploads=0")).unwrap();
     assert!(!page.wants_more());
     let xml = text(&page.finish(true).unwrap());
     assert!(xml.contains("<MaxUploads>0</MaxUploads><IsTruncated>false</IsTruncated>"));
-    // More than the cap is the cap.
     let page = ListUploads::parse(&target("/bkt?uploads&max-uploads=5000")).unwrap();
     assert!(text(&page.finish(true).unwrap()).contains("<MaxUploads>1000</MaxUploads>"));
 
@@ -605,7 +548,6 @@ fn page_sizes_and_encodings_of_an_upload_listing() {
     }
     assert!(ListUploads::parse(&target("/bkt?uploads&prefix=a&prefix=b")).is_err());
 
-    // Keys are percent-encoded on request, and escaped otherwise.
     let rows = [upload("a b&c/é", "01")];
     let xml = run(
         ListUploads::parse(&target("/bkt?uploads&encoding-type=url")).unwrap(),
@@ -621,10 +563,6 @@ fn page_sizes_and_encodings_of_an_upload_listing() {
     );
     assert_eq!(values(&xml, "Key"), ["a b&amp;c/é"]);
 }
-
-// ---------------------------------------------------------------------------
-// ListParts
-// ---------------------------------------------------------------------------
 
 fn parts(numbers: &[u16]) -> Vec<PartEntry> {
     numbers
@@ -671,10 +609,8 @@ fn parts_list_in_number_order_with_their_fields() {
         )
     );
 
-    // No part yet.
     let xml = text(&list.respond("bkt", "k", ID, &[]).unwrap());
     assert!(xml.contains("<IsTruncated>false</IsTruncated><StorageClass>"));
-    // Parts out of order are a bug of the caller.
     assert_eq!(
         list.respond("bkt", "k", ID, &parts(&[2, 1])).unwrap_err(),
         ErrorCode::InternalError
@@ -709,11 +645,9 @@ fn the_part_number_marker_continues_a_truncated_page() {
     assert_eq!(seen, ["1", "2", "5", "9", "10"]);
     assert_eq!(pages, 3);
 
-    // A page that ends exactly on the last part is not truncated.
     let list = ListParts::parse(&target(&format!("/bkt/k?uploadId={ID}&max-parts=5"))).unwrap();
     let xml = text(&list.respond("bkt", "k", ID, &all).unwrap());
     assert!(xml.contains("<MaxParts>5</MaxParts><IsTruncated>false</IsTruncated>"));
-    // A marker past the last part lists nothing.
     let list = ListParts::parse(&target(&format!(
         "/bkt/k?uploadId={ID}&part-number-marker=10000"
     )))
@@ -723,7 +657,6 @@ fn the_part_number_marker_continues_a_truncated_page() {
         "PartNumber"
     )
     .is_empty());
-    // max-parts=0 lists nothing and is not truncated; over the cap is the cap.
     let list = ListParts::parse(&target(&format!("/bkt/k?uploadId={ID}&max-parts=0"))).unwrap();
     let xml = text(&list.respond("bkt", "k", ID, &all).unwrap());
     assert!(xml.contains("<MaxParts>0</MaxParts><IsTruncated>false</IsTruncated><StorageClass>"));
