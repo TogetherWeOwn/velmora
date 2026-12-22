@@ -12,7 +12,7 @@ mod nntp_support;
 mod service_support;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::os::unix::fs::FileExt as _;
@@ -343,102 +343,101 @@ mod heap {
 #[global_allocator]
 static HEAP: heap::Ledger = heap::Ledger;
 
-/// What a buffer is for, by the start and the method of the innermost frame
-/// outside the standard library. The last column is whether its bytes are the
-/// object's. A boxed future or a vector of futures is always `future`.
+/// What a buffer is for, by the file and the function that asked for it. The
+/// last column is whether its bytes are the object's. A boxed future or a
+/// vector of futures is always `future`. The buffers of the PostgreSQL
+/// connection outlive a restore because the connection does.
 const CLASSES: &[(&str, &str, &str, bool)] = &[
-    ("<velmora_bridge::fetch::Board>", "new", "cipher", true),
-    ("velmora::rs::", "", "rebuilt", true),
-    ("<velmora_bridge::fetch::ColdReader<", "", "fill-copy", true),
-    (
-        "<velmora::transport::DotBlockCancelGuard<",
-        "run",
-        "wire",
-        true,
-    ),
-    (
-        "<velmora::media::ChunkReader>",
-        "open_chunk",
-        "scratch",
-        true,
-    ),
-    ("velmora_bridge::service::get::", "open", "plain", true),
-    ("<live_buffers::R2Model as ", "get", "readback", true),
-    ("<live_buffers::R2Model as ", "put", "store-copy", true),
-    (
-        "<velmora::transport::BufferedTransport<",
-        "",
-        "socket",
-        false,
-    ),
+    ("/velmora-bridge/src/fetch.rs", "new", "cipher", true),
+    ("/velmora/src/rs.rs", "", "rebuilt", true),
+    ("/velmora/src/transport.rs", "run", "wire", true),
+    ("/velmora/src/transport.rs", "", "socket", false),
+    ("/velmora/src/media.rs", "open_chunk", "scratch", true),
+    ("/velmora-bridge/src/service/get.rs", "open", "plain", true),
+    ("/tests/live_buffers.rs", "get", "readback", true),
+    ("/tests/live_buffers.rs", "put", "store-copy", true),
+    ("/vendor/tokio-postgres-0.7.18/", "", "catalogue", false),
 ];
-
-/// The function a frame names: the last path segment outside every `<..>`,
-/// without the closures in it.
-fn method_of(frame: &str) -> &str {
-    let (mut depth, mut start, mut method) = (0u32, 0, "");
-    let bytes = frame.as_bytes();
-    for at in 0..=bytes.len() {
-        match bytes.get(at) {
-            Some(b'<') => depth += 1,
-            Some(b'>') if bytes[at - 1] != b'-' => depth -= 1,
-            Some(b':') | None if depth == 0 => {
-                let part = &frame[start..at];
-                if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                    method = part;
-                }
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    method
-}
+/// The ledger's own functions, which are in front of every trace. The compiler
+/// puts the allocator's entry points at `HEAP`, right behind `settle`.
+const LEDGER: &[&str] = &["note", "open", "alloc", "alloc_zeroed", "realloc", "settle"];
 
 struct Site {
     class: &'static str,
     frame: String,
 }
 
-fn site_of(trace: &str) -> Site {
-    let names = trace.lines().filter_map(|l| {
-        let (number, name) = l.trim_start().split_once(": ")?;
-        number.parse::<u32>().is_ok().then_some(name)
-    });
-    let mut boxed = false;
-    for frame in names {
-        let bare = frame.trim_start_matches('<');
-        let std = [
-            "alloc::",
-            "core::",
-            "std::",
-            "hashbrown::",
-            "__",
-            "live_buffers::heap",
-            "u8 as ",
-            "u16 as ",
-            "[u8]>",
-        ];
-        if std.iter().any(|s| bare.starts_with(s)) {
-            boxed |= frame.contains("Box<") || frame.contains("MaybeDone<");
-            continue;
-        }
-        let method = method_of(frame);
-        let class = CLASSES.iter().find(|(start, name, ..)| {
-            frame.starts_with(start) && (name.is_empty() || method == *name)
+/// Names a trace by source position: inlined frames have no usable names in a
+/// build with line tables only, and the position is right in both.
+#[derive(Default)]
+struct Sources(HashMap<String, Vec<String>>);
+
+impl Sources {
+    fn function_at(&mut self, file: &str, line: usize) -> String {
+        let text = self.0.entry(file.to_owned()).or_insert_with(|| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            text.lines().map(str::to_owned).collect()
         });
+        let head = text.iter().take(line).rev().find_map(|l| {
+            let (before, name) = l.split_once("fn ")?;
+            let words = ["pub", "pub(crate)", "async", "const", "unsafe"];
+            before
+                .split_whitespace()
+                .all(|w| words.contains(&w))
+                .then_some(name)
+        });
+        let name = head.unwrap_or("?").split(['(', '<']).next();
+        name.unwrap_or("?").to_owned()
+    }
+
+    fn site_of(&mut self, trace: &str) -> Site {
+        let here = std::env::current_dir().unwrap();
+        let mut boxed = false;
+        let mut ours: Vec<(String, String)> = Vec::new();
+        for line in trace.lines() {
+            let Some(at) = line.trim_start().strip_prefix("at ") else {
+                boxed |= ours.is_empty() && line.contains("MaybeDone<");
+                continue;
+            };
+            let mut parts = at.rsplitn(3, ':').skip(1);
+            let number = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let file = parts.next().unwrap_or("");
+            let file = match file.strip_prefix("./") {
+                Some(rest) => here.join(rest).to_string_lossy().into_owned(),
+                None => file.to_owned(),
+            };
+            boxed |= ours.is_empty() && file.ends_with("/alloc/src/boxed.rs");
+            if !file.contains("/crates/") && !file.contains("/vendor/") {
+                continue;
+            }
+            let function = self.function_at(&file, number);
+            let ledger = file.ends_with("/live_buffers.rs") && LEDGER.contains(&function.as_str());
+            if !ledger {
+                ours.push((file, function));
+            }
+        }
+        let Some((file, function)) = ours.first() else {
+            return Site {
+                class: "other",
+                frame: "?".into(),
+            };
+        };
+        let class = CLASSES
+            .iter()
+            .find(|(of, name, ..)| file.contains(of) && (name.is_empty() || function == name));
         let class = match class {
             _ if boxed => "future",
-            Some((_, "new", ..)) if trace.contains(">::rebuild::") => "parity",
+            Some((.., "cipher", _)) if ours.iter().any(|(_, f)| f == "rebuild") => "parity",
             Some((_, _, class, _)) => class,
             None => "other",
         };
-        let frame = frame.chars().take(90).collect::<String>() + " .. " + method;
-        return Site { class, frame };
-    }
-    Site {
-        class: "other",
-        frame: "?".into(),
+        let tail = file
+            .rsplit_once("/crates/")
+            .map_or(file.as_str(), |(_, tail)| tail);
+        Site {
+            class,
+            frame: format!("{tail} {function}"),
+        }
     }
 }
 
@@ -1157,18 +1156,23 @@ struct Verdict {
     over_charge: i64,
     over_capacity: bool,
     /// A buffer no class names, which no payload count would see.
-    unnamed: bool,
+    unnamed: Vec<String>,
+    /// What the restores made and nobody let go.
+    kept: Vec<String>,
 }
 
 /// Replays the ledger: live bytes by class beside the charge at every event.
-fn reconcile(events: &[heap::Event], sites: &[String]) -> Verdict {
-    let known: Vec<_> = sites.iter().map(|s| site_of(s)).collect();
+fn reconcile(events: &[heap::Event], sites: &[String], already: i64) -> Verdict {
+    let mut sources = Sources::default();
+    let known: Vec<_> = sites.iter().map(|s| sources.site_of(s)).collect();
     let class = |site: u32| match site {
         0 => "before",
         n => known[n as usize - 1].class,
     };
     let mut frames: BTreeMap<&str, BTreeMap<&str, (u32, usize)>> = BTreeMap::new();
     let mut books = Books::default();
+    books.live.insert(("bridge", "before"), already);
+    let mut born = BTreeSet::new();
     let mut timeline = String::from(
         "us,kind,get,id,owner,class,size,bridge_payload,store_payload,client_payload,\
          bridge_overhead_large,bridge_overhead_small,charged,capacity,uncovered\n",
@@ -1184,7 +1188,12 @@ fn reconcile(events: &[heap::Event], sites: &[String]) -> Verdict {
         let key = (owner, class);
         match event.kind {
             Kind::Alloc | Kind::Grow => {
-                *books.live.entry(key).or_default() += event.size as i64 - event.old as i64;
+                let grown_from = match born.insert(event.id) {
+                    true => (owner, "before"),
+                    false => key,
+                };
+                *books.live.entry(grown_from).or_default() -= event.old as i64;
+                *books.live.entry(key).or_default() += event.size as i64;
                 let frame = known[event.site as usize - 1].frame.as_str();
                 let seen = frames.entry(class).or_default().entry(frame).or_default();
                 seen.0 += u32::from(event.old == 0);
@@ -1282,7 +1291,15 @@ fn reconcile(events: &[heap::Event], sites: &[String]) -> Verdict {
         timeline,
         over_charge,
         over_capacity,
-        unnamed: frames.contains_key("other"),
+        unnamed: frames
+            .get("other")
+            .map_or(Vec::new(), |f| f.keys().map(ToString::to_string).collect()),
+        kept: books
+            .live
+            .iter()
+            .filter(|((_, class), bytes)| **bytes != 0 && !["before", "catalogue"].contains(class))
+            .map(|((owner, class), bytes)| format!("{owner}/{class} {bytes}"))
+            .collect(),
     }
 }
 
@@ -1357,14 +1374,14 @@ async fn measure(case: &Case, out: &std::path::Path) {
         start(Owner::Client),
     );
 
-    let mut verdict = reconcile(&events, &sites);
+    let mut verdict = reconcile(&events, &sites, before.0 .0);
     let whole = ends.iter().filter(|(_, end)| *end == End::Whole).count();
     let cancelled = ends
         .iter()
         .filter(|(_, end)| *end == End::Cancelled)
         .count();
     let mut wanted = vec![("every object restored byte for byte", whole == case.objects)];
-    wanted.push(("every large buffer has a class", !verdict.unnamed));
+    wanted.push(("every large buffer has a class", verdict.unnamed.is_empty()));
     wanted.push(("charges stay within the capacity", !verdict.over_capacity));
     wanted.push((
         "bridge buffers stay within their charges and one chunk",
@@ -1372,7 +1389,7 @@ async fn measure(case: &Case, out: &std::path::Path) {
     ));
     wanted.push((
         "every buffer is let go",
-        after.0 .0 == before.0 .0 && after.1 == before.1 && after.2 == before.2,
+        verdict.kept.is_empty() && after.1 == before.1 && after.2 == before.2,
     ));
     wanted.push(("every charge is given back", bridge.budget.in_use() == 0));
     wanted.push(("no connection is left", bridge.nntp.live() == 0));
@@ -1434,7 +1451,12 @@ async fn measure(case: &Case, out: &std::path::Path) {
     .unwrap();
     std::fs::write(name("csv"), &verdict.timeline).unwrap();
     let _ = std::fs::remove_dir_all(&store);
-    assert!(failed.is_empty(), "{}: {failed:?}", case.name);
+    let (unnamed, kept) = (&verdict.unnamed, &verdict.kept);
+    assert!(
+        failed.is_empty(),
+        "{}: {failed:?} unnamed {unnamed:?} kept {kept:?}",
+        case.name
+    );
 }
 
 #[test]
