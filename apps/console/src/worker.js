@@ -500,11 +500,19 @@ export async function handle(request, env, deps = {}, observation) {
   const url = new URL(request.url);
   if (!sameOrigin(request)) return error(403, "CrossOrigin", "Cross-origin request refused.");
 
-  if (claims.smokeToken && !smokeRouteAllowed(request, url)) {
+  if (!claims.smokeToken) return respond(request, env, deps, observation, claims, url);
+  if (!smokeRouteAllowed(request, url)) {
     console.log(JSON.stringify({ event: "smoke-route-denied" }));
     return forbidden();
   }
+  const response = await respond(request, env, deps, observation, claims, url);
+  // Cloudflare serves old and new versions side by side for a while after a promotion.
+  // The release check, and only it, is told which one answered.
+  if (env.CF_VERSION_METADATA?.id) response.headers.set("x-console-version", env.CF_VERSION_METADATA.id);
+  return response;
+}
 
+async function respond(request, env, deps, observation, claims, url) {
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
     const s3 = createClient({
       upstream: env.S3,
