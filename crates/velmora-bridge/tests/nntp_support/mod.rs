@@ -393,6 +393,7 @@ pub struct MemCatalog {
     pub renewed_at: RefCell<Vec<UnixMs>>,
     pub renew_hangs: Cell<bool>,
     pub renew_takes: RefCell<Option<(FixedClock, i64)>>,
+    pub acquire_takes: RefCell<Option<(FixedClock, i64)>>,
     pub permit_renewed_at: RefCell<Vec<UnixMs>>,
     pub lease_renewed_at: RefCell<Vec<UnixMs>>,
     pub mark_batches: Cell<u32>,
@@ -1201,6 +1202,9 @@ impl Catalog for MemCatalog {
         note_event("acquire");
         if let Some((clock, ms)) = self.slow_next_acquire.take() {
             clock.advance_ms(ms);
+        }
+        if let Some((clock, ms)) = self.acquire_takes.borrow().as_ref() {
+            clock.advance_ms(*ms);
         }
         self.acquires.set(self.acquires.get() + 1);
         if matches!(self.fail_asks.get(), Some((n, true)) if self.loads.get() >= n) {

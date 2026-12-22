@@ -1405,6 +1405,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         f.await
     }
 
+    async fn close_rest(&mut self, rest: Vec<ProviderSession<'a, C, N, T>>) {
+        if !rest.is_empty() {
+            self.between_reads(ProviderSession::close_all(rest)).await;
+        }
+    }
+
     pub(crate) fn sockets(&self) -> u32 {
         u32::try_from(self.sockets).unwrap_or(u32::MAX)
     }
@@ -1462,7 +1468,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 }
             }
             self.stats.borrow_mut().broken += lost.len() as u32;
-            self.between_reads(ProviderSession::close_all(lost)).await;
+            self.close_rest(lost).await;
             fatal
         })
     }
@@ -1514,7 +1520,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 ended.push(session);
             }
             self.stats.borrow_mut().broken += ended.len() as u32;
-            self.between_reads(ProviderSession::close_all(ended)).await;
+            self.close_rest(ended).await;
             fatal
         })
     }
@@ -1574,7 +1580,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 };
                 let idle = self.sessions.swap_remove(idle);
                 free_pool_slot(idle.provider, order, full);
-                self.between_reads(idle.close()).await;
+                self.close_rest(vec![idle]).await;
             }
             let need = self.sockets - self.sessions.len();
             let mut asked: Vec<usize> = Vec::with_capacity(need);
@@ -1605,7 +1611,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     &holder,
                 )
             }));
+            let open = !self.sessions.is_empty();
             let opened = self.between_reads(opening).await;
+            let hung_up = open && self.sessions.is_empty();
             self.stats.borrow_mut().open_ms += self.clock.now().0 - began.0;
             let mut failed = None;
             let mut first = Vec::new();
@@ -1644,6 +1652,11 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 {
                     out[i] = Some(Out::Busy);
                 }
+            }
+            // Another round could end these sessions too, and so on for as
+            // long as the catalogue is this slow: read with what there is.
+            if hung_up {
+                return Ok(());
             }
         }
     }
@@ -1738,7 +1751,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         }
                         free_pool_slot(s.provider, order, full);
                     }
-                    self.between_reads(ProviderSession::close_all(other)).await;
+                    self.close_rest(other).await;
                     if let Err(e) = self.staff(order, &work, out, full, retry_slot).await {
                         failure = Some(e);
                         break 'phases;
@@ -1771,7 +1784,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &other {
                     free_pool_slot(s.provider, order, full);
                 }
-                self.between_reads(ProviderSession::close_all(other)).await;
+                self.close_rest(other).await;
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
                     let provider = index(session);
@@ -1824,7 +1837,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
                 // After `held` was asked: this may end the live sessions.
-                self.between_reads(ProviderSession::close_all(dead)).await;
+                self.close_rest(dead).await;
                 if fatal {
                     failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
                     break 'phases;
@@ -1838,7 +1851,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &slow {
                     free_pool_slot(s.provider, order, full);
                 }
-                self.between_reads(ProviderSession::close_all(slow)).await;
+                self.close_rest(slow).await;
             }
         }
         match failure {
@@ -2133,7 +2146,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        self.between_reads(ProviderSession::close_all(gone)).await;
+        self.close_rest(gone).await;
 
         let mut desk = Desk {
             drill,
