@@ -3362,20 +3362,31 @@ mod open_write {
     use super::open_counts::{evicted, writer_lock_holders};
     use super::*;
 
-    /// Keeps the catalogue write of the eviction cursor open, and with it the
-    /// writer lock, until a row in `write_gate` lets it commit.
+    /// The catalogue write that stays open while the GETs run.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        /// The eviction cursor, under the writer lock.
+        Cursor,
+        /// The renewal of a drill permit of an account in another pool.
+        Renewal,
+    }
+
+    /// Keeps the write open until a row in `write_gate` lets it commit.
     const HOLD_WRITE: &str = "CREATE SEQUENCE write_open; CREATE TABLE write_gate (); \
         CREATE FUNCTION hold_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
             PERFORM nextval('write_open'); \
             WHILE NOT EXISTS (SELECT FROM write_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
             RETURN NULL; END $$; \
         CREATE TRIGGER hold_write AFTER INSERT OR UPDATE ON scan_cursors FOR EACH ROW \
-            WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write()";
+            WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write(); \
+        CREATE TRIGGER hold_write AFTER UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (NEW.provider_id LIKE 'other%' AND NEW.lease_until > OLD.lease_until) \
+            EXECUTE FUNCTION hold_write()";
 
-    /// Cold GETs while an unrelated catalogue write holds the writer lock.
-    /// They end before it does, so no time limit is involved: each serves its
-    /// bytes, or its own error, and everything it records is there.
-    async fn cold_gets_beside_an_open_write(fills: bool, gated: bool) {
+    /// Cold GETs while an unrelated catalogue write is open. They end before it
+    /// does, so no time limit is involved: each serves its bytes, or its own
+    /// error, and everything it records is there.
+    async fn cold_gets_beside_an_open_write(open: Open, fills: bool, gated: bool) {
         if !TestSql::postgres_selected() {
             return;
         }
@@ -3406,15 +3417,27 @@ mod open_write {
             let id = [SqlValue::Text(x.id.as_str().into())];
             db.fixture_exec(unproven, &id).await.unwrap();
         }
+        let mut other = hot.bridge().cfg.providers[0].clone();
+        (other.id, other.pool, other.drill_conns) = ("other".into(), Some("elsewhere".into()), 1);
+        let drill = cat.acquire_permit(&other, ports::PermitClass::Drill, "drill", hot.rig.now());
+        let drill = drill.await.unwrap().unwrap();
         db.fixture_script(HOLD_WRITE).unwrap();
+        let later = hot.rig.now().plus_ms(1);
         let write = {
-            let bridge = Rc::clone(&hot.rig.bridge);
+            let (bridge, drill, now) = (Rc::clone(&hot.rig.bridge), drill.clone(), later);
             tokio::task::spawn_local(async move {
-                bridge.catalog.set_evict_cursor(&EvictCursor::Start).await
+                let cat = &bridge.catalog;
+                match open {
+                    Open::Cursor => cat
+                        .set_evict_cursor(&EvictCursor::Start)
+                        .await
+                        .map(|()| true),
+                    Open::Renewal => cat.renew_permit(&drill, now).await,
+                }
             })
         };
-        let open = "SELECT count(*) FROM write_open WHERE is_called";
-        while db.fixture_query(open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+        let is_open = "SELECT count(*) FROM write_open WHERE is_called";
+        while db.fixture_query(is_open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
             assert!(!write.is_finished(), "the write is held open");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3442,7 +3465,7 @@ mod open_write {
             }
         }
         let left = [
-            "SELECT count(*) FROM provider_permits WHERE lease_until > 0",
+            "SELECT count(*) FROM provider_permits WHERE lease_until > 0 AND provider_id = 'p0'",
             "SELECT count(*) FROM provider_health WHERE failures > 0",
         ];
         for sql in left {
@@ -3468,27 +3491,34 @@ mod open_write {
         assert!(!write.is_finished(), "the GETs ended before the write");
         db.fixture_script("INSERT INTO write_gate DEFAULT VALUES")
             .unwrap();
-        write.await.unwrap().unwrap();
-        assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
+        assert!(write.await.unwrap().unwrap(), "the write is kept");
+        if open == Open::Cursor {
+            assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
+        }
+        cat.release_permit(&drill).await.unwrap();
         assert_eq!(writer_lock_holders(db).await, [[SqlValue::Int(0)]]);
     }
 
     macro_rules! beside_an_open_write {
-        ($($name:ident: $fills:literal, $gated:literal;)*) => {$(
+        ($($name:ident: $open:ident, $fills:literal, $gated:literal;)*) => {$(
             #[tokio::test(flavor = "current_thread")]
             async fn $name() {
                 tokio::task::LocalSet::new()
-                    .run_until(cold_gets_beside_an_open_write($fills, $gated))
+                    .run_until(cold_gets_beside_an_open_write(Open::$open, $fills, $gated))
                     .await;
             }
         )*};
     }
 
     beside_an_open_write! {
-        an_open_write_fails_no_filled_get_with_gate_permits: true, true;
-        an_open_write_fails_no_direct_get_with_gate_permits: false, true;
-        an_open_write_fails_no_filled_get_with_catalogue_permits: true, false;
-        an_open_write_fails_no_direct_get_with_catalogue_permits: false, false;
+        an_open_write_fails_no_filled_get_with_gate_permits: Cursor, true, true;
+        an_open_write_fails_no_direct_get_with_gate_permits: Cursor, false, true;
+        an_open_write_fails_no_filled_get_with_catalogue_permits: Cursor, true, false;
+        an_open_write_fails_no_direct_get_with_catalogue_permits: Cursor, false, false;
+        an_open_permit_write_fails_no_filled_get_with_gate_permits: Renewal, true, true;
+        an_open_permit_write_fails_no_direct_get_with_gate_permits: Renewal, false, true;
+        an_open_permit_write_fails_no_filled_get_with_catalogue_permits: Renewal, true, false;
+        an_open_permit_write_fails_no_direct_get_with_catalogue_permits: Renewal, false, false;
     }
 }
 
