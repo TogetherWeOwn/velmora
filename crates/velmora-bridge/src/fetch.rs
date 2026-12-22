@@ -8,7 +8,7 @@
 
 use core::cell::Cell;
 
-use futures_util::future::{join, join_all, select, Either, LocalBoxFuture};
+use futures_util::future::{join, join_all, maybe_done, select, Either, LocalBoxFuture};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora::rs::{reconstruct, DataShard, ParityShard};
 use velmora::transport::is_article_limit_error;
@@ -1405,10 +1405,47 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         f.await
     }
 
+    /// Ends `rest` while the other sessions sit open. Those are read next,
+    /// so the first time their idle time ends they are renewed, not ended.
+    /// Only once: a goodbye is over long before their idle time ends again.
     async fn close_rest(&mut self, rest: Vec<ProviderSession<'a, C, N, T>>) {
-        if !rest.is_empty() {
-            self.between_reads(ProviderSession::close_all(rest)).await;
+        if rest.is_empty() {
+            return;
         }
+        let mut closing = core::pin::pin!(maybe_done(ProviderSession::close_all(rest)));
+        let mut lost = Vec::new();
+        // The renewal of a background permit has no time limit.
+        let timer = self.timer.clone().filter(|_| !self.background);
+        if let (Some(timer), Some(ms)) = (timer, self.idle_ms()) {
+            let idled = matches!(select(closing.as_mut(), timer(ms)).await, Either::Right(_));
+            if idled || self.idle_ms() == Some(0) {
+                lost = match select(Box::pin(self.renew_open()), closing.as_mut()).await {
+                    Either::Left((lost, _)) => lost,
+                    Either::Right(((), renewing)) => renewing.await,
+                };
+            }
+        }
+        self.stats.borrow_mut().broken += lost.len() as u32;
+        let lost = lost.into_iter().map(|(session, _)| session).collect();
+        self.between_reads(join(closing, ProviderSession::close_all(lost)))
+            .await;
+    }
+
+    /// Renews every open session and takes out those that lost their slot.
+    async fn renew_open(&mut self) -> Vec<(ProviderSession<'a, C, N, T>, Stop)> {
+        let kept = join_all(
+            self.sessions
+                .iter_mut()
+                .map(|s| -> Kept<'_> { Box::pin(s.keep(None)) }),
+        )
+        .await;
+        let mut lost = Vec::new();
+        for (n, kept) in kept.into_iter().enumerate().rev() {
+            if let Err(stop) = kept {
+                lost.push((self.sessions.remove(n), stop));
+            }
+        }
+        lost
     }
 
     pub(crate) fn sockets(&self) -> u32 {
@@ -1451,21 +1488,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         full: &'s mut [bool],
     ) -> LocalBoxFuture<'s, bool> {
         Box::pin(async move {
-            let kept = join_all(
-                self.sessions
-                    .iter_mut()
-                    .map(|s| -> Kept<'_> { Box::pin(s.keep(None)) }),
-            )
-            .await;
             let mut lost = Vec::new();
             let mut fatal = false;
-            for (n, kept) in kept.into_iter().enumerate().rev() {
-                if let Err(stop) = kept {
-                    fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
-                    let session = self.sessions.remove(n);
-                    free_pool_slot(session.provider, order, full);
-                    lost.push(session);
-                }
+            for (session, stop) in self.renew_open().await {
+                fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
+                free_pool_slot(session.provider, order, full);
+                lost.push(session);
             }
             self.stats.borrow_mut().broken += lost.len() as u32;
             self.close_rest(lost).await;
