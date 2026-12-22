@@ -3,17 +3,23 @@
 //! enters through `relay`, which counts for nothing, and reaches the two
 //! when the test carries it there.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use velmora_bridge::recovery::{record_name, Layout, RecordKind};
 use velmora_bridge::replay::ReplayCursor;
 
 use super::*;
 
+mod offsite;
 mod records;
 mod restores;
+
+/// Recovery records by name.
+type Records = BTreeMap<String, Vec<u8>>;
 
 const VARS: [(&str, &str); 18] = [
     ("ENVIRONMENT", "dev"),
@@ -291,25 +297,32 @@ impl Relayed {
 
     /// The article plan a catalogue rebuilt from the recovery records has.
     async fn rebuilt_plan(&self, o: &Obj) -> Vec<String> {
-        let other = self.rebuilt().await;
+        let other = self.rebuilt(&self.records()).await;
         ids(&other.bridge.catalog.articles(&o.extent).await.unwrap())
     }
 
-    /// An empty catalogue after a replay of the recovery records, with no
-    /// other blob of the stores.
-    async fn rebuilt(&self) -> ScrubRig {
+    /// The recovery records of the safety store.
+    fn records(&self) -> Records {
+        let safety = &self.w.bridge().safety;
+        let names = safety.keys().into_iter().filter(|n| n.starts_with("m/"));
+        names
+            .map(|n| (n.clone(), safety.stored(&n).unwrap().bytes))
+            .collect()
+    }
+
+    /// An empty catalogue after a replay of `records`, with no other blob
+    /// in its stores.
+    async fn rebuilt(&self, records: &Records) -> ScrubRig {
         let ours = self.w.bridge();
         let other = rig_with_selected(TcpConnector::default(), ours.cfg.clone());
         other.bridge.clock.set(ours.clock.now());
-        let names = ours.safety.keys().into_iter();
-        for name in names.filter(|name| name.starts_with("m/")) {
-            let blob = ours.safety.stored(&name).unwrap();
+        for (name, bytes) in records {
             let meta = BlobMeta {
-                bucket: &blob.bucket,
-                extent: &blob.extent,
-                cipher_sha256: &blob.cipher_sha256,
+                bucket: &BucketId::new("-"),
+                extent: &ExtentId::new("restored"),
+                cipher_sha256: &Sha256::digest(bytes).into(),
             };
-            let stored = other.bridge.safety.inner.put(&name, blob.bytes, &meta);
+            let stored = other.bridge.safety.inner.put(name, bytes.clone(), &meta);
             stored.await.unwrap();
         }
         let mut next = Some(ReplayCursor::start(UnixMs(0)));
@@ -317,6 +330,24 @@ impl Relayed {
             next = other.bridge.replay_step(at).await.unwrap().next;
         }
         other
+    }
+
+    /// The plan of `o` in a catalogue rebuilt from `records`, and whether
+    /// `a` reads back through it from the networks alone.
+    async fn restored(&self, records: &Records, o: &Obj) -> (Vec<String>, bool) {
+        let other = self.rebuilt(records).await;
+        let catalogue = &other.bridge.catalog;
+        let plan = ids(&catalogue.articles(&o.extent).await.unwrap());
+        let providers = &other.bridge.cfg.providers;
+        catalogue.seed_permits(providers).await.unwrap();
+        let signer = other.key(AKID, secret(), KeyStatus::Active).await;
+        other.grant(AKID, &self.w.bucket, Perm::Rw).await;
+        let object = path(BUCKET, "a");
+        let got = other.call(&signer, Method::Get, &object, &[], &[], b"");
+        let got = got.await;
+        let read = got.status == 200;
+        assert!(!read || got.body == o.plain, "other bytes than the upload");
+        (plan, read)
     }
 
     async fn outbox(&self, o: &Obj, column: &str) -> String {

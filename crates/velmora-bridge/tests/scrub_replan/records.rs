@@ -51,19 +51,8 @@ impl Relayed {
         for first in Layout::all() {
             assert_eq!(self.recorded(o, &first).await, plan, "{case}: {first:?}");
         }
-        let other = self.rebuilt().await;
-        let catalogue = &other.bridge.catalog;
-        let rebuilt = catalogue.articles(&o.extent).await.unwrap();
-        assert_eq!(ids(&rebuilt), plan, "{case}");
-        let providers = &other.bridge.cfg.providers;
-        catalogue.seed_permits(providers).await.unwrap();
-        let signer = other.key(AKID, secret(), KeyStatus::Active).await;
-        other.grant(AKID, &self.w.bucket, Perm::Rw).await;
-        let object = path(BUCKET, "a");
-        let got = other.call(&signer, Method::Get, &object, &[], &[], b"");
-        let got = got.await;
-        got.expect(200);
-        assert_eq!(got.body, o.plain, "{case}");
+        let restored = self.restored(&self.records(), o).await;
+        assert_eq!(restored, (plan.to_vec(), true), "{case}");
     }
 }
 
