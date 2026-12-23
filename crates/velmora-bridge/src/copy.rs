@@ -82,7 +82,8 @@
 //!   (`extra`) and left alone.
 //! - **A record is copied only if it opens** under the KEK and its own
 //!   name. One that does not is counted (`source_unreadable`) and never
-//!   replaces a copy.
+//!   replaces a copy. For a flat article plan the tenant one goes over
+//!   under the flat name, as a rebuild of the safety bucket reads it.
 //! - **A generation record is copied once its id is two minutes old.**
 //!   The record of a refused publication is removed in the request that
 //!   wrote it ([`crate::recovery::discard_generation`]); the wait keeps
@@ -137,6 +138,7 @@
 
 mod held;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
@@ -144,10 +146,11 @@ use futures_util::future::FutureExt;
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use velmora::rng::SystemRng;
 use velmora_s3_proto::sign::Listed;
 
 use crate::config::Maintenance;
-use crate::crypto::open_manifest;
+use crate::crypto::{open_manifest, seal_manifest};
 use crate::ports::{BlobEntry, BlobMeta, BlobStore, Clock, JobSink, Kek, ReadAheadBlob};
 use crate::recovery::{
     article_key, extent_plan_id, other_plan_key, plan_keys, read_segment, record_name,
@@ -2134,20 +2137,21 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Ok(None) => return Plan::Absent,
             Err(_) => return Plan::Failed,
         };
-        if open_manifest(self.kek, key, &bytes).is_err() {
-            return Plan::Unreadable;
-        }
-        match self.remote.head(self.clock, key).await {
-            Ok(copy) if equal(copy.as_ref(), bytes.len() as u64, &md5_hex(&bytes)) => {
-                return Plan::There
+        let opens = open_manifest(self.kek, key, &bytes).is_ok();
+        if opens {
+            match self.remote.head(self.clock, key).await {
+                Ok(copy) if equal(copy.as_ref(), bytes.len() as u64, &md5_hex(&bytes)) => {
+                    return Plan::There
+                }
+                Ok(_) => {}
+                Err(RemoteError::Refused(_) | RemoteError::Unsignable) => return Plan::Refused,
+                Err(RemoteError::Unavailable) => return Plan::Down,
+                Err(_) => return Plan::Failed,
             }
-            Ok(_) => {}
-            Err(RemoteError::Refused(_) | RemoteError::Unsignable) => return Plan::Refused,
-            Err(RemoteError::Unavailable) => return Plan::Down,
-            Err(_) => return Plan::Failed,
         }
         match self.send_plan(key, bytes).await {
-            Copied::Done => Plan::Sent,
+            Copied::Done if opens => Plan::Sent,
+            Copied::Done | Copied::Unreadable => Plan::Unreadable,
             Copied::Refused => Plan::Refused,
             Copied::Down => Plan::Down,
             _ => Plan::Failed,
@@ -2160,36 +2164,68 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Ok(None) => return Copied::Gone,
             Err(_) => return Copied::Failed,
         };
-        if open_manifest(self.kek, key, &bytes).is_err() {
-            return Copied::Unreadable;
-        }
+        let opens = open_manifest(self.kek, key, &bytes).is_ok();
         // The listing may name another digest than the MD5 of the bytes;
         // an equal copy is not sent again.
-        if equal(copy, bytes.len() as u64, &md5_hex(&bytes)) {
+        if opens && equal(copy, bytes.len() as u64, &md5_hex(&bytes)) {
             return Copied::Same;
         }
-        match record_name(key).map(|n| n.kind) {
+        let sent = match record_name(key).map(|n| n.kind) {
             Some(RecordKind::ArticlePlan) => self.send_plan(key, bytes).await,
-            _ => self.send(key, &bytes).await,
+            _ if opens => self.send(key, &bytes).await,
+            _ => Copied::Unreadable,
+        };
+        match sent {
+            Copied::Done if !opens => Copied::Unreadable,
+            sent => sent,
         }
     }
 
     /// The plan may be replaced after it was read, and another job may have
     /// sent the new one before this put arrived. So the record is read again
     /// after the put, and sent again until it is the one that was sent.
-    async fn send_plan(&self, key: &str, mut bytes: Vec<u8>) -> Copied {
+    async fn send_plan(&self, key: &str, mut read: Vec<u8>) -> Copied {
         for _ in 0..PLAN_SENDS {
+            let bytes = match self.plan_for(key, &read).await {
+                Ok(bytes) => bytes,
+                Err(why) => return why,
+            };
             let sent = self.send(key, &bytes).await;
             if sent != Copied::Done {
                 return sent;
             }
             match self.safety.get(key, None).await {
-                Ok(Some(now)) if now == bytes => return Copied::Done,
-                Ok(Some(now)) if open_manifest(self.kek, key, &now).is_ok() => bytes = now,
+                Ok(Some(now)) if now == read => return Copied::Done,
+                Ok(Some(now)) => read = now,
                 _ => return Copied::Failed,
             }
         }
         Copied::Failed
+    }
+
+    /// What the copy gets for the record `read` at `key`. A rebuild takes the
+    /// tenant plan where the flat one does not open. An older flat one over
+    /// there would go before it, so that name gets the tenant plan too.
+    async fn plan_for<'r>(
+        &self,
+        key: &str,
+        read: &'r [u8],
+    ) -> std::result::Result<Cow<'r, [u8]>, Copied> {
+        if open_manifest(self.kek, key, read).is_ok() {
+            return Ok(Cow::Borrowed(read));
+        }
+        let flat = record_name(key).is_some_and(|n| n.layout.is_flat());
+        let other = other_plan_key(key).filter(|_| flat);
+        let other = other.ok_or(Copied::Unreadable)?;
+        let sealed = match self.safety.get(&other, None).await {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => return Err(Copied::Unreadable),
+            Err(_) => return Err(Copied::Failed),
+        };
+        open_manifest(self.kek, &other, &sealed)
+            .and_then(|plain| seal_manifest(self.kek, key, &plain, &mut SystemRng))
+            .map(Cow::Owned)
+            .map_err(|_| Copied::Unreadable)
     }
 
     async fn send(&self, key: &str, bytes: &[u8]) -> Copied {
