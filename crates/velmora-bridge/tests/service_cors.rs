@@ -433,6 +433,13 @@ async fn negative_preflights_cache_unknown_buckets_and_missing_configs() {
         403
     );
     assert_eq!(calls(), 3);
+    // Another request of the isolate can read a clock a few ms behind.
+    rig.bridge.clock.advance_ms(-5);
+    assert_eq!(
+        rig.send(preflight(OBJECT, ORIGIN, "PUT", "")).await.status,
+        403
+    );
+    assert_eq!(calls(), 3);
     assert_eq!(put_doc(&rig, &signer).await.status, 200);
     assert_eq!(
         rig.send(preflight(OBJECT, ORIGIN, "PUT", "")).await.status,

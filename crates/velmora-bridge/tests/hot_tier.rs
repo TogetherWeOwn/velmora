@@ -3354,6 +3354,8 @@ mod open_counts {
         an_open_count_fails_no_direct_get_with_catalogue_permits: false, false, false;
         a_refused_count_fails_no_filled_get_and_is_reported: true, true, true;
         a_refused_count_fails_no_direct_get_and_is_reported: false, false, true;
+        a_refused_count_fails_no_filled_get_with_catalogue_permits: true, false, true;
+        a_refused_count_fails_no_direct_get_with_gate_permits: false, true, true;
     }
 }
 
