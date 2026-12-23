@@ -244,6 +244,35 @@ async fn a_catalogue_restored_to_one_replacement_keeps_the_next_on_record() {
     }
 }
 
+/// The catalogue is from between a swap and its `post` job, and the undo of
+/// after it is lost with the catalogue. The records then look as they do at
+/// any swap, so the proven plan goes live again, and an undo works again.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undo_that_a_restore_lost_can_be_made_again() {
+    let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
+    let o = r.lost_on_beta(&[("a", 237)]).await.remove(0);
+    let old = ids(&r.w.plan(&o).await);
+    while r.w.stage(&o).await != "post" {
+        r.step(&o).await;
+        r.carry(0).await;
+        r.carry(1).await;
+    }
+    let fresh = ids(&r.w.plan(&o).await);
+    let saved = r.save();
+    r.step(&o).await;
+    assert_eq!(r.admin("undo", &[r.live(&o).await]).await, ["undone"]);
+    r.recovers(&o, &old, "undone").await;
+
+    r.switch(&[]);
+    r.restore(saved).await;
+    r.step(&o).await;
+    assert_eq!(ids(&r.w.plan(&o).await), fresh);
+    assert!(r.w.has_safety(&o));
+    r.recovers(&o, &fresh, "restored").await;
+    assert_eq!(r.admin("undo", &[r.live(&o).await]).await, ["undone"]);
+    r.recovers(&o, &old, "undone again").await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_restored_row_past_its_post_job_leaves_the_newer_plan_on_record() {
     let mut r = relayed(&[("SCRUB_REPLAN", "on")]).await;
