@@ -55,6 +55,13 @@ impl TestSql {
         std::env::var_os("VELMORA_TEST_PG_URL").is_some()
     }
 
+    /// Whether each write first runs over both transports and is rolled back.
+    /// Beside another caller that compares two states of a table and changes
+    /// who comes first, so a test with callers at once has to step aside.
+    pub fn compares_transports() -> bool {
+        std::env::var_os("VELMORA_TEST_PG_DIFFERENTIAL").is_some()
+    }
+
     pub fn with_schema() -> Result<Self> {
         Self::open(true, true)
     }
@@ -223,6 +230,49 @@ impl Sql for TestSql {
             Self::Postgres(db) => {
                 Box::pin(db.differential(&stmts, false)).await;
                 db.sql.batch_unserialized(stmts).await
+            }
+        }
+    }
+
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_unserialized(sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_unserialized(sql, params).await
+            }
+        }
+    }
+
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_locking(table, sql, params).await
+            }
+        }
+    }
+
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        match self {
+            Self::Sqlite(db) => db.query_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], true)).await;
+                db.sql.query_locking(table, sql, params).await
             }
         }
     }

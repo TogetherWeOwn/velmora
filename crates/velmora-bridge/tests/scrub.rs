@@ -2692,7 +2692,7 @@ async fn cache_repair_during_gc(enqueue_fault: Option<Trip>, expected_obligation
         ));
         safety.delete(&key).await.unwrap();
         if let Some(fault) = enqueue_fault {
-            w.rig.trip().arm(2, fault);
+            w.rig.trip().arm(3, fault);
         }
         safety.hold_put_prefix.replace(None);
         old

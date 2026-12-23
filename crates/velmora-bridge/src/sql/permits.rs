@@ -66,6 +66,12 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
+/// The table that orders an acquire with every renewal: one counts the slots
+/// that the other keeps. An older Worker's acquire holds only the writer lock,
+/// but its UPDATE waits for this lock before it reads. A release needs no
+/// order: a count that misses it refuses, and never grants too much.
+const PERMITS: &str = "provider_permits";
+
 const fn ttl_ms(class: PermitClass) -> i64 {
     class.permit_secs() as i64 * 1000
 }
@@ -90,7 +96,7 @@ async fn seed<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig) -> Result<u64> {
 
 async fn seed_slots<S: Sql>(c: &SqlCatalog<S>, key: &str, conns: SqlValue) -> Result<u64> {
     c.sql
-        .exec(
+        .exec_unserialized(
             c.sql.dialect().pick(SEED_SLOTS, SEED_SLOTS_PG),
             &[text(key), conns],
         )
@@ -205,7 +211,7 @@ pub(super) async fn acquire_permit<S: Sql>(
         PermitClass::Background => c.sql.dialect().pick(TAKE_ASC, TAKE_ASC_PG),
     };
     for attempt in 0..2 {
-        let rows = c.sql.query(sql, &params).await?;
+        let rows = c.sql.query_locking(PERMITS, sql, &params).await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -248,7 +254,7 @@ async fn acquire_drill<S: Sql>(
         ms(now),
     ];
     for attempt in 0..2 {
-        let rows = c.sql.query(ACQUIRE_DRILL, &params).await?;
+        let rows = c.sql.query_locking(PERMITS, ACQUIRE_DRILL, &params).await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -266,7 +272,9 @@ async fn acquire_drill<S: Sql>(
 }
 
 async fn free_expired<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig, now: UnixMs) -> Result<()> {
-    c.sql.exec(REAP_EXPIRED, &[text(&p.id), ms(now)]).await?;
+    c.sql
+        .exec_locking(PERMITS, REAP_EXPIRED, &[text(&p.id), ms(now)])
+        .await?;
     Ok(())
 }
 
@@ -295,7 +303,7 @@ pub(super) async fn renew_permit<S: Sql>(
     now: UnixMs,
 ) -> Result<bool> {
     let (sql, params) = renew_stmt(p, now)?;
-    Ok(c.sql.exec(sql, &params).await? > 0)
+    Ok(c.sql.exec_locking(PERMITS, sql, &params).await? > 0)
 }
 
 pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {
@@ -309,7 +317,9 @@ pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt
 }
 
 pub(super) async fn release_permit<S: Sql>(c: &SqlCatalog<S>, p: &Permit) -> Result<()> {
-    c.sql.exec(RELEASE_PERMIT, &permit_params(p)?).await?;
+    c.sql
+        .exec_unserialized(RELEASE_PERMIT, &permit_params(p)?)
+        .await?;
     Ok(())
 }
 

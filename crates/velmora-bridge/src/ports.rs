@@ -89,6 +89,32 @@ pub trait Sql {
     ) -> Result<Vec<u64>> {
         self.batch(stmts).await
     }
+    /// [`Self::exec`] for a statement that needs no order with other writes:
+    /// it reads and writes one row of its own, or inserts rows in key order.
+    /// PostgreSQL runs it without the catalogue's writer lock.
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.exec(sql, params).await
+    }
+    /// [`Self::exec`] for a write whose order matters to other writes of
+    /// `table`, and to no other table. PostgreSQL orders it with all of them,
+    /// by that table's lock instead of the catalogue's writer lock.
+    async fn exec_locking(
+        &self,
+        _table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.exec(sql, params).await
+    }
+    /// [`Self::exec_locking`] for a write that returns rows.
+    async fn query_locking(
+        &self,
+        _table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.query(sql, params).await
+    }
     /// [`Self::query`] for a read that is asked right after a batch was
     /// refused: the read that finds out which guard refused it.
     ///
