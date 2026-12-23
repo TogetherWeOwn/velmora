@@ -258,17 +258,21 @@ pub(super) async fn renew_all<S: Sql>(
 ) -> Result<(bool, Vec<bool>)> {
     let mut stmts: Vec<Stmt> = Vec::with_capacity(permits.len() + 1);
     stmts.push((RENEW, lease_params(l, [ms(now.plus_ms(LEASE_MS))])?));
-    for p in permits {
-        stmts.push(super::permits::renew_stmt(p, now)?);
+    // In the order in which an acquire frees expired slots.
+    let mut order: Vec<usize> = (0..permits.len()).collect();
+    order.sort_by_key(|&i| (&permits[i].provider, permits[i].slot));
+    for &i in &order {
+        stmts.push(super::permits::renew_stmt(&permits[i], now)?);
     }
     let changed = c.sql.batch(stmts).await?;
     if changed.len() != permits.len() + 1 {
         return Err(BridgeError::Sql("renewal batch result count".into()));
     }
-    Ok((
-        changed[0] > 0,
-        changed[1..].iter().map(|n| *n > 0).collect(),
-    ))
+    let mut renewed = vec![false; permits.len()];
+    for (&i, n) in order.iter().zip(&changed[1..]) {
+        renewed[i] = *n > 0;
+    }
+    Ok((changed[0] > 0, renewed))
 }
 
 /// Moves the row to `to` and gives the lease up. Attempts and cursor

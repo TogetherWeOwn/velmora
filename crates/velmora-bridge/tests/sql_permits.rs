@@ -1305,10 +1305,25 @@ mod renewal_beside_an_acquire {
     use std::{future::Future, pin::pin, time::Duration};
 
     /// A Worker from before permits left the catalogue's writer lock, before an
-    /// acquire freed the expired permits of its pool, and before a renewal
-    /// looked for a later caller in it.
+    /// acquire freed the expired permits of its pool or locked the slot that it
+    /// takes, and before a renewal looked for a later caller in its pool.
     struct Older<'a>(&'a TestSql);
 
+    impl Older<'_> {
+        /// Sends `stmts` as that Worker does: it holds the writer lock alone.
+        async fn alone(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+            #[cfg(feature = "testkit-pg")]
+            if let Some(key) = self.0.postgres_lock_key() {
+                let lock = format!("SELECT pg_advisory_xact_lock('{key}'::bigint)");
+                let mut all = vec![(&*lock.leak(), Vec::new())];
+                all.extend(stmts);
+                return Ok(self.0.batch_unserialized(all).await?.split_off(1));
+            }
+            self.0.batch(stmts).await
+        }
+    }
+
+    const LOCKED: &str = " FOR UPDATE SKIP LOCKED";
     const RENEWAL: &str = "THEN ?4 ELSE ?6";
     const OLDER_RENEWAL: &str = "UPDATE provider_permits \
         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
@@ -1319,23 +1334,35 @@ mod renewal_beside_an_acquire {
             self.0.dialect()
         }
         async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-            self.0.query(sql, params).await
+            if !sql.contains(LOCKED) {
+                return self.0.query(sql, params).await;
+            }
+            // A batch returns no rows, so the slot it took is read after it.
+            let take: &'static str = sql.replacen(LOCKED, "", 1).leak();
+            if self.alone(vec![(take, params.to_vec())]).await? == [0] {
+                return Ok(Vec::new());
+            }
+            let taken = "SELECT slot, token FROM provider_permits \
+                WHERE provider_id = ?1 AND holder = ?2 AND lease_until = ?3";
+            self.0.query(taken, &params[..3]).await
         }
         async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-            if sql.contains(RENEWAL) {
-                return self.0.exec(OLDER_RENEWAL, &params[..6]).await;
-            }
+            let (sql, params) = match sql.contains(RENEWAL) {
+                true => (OLDER_RENEWAL, &params[..6]),
+                false => (sql, params),
+            };
             if sql.contains("pool = ?3") && params[2] != SqlValue::Null {
                 return Ok(0);
             }
-            self.0.exec(sql, params).await
+            let sql: &'static str = sql.to_owned().leak();
+            Ok(self.alone(vec![(sql, params.to_vec())]).await?[0])
         }
         async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
             for (sql, params) in stmts.iter_mut().filter(|(sql, _)| sql.contains(RENEWAL)) {
                 *sql = OLDER_RENEWAL;
                 params.truncate(6);
             }
-            self.0.batch(stmts).await
+            self.alone(stmts).await
         }
     }
 
@@ -1479,5 +1506,38 @@ mod renewal_beside_an_acquire {
         let both = "ask first, old renewal, old ask: renewed true, granted true, 2 held";
         let older = ["pool", "background pool"].map(|limit| format!("{limit}, {both}"));
         assert_eq!(broken, older);
+    }
+
+    /// A provider without a pool or an address limit, while the late renewal of
+    /// one slot is not committed yet: each other slot is given out, and the next
+    /// caller is refused, before that renewal ends.
+    #[tokio::test]
+    async fn an_acquire_does_not_wait_for_a_late_renewal() {
+        if !TestSql::postgres_selected() || TestSql::compares_transports() {
+            return;
+        }
+        for (class, free) in [
+            (PermitClass::Read, 2),
+            (PermitClass::Background, 1),
+            (PermitClass::Drill, 1),
+        ] {
+            let c = catalog();
+            let p = with_drill(provider("p", 3), 2);
+            c.seed_permits(std::slice::from_ref(&p)).await.unwrap();
+            let first = c.acquire_permit(&p, class, "first", T0).await.unwrap();
+            let first = first.unwrap();
+            let ends = i64::from(class.permit_secs()) * 1000;
+            let now = T0.plus_ms(ends + 1);
+            let ask = || async {
+                let mut given = 0;
+                while c.acquire_permit(&p, class, "second", now).await?.is_some() {
+                    given += 1;
+                }
+                let ended = c.sql.fixture_query("SELECT 1 FROM gate", &[]).await?;
+                Ok(given == free && ended.is_empty())
+            };
+            let renewal = renew(&c, &first, T0.plus_ms(ends - 1));
+            assert_eq!(in_order(&c, renewal, ask).await, (true, true), "{class:?}");
+        }
     }
 }

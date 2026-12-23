@@ -2675,6 +2675,9 @@ async fn renew_all_renews_the_lease_and_each_permit_on_its_own() {
         c.renew_all(&lease, &permits, t1).await.unwrap(),
         (true, vec![false, true])
     );
+    let turned = [permits[1].clone(), permits[0].clone()];
+    let (_, renewed) = c.renew_all(&lease, &turned, t1).await.unwrap();
+    assert_eq!(renewed, [true, false], "in the order asked");
 
     let t2 = t1.plus_ms(LEASE_MS + 1);
     assert!(c

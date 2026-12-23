@@ -713,11 +713,12 @@ impl Sql for FailSql {
     async fn query_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query_locking(table, sql, params), params)
-            .await
+        let sent = self.inner.query_locking(table, names, sql, params);
+        self.faulted_query(sql, sent, params).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.faulted_exec(sql, self.inner.exec(sql, params)).await
@@ -725,11 +726,12 @@ impl Sql for FailSql {
     async fn exec_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_locking(table, sql, params))
-            .await
+        let sent = self.inner.exec_locking(table, names, sql, params);
+        self.faulted_exec(sql, sent).await
     }
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.faulted_exec(sql, self.inner.exec_unserialized(sql, params))

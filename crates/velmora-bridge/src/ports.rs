@@ -94,12 +94,14 @@ pub trait Sql {
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.exec(sql, params).await
     }
-    /// [`Self::exec`] for a write whose order matters to other writes of
-    /// `table`, and to no other table. PostgreSQL orders it with all of them,
-    /// by that table's lock instead of the catalogue's writer lock.
+    /// [`Self::exec`] for a write whose order matters only to the writes of
+    /// `table` that have one of its `names`, and to those of an older Worker.
+    /// PostgreSQL orders it with these instead of every catalogue write. A row
+    /// that two writes both change is theirs to order.
     async fn exec_locking(
         &self,
         _table: &'static str,
+        _names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
@@ -109,6 +111,7 @@ pub trait Sql {
     async fn query_locking(
         &self,
         _table: &'static str,
+        _names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {

@@ -171,7 +171,7 @@ const COUNT_ROWS: &str = "INSERT INTO m(n, t) \
     SELECT count(*), '1' FROM m, pg_sleep(0.05) RETURNING n";
 
 #[tokio::test]
-async fn a_table_lock_orders_the_writes_of_its_table_and_ignores_w1() {
+async fn writes_with_a_name_in_common_follow_each_other_and_no_other_write() {
     for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
         let Some(s) = schema().await else { return };
         let pg = s.pg(Direct(s.config()), write_tx);
@@ -181,43 +181,72 @@ async fn a_table_lock_orders_the_writes_of_its_table_and_ignores_w1() {
             s.lock_key
         );
         holder.batch_execute(&w1).await.unwrap();
-        let adds = (0..5).map(|_| pg.query_locking("m", COUNT_ROWS, &[]));
-        let mut seen = Vec::new();
-        for added in futures_util::future::join_all(adds).await {
-            seen.push(added.unwrap()[0][0].clone());
+        // The first five beside an older Worker's catalogue write, then alone.
+        for from in [0, 5] {
+            let names = [["a", "b"], ["b", "a"], ["c", "b"], ["b", "c"], ["b", "b"]];
+            let adds = names
+                .iter()
+                .map(|names| pg.query_locking("m", names, COUNT_ROWS, &[]));
+            let mut seen = Vec::new();
+            for added in futures_util::future::join_all(adds).await {
+                seen.push(added.unwrap()[0][0].clone());
+            }
+            seen.sort_by_key(|n| format!("{n:?}"));
+            let each = [0, 1, 2, 3, 4].map(|n| int(from + n));
+            assert_eq!(seen, each, "{write_tx:?}");
+            assert_eq!(pg.exec_unserialized(COUNT, &[int(0)]).await.unwrap(), 1);
+            holder.batch_execute("ROLLBACK").await.unwrap();
         }
-        seen.sort_by_key(|n| format!("{n:?}"));
-        assert_eq!(seen, [0, 1, 2, 3, 4].map(int), "{write_tx:?}");
-        assert_eq!(pg.exec_unserialized(COUNT, &[int(0)]).await.unwrap(), 1);
+
+        // One that waits for a row holds up its names, and nothing else.
+        const ROW: &str = "INSERT INTO m(n, t) VALUES (100, '1') RETURNING n";
+        holder.batch_execute("BEGIN").await.unwrap();
+        holder.batch_execute(ROW).await.unwrap();
+        let mut open = Box::pin(pg.query_locking("m", &["a", "b"], ROW, &[]));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut open).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        let other = pg.query_locking("m", &["c"], COUNT_ROWS, &[]).await;
+        assert_eq!(other.unwrap(), [[int(10)]], "{write_tx:?}");
+        assert_eq!(pg.exec(COUNT, &[int(0)]).await.unwrap(), 1);
+        let mut same = Box::pin(pg.query_locking("m", &["b"], COUNT_ROWS, &[]));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut same).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
         holder.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(open.await.unwrap(), [[int(100)]], "{write_tx:?}");
+        assert_eq!(same.await.unwrap(), [[int(12)]], "{write_tx:?}");
 
         // A write of the table under W1, as an older Worker sends it.
-        let row = format!("{w1}; INSERT INTO m(n, t) VALUES (5, '1')");
+        let row = format!("{w1}; INSERT INTO m(n, t) VALUES (13, '1')");
         holder.batch_execute(&row).await.unwrap();
-        let mut waiting = Box::pin(pg.query_locking("m", COUNT_ROWS, &[]));
+        let mut waiting = Box::pin(pg.query_locking("m", &["a"], COUNT_ROWS, &[]));
         let held = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
         assert!(held.is_err(), "{write_tx:?}: {held:?}");
         holder.batch_execute("COMMIT").await.unwrap();
-        assert_eq!(waiting.await.unwrap(), [[int(6)]], "{write_tx:?}");
+        assert_eq!(waiting.await.unwrap(), [[int(14)]], "{write_tx:?}");
 
         const TAKEN: &str = "INSERT INTO m(n, t) VALUES (0, '1') RETURNING n";
-        let locking = pg.query_locking("m", TAKEN, &[]).await.map(|_| vec![]);
+        let locking = pg
+            .query_locking("m", &["a"], TAKEN, &[])
+            .await
+            .map(|_| vec![]);
         let alone = pg.exec_unserialized(TAKEN, &[]).await.map(|n| vec![n]);
         for r in [locking, alone] {
             assert!(is(&r, "pg: constraint violation"), "{write_tx:?}: {r:?}");
         }
-        let update = "BEGIN; UPDATE m SET t = t";
-        holder.batch_execute(update).await.unwrap();
-        let r = pg.query_locking("m", COUNT_ROWS, &[]).await;
+        let update = format!("{w1}; UPDATE m SET t = t");
+        holder.batch_execute(&update).await.unwrap();
+        let r = pg.query_locking("m", &["a"], COUNT_ROWS, &[]).await;
         assert!(is(&r.map(|_| vec![]), "pg: overloaded"), "{write_tx:?}");
-        assert_eq!(s.count("m").await, 7);
+        assert_eq!(s.count("m").await, 15);
 
-        let mut left = Box::pin(pg.query_locking("m", COUNT_ROWS, &[]));
+        let mut left = Box::pin(pg.query_locking("m", &["a"], COUNT_ROWS, &[]));
         let held = tokio::time::timeout(Duration::from_millis(300), &mut left).await;
         assert!(held.is_err(), "{write_tx:?}: {held:?}");
         drop(left);
         holder.batch_execute("ROLLBACK").await.unwrap();
-        pg.query_locking("m", COUNT_ROWS, &[]).await.unwrap();
+        pg.query_locking("m", &["a"], COUNT_ROWS, &[])
+            .await
+            .unwrap();
     }
 }
 
