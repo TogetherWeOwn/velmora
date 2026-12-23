@@ -2282,7 +2282,7 @@ async fn a_session_holds_no_more_than_fits_with_its_connection() {
     while take(&c, &w, &p, JOB, "job-1").await.is_some() {
         taken += 1;
     }
-    assert!((64..1999).contains(&taken), "{taken} slots on one session");
+    assert!((64..=1998).contains(&taken), "{taken} slots on one session");
     let kept = serde_json::to_string(&w.sockets.borrow()["permits:all:0"])
         .unwrap()
         .len();

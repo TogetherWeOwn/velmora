@@ -736,7 +736,7 @@ where
             Ok((true, held)) => held.len() == permits.len() && held.iter().all(|h| *h),
             Err(_) => false,
         };
-        let in_time = (0..KEEP_EVERY_MS).contains(&(self.clock.now().0 - now.0));
+        let in_time = self.clock.now().own_wait_under(now, KEEP_EVERY_MS);
         Ok((confirmed && in_time).then_some(now))
     }
 
@@ -1872,7 +1872,7 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
                 }
                 let fresh = state
                     .kept_at
-                    .is_some_and(|at| (0..KEEP_EVERY_MS).contains(&(now.0 - at.0)));
+                    .is_some_and(|at| now.own_wait_under(at, KEEP_EVERY_MS));
                 if fresh {
                     return match state.sockets[slot].permit {
                         Some(_) => Ok(()),

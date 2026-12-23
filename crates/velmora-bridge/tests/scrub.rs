@@ -768,8 +768,8 @@ async fn enrollment_spreads_first_checks_and_preserves_existing_clocks() {
     for o in [&a, &b] {
         for name in ["alpha", "beta"] {
             let (stat, full) = w.clocks(o, name).await;
-            assert!((now..now.plus_secs(30 * DAY_SECS)).contains(&stat));
-            assert!((now..now.plus_secs(90 * DAY_SECS)).contains(&full));
+            assert!(stat >= now && stat < now.plus_secs(30 * DAY_SECS));
+            assert!(full >= now && full < now.plus_secs(90 * DAY_SECS));
         }
     }
     let c = &w.bridge().catalog;
@@ -4600,7 +4600,7 @@ async fn without_verified_bytes_a_wrong_safety_object_is_uncounted_and_kept() {
     );
     let bad = get("bytes=480000-520000").await;
     assert!(
-        !(200..300).contains(&bad.status),
+        !(200..=299).contains(&bad.status),
         "a range on the bad chunk is refused: {}",
         bad.status
     );
@@ -6258,7 +6258,7 @@ async fn switching_full_reads_off_and_on_moves_the_enrolled_deadlines() {
     w.scrub().await;
     for backbone in ["alpha", "beta"] {
         let full = w.clocks(&o, backbone).await.1;
-        assert!((start..start.plus_secs(90 * DAY_SECS)).contains(&full));
+        assert!(full >= start && full < start.plus_secs(90 * DAY_SECS));
     }
 
     cfg_mut(&mut w).scrub.full_interval_days = None;
@@ -6277,7 +6277,7 @@ async fn switching_full_reads_off_and_on_moves_the_enrolled_deadlines() {
     for backbone in ["alpha", "beta"] {
         let full = w.clocks(&o, backbone).await.1;
         assert!(
-            (now..now.plus_secs(90 * DAY_SECS)).contains(&full),
+            full >= now && full < now.plus_secs(90 * DAY_SECS),
             "{backbone}: {full:?}"
         );
     }
@@ -6450,7 +6450,7 @@ async fn sample_miss_is_repaired(packed: bool) {
         .expect("beta sampled");
     assert!(lacking.ends_with("result=lacking"), "{lacking}");
     let age = posted_age_days(lacking);
-    assert!((100.0..101.0).contains(&age), "{age}");
+    assert_eq!(age.floor(), 100.0, "{age}");
     let miss = alerts()
         .into_iter()
         .find(|a| a.starts_with("scrub-sample-miss "))

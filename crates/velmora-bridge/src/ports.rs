@@ -611,7 +611,7 @@ impl Lease {
     /// between any two renewals; every write of the job is fenced by
     /// the token whatever its renewals say.
     pub fn fresh_at(&self, now: UnixMs) -> bool {
-        (0..crate::post::KEEP_EVERY_MS).contains(&(now.0 - self.claimed_at.0))
+        now.own_wait_under(self.claimed_at, crate::post::KEEP_EVERY_MS)
     }
 }
 

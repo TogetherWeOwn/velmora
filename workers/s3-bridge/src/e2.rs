@@ -45,7 +45,7 @@ fn fits(have: usize, more: usize, most: usize) -> bool {
 }
 
 fn probe_audit_code(response: &HttpResponse) -> bool {
-    (400..500).contains(&response.status)
+    matches!(response.status, 400..=499)
         && response.status != 429
         && !response.headers.iter().any(|(name, _)| name == CODE_HEADER)
 }

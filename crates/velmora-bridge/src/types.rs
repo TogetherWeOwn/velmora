@@ -131,6 +131,14 @@ impl UnixMs {
     pub fn within(self, at: UnixMs, window: i64) -> bool {
         self.0.saturating_sub(at.0).saturating_abs() < window
     }
+
+    /// For a `since` this same invocation read from its own clock. A clock
+    /// that went back says nothing about how long the wait was, so a negative
+    /// age counts as too long. For any other time use [`Self::within`].
+    pub fn own_wait_under(self, since: UnixMs, limit: i64) -> bool {
+        let waited = self.0.saturating_sub(since.0);
+        waited >= 0 && waited < limit
+    }
 }
 
 impl UnixSecs {
@@ -2317,5 +2325,13 @@ mod tests {
         assert!(!now.within(UnixMs(i64::MAX), 10_000));
         assert!(!UnixMs(i64::MIN).within(UnixMs(i64::MAX), 10_000));
         assert!(!UnixMs(i64::MAX).within(UnixMs(i64::MIN), 10_000));
+    }
+
+    #[test]
+    fn a_clock_that_went_back_ends_an_own_wait() {
+        let now = UnixMs(1_762_992_000_123);
+        for (since, under) in [(0, true), (-9_999, true), (-10_000, false), (1, false)] {
+            assert_eq!(now.own_wait_under(now.plus_ms(since), 10_000), under);
+        }
     }
 }

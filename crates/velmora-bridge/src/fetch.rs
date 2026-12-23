@@ -196,8 +196,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             Some(secs) => i64::from(secs) * 1000,
         };
         let fresh = self.kept.is_some_and(|(at, leased)| {
-            (0..every).contains(&(now.0 - at.0))
-                && (leased || lease.is_none_or(|l| l.fresh_at(now)))
+            now.own_wait_under(at, every) && (leased || lease.is_none_or(|l| l.fresh_at(now)))
         });
         if fresh {
             return Ok(());
