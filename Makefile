@@ -4,7 +4,7 @@ TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test test-postgres deny build check check-changed staged
 
 setup:
 	cargo fetch --locked
@@ -24,6 +24,9 @@ typecheck:
 
 test:
 	cargo test --workspace --locked $(TEST_ARGS)
+
+test-postgres:
+	bash scripts/test-postgres.sh $(TEST_ARGS)
 
 deny:
 	cargo deny check
