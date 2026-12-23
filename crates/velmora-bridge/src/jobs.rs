@@ -1208,8 +1208,7 @@ where
             return None;
         }
         let recent = |rows: &HotRows| {
-            hot_time(rows, "hot_ctl_at")
-                .is_some_and(|at| at <= now && now.0.saturating_sub(at.0) < HOT_CTL_EVERY_MS)
+            hot_time(rows, "hot_ctl_at").is_some_and(|at| now.within(at, HOT_CTL_EVERY_MS))
         };
         match self.hot_ctl_rows(&["hot_ctl_at"]).await {
             Ok(rows) if recent(&rows) => return None,

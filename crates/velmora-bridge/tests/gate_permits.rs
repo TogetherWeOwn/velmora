@@ -1101,6 +1101,31 @@ async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     assert!(new.renew_permit(&c1, w.now()).await.unwrap());
 }
 
+/// Each call brings the time of its own clock, so the next one can bring a little less.
+#[tokio::test]
+async fn a_call_whose_clock_is_a_moment_behind_does_not_ask_for_the_slots_again() {
+    let w = World::new();
+    let p = provider("p", 1);
+    let providers = [p.clone()];
+    let old = w.old_catalog();
+    old.seed_permits(&providers).await.unwrap();
+    let new = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    take(&old, &w, &p, JOB, "old-job").await.unwrap();
+    for (passed, asks, why) in [
+        (0, true, "the first call"),
+        (-5, false, "asked a moment ahead of this clock"),
+        (5 - SEIZE_EVERY_MS, true, "a clock that jumped back"),
+        (SEIZE_EVERY_MS - 1, false, "asked not long ago"),
+        (1, true, "asked long ago"),
+    ] {
+        w.pass(passed);
+        *w.db.1.borrow_mut() = Some(Vec::new());
+        assert!(take(&new, &w, &p, JOB, "new-job").await.is_none(), "{why}");
+        let sent = w.db.1.borrow_mut().take().unwrap();
+        assert_eq!(!sent.is_empty(), asks, "{why}: {sent:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_pool_changes_hands_as_a_whole() {
     let w = World::new();
