@@ -256,6 +256,13 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.gc_mode, GcMode::Off);
     assert_eq!(cfg.hot_cap_bytes, 100 * 1024 * 1024 * 1024);
     assert_eq!(cfg.hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
+    assert_ne!(
+        cfg.hot_ctl.mode,
+        velmora_bridge::config::HotCtlMode::Adaptive,
+        "production proposes sizes and applies none"
+    );
+    assert_eq!(cfg.hot_ctl.min_bytes, 10 << 30);
+    assert_eq!(cfg.hot_ctl.max_bytes, Some(100 << 30));
     let expected_maintenance = match prod["MAINTENANCE"].as_str() {
         "off" => Maintenance::Off,
         "restore" => Maintenance::Restore,
