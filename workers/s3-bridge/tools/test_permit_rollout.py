@@ -288,6 +288,10 @@ class DeployJobTest(unittest.TestCase):
                     by_hand = Rehearsal(self, serving, rule).check(serving, target)
                     self.assertEqual((by_hand.returncode, by_hand.stdout), (1, ""), by_hand.stderr)
                     self.assertIn("lease times", by_hand.stderr)
+        # Both have 180 s, only one has the pool rule, and the live guard reckons with 120 s.
+        for serving, rule in ((OLD_180, True), (NEW_180, False)):
+            with self.subTest(serving=serving):
+                self.assert_refused_before_the_deploy(self.rehearse(serving, rule, permit_secs=180), "other lease times than the guard")
 
     def test_the_first_worker_with_the_rule_deploys_and_rolls_back_over_a_live_guard(self):
         for serving, build in ((OLD, True), (NEW, False), ([(48, OLD), (2, SECRET_PUT)], True)):
@@ -615,6 +619,7 @@ class RemovalTest(unittest.TestCase):
         self.announce()
         writer = subprocess.Popen(["psql", "-XqAt", "-d", self.database], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                   env=self.libpq_env())
+        self.addCleanup(writer.kill)  # A test that fails here must not leave its lock to the next one.
         writer.stdin.write("BEGIN; LOCK TABLE provider_permits IN ROW EXCLUSIVE MODE; SELECT 'open';\n")
         writer.stdin.flush()
         self.assertEqual(writer.stdout.readline(), "open\n")
