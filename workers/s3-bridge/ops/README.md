@@ -2836,8 +2836,17 @@ more reads `capped_at_max` and never proposes a larger cache.
   The status keeps only the latest one, and the Worker's log line for
   each decision is not retained. Record the status every hour to keep a
   history.
-- The first decision after a switch reads `hold_err`. It stores a
-  baseline sample and proposes nothing.
+- A decision with valid inputs and no stored sample reads `hold_err`.
+  It stores a baseline sample and proposes nothing.
+
+Each decision turns the counts since the stored sample into daily
+rates. Fixed mode pauses counting and makes no decisions, but it leaves
+the stored sample and proposal in place. After a return to shadow, the
+next decision divides the counts by the whole time since that sample,
+the uncounted fixed period included. It can propose a shrink at once,
+with reason `idle` or `shrink` and `ctl.reads_day` far below the real
+reads. The rates are averages over past decisions, so that low estimate
+also weighs on the proposals that follow.
 
 Reads are counted in each isolate and sent in batches. When a batch
 fails or its answer is lost, the counter `hotc_unsure` in `meta` goes
@@ -2847,12 +2856,18 @@ runtime evicts are lost without a trace, so a proposal can be too low.
 
 Held copies are not in the measured set. While `SAFETY_MIN_AGE_SECS`
 holds new uploads, their bytes are left out but their reads are not,
-so proposals made in that time can be far below the size needed. Do not
-size the cache from them.
+so proposals made in that time can be far below the size needed.
+Proposals can also stay low after the hold ends and the released
+copies join the measured set.
+
+Disregard a proposal that a return from fixed or held copies can bias.
+Use it only when representative, continuous measurements support it:
+hourly status records over normal traffic, with no fixed period and no
+`hold_unsure` among them.
 
 To stop proposing, set `HOT_CAP_MODE = "fixed"` in `wrangler.toml` and
-deploy. Fixed mode ignores the stored proposal and stops counting, so
-nothing needs cleaning up.
+deploy. Fixed mode ignores the stored state, so nothing needs cleaning
+up. It keeps that state, and a later return to shadow starts from it.
 
 Before `adaptive` is ever deployed, check the stored state:
 
