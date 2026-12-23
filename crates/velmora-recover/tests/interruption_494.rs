@@ -35,14 +35,13 @@ use velmora_kit as kit;
 use velmora_test_nntp::{ServerConfig, TestNntpServer, UserConfig};
 
 type KekVersion = (u32, [u8; 32]);
-type AccessKey = (&'static str, &'static str);
 
 const KEK_1: KekVersion = (1, [0x11; 32]);
 const KEK_2: KekVersion = (2, [0x22; 32]);
 const WRONG_KEK: KekVersion = (1, [0x33; 32]);
-const OWNER: AccessKey = ("AKVLOWNER00000000001", "invented-owner-secret-0000000001");
-const READER: AccessKey = ("AKVLREADER0000000001", "invented-reader-secret-000000001");
-const REVOKED: AccessKey = ("AKVLREVOKED000000001", "invented-revoked-secret-00000001");
+const OWNER: &str = "AKVLOWNER00000000001";
+const READER: &str = "AKVLREADER0000000001";
+const REVOKED: &str = "AKVLREVOKED000000001";
 const POSTER: (&str, &str) = ("poster", "invented-poster-password");
 
 const BUCKETS: [&str; 3] = ["vault", "shelf", "empty"];
@@ -274,7 +273,7 @@ impl World {
         body: &[u8],
     ) -> Resp {
         self.rig.bridge.clock.advance_ms(1_000);
-        let owner = Signer::new(OWNER.0, OWNER.1);
+        let owner = Signer::new(OWNER, secret());
         self.rig
             .call(&owner, method, target, query, headers, body)
             .await
@@ -313,8 +312,8 @@ impl World {
         self.rig.send(req).await
     }
 
-    async fn issue(&self, (id, secret): AccessKey, grants: &[(&str, Perm)]) {
-        self.rig.key(id, secret, KeyStatus::Active).await;
+    async fn issue(&self, id: &str, grants: &[(&str, Perm)]) {
+        self.rig.key(id, secret(), KeyStatus::Active).await;
         for (bucket, perm) in grants {
             let found = self.rig.bridge.catalog.bucket_by_name(bucket).await;
             self.rig.grant(id, &found.unwrap().unwrap(), *perm).await;
@@ -327,7 +326,7 @@ impl World {
         self.issue(READER, &[("vault", Perm::Ro)]).await;
     }
 
-    async fn revoke(&self, (id, _): AccessKey) {
+    async fn revoke(&self, id: &str) {
         self.admin(Method::Delete, &format!("/keys/{id}"), json!({}))
             .await
             .expect(204);
@@ -335,8 +334,8 @@ impl World {
 
     async fn view(&self) -> String {
         let mut out = String::new();
-        for (who, (id, secret)) in [("owner", OWNER), ("reader", READER), ("revoked", REVOKED)] {
-            let signer = Signer::new(id, secret);
+        for (who, id) in [("owner", OWNER), ("reader", READER), ("revoked", REVOKED)] {
+            let signer = Signer::new(id, secret());
             let mut access = Vec::new();
             for bucket in BUCKETS {
                 let list = format!("/{bucket}");
