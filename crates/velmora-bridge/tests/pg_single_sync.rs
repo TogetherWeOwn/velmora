@@ -69,6 +69,18 @@ async fn a_write_transaction_is_one_request_with_one_sync() {
 }
 
 #[tokio::test]
+async fn an_exec_is_one_request_with_one_sync() {
+    let Some(s) = schema().await else { return };
+    let (proxy, pg) = proxied(&s, Fault::None).await;
+    assert_eq!(pg.exec(INSERT, &[int(1)]).await.unwrap(), 1);
+    assert_eq!(s.count("m").await, 1);
+    let trace = proxy.trace.lock().unwrap();
+    assert_eq!(trace.single_syncs, 1);
+    assert_eq!(trace.syncs, 1, "one Sync for the whole transaction");
+    assert_eq!(trace.queries, 0, "no simple query on the success path");
+}
+
+#[tokio::test]
 async fn a_guard_at_statement_k_is_a_refusal_and_leaves_no_rows() {
     let Some(s) = schema().await else { return };
     let pg = s.pg(Direct(s.config()), WriteTx::SingleSync);
