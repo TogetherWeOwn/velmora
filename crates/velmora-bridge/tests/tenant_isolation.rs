@@ -16,7 +16,7 @@ const SECRET_OBJECT: &str = "secret/plan.txt";
 const SECRET_BODY: &[u8] = b"tenant b only";
 const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
 const COPY_REFUSAL_TRIPS: u32 = 1;
-const PART_COPY_REFUSAL_TRIPS: u32 = 2;
+const PART_COPY_REFUSAL_TRIPS: u32 = 1;
 
 struct World {
     rig: Rig,

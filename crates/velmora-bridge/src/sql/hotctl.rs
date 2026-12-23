@@ -44,6 +44,8 @@ pub(super) async fn shape<S: Sql>(c: &SqlCatalog<S>) -> Result<HotShape> {
     })
 }
 
+/// Adds the counts, always in this order of keys: concurrent adds take the
+/// row locks one after another and cannot deadlock.
 pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, counters: &Counters) -> Result<()> {
     let mut stmts = Vec::new();
     let counts = [(HIT_KEY, counters.hit), (UNSURE_KEY, counters.unsure)]
@@ -56,7 +58,7 @@ pub(super) async fn add<S: Sql>(c: &SqlCatalog<S>, counters: &Counters) -> Resul
         }
     }
     if !stmts.is_empty() {
-        c.sql.batch(stmts).await?;
+        c.sql.batch_unserialized(stmts).await?;
     }
     Ok(())
 }
