@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import call, patch
+from urllib.parse import parse_qsl, urlsplit
 
 import deploy
 
@@ -58,6 +59,31 @@ class CollectorRollbackTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, "different collector release"):
                 deploy.deploy(name, stage=False)
         wrangler.assert_called_once_with(name, "deploy", "--message", "release")
+
+
+class PrivateCollectorTests(unittest.TestCase):
+    def test_a_domain_of_the_collector_is_found_when_the_account_has_more_than_one_answer_shows(self):
+        name = deploy.PRODUCTION
+        stream = {"enabled": True, "persist": True, "head_sampling_rate": 1, "invocation_logs": False}
+        script = f"workers/scripts/{name}"
+        answers = {
+            f"{script}/settings": {"bindings": [], "observability": {
+                "enabled": True, "redact_query_string": True, "logs": stream, "traces": stream}},
+            f"{script}/subdomain": {"enabled": False, "previews_enabled": False},
+            f"{script}/deployments": {"deployments": [{"versions": [{"version_id": "0" * 32, "percentage": 100}]}]},
+        }
+        for domains, private in ((["other"] * 20, True), (["other"] * 20 + [name], False)):
+            def api(path, **_):
+                if not path.startswith("workers/domains"):
+                    return answers[path]
+                service = dict(parse_qsl(urlsplit(path).query)).get("service")
+                return [{"service": each} for each in domains if service in (None, each)][:20]
+            with self.subTest(private=private), patch.object(deploy, "api", api):
+                if private:
+                    deploy.verify(name)
+                else:
+                    with self.assertRaisesRegex(deploy.DeployError, "did not match the private"):
+                        deploy.verify(name)
 
 
 class SettingsTests(unittest.TestCase):

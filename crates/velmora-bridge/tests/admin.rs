@@ -1469,9 +1469,8 @@ async fn a_drill_waits_for_a_slot_then_slows_down() {
                 assert!(r.text().contains("SlowDown"));
                 let waited = fx.bridge.clock.now().0 - started.0;
                 assert!(
-                    (i64::from(COLD_WAIT_MS)
-                        ..i64::from(COLD_WAIT_MS + COLD_POLL_MS + COLD_JITTER_MS))
-                        .contains(&waited),
+                    waited >= i64::from(COLD_WAIT_MS)
+                        && waited < i64::from(COLD_WAIT_MS + COLD_POLL_MS + COLD_JITTER_MS),
                     "waited {waited} ms"
                 );
             }

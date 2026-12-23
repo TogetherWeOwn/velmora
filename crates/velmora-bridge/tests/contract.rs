@@ -2013,7 +2013,7 @@ async fn contract_compiles_against_fakes() {
             body: Body::Empty,
         })
         .await;
-    assert!((200..600).contains(&resp.status));
+    assert!((200..=599).contains(&resp.status));
 }
 
 #[test]

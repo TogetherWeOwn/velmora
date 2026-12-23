@@ -78,7 +78,7 @@ def verify(name, expected_version=None):
     endpoints = api(f"{script}/subdomain")
     if (settings.get("bindings") != [] or settings.get("logpush")
             or endpoints["enabled"] or endpoints["previews_enabled"]
-            or any(domain["service"] == name for domain in api("workers/domains"))
+            or any(domain["service"] == name for domain in api(f"workers/domains?service={name}"))
             or not obs.get("enabled") or not obs.get("redact_query_string")
             or not logs.get("enabled") or logs.get("invocation_logs") is not False
             or not traces.get("enabled")

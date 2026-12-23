@@ -985,7 +985,7 @@ async fn a_lasting_refusal_never_spends_an_attempt() {
     let outbox = rig.bridge.catalog.outbox(&s.extent);
     assert_eq!((outbox.attempts, &outbox.last_error), (0, &None));
     assert_eq!(nntp.dials_to("p0") - before, probes);
-    assert!((30..45).contains(&probes), "{probes}");
+    assert!((30..=44).contains(&probes), "{probes}");
     assert_eq!(rig.load(0).await.fault, Some(ProviderFault::LoginRefused));
 
     rig.servers[0].set_limit_reply(None).await;

@@ -1173,7 +1173,7 @@ async fn fresh_job_reports_where_its_budget_went() {
     assert_eq!(timing.plan_checks, copied);
     assert!(timing.generation_ms > 0);
     assert_eq!((timing.queue_sends, timing.queue_ms), (1, 80));
-    assert!((20_000..21_000).contains(&timing.job_ms), "{timing:?}");
+    assert!((20_000..=20_999).contains(&timing.job_ms), "{timing:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3296,7 +3296,7 @@ async fn article_plans_count_against_the_bound_of_a_job() {
     let first = w.copier().step(UnixMs(NOW), "").await.unwrap();
     assert!(first.next.is_some());
     let did = first.counts.copied as usize;
-    assert!((JOB_COPIES - 36..JOB_COPIES + 36).contains(&did), "{did}");
+    assert!((JOB_COPIES - 36..=JOB_COPIES + 35).contains(&did), "{did}");
     assert_eq!(w.e2.puts(), did);
     let counts = w.pass().await;
     assert_eq!(counts.copied as usize + did, 600);
@@ -4625,15 +4625,17 @@ async fn what_the_sweep_and_the_hints_missed_in_an_outage_is_caught_by_the_walk(
     assert!(w.e2.log.borrow().len() > asked);
     w.safety.lose(WANT_KEY);
     for (made, cursor) in [(NOW + 20 * 60_000, &first), (NOW + 21 * 60_000, &second)] {
-        w.clock.set(UnixMs(made + HINT_RETRY_MS - 1));
-        let (outcome, _, _) = w.copier().run_job(&w.jobs, pass, cursor).await;
-        assert_eq!(outcome, again);
-        assert_eq!(time_at(&w, WANT_KEY).await, None);
+        for young in [-1, HINT_RETRY_MS - 1] {
+            w.clock.set(UnixMs(made + young));
+            let (outcome, _, _) = w.copier().run_job(&w.jobs, pass, cursor).await;
+            assert_eq!(outcome, again, "{young} ms after it was made");
+            assert_eq!(time_at(&w, WANT_KEY).await, None);
+        }
         w.clock.set(UnixMs(made + HINT_RETRY_MS));
         let (outcome, _, why) = w.copier().run_job(&w.jobs, pass, cursor).await;
         assert_eq!((outcome, why), (JobOutcome::Ack, Some(down)));
         let wanted: i64 = time_at(&w, WANT_KEY).await.unwrap().parse().unwrap();
-        assert!((0..60_000).contains(&(wanted - made - HINT_RETRY_MS)));
+        assert!((0..=59_999).contains(&(wanted - made - HINT_RETRY_MS)));
         w.safety.lose(WANT_KEY);
     }
     assert!(w.jobs.take().is_empty());
@@ -4898,11 +4900,12 @@ async fn any_saved_time_of_the_walk_is_safe() {
         assert_eq!(walks(&w, NOW).await, goes, "{place:?} {began:?}");
     }
 
-    let held: [(&[u8], bool); 7] = [
+    let held: [(&[u8], bool); 8] = [
         (&t(NOW), true),
         (&t(NOW - HINT_PAUSE_MS + 1), true),
         (&t(NOW - HINT_PAUSE_MS), false),
-        (&t(NOW + 1), false),
+        (&t(NOW + 1), true),
+        (&t(NOW + HINT_PAUSE_MS), false),
         (&far, false),
         (b"down", false),
         (&long, false),

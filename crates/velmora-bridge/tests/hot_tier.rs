@@ -1189,6 +1189,34 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     );
 }
 
+/// Two dispatches read separate clocks, so the later one can read a little less.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dispatch_whose_clock_is_a_moment_behind_does_not_decide_again() {
+    use velmora_bridge::config::HotCtlMode;
+    let hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = HotCtlMode::Adaptive;
+        cfg.hot_cap_bytes = 100 * GIB;
+    })
+    .await;
+    hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    hot.bridge().clock.advance_secs(3600);
+    let stepped = hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    assert_eq!((stepped.cap_after, stepped.step), (90 * GIB, "shrink"));
+    let state = [
+        "hot_cap_target",
+        "hot_ctl_at",
+        "hot_ctl_sample_at",
+        "hot_ctl_shrink_at",
+    ];
+    let cat = &hot.bridge().catalog;
+    let stored = cat.hot_ctl_load(&state).await.unwrap();
+
+    hot.bridge().clock.advance_ms(-5);
+    let again = hot.dispatch_and_evict().await.0.hot_ctl;
+    assert_eq!(cat.hot_ctl_load(&state).await.unwrap(), stored);
+    assert!(again.is_none(), "one decision an hour: {again:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nntp() {
     use velmora_bridge::config::HotCtlMode;

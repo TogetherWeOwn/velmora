@@ -631,7 +631,7 @@ impl BlobStore for R2Blobs {
             record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             keys.extend(page.objects().iter().map(worker::Object::key));
-            cursor = next_cursor(page.truncated(), page.cursor())?;
+            cursor = next_cursor(&page)?;
             if cursor.is_none() {
                 break;
             }
@@ -667,7 +667,7 @@ impl BlobStore for R2Blobs {
                 size: o.size(),
                 md5: o.etag(),
             }));
-            cursor = next_cursor(page.truncated(), page.cursor())?;
+            cursor = next_cursor(&page)?;
             if cursor.is_none() {
                 break;
             }
@@ -676,7 +676,16 @@ impl BlobStore for R2Blobs {
     }
 }
 
-fn next_cursor(truncated: bool, cursor: Option<String>) -> Result<Option<String>> {
+/// Where the next page of a listing starts, or `None` when `page` ends it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one reader of the cursor; clippy refuses any other"
+)]
+fn next_cursor(page: &worker::Objects) -> Result<Option<String>> {
+    more_after(page.truncated(), page.cursor())
+}
+
+fn more_after(truncated: bool, cursor: Option<String>) -> Result<Option<String>> {
     match (truncated, cursor) {
         (false, _) => Ok(None),
         (true, Some(c)) if !c.is_empty() => Ok(Some(c)),
@@ -691,12 +700,12 @@ mod tests {
 
     #[test]
     fn only_a_complete_page_can_end_a_listing() -> Result<()> {
-        assert_eq!(next_cursor(true, Some("c1".into()))?.as_deref(), Some("c1"));
-        assert_eq!(next_cursor(false, None)?, None);
-        assert_eq!(next_cursor(false, Some("stale".into()))?, None);
+        assert_eq!(more_after(true, Some("c1".into()))?.as_deref(), Some("c1"));
+        assert_eq!(more_after(false, None)?, None);
+        assert_eq!(more_after(false, Some("stale".into()))?, None);
         for cursor in [None, Some(String::new())] {
             assert!(matches!(
-                next_cursor(true, cursor),
+                more_after(true, cursor),
                 Err(BridgeError::Blob(_))
             ));
         }

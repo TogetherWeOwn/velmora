@@ -1480,7 +1480,7 @@ fn assert_plan_runs_are_bounded_and_packed(
     let value_of = |index: usize| {
         ranges
             .iter()
-            .position(|range| range.contains(&index))
+            .position(|range| range.start <= index && index < range.end)
             .unwrap()
     };
     let mut runs_by_value = vec![Vec::new(); value_lengths.len()];

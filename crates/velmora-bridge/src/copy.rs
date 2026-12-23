@@ -117,8 +117,8 @@
 //!   it at the latest: a value that is no time, or a time that has not
 //!   come yet, starts it at once. [`BEGAN_KEY`], [`WANT_KEY`] and
 //!   [`SWEPT_KEY`] can only bring a walk forward, and [`DOWN_KEY`] can
-//!   only hold the hints back for [`HINT_PAUSE_MS`]; none of them can
-//!   put a walk off. They count only for the store they were saved
+//!   only hold the hints back while it is less than [`HINT_PAUSE_MS`]
+//!   away; none of them can put a walk off. They count only for the store they were saved
 //!   about ([`STORE_KEY`]): a copy that is pointed at another bucket
 //!   or prefix is walked at once. The saved place counts only while a
 //!   walk is under
@@ -1022,7 +1022,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             let last = self.read_time(SWEPT_KEY).await;
             if !matches!(last, Ok(Some(at)) if (0..=PASS_INTERVAL_MS).contains(&(pass.0 - at))) {
                 let asked = self.read_time(WANT_KEY).await;
-                let later = pass.0..pass.0 + PASS_INTERVAL_MS;
+                let later = pass.0..=pass.0 + PASS_INTERVAL_MS - 1;
                 if !matches!(asked, Ok(Some(at)) if later.contains(&at)) {
                     let _ = self.save_time(WANT_KEY, UnixMs(pass.0 - 1)).await;
                 }
@@ -1337,12 +1337,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if !plan {
             return (JobOutcome::Ack, None, None);
         }
-        let now = self.clock.now().0;
-        let young = (0..HINT_RETRY_MS).contains(&now.saturating_sub(hint.made));
+        let now = self.clock.now();
+        let young = now.within(UnixMs(hint.made), HINT_RETRY_MS);
         let down = StepError::Store(RemoteError::Unavailable);
         let paused = matches!(
             self.read_time(DOWN_KEY).await,
-            Ok(Some(at)) if (0..HINT_PAUSE_MS).contains(&(now - at))
+            Ok(Some(at)) if now.within(UnixMs(at), HINT_PAUSE_MS)
         );
         let mut counts = CopyCounts::default();
         let mut why = paused.then_some(down);
