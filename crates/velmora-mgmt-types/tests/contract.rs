@@ -142,7 +142,7 @@ fn built_path(ex: &Example) -> String {
         "usage_days" => paths::with_query(
             paths::usage_days(TENANT).unwrap(),
             &UsageDaysQuery {
-                after_day: velmora_mgmt_types::position::Day::new(2026, 11, 1),
+                after_day: velmora_mgmt_types::position::Day::new(2026, 11, 20),
                 list: list(1),
             }
             .to_query(),

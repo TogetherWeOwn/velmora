@@ -288,7 +288,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         call: "usage_days",
         method: "GET",
-        path: "/v1/tenants/t_1a2b3c4d5e6f7a8b/usage/days?after_day=2026-11-01&limit=1",
+        path: "/v1/tenants/t_1a2b3c4d5e6f7a8b/usage/days?after_day=2026-11-20&limit=1",
         token: TokenClass::Standard,
         acting: None,
         idempotency_key: None,
