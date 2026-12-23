@@ -5,6 +5,7 @@ set -eu
 exec python3 -I - "$0" "$@" <<'PY'
 import argparse
 from collections import defaultdict
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -48,6 +49,8 @@ ERRORS = {
     'VL031': 'the permit pool guard or another trigger on provider_permits differs from the shipped guard; '
              'nothing was changed. --permit-guard check names the difference',
     'VL032': 'the permit pool guard did not end up as shipped; the change was rolled back',
+    'VL033': 'the permit pool guard was changed in the meantime, or its removal was announced less than a day ago; '
+             'nothing was changed',
     'VLM01': 'migration changed schema or search_path',
     '25P04': 'SQLSTATE 25P04: online migration exceeded the 3 s transaction budget',
     '57014': 'SQLSTATE 57014: an online migration statement exceeded the 3 s statement budget or was canceled',
@@ -947,55 +950,65 @@ SET {scope}client_min_messages = error;
     guard_facts = index_deparse_path + f'SELECT {permit_guard.facts_sql(schema)};\n'
 
     def guard_state(facts):
-        state, differences = permit_guard.state(json.loads(facts), schema)
+        state, since, differences = permit_guard.state(json.loads(facts), schema)
         if differences:
             die('permit pool guard refused: ' + '; '.join(differences)
                 + '. See "The permit pool guard" in pg/README.md before changing anything')
-        return state
+        return state, since
 
     def read_guard():
         return guard_state(run('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n' + transactional_prefix
                                + "SET LOCAL lock_timeout = '2s';\nSET LOCAL statement_timeout = '5s';\n"
                                + guard_facts + 'COMMIT;\n', report='permit pool guard'))
 
-    def change_guard(install):
+    def change_guard(action, **waits):
         # One message, so a lost connection leaves the guard whole or absent. W1 is not
         # taken: a writer that holds it is waited for at the table, for 1 s, then retried.
         run(online_migrator_session + "BEGIN;\nSET LOCAL lock_timeout = '1s';\n" + transactional_prefix
             + online_limits_sql + check(f'NOT ({ledger_exists})', 'VL017') + history
             + check(f"NOT EXISTS (SELECT FROM {ledger} WHERE version = '{CUTOVER_BASELINE}')", 'VL017')
-            + permit_guard.change_sql(schema, install) + 'COMMIT;\n',
-            retry=True, report='permit pool guard', one_message=True)
+            + permit_guard.change_sql(schema, action) + 'COMMIT;\n',
+            report='permit pool guard', one_message=True, **waits)
 
     if args.permit_guard:
-        state = read_guard()
+        state, since = read_guard()
+        ready = datetime.fromtimestamp(since, timezone.utc) + permit_guard.DRAIN
+        after = f'after {ready:%Y-%m-%d %H:%M} UTC'
         if args.permit_guard == 'check':
             print({'live': 'permit pool guard: live, exactly as shipped', 'absent': 'permit pool guard: not installed',
+                   'retiring': f'permit pool guard: works until it is removed {after} or later, so no deploy or rollback '
+                               'can count on it; --permit-guard install keeps it',
                    'incomplete': 'permit pool guard: incomplete; --permit-guard install completes it'}[state])
             return 0 if state == 'live' else 3
         if args.permit_guard == 'install':
             if state == 'live':
                 print('permit pool guard: already live; nothing changed')
                 return
-            change_guard(True)
-        elif state == 'absent':
+            change_guard('keep' if state == 'retiring' else 'install', retry=True)
+            print('permit pool guard: installed')
+            return
+        if state == 'absent':
             print('permit pool guard: already absent; nothing changed')
             return
-        else:
+        if state == 'live':
             permit_rollout.require_removable(args.env_file)
-            change_guard(False)
+            change_guard('retire', retry=True)
+            print('permit pool guard: still works, but no deploy or rollback can count on it now. '
+                  'Run --permit-guard remove again in 24 hours to take it out, or install to keep it')
+            return 3
+        if state == 'retiring' and datetime.now(timezone.utc) < ready:
+            print(f'permit pool guard: still there; run --permit-guard remove again {after}')
+            return 3
+        # Everything is checked before the guard goes, and again after every wait. Nothing has to be undone.
+        for _ in range(3):
+            permit_rollout.require_removable(args.env_file)
             try:
-                permit_rollout.require_removable(args.env_file)
-            except Failure as changed:
-                changed = f'{changed}. Production changed during the removal'
-                try:
-                    change_guard(True)
-                except SystemExit as failed:
-                    die(f'{changed}, and the guard could not be put back ({failed}). Treat it as not installed: '
-                        'run --permit-guard install until it succeeds, and start no deploy or rollback before that')
-                die(f'{changed}, so the guard was installed again')
-        print(f'permit pool guard: {"installed" if args.permit_guard == "install" else "removed"}')
-        return
+                change_guard('remove', busy=True)
+                print('permit pool guard: removed')
+                return
+            except Busy as busy:
+                print(f'permit pool guard: SQLSTATE {busy.state}; checking again', file=sys.stderr, flush=True)
+        die('permit pool guard: provider_permits stayed busy, so the guard is still there. Run --permit-guard remove again')
 
     verify_sql = (read_history + complete + guard_facts + f'SET LOCAL search_path TO "{schema}", pg_temp;\n'
                   + (PG / 'check_schema.sql').read_text() + '\nCOMMIT;\n')
@@ -1003,7 +1016,7 @@ SET {scope}client_min_messages = error;
     def verify(report):
         facts, manifest = run(verify_sql, report=report).split('\n', 1)
         manifest = json.loads(manifest)
-        guard = guard_state(facts)
+        guard, _ = guard_state(facts)
         if guard == 'incomplete':
             die('permit pool guard is incomplete; --permit-guard install completes it')
         # Judged above against its own definition. Every other trigger must have a D1 twin.
@@ -1016,7 +1029,8 @@ SET {scope}client_min_messages = error;
         compare(manifest, d1, {v: migrations[v] for v in baseline})
         if declarations:
             print('Post-cutover objects verified')
-        print(f'Permit pool guard: {"live, exactly as shipped" if guard == "live" else "not installed"}')
+        print('Permit pool guard: ' + {'live': 'live, exactly as shipped', 'absent': 'not installed',
+                                       'retiring': 'live, and announced for removal'}[guard])
 
     # Verify uses the stdin transport (also works with psql 14).
     if args.verify:

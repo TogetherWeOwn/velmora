@@ -202,7 +202,7 @@ The Worker then drops that connection, as it does for every lease it lost.
 ```sh
 ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard install  # as kofra_migrate
 ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard check    # read-only, also as kofra_ro
-ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard remove   # as kofra_migrate
+ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard remove   # as kofra_migrate, twice
 ```
 
 The guard is not a numbered migration, so it can be taken out and put back.
@@ -213,8 +213,9 @@ The runner installs only `permit_pool_guard.sql` with the SHA-256 that
   guard, under the table lock. It adds what is missing and never replaces
   something that differs. It waits 1 s at a time for open permit writes. After a
   `55P03` or a lost connection, run it again. A live guard is left alone.
-- `check` exits 0 when the exact guard is live, 3 when it is not installed or
-  only half of it is there, and 1 when something differs or cannot be read.
+- `check` exits 0 when the exact guard is live, 3 when it is not installed, only
+  half of it is there or its removal was announced, and 1 when something differs
+  or cannot be read.
 - `--verify` reports whether the guard is live. It accepts the exact guard or
   none, and still refuses every other trigger that has no D1 twin.
 
@@ -243,15 +244,18 @@ Ship the guard in this order:
 The deploy job runs `ops/permit_rollout.py` before it changes the S3 Worker or
 D1, and again just before an automatic rollback, also after a cancellation. It
 reads the serving version from Cloudflare and the source of both versions from
-their commits. When only one of the two has the pool rule, or one is not known,
-the guard must be live in the database behind `CATALOG_PG_W`. Two versions of
-the same kind with the same lease times, D1, and a first deploy do not need it.
-The lease times of a version that is not known cannot be compared. The log says
-so.
+their commits. When only one of the two has the pool rule, the guard must be
+live in the database behind `CATALOG_PG_W`. Two versions of the same kind with
+the same lease times, D1, and a first deploy do not need it. On PostgreSQL a
+version whose source cannot be read is refused, with or without the guard: the
+guard is right only for Workers with its own lease times.
 
 - **The deploy is refused.** The S3 Worker and D1 are as they were. The
   telemetry receiver, which comes first, can be new. Follow the reason in the
   log, then run the job again.
+- **The lease times of a version are not known.** Its commit could not be
+  fetched, or its message names no commit because it was deployed by hand. See
+  the next part.
 - **The rollback is refused.** The new version still serves. Repair the guard
   first, then roll back by hand as below. If the reason is another database, set
   the secret to the one that the Worker uses and install the guard there. If the
@@ -263,6 +267,24 @@ Before you roll back by hand, run the same check from `workers/s3-bridge`:
 VELMORA_PG_CHECK_CONNECTION="$(cat "$KOFRA_RO_FILE")" \
   python3 -I ops/permit_rollout.py wrangler.toml "$SERVING_VERSION" "$TARGET_VERSION"
 ```
+
+### A version that was deployed by hand
+
+CI writes the commit into the message of each version. Do the same by hand, from
+a clean checkout of a pushed commit, and the next deploy can read it:
+`--message "ci 0.0 $(git rev-parse HEAD)"`.
+
+If the serving version has no such message, find out which commit it was built
+from. `wrangler versions view` shows when and by whom. Then set the variable
+`VELMORA_WORKER_SOURCE` of the GitHub environment `production`, or of your shell
+for the check by hand, to the version id, a space and the full commit. Run the
+job again. The check then reads the lease times of that commit, for this one
+version only.
+
+Nothing can prove that the commit is right, so do not guess. If nobody knows it,
+or the build had changes that were never committed, no check can tell whether a
+move is safe. Leave the version in place and let the owner decide on a planned
+stop.
 
 ### When the guard differs
 
@@ -283,15 +305,27 @@ new `VELMORA_PG_CHECK_CONNECTION`.
 
 ### Taking the guard out
 
-`remove` needs `npm ci`, a Cloudflare login that can read the Worker, and no
-deploy in progress. It refuses unless every version that served in the last 24
-hours has the pool rule, all with the same lease times, and the serving one
-uses this database (host, port, name and branch). A download on a replaced
-version can run for longer than that, so wait for a quiet day. After the
-removal it looks at production once more, and puts the guard back if an older
-Worker returned or the database changed. If it cannot put the guard back, it
-says so: run `install` until it succeeds. Later, a deploy or rollback to an
-older Worker is refused until the guard is installed again.
+`remove` needs `npm ci` and a Cloudflare login that can read the Worker. It
+works in two steps, a day apart:
+
+1. The first run announces the removal. The guard keeps working, and from now on
+   `check` exits 3, so no deploy or rollback can count on it. `install` takes
+   the announcement back at once, also beside open permit writes.
+2. A run 24 hours later takes the guard out. By then every deploy job that was
+   allowed because of the guard has ended.
+
+Both runs refuse unless every version that served in the last 24 hours has the
+pool rule, all with the same lease times, and the serving one uses this database
+(host, port, name and branch). The second run does all of this before it touches
+the guard, and again after every wait for an open write. So when it fails or is
+stopped, the guard is still there, or it is gone and every check had passed.
+
+A download on a replaced version can run for longer than a day, so wait for a
+quiet day. Cloudflare and PostgreSQL share no lock. Do not deploy or roll back
+by hand during the second run, and never without the check above: the runner
+cannot see a move that nobody checked and that goes live in its last seconds.
+Later, a deploy or rollback to an older Worker is refused until the guard is
+installed again.
 
 ## Bucket CORS
 

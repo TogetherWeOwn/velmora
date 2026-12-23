@@ -2,8 +2,13 @@
 what a database holds of it, and the SQL that installs or removes it.
 
 pg-migrate.sh runs this SQL. No other file or text can take its place: the
-guard's SQL is pinned here, and a changed guard needs a new pin."""
+guard's SQL is pinned here, and a changed guard needs a new pin.
 
+The guard goes in two steps. `retire` puts a mark with the time on it: it still works, and
+no deploy or rollback counts on it any more. `remove` takes it out when the mark is a day
+old. By then no move is under way that was allowed because of the guard."""
+
+from datetime import timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,8 +19,12 @@ from pg_catalog import require
 NAME = "permit_pool_guard"
 FILE = Path(__file__).resolve().parent.parent / "pg" / f"{NAME}.sql"
 SHA256 = "8c0eb7f7cb41a7065e222fd71e75e29dd282405b6660df16b756729a0394b974"
+# A job of a replaced version can go on for 15 minutes, a download for as long as its client reads.
+DRAIN = timedelta(hours=24)
+MARK = "retiring since [0-9]{10}"  # Seconds, from the clock of the database.
 
-# Read with search_path = pg_catalog, so that PostgreSQL writes out every schema.
+# Read with search_path = pg_catalog, so that PostgreSQL writes out every schema. It quotes a
+# schema that is a reserved word. The names are compared without those quotes.
 FACTS = """(SELECT pg_catalog.jsonb_build_object(
     'standby', pg_catalog.pg_is_in_recovery(),
     'table', (SELECT pg_catalog.jsonb_build_object('kind', c.relkind, 'owner', pg_catalog.pg_get_userbyid(c.relowner),
@@ -31,16 +40,21 @@ FACTS = """(SELECT pg_catalog.jsonb_build_object(
             'owner', pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER'))
         FROM pg_catalog.pg_roles r, pg_catalog.pg_class c WHERE r.rolname = 'kofra_app' AND c.oid = t.oid),
     'triggers', (SELECT coalesce(pg_catalog.jsonb_object_agg(g.tgname, pg_catalog.jsonb_build_object(
-            'enabled', g.tgenabled, 'definition', pg_catalog.pg_get_triggerdef(g.oid))), '{{}}')
+            'enabled', g.tgenabled, 'definition', pg_catalog.replace(pg_catalog.pg_get_triggerdef(g.oid),
+            pg_catalog.quote_ident('{schema}') || '.', '{schema}.'))), '{{}}')
         FROM pg_catalog.pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal),
-    'functions', (SELECT coalesce(pg_catalog.jsonb_object_agg(p.oid::pg_catalog.regprocedure::text,
-            pg_catalog.jsonb_build_object('returns', p.prorettype::pg_catalog.regtype::text, 'language', l.lanname,
-            'body', p.prosrc, 'settings', p.proconfig, 'security definer', p.prosecdef, 'volatility', p.provolatile,
+    'functions', (SELECT coalesce(pg_catalog.jsonb_object_agg(pg_catalog.replace(p.oid::pg_catalog.regprocedure::text,
+            pg_catalog.quote_ident('{schema}') || '.', '{schema}.'), pg_catalog.jsonb_build_object(
+            'returns', p.prorettype::pg_catalog.regtype::text, 'language', l.lanname,
+            'body', p.prosrc, 'settings', p.proconfig IS NOT DISTINCT FROM
+                ARRAY[pg_catalog.format('search_path=%I, pg_temp', '{schema}'::text)],
+            'security definer', p.prosecdef, 'volatility', p.provolatile,
             'owner', pg_catalog.pg_get_userbyid(p.proowner), 'PUBLIC may run it', EXISTS (
                 SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
                 WHERE a.grantee = 0))), '{{}}')
         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
-        WHERE p.proname = '{name}' AND p.pronamespace = pg_catalog.to_regnamespace('"{schema}"'))
+        WHERE p.proname = '{name}' AND p.pronamespace = pg_catalog.to_regnamespace('"{schema}"')),
+    'mark', pg_catalog.obj_description(pg_catalog.to_regprocedure('"{schema}".{name}()'), 'pg_proc')
 ) FROM (SELECT pg_catalog.to_regclass('"{schema}".provider_permits') AS oid) t)"""
 
 
@@ -75,14 +89,16 @@ def expected(schema):
             f"EXECUTE FUNCTION {schema}.{NAME}()")}},
         "functions": {f"{schema}.{NAME}()": {
             "returns": "trigger", "language": "plpgsql", "body": source().split("$$")[1],
-            "settings": [f"search_path={schema}, pg_temp"], "security definer": False, "volatility": "v",
+            "settings": True, "security definer": False, "volatility": "v",
             "owner": "kofra_migrate", "PUBLIC may run it": False}},
+        "mark": None,
     }
 
 
 def state(found, schema):
-    """'live', 'absent' or 'incomplete' (only a part is there, and that part is exact), with
-    every difference from the shipped guard. With any difference, nothing may be changed."""
+    """'live', 'retiring' (live with the mark), 'absent' or 'incomplete' (only a part is there, and
+    that part is exact), the time of the mark, and every difference from the shipped guard. With
+    any difference, nothing may be changed."""
     want, differences = expected(schema), []
     for part in ("standby", "table", "columns", "app rights"):
         if found[part] != want[part]:
@@ -94,35 +110,55 @@ def state(found, schema):
                 differences.append(f"unexpected {kind[:-1]} {name}")
             elif facts != exact:
                 differences.append(f"{kind[:-1]} {name}: " + ", ".join(k for k in exact if facts.get(k) != exact[k]))
+    mark = found["mark"] or ""
+    if mark and not re.fullmatch(MARK, mark):
+        differences.append(f"comment on function {NAME}()")
+        mark = ""
     held = sum(bool(found[kind]) for kind in ("triggers", "functions"))
-    return ("absent", "incomplete", "live")[held], differences
+    return ("absent", "incomplete", "retiring" if mark else "live")[held], int(mark[-10:] or 0), differences
 
 
 def _refuse_unless(condition, code):
     return f"IF ({condition}) IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE = '{code}'; END IF; "
 
 
-def change_sql(schema, install):
+def change_sql(schema, action):
     """Statements for one transaction of the owner. The catalogue is judged again under the
     table lock, so a change made after an earlier look is refused and not overwritten."""
     want = json.dumps(expected(schema))
     literal = "'" + want.replace("'", "''") + "'::pg_catalog.jsonb"
     empty = "'{}'::pg_catalog.jsonb"
+    parts = "'{triggers,functions,mark}'::pg_catalog.text[]"
     table = f'"{schema}".provider_permits'
-    action = source() if install else f"DROP TRIGGER IF EXISTS {NAME} ON {table}; DROP FUNCTION IF EXISTS \"{schema}\".{NAME}();"
-    after = "found = want" if install else f"found = want || pg_catalog.jsonb_build_object('triggers', {empty}, 'functions', {empty})"
+    comment = f'COMMENT ON FUNCTION "{schema}".{NAME}() IS'
+    whole, marked = "found - 'mark' = want - 'mark'", f"found->>'mark' ~ '^{MARK}$'"
+    old = ("pg_catalog.to_timestamp(pg_catalog.right(found->>'mark', 10)::bigint) "
+           f"<= pg_catalog.clock_timestamp() - interval '{DRAIN.total_seconds():.0f} s'")
+    # The lock, what must hold before, the change, and what must hold after it. CREATE TRIGGER
+    # takes the first lock too, DROP TRIGGER needs the strongest. The mark lets permit writes go on.
+    mode, before, change, after = {
+        "install": ("SHARE ROW EXCLUSIVE", "true",
+                    f"EXECUTE $velmora_action${source()}$velmora_action$; {comment} NULL; ", "found = want"),
+        "keep": ("SHARE UPDATE EXCLUSIVE", whole, f"{comment} NULL; ", "found = want"),
+        "retire": ("SHARE UPDATE EXCLUSIVE", "found = want",
+                   f"EXECUTE pg_catalog.format('{comment} %L', 'retiring since ' || pg_catalog.date_part('epoch', "
+                   "pg_catalog.clock_timestamp())::bigint); ", f"{whole} AND {marked}"),
+        "remove": ("ACCESS EXCLUSIVE", f"found->'triggers' = {empty} OR {marked} AND {old}",
+                   f"DROP TRIGGER IF EXISTS {NAME} ON {table}; DROP FUNCTION IF EXISTS \"{schema}\".{NAME}(); ",
+                   f"found = want || pg_catalog.jsonb_build_object('triggers', {empty}, 'functions', {empty})"),
+    }[action]
     catalog = "PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true); "
-    # CREATE TRIGGER takes this lock too. DROP TRIGGER needs the stronger one.
-    mode = "SHARE ROW EXCLUSIVE" if install else "ACCESS EXCLUSIVE"
     return (
         f"DO $velmora_permits$ DECLARE want pg_catalog.jsonb := {literal}; found pg_catalog.jsonb; BEGIN "
         + _refuse_unless(f"pg_catalog.to_regclass('{table}') IS NOT NULL", "VL030")
         + f"LOCK TABLE ONLY {table} IN {mode} MODE; "
         + catalog + f"found := {facts_sql(schema)}; "
-        + _refuse_unless("found - '{triggers,functions}'::pg_catalog.text[] = want - '{triggers,functions}'::pg_catalog.text[]", "VL030")
-        + _refuse_unless(f"found->'triggers' IN ({empty}, want->'triggers') AND found->'functions' IN ({empty}, want->'functions')", "VL031")
-        + f"PERFORM pg_catalog.set_config('search_path', '{schema}, pg_temp', true); "
-        + f"EXECUTE $velmora_action${action}$velmora_action$; "
+        + _refuse_unless(f"found - {parts} = want - {parts}", "VL030")
+        + _refuse_unless(f"found->'triggers' IN ({empty}, want->'triggers') AND found->'functions' IN ({empty}, want->'functions')"
+                         f" AND (found->>'mark' IS NULL OR {marked})", "VL031")
+        + _refuse_unless(before, "VL033")
+        + f"PERFORM pg_catalog.set_config('search_path', pg_catalog.format('%I, pg_temp', '{schema}'::text), true); "
+        + change
         + catalog + f"found := {facts_sql(schema)}; "
         + _refuse_unless(after, "VL032")
         + "END $velmora_permits$;\n")

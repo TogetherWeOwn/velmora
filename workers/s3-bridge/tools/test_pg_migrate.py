@@ -24,12 +24,15 @@ import shutil
 import socket
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 
 BRIDGE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(BRIDGE / "ops")]
+import permit_guard
 MIGRATE = BRIDGE / "ops" / "pg-migrate.sh"
 ROLES = ("kofra_migrate", "kofra_app", "kofra_ro")
 STAGES = ["0001", "0002", "0003"]
@@ -748,9 +751,12 @@ class PgMigrate(unittest.TestCase):
         for role in ROLES:
             psql(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') "
                  f"THEN CREATE ROLE {role} LOGIN; END IF; END $$;")
-        self.schema = "mig_" + secrets.token_hex(8)
-        psql(f"CREATE SCHEMA {self.schema}")
-        self.addCleanup(psql, f"DROP SCHEMA {self.schema} CASCADE")
+        self.make_lane("mig_" + secrets.token_hex(8))
+
+    def make_lane(self, schema):
+        self.schema = schema
+        psql(f'CREATE SCHEMA "{schema}"')
+        self.addCleanup(psql, f'DROP SCHEMA "{schema}" CASCADE')
         roles = subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-v", f"schema={self.schema}",
                                 "-f", str(BRIDGE / "pg" / "roles.sql")], capture_output=True, text=True,
                                env=libpq_env())
@@ -760,7 +766,7 @@ class PgMigrate(unittest.TestCase):
         self.baseline_script = clone_bridge(tmp.name)
         self.env = Path(tmp.name) / "pg.env"
         lock = self.lock = 7_413_100_000 + secrets.randbelow(1_000_000)
-        lines = [f"PGHOST={host}", f"PGDATABASE={os.environ['PGDATABASE']}", "PGUSER=kofra_migrate",
+        lines = [f"PGHOST={os.environ['PGHOST']}", f"PGDATABASE={os.environ['PGDATABASE']}", "PGUSER=kofra_migrate",
                  f"PGSCHEMA={self.schema}", f"PGLOCKKEY={lock}"]
         if os.environ.get("PGPORT"):
             lines.append(f"PGPORT={os.environ['PGPORT']}")
@@ -1633,6 +1639,7 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                 "CREATE FUNCTION permit_pool_guard(bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1'",),
             "app rights of provider_permits": ("GRANT TRIGGER ON provider_permits TO kofra_app",),
             "table of provider_permits": ("ALTER TABLE provider_permits ENABLE ROW LEVEL SECURITY",),
+            "comment on function permit_pool_guard()": ("COMMENT ON FUNCTION permit_pool_guard() IS 'retiring since yesterday'",),
         }
         for message, changes in cases.items():
             for change in changes:
@@ -1650,6 +1657,41 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
                                    "ALTER TABLE provider_permits DISABLE ROW LEVEL SECURITY")
         self.guard("install")
         self.migrate("--verify")
+
+    def test_permit_guard_works_in_a_lane_whose_name_is_a_reserved_word(self):
+        for schema in ("user", "order"):
+            with self.subTest(schema=schema):
+                self.make_lane(schema)
+                self.live_catalogue()
+                self.guard("install")
+                self.guard("check", env_file=self.as_role("kofra_ro"))
+                self.assertIn("live, exactly as shipped", self.migrate("--verify").stdout)
+                self.assertEqual(self.permit_race("read", "background", "acquire"), (False, True, 1))
+                self.owner_sql("ALTER TABLE provider_permits DISABLE TRIGGER permit_pool_guard")
+                self.assertIn("trigger permit_pool_guard: enabled", self.guard("check", ok=False).stderr)
+
+    def test_permit_guard_is_dropped_only_with_a_mark_of_a_day_by_the_clock_of_the_database(self):
+        self.live_catalogue()
+        self.guard("install")
+        change = {action: permit_guard.change_sql(self.schema, action) for action in ("retire", "keep", "remove")}
+
+        def refused(action):
+            done = psql(change[action], user="kofra_migrate", schema=self.schema, check=False)
+            self.assertIn("VL033", done.stderr)
+            self.assertEqual(len(self.guard_oids().split()), 2)
+
+        refused("remove")
+        self.owner_sql(change["retire"])
+        refused("remove")
+        refused("retire")  # A second mark would not start another day.
+        for age, ready in (("23 hours 59 minutes", False), ("-1 day", False), ("24 hours 1 minute", True)):
+            self.owner_sql("DO $$ BEGIN EXECUTE format('COMMENT ON FUNCTION permit_pool_guard() IS %L', 'retiring since ' || "
+                           f"extract(epoch FROM now() - interval '{age}')::bigint); END $$")
+            if not ready:
+                refused("remove")
+        self.owner_sql(change["keep"])
+        refused("remove")
+        self.guard("check")
 
     def test_permit_guard_refuses_a_missing_or_wrong_target(self):
         missing = "table of provider_permits"

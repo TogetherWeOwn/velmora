@@ -11,11 +11,12 @@ Any other outcome is a refusal: exit 1 and the reason.
 Workers from before #538 renew a permit without the pool rule. A move between one of those
 and a Worker that has the rule needs the guard in the database that both use. A move between
 two Workers of the same kind and with the same lease times changes nothing, so it needs no
-guard. A move between two PostgreSQL Workers with different lease times is always refused."""
+guard. A move between two PostgreSQL Workers is refused when their lease times differ, or
+when those of one are not known."""
 
 from collections import namedtuple
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -33,13 +34,13 @@ import permit_guard
 BRIDGE = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/TogetherWeOwn/velmora"
 CONNECTION = "VELMORA_PG_CHECK_CONNECTION"
+BY_HAND = "VELMORA_WORKER_SOURCE"  # "<version id> <commit>" of a version that was deployed by hand.
 RULE = "other.pool = provider_permits.pool"
 CRATE = "crates/velmora-bridge/src"
 CI_MESSAGE = re.compile(r"ci [0-9]+\.[0-9]+ ([0-9a-f]{40})")
-# A job of a replaced version can go on for 15 minutes, a download for as long as its client reads.
-DRAIN = timedelta(hours=24)
 LISTED = 10  # `wrangler deployments list` shows no more than this.
 SECRETS = ("CLOUDFLARE_API_TOKEN", CONNECTION)
+ON_POSTGRES = {None: False, "d1": False, "d1-frozen": False, "pg": True, "pg-frozen": True}  # As the Worker reads it.
 
 # rule and leases (as in permit_guard.lease_times) are None when the source of the version is not known.
 Worker = namedtuple("Worker", "name rule leases postgres hyperdrive")
@@ -103,14 +104,21 @@ class Production:
         return sorted(self.wrangler("deployments", "list", "--json"), key=lambda d: d["created_on"], reverse=True)
 
     def commit(self, version):
-        """The commit in the message of CI's deploy. `wrangler secret put` makes a version
-        without that message: it counts as the listed CI version with the same script."""
+        """The commit in the message of CI's deploy. A version without that message can be named by
+        hand. `wrangler secret put` makes one too: it counts as the listed CI version with the same script."""
         def named(view):
             return CI_MESSAGE.fullmatch((view.get("annotations") or {}).get("workers/message") or "")
 
         view = self.view(version)
         if named(view):
             return named(view)[1]
+        by_hand = os.environ.get(BY_HAND, "")
+        if by_hand:
+            told = re.fullmatch(r"([0-9a-f-]{36}) ([0-9a-f]{40})", by_hand)
+            require(told, f"{BY_HAND} is not a version id and a full commit")
+            if told[1] == version:
+                say(f"version {version} was built from {told[2]}, as {BY_HAND} says")
+                return told[2]
         script = view["resources"].get("script")
         for listed in dict.fromkeys(v["version_id"] for d in self.deployments() for v in d["versions"]):
             other = self.view(listed)
@@ -119,17 +127,29 @@ class Production:
         return None
 
     def source(self, commit):
-        """(rule, leases) in the Worker's source at a commit of the public repository."""
+        """(rule, leases) in the Worker's source at a commit of the public repository. A commit never
+        changes, so the checkout or an earlier check of the job can hold it: the rollback then needs no network."""
+        def git(repository, *args, final=range(256)):
+            done = self.run(["git", "-C", str(repository), *args], 60, final=final)
+            require(done.returncode == 0, f"git {args[0]} failed for commit {commit[:12]}")
+            return done.stdout
+
+        def read(repository):
+            return read_source(lambda path: git(repository, "show", f"{commit}:{path}"))
+
         if commit not in self.sources:
             with tempfile.TemporaryDirectory() as tmp:
-                def git(*args):
-                    done = self.run(["git", "-C", tmp, *args], 60)
-                    require(done.returncode == 0, f"git {args[0]} failed for commit {commit[:12]}")
-                    return done.stdout
-
-                git("init", "-q", "--bare")
-                git("fetch", "-q", "--depth=1", "--no-tags", REPOSITORY, commit)
-                self.sources[commit] = read_source(lambda path: git("show", f"FETCH_HEAD:{path}"))
+                fetched = Path(os.environ.get("RUNNER_TEMP") or tmp) / "velmora-worker-source.git"
+                for repository in (BRIDGE, fetched):
+                    try:
+                        self.sources[commit] = read(repository)
+                        break
+                    except Failure:
+                        continue
+                else:
+                    git(tmp, "init", "-q", "--bare", str(fetched))
+                    git(fetched, "fetch", "-q", "--depth=1", "--no-tags", REPOSITORY, commit, final=(0,))
+                    self.sources[commit] = read(fetched)
         return self.sources[commit]
 
     def deployed(self, version):
@@ -143,15 +163,16 @@ class Production:
                 rule, leases = self.source(commit)
         except Failure as unread:
             say(f"{unread}; version {version} counts as unknown")
+        backend = bindings.get("CATALOG_BACKEND")
         return Worker(f"version {version}", rule, leases,
-                      bindings.get("CATALOG_BACKEND", {}).get("text") not in ("d1", "d1-frozen"),
+                      on_postgres(f"version {version}", backend and (backend.get("text") or "")),
                       bindings.get("CATALOG_PG_W", {}).get("id"))
 
     def built(self):
         with open(BRIDGE / self.config, "rb") as config_file:
             config = tomllib.load(config_file)
         rule, leases = read_source(lambda path: (BRIDGE.parent.parent / path).read_text(encoding="utf-8"))
-        return Worker("this build", rule, leases, config["vars"].get("CATALOG_BACKEND") not in ("d1", "d1-frozen"),
+        return Worker("this build", rule, leases, on_postgres("this build", config.get("vars", {}).get("CATALOG_BACKEND")),
                       next((h["id"] for h in config.get("hyperdrive", ()) if h["binding"] == "CATALOG_PG_W"), None))
 
     def require_same_database(self, worker, connection_file, role):
@@ -170,6 +191,11 @@ class Production:
                 and place(f"the database of {worker.name}", origin["host"], origin.get("port"), origin["database"], origin["user"])
                 == place("the connection file", settings["host"], settings["port"], settings["dbname"], settings["user"]),
                 f"the connection file names another database than the one {worker.name} uses")
+
+
+def on_postgres(whose, backend):
+    require(backend in ON_POSTGRES, f"{whose} has an invalid CATALOG_BACKEND")
+    return ON_POSTGRES[backend]
 
 
 def read_source(read):
@@ -205,8 +231,9 @@ def require_same_leases(one, other):
     """The pool rule takes the start of a permit from its end and the lease time. For a permit of
     a Worker with another lease time that is wrong: a renewal in time is refused, or a late one
     goes through. A number that was not found in the source is 0."""
-    require(one.leases == other.leases and all(one.leases),
-            f"the lease times of {one.name} and {other.name} differ or could not be read")
+    for worker in (one, other):
+        require(worker.leases and all(worker.leases), f"the lease times of {worker.name} are not known")
+    require(one.leases == other.leases, f"the lease times of {one.name} and {other.name} differ")
 
 
 def move(production, one, other):
@@ -216,18 +243,13 @@ def move(production, one, other):
                                   {True: "has the pool rule", False: "from before the pool rule",
                                    None: "source not known"}[worker.rule]))
     postgres = one.postgres and other.postgres
-    same_kind = one.rule is other.rule and one.rule is not None
-    if postgres and same_kind:
+    if postgres:
         require_same_leases(one, other)
-    if not postgres or same_kind:
+    if not postgres or one.rule is other.rule:
         say("not needed: both sides treat a late renewal alike")
         print("false")
         return
-    for worker in (one, other):
-        require(worker.leases in (None, permit_guard.lease_times()),
-                f"{worker.name} uses other lease times than the guard")
-        if worker.leases is None:
-            say(f"{worker.name}: its lease times could not be compared with those of the guard")
+    require(one.leases == permit_guard.lease_times(), "both sides use other lease times than the guard")
     require_live_guard(production, (one, other))
     say("needed, and live in the database that both sides use")
     print("true")
@@ -239,7 +261,7 @@ def require_removable(connection_file):
     production = Production("wrangler.toml")
     with readable():
         listed = production.deployments()
-        recent, since = [], datetime.now(timezone.utc) - DRAIN
+        recent, since = [], datetime.now(timezone.utc) - permit_guard.DRAIN
         for deployment in listed:
             recent += [v["version_id"] for v in deployment["versions"]]
             if datetime.fromisoformat(deployment["created_on"]) <= since:
@@ -254,6 +276,8 @@ def require_removable(connection_file):
             require_same_leases(worker, production.deployed(recent[0]))
         for version in {v["version_id"] for v in listed[0]["versions"]}:
             production.require_same_database(production.deployed(version), connection_file, "kofra_migrate")
+        # The reads above can take two minutes.
+        require(production.deployments() == listed, "production changed during the check; the guard stays")
 
 
 def main(argv):

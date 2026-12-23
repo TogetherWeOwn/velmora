@@ -708,6 +708,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           # The text of a connection file of the read-only login kofra_ro.
           VELMORA_PG_CHECK_CONNECTION: ${{ secrets.VELMORA_PG_CHECK_CONNECTION }}
+          # "<version id> <commit>" of a version that was deployed by hand.
+          VELMORA_WORKER_SOURCE: ${{ vars.VELMORA_WORKER_SOURCE }}
           PREV_VERSION: ${{ steps.prev.outputs.version }}
         run: |
           set -euo pipefail
@@ -763,6 +765,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           VELMORA_PG_CHECK_CONNECTION: ${{ secrets.VELMORA_PG_CHECK_CONNECTION }}
+          VELMORA_WORKER_SOURCE: ${{ vars.VELMORA_WORKER_SOURCE }}
           PREV_VERSION: ${{ steps.prev.outputs.version }}
           GUARD_NEEDED: ${{ steps.permit-guard.outputs.needed }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
