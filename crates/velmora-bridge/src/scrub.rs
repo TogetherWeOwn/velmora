@@ -102,7 +102,10 @@
 //!     week's turn and was counted against the old week. A run reads at
 //!     most [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
 
-use futures_util::future::{join_all, select, Either};
+use std::collections::BTreeMap;
+
+use futures_util::future::{select, Either};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 
 use crate::fetch::ProviderSession;
@@ -248,12 +251,14 @@ struct CopyChecks {
     recorded_ok: Option<bool>,
 }
 
-/// What the run found waiting when it began, for its log line.
+/// What the run found waiting and what it answered, for its log line.
 #[derive(Default)]
 struct Waits {
-    confirmed: u32,
+    loss_visits: u32,
     loss_age_ms: i64,
     due_ms: i64,
+    /// The due checks answered on each backbone, STAT and full.
+    answered: BTreeMap<String, [u32; 2]>,
 }
 
 enum Halt {
@@ -275,7 +280,8 @@ struct Walk<'w, 's, C: Catalog, N: NntpConnector, T: Clock> {
     blocked: Vec<String>,
     body_blocked: Vec<String>,
     deferred_checks: bool,
-    completed_checks: bool,
+    /// The extents of which a copy was answered for.
+    completed_visits: u32,
     stats: &'w mut Vec<ProviderSession<'s, C, N, T>>,
     stat_confirms: StatConfirms,
     refused: Vec<String>,
@@ -464,7 +470,7 @@ where
             blocked,
             body_blocked,
             deferred_checks: false,
-            completed_checks: false,
+            completed_visits: 0,
             stats: &mut stats,
             stat_confirms: StatConfirms {
                 remaining: STAT_CONFIRM_COMMANDS_PER_RUN.into(),
@@ -485,7 +491,7 @@ where
         let mut blocked = core::mem::take(&mut walk.blocked);
         let mut body_blocked = core::mem::take(&mut walk.body_blocked);
         let mut clean = core::mem::take(&mut walk.clean);
-        let no_copy_progress = !walk.completed_checks && walk.deferred_checks;
+        let no_copy_progress = walk.completed_visits == 0 && walk.deferred_checks;
         let head_hits = walk.stat_confirms.head_hits.take();
         let waits = core::mem::take(&mut walk.waits);
         ProviderSession::close_all(stats).await;
@@ -518,8 +524,8 @@ where
         crate::trace::scrub_run(|| {
             format!(
                 "checked={} ok={} suspect={} repaired={} unrecoverable={} stalled={} \
-                 bytes={} refetched={} ended={} ms={} confirmed={} loss_age_ms={} \
-                 due_wait_ms={} stat_miss_head_hit={} \
+                 bytes={} refetched={} ended={} ms={} loss_visits={} loss_age_ms={} \
+                 due_wait_ms={} due_answered_by_backbone={:?} stat_miss_head_hit={} \
                  stat_miss_head_hit_by_backbone={head_hits:?}",
                 run.checked,
                 run.ok,
@@ -531,9 +537,10 @@ where
                 run.refetched,
                 run.ended.as_str(),
                 now.0 - started.0,
-                waits.confirmed,
+                waits.loss_visits,
                 waits.loss_age_ms,
                 waits.due_ms,
+                waits.answered,
                 head_hits.values().sum::<u32>(),
             )
         });
@@ -612,9 +619,9 @@ where
         let mut seen: Vec<ExtentId> = Vec::new();
         let losses = self.scrub_losses(reader, walk, &backbones, (deadline, due_quota), &mut seen);
         let cut = match Box::pin(losses).await {
-            Ok((confirmed, cut)) => {
-                walk.waits.confirmed = confirmed;
-                taken += confirmed;
+            Ok((visits, cut)) => {
+                walk.waits.loss_visits = visits;
+                taken += visits;
                 cut
             }
             Err(ended) => return ended,
@@ -685,8 +692,8 @@ where
 
     /// The run's share for due loss confirmations. It comes first so that the
     /// clean checks after it can still end an incident. A look that breaks off
-    /// closes the share for that backbone alone. Returns the looks completed,
-    /// and how the run ends at best when a look was cut short.
+    /// closes the share for its backbone alone. Returns the looks completed,
+    /// and how the run ends at best when a look or a lookup failed.
     async fn scrub_losses<'s>(
         &'s self,
         reader: &mut ColdReader<'s, C, N, T>,
@@ -700,18 +707,22 @@ where
         let until = now
             .plus_ms(i64::from(self.cfg.scrub.run_secs) * 1000 / 4)
             .min(deadline);
-        let mut queues = Vec::with_capacity(backbones.len());
-        for backbone in backbones {
+        let mut cut = None;
+        let mut order: Vec<&String> = backbones.iter().collect();
+        let first = walk.token % (order.len() as u64).max(1);
+        order.rotate_left(first as usize);
+        let mut queues = Vec::with_capacity(order.len());
+        for backbone in order {
             let due = self
                 .catalog
                 .scrub_losses_due(backbone, backbones, now, SCRUB_PAGE);
-            let page = self
-                .idle(reader, walk.stats, due)
-                .await
-                .map_err(|_| ScrubEnd::Stopped)?;
+            let Ok(page) = self.idle(reader, walk.stats, due).await else {
+                cut = Some(ScrubEnd::Stopped);
+                continue;
+            };
             let age = longest_wait(&page, now, |check| check.loss_at);
             walk.waits.loss_age_ms = walk.waits.loss_age_ms.max(age);
-            queues.push(page.into_iter());
+            queues.push((backbone, page.into_iter()));
         }
         // The other work keeps half of the run's confirming commands.
         let kept_back = STAT_CONFIRM_COMMANDS_PER_RUN / 2;
@@ -719,14 +730,13 @@ where
         commands.set(commands.get() - kept_back);
         let mut visited: Vec<ExtentId> = Vec::new();
         let mut done = 0;
-        let mut cut = None;
         'share: loop {
             let mut idle = true;
-            for (backbone, queue) in backbones.iter().zip(&mut queues) {
+            for (backbone, queue) in &mut queues {
                 if done == share || self.clock.now() >= until {
                     break 'share;
                 }
-                if walk.unavailable.contains(backbone) {
+                if walk.unavailable.contains(*backbone) {
                     continue;
                 }
                 let Some(candidate) = queue.next() else {
@@ -738,20 +748,28 @@ where
                     continue;
                 }
                 visited.push(id.clone());
-                let closed = walk.unavailable.len();
-                match self.scrub_one(reader, &candidate, backbones, walk).await {
+                let (closed, completed) = (walk.unavailable.len(), walk.completed_visits);
+                let halted = match self.scrub_one(reader, &candidate, backbones, walk).await {
                     Ok(observed) => {
                         done += u32::from(observed);
                         if walk.unavailable.len() == closed {
                             continue;
                         }
+                        None
                     }
-                    Err(Halt::Busy) => cut = Some(ScrubEnd::Busy),
-                    Err(_) => cut = Some(ScrubEnd::Stopped),
-                }
+                    // It can fail after its checks were answered and counted.
+                    Err(halt) => {
+                        done += walk.completed_visits - completed;
+                        Some(match halt {
+                            Halt::Busy => ScrubEnd::Busy,
+                            Halt::Deferred | Halt::Stopped => ScrubEnd::Stopped,
+                        })
+                    }
+                };
                 broke_off.push(id.clone());
                 self.requeue_losses(reader, walk, &candidate).await?;
-                if cut.is_some() {
+                if halted.is_some() {
+                    cut = halted;
                     break 'share;
                 }
             }
@@ -765,9 +783,9 @@ where
         Ok((done, cut))
     }
 
-    /// Puts unanswered checks of copies with a loss behind the other due
-    /// confirmations, so that one that never answers cannot hold them up. A
-    /// check that was answered has moved already and stays where it is.
+    /// Puts unanswered confirmations behind the other due ones, so that one
+    /// that never answers cannot hold them up. A check that was answered, or
+    /// whose loss a repair took over, stays as it is.
     async fn requeue_losses<'s>(
         &'s self,
         reader: &mut ColdReader<'s, C, N, T>,
@@ -775,19 +793,12 @@ where
         candidate: &ScrubCandidate,
     ) -> core::result::Result<(), ScrubEnd> {
         let now = self.clock.now();
-        let lost = |backbone: &str| {
-            let mut checks = candidate.checks.iter();
-            checks.any(|c| c.backbone == backbone && c.loss_at.is_some())
-        };
-        let behind: Vec<_> = candidate
-            .checks
-            .iter()
-            .filter(|check| lost(&check.backbone))
-            .map(|check| (check.clone(), now, check.loss_at))
-            .collect();
-        self.advance_checks(reader, walk, &candidate.extent, &behind, None)
-            .await
-            .map_err(|_| ScrubEnd::Stopped)
+        let (id, checks) = (&candidate.extent.id, &candidate.checks);
+        let write = self.catalog.scrub_requeue(walk.token, id, checks, now);
+        match self.idle(reader, walk.stats, write).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(ScrubEnd::Stopped),
+        }
     }
 
     async fn sample_reserve<'s>(
@@ -1206,7 +1217,7 @@ where
         }
         let observed_any = !observed.is_empty();
         walk.deferred_checks |= busy || deferred;
-        walk.completed_checks |= observed_any;
+        walk.completed_visits += u32::from(observed_any);
         walk.breaker.note(&observed);
         for backbone in &walk.blocked {
             let checks = || observed.iter().filter(|check| &check.backbone == backbone);
@@ -1498,6 +1509,11 @@ where
             match answer {
                 Ok(Presence::Complete { intact, bytes }) => {
                     walk.run.bytes_read += bytes;
+                    if check.due_at <= now {
+                        let answered = &mut walk.waits.answered;
+                        let kinds = answered.entry(check.backbone.clone()).or_default();
+                        kinds[usize::from(check.full)] += 1;
+                    }
                     out.observed.push(Observation {
                         backbone: check.backbone.clone(),
                         full: check.full,
@@ -1573,9 +1589,9 @@ where
     }
 
     /// The presence checks due on two or more backbones whose sessions are
-    /// already open, asked at the same time so that their waits overlap. No
-    /// connection and no permit is added. A backbone with no answer here is
-    /// left to [`Self::presence`].
+    /// already open, asked at the same time, with no permit added. A session
+    /// that is done waits in `walk.stats`, which ends it before its permit
+    /// does. A backbone with no answer is left to [`Self::presence`].
     async fn stat_together<'s>(
         &'s self,
         reader: &mut ColdReader<'s, C, N, T>,
@@ -1614,26 +1630,30 @@ where
         }
         let rows: Vec<&ArticleRow> = plan.iter().collect();
         let (rows, confirms) = (&rows, &walk.stat_confirms);
-        let asks = join_all(asked.into_iter().map(|(name, mut session)| async move {
-            let found = scrub_stat(&mut session, rows, confirms, &self.budget).await;
-            (name, session, found)
-        }));
-        let answers = self.idle(reader, walk.stats, asks).await;
-        let mut out = Vec::with_capacity(answers.len());
-        let mut stopped = false;
-        for (name, session, found) in answers {
-            match found {
-                Ok(found) => {
-                    walk.stats.push(session);
-                    out.push((name, stat_presence(found)));
-                    continue;
+        let ask = |(name, mut session): (String, ProviderSession<'s, C, N, T>)| async move {
+            match scrub_stat(&mut session, rows, confirms, &self.budget).await {
+                Ok(found) => (name, Ok((session, stat_presence(found)))),
+                Err(stop) => {
+                    let id = session.provider.id.clone();
+                    session.close().await;
+                    (name, Err((id, stop)))
                 }
-                Err(Stop::NoPermit) => {}
-                Err(Stop::Refused) => walk.refused.push(session.provider.id.clone()),
-                Err(Stop::Catalog) => stopped = true,
+            }
+        };
+        let mut asks: FuturesUnordered<_> = asked.into_iter().map(ask).collect();
+        let mut out = Vec::with_capacity(asks.len());
+        let mut stopped = false;
+        while let Some((name, answer)) = self.idle(reader, walk.stats, asks.next()).await {
+            match answer {
+                Ok((session, found)) => {
+                    walk.stats.push(session);
+                    out.push((name, found));
+                }
+                Err((_, Stop::NoPermit)) => {}
+                Err((id, Stop::Refused)) => walk.refused.push(id),
+                Err((_, Stop::Catalog)) => stopped = true,
                 Err(_) => out.push((name, Presence::Unknown)),
             }
-            session.close().await;
         }
         match stopped {
             true => Err(Halt::Stopped),

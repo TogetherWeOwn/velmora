@@ -342,34 +342,37 @@ const DUE_PG: &str = concat!(
      ORDER BY LEAST(stat_at, full_at), s.extent_id"
 );
 
-// The page of copies with a loss, each with every copy of its extent. The
-// predicate is that of `scrub_copies_loss_due`, word for word.
+// The page of copies with a loss whose own check is due, each with every copy
+// of its extent. Both kinds are a range of their own index, cut to a page
+// before they are put together.
 macro_rules! losses_due_sql {
-    ($index:literal, $least:literal) => {
+    ($stat_index:literal, $full_index:literal) => {
         concat!(
             "SELECT ",
             extent_cols!(),
             ", scrub_result, last_scrubbed_at, scrub_next_at, s.first_due, c.backbone, \
                c.stat_at, c.full_at, c.stat_loss_at, c.full_loss_at, c.stat_phase_at, \
                c.full_phase_at \
-             FROM (SELECT extent_id, ",
-            $least,
-            "(stat_at, full_at) AS first_due FROM scrub_copies",
-            $index,
-            " WHERE backbone = ?1 AND ",
-            $least,
-            "(stat_at, full_at) <= ?2 \
-               AND (stat_loss_at IS NOT NULL OR full_loss_at IS NOT NULL) \
-             ORDER BY ",
-            $least,
-            "(stat_at, full_at), extent_id LIMIT ?3) s \
+             FROM (SELECT extent_id, MIN(due_at) AS first_due FROM \
+               (SELECT * FROM (SELECT extent_id, stat_at AS due_at FROM scrub_copies",
+            $stat_index,
+            " WHERE backbone = ?1 AND stat_loss_at IS NOT NULL AND stat_at <= ?2 \
+                 ORDER BY stat_at, extent_id LIMIT ?3) a \
+               UNION ALL SELECT * FROM (SELECT extent_id, full_at AS due_at FROM scrub_copies",
+            $full_index,
+            " WHERE backbone = ?1 AND full_loss_at IS NOT NULL AND full_at <= ?2 \
+                 ORDER BY full_at, extent_id LIMIT ?3) b) d \
+               GROUP BY extent_id ORDER BY first_due, extent_id LIMIT ?3) s \
              CROSS JOIN extents e CROSS JOIN scrub_copies c \
              WHERE e.id = s.extent_id AND c.extent_id = s.extent_id"
         )
     };
 }
-const LOSSES_DUE: &str = losses_due_sql!(" INDEXED BY scrub_copies_loss_due", "MIN");
-const LOSSES_DUE_PG: &str = losses_due_sql!("", "LEAST");
+const LOSSES_DUE: &str = losses_due_sql!(
+    " INDEXED BY scrub_copies_stat_loss_due",
+    " INDEXED BY scrub_copies_full_loss_due"
+);
+const LOSSES_DUE_PG: &str = losses_due_sql!("", "");
 
 macro_rules! watch_sql {
     ($index:literal) => {
@@ -712,6 +715,41 @@ pub(super) async fn advance<S: Sql>(
     verified: Option<(UnixMs, u32)>,
 ) -> Result<bool> {
     let stmts = advance_stmts(token, extent, updates, verified)?;
+    Ok(guarded(c, stmts).await? == Guard::Applied(()))
+}
+
+const REQUEUE_FULL: &str = "UPDATE scrub_copies SET full_at = ?4 \
+    WHERE extent_id = ?1 AND backbone = ?2 AND full_at = ?3 AND full_loss_at = ?5";
+const REQUEUE_STAT: &str = "UPDATE scrub_copies SET stat_at = ?4 \
+    WHERE extent_id = ?1 AND backbone = ?2 AND stat_at = ?3 AND stat_loss_at = ?5";
+
+pub(super) async fn requeue<S: Sql>(
+    c: &SqlCatalog<S>,
+    token: u64,
+    extent: &ExtentId,
+    checks: &[ScrubCheck],
+    next: UnixMs,
+) -> Result<bool> {
+    let mut stmts = vec![(ADVANCE_GUARD, vec![uint(token)?])];
+    for check in checks {
+        let Some(loss_at) = check.loss_at else {
+            continue;
+        };
+        let sql = match check.full {
+            true => REQUEUE_FULL,
+            false => REQUEUE_STAT,
+        };
+        stmts.push((
+            sql,
+            vec![
+                text(extent.as_str()),
+                text(&check.backbone),
+                ms(check.due_at),
+                ms(next),
+                ms(loss_at),
+            ],
+        ));
+    }
     Ok(guarded(c, stmts).await? == Guard::Applied(()))
 }
 
@@ -1086,6 +1124,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ADVANCE_GUARD, "I"),
         (ADVANCE_FULL, "TTIINI"),
         (ADVANCE_STAT, "TTIINI"),
+        (REQUEUE_FULL, "TTIII"),
+        (REQUEUE_STAT, "TTIII"),
         (STAMP_VERIFIED, "TII"),
         (RECORD_OK_PG, "TTI"),
         (HAS_LOSS_PG, "TT"),

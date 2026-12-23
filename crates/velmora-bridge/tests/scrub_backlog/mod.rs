@@ -7,6 +7,7 @@ use super::*;
 
 mod capacity;
 mod confirmations;
+mod share;
 
 const HOUR_MS: i64 = 3_600_000;
 const NEVER: i64 = velmora_bridge::scrub::NEVER_MS;
@@ -139,13 +140,20 @@ impl World {
                 values.join(","),
             ));
         }
-        for backbone in ["alpha", "beta"] {
-            let clock = clocks.iter().find(|c| c.backbone == backbone);
-            let due = |full: bool| match clock.filter(|c| c.full == full) {
+        let mut backbones = vec!["alpha", "beta"];
+        backbones.extend(clocks.iter().map(|c| c.backbone));
+        backbones.sort_unstable();
+        backbones.dedup();
+        for backbone in backbones {
+            let clock = |full: bool| {
+                let mut clocks = clocks.iter();
+                clocks.find(|c| c.backbone == backbone && c.full == full)
+            };
+            let due = |full: bool| match clock(full) {
                 Some(c) => format!("{} + n.x * {step_ms}", c.due_ms),
                 None => NEVER.to_string(),
             };
-            let loss = |full: bool| match clock.filter(|c| c.full == full).and_then(|c| c.loss_ms) {
+            let loss = |full: bool| match clock(full).and_then(|c| c.loss_ms) {
                 Some(at) => at.to_string(),
                 None => "NULL".to_owned(),
             };

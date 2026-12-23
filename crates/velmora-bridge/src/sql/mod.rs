@@ -1526,6 +1526,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<crate::types::ScrubCandidate>> {
         scrub::losses_due(self, backbone, counted, now, limit).await
     }
+    async fn scrub_requeue(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        checks: &[crate::types::ScrubCheck],
+        next: UnixMs,
+    ) -> Result<bool> {
+        scrub::requeue(self, token, extent, checks, next).await
+    }
     async fn scrub_sample_page(
         &self,
         backbone: &str,
@@ -1901,7 +1910,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 425, "background inventory entry count");
+        assert_eq!(statements.len(), 427, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }

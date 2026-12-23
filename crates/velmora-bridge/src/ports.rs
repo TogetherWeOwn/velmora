@@ -2105,10 +2105,10 @@ pub trait Catalog {
     ) -> Result<Vec<ScrubCandidate>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
-    /// The extents whose copy on `backbone` has a loss on record and a
-    /// check due at `now`, the one due longest first: at most `limit`, read
-    /// from an index of only such copies. Each candidate has all the checks
-    /// of the extent due on the `counted` backbones.
+    /// The extents with a check on `backbone` that is due at `now` and has a
+    /// loss on record, the one due longest first: at most `limit`, read from
+    /// indexes of only such checks. Each candidate has all the checks of the
+    /// extent due on the `counted` backbones.
     async fn scrub_losses_due(
         &self,
         _backbone: &str,
@@ -2116,6 +2116,18 @@ pub trait Catalog {
         _now: UnixMs,
         _limit: u32,
     ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Moves those of `checks` that have a loss to `next`, each only while
+    /// its deadline and that loss are still the ones on record. `false`: the
+    /// run of `token` no longer holds the lease.
+    async fn scrub_requeue(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _checks: &[crate::types::ScrubCheck],
+        _next: UnixMs,
+    ) -> Result<bool> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// The weekly age sample's next page on `backbone`: up to `limit`

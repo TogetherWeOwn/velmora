@@ -31,11 +31,13 @@ thread_local! {
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
+    static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
 type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
+type BeforeAsk = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
 pub fn post_starts() -> Vec<(String, String)> {
     POST_STARTS.with(|s| s.borrow().clone())
@@ -47,6 +49,11 @@ pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'sta
 
 pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
     BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+/// Holds back a provider's pipelined presence requests.
+pub fn before_ask(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_ASK.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -280,6 +287,10 @@ impl NntpSession for CountedSession {
         for _ in message_ids {
             begin(&self.slow, if how.is_some() { "size" } else { "stat" });
             end(&self.slow);
+        }
+        let wait = BEFORE_ASK.with(|g| g.borrow_mut().as_mut().and_then(|g| g(&self.provider)));
+        if let Some(wait) = wait {
+            wait.await;
         }
         let delays = self.delays.borrow().clone();
         let asked = NntpSession::ask_many(self.client(), message_ids, how);
