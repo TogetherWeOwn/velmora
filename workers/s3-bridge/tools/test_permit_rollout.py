@@ -6,7 +6,9 @@ and psql. Nothing here reaches Cloudflare, GitHub or a real database.
 
 The removal tests need the disposable cluster of test_pg_migrate.py and its environment."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -27,9 +29,9 @@ import permit_guard
 import permit_rollout
 
 SOURCES = ("sql/permits.rs", "ports.rs", "gate.rs")
-OLD, NEW, HAND, SECRET_PUT = (f"{n}0000000-0000-4000-8000-000000000000" for n in "1234")
+OLD, NEW, HAND, SECRET_PUT, OLD_180, NEW_180 = (f"{n}0000000-0000-4000-8000-000000000000" for n in "123456")
 CONNECTION = "PGHOST=db.example.invalid\nPGDATABASE=catalogue\nPGUSER=kofra_ro.branch1\nPGBRANCHID=branch1\nPGSSLMODE=verify-full\n"
-ORIGIN = {"host": "db.example.invalid", "database": "catalogue", "user": "kofra_app.branch1"}
+ORIGIN = {"host": "db.example.invalid", "port": 5432, "database": "catalogue", "user": "kofra_app.branch1"}
 
 WRANGLER = r'''#!/usr/bin/env python3
 import json, os, signal, sys
@@ -41,6 +43,8 @@ def save(): json.dump(cloud, open(root + "/cloud.json", "w"))
 def serve(version):
     cloud["deployments"].append({"created_on": cloud["now"], "versions": [{"version_id": version, "percentage": 100}]}); save()
 what = " ".join(args[:2])
+origin = cloud["origin"]
+if what.startswith(cloud["moves at"]): cloud.update({"origin": cloud["moved"], "moves at": "-"}); save()
 if what in cloud["fails"]:
     sys.exit("request failed [code: 10000]")
 if what == "deployments status":
@@ -54,9 +58,10 @@ elif what == "versions view":
     print(json.dumps({"id": args[2], "annotations": {"workers/message": v["message"]} if v["message"] else {},
         "resources": {"script": {"etag": v["etag"]}, "bindings": [
             {"type": "plain_text", "name": "CATALOG_BACKEND", "text": v["backend"]},
-            {"type": "hyperdrive", "name": "CATALOG_PG_W", "id": "hyper1"}]}}))
+            {"type": "hyperdrive", "name": "CATALOG_PG_W", "id": v.get("hyperdrive", "hyper1")}]}}))
 elif what == "hyperdrive get":
-    print(" wrangler 4.161.0\n-----------------\n" + json.dumps({"id": args[2], "origin": cloud["origin"]}, indent=2))
+    origin = origin if args[2] == "hyper1" else cloud["moved"]
+    print(" wrangler 4.161.0\n-----------------\n" + json.dumps({"id": args[2], "origin": origin}, indent=2))
 elif args[0] == "deploy":
     cloud["versions"][cloud["new"]] = {"message": args[args.index("--message") + 1], "etag": "new", "backend": cloud["backend"]}
     serve(cloud["new"])
@@ -67,10 +72,12 @@ elif args[0] == "rollback":
 elif what != "d1 migrations":
     sys.exit("unexpected command: " + " ".join(args))
 '''
+# Two servers on one host that differ in the port only: 5433 has its own facts, or those of the other.
 PSQL = '''#!/bin/sh
-[ -f "$FAKE/facts" ] || exit 2
-echo psql >> "$FAKE/calls"
-cat > /dev/null; cat "$FAKE/facts"
+facts="$FAKE/facts"; [ "$PGPORT" != 5433 ] || [ ! -f "$facts.5433" ] || facts="$facts.5433"
+[ -f "$facts" ] || exit 2
+echo "psql $PGPORT" >> "$FAKE/calls"
+cat > /dev/null; cat "$facts"
 '''
 
 
@@ -110,9 +117,10 @@ class Rehearsal:
                 shutil.copytree(BRIDGE / part, self.bridge / part)
         origin = self.root / "origin"
         self.git("init", "-q", str(origin))
-        self.commits = {rule: self.commit(origin, worker_source(rule)) for rule in (False, True)}
+        self.commits = {(rule, secs): self.commit(origin, worker_source(rule, secs))
+                        for secs in (120, 180) for rule in (False, True)}
         self.write(self.root / "repo", worker_source(build, permit_secs))
-        self.head = self.commits[build]
+        self.head = self.commits[build, permit_secs]
         for path, text in ((self.bridge / "node_modules/.bin/wrangler", WRANGLER), (self.root / "bin/psql", PSQL)):
             path.parent.mkdir(parents=True)
             path.write_text(text)
@@ -126,14 +134,15 @@ class Rehearsal:
         (self.root / "healthy").touch()
         (self.root / "calls").touch()
 
-        def version(rule, etag, message=True):
-            return {"message": f"ci 7.1 {self.commits[rule]}" if message else None, "etag": etag, "backend": backend}
+        def version(rule, etag, message=True, secs=120):
+            return {"message": f"ci 7.1 {self.commits[rule, secs]}" if message else None, "etag": etag, "backend": backend}
 
         self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:], "old": OLD,
-                      "deploy": "ok", "fails": [], "deployments": [],
+                      "deploy": "ok", "fails": [], "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
-                                   SECRET_PUT: version(False, "old", message=False)}}
+                                   SECRET_PUT: version(False, "old", message=False),
+                                   OLD_180: version(False, "old180", secs=180), NEW_180: version(True, "rule180", secs=180)}}
         self.served = serving if isinstance(serving, list) else [(48, serving)] if serving else []
         for hours, served in self.served:
             self.cloud["deployments"].append({"created_on": self.ago(hours=hours),
@@ -214,6 +223,12 @@ class Rehearsal:
         self.calls = (self.root / "calls").read_text()
         return result, ran
 
+    def check(self, *versions):
+        """The check that comes before a rollback by hand."""
+        (self.root / "cloud.json").write_text(json.dumps(self.cloud))
+        return subprocess.run(["python3", "-I", "ops/permit_rollout.py", "wrangler.toml", *versions], cwd=self.bridge,
+                              env=self.env(VELMORA_PG_CHECK_CONNECTION=self.connection), capture_output=True, text=True)
+
     @property
     def active(self):
         return self.cloud["deployments"][-1]["versions"][0]["version_id"] if self.cloud["deployments"] else None
@@ -222,9 +237,12 @@ class Rehearsal:
 class DeployJobTest(unittest.TestCase):
     maxDiff = None
 
-    def rehearse(self, serving, build, *, smoke=True, later=None, deploy="ok", d1="false", fails=(), **options):
+    def rehearse(self, serving, build, *, smoke=True, later=None, deploy="ok", d1="false", fails=(), cloud=(), other=None, **options):
+        """`other` is what the server on port 5433 answers, when it is not the same as the one on 5432."""
         r = Rehearsal(self, serving, build, **options)
-        r.cloud.update(deploy=deploy, fails=list(fails))
+        r.cloud.update({"deploy": deploy, "fails": list(fails), **dict(cloud)})
+        if other:
+            r.set_facts(other, "facts.5433")
         if not smoke:
             (r.root / "healthy").unlink()
         if later:
@@ -240,14 +258,24 @@ class DeployJobTest(unittest.TestCase):
 
     def test_two_workers_of_one_kind_deploy_and_roll_back_without_the_guard(self):
         # `wrangler secret put` over CI's OLD: another version id and no message, the same script.
-        for serving, build in ([(48, OLD)], False), ([(48, NEW)], True), ([(48, OLD), (2, SECRET_PUT)], False):
+        for serving, build, secs in (([(48, OLD)], False, 120), ([(48, NEW)], True, 120), ([(48, OLD), (2, SECRET_PUT)], False, 120),
+                                     ([(48, OLD_180)], False, 180), ([(48, NEW_180)], True, 180)):
             with self.subTest(serving=serving, build=build):
-                r = self.rehearse(serving, build, connection="", facts=None)
+                r = self.rehearse(serving, build, permit_secs=secs, connection="", facts=None)
                 self.assertEqual((r.result, r.active), ("success", r.cloud["new"]), r.log)
-                r = self.rehearse(serving, build, connection="", facts=None, smoke=False)
+                r = self.rehearse(serving, build, permit_secs=secs, connection="", facts=None, smoke=False)
                 self.assertEqual((r.result, r.deployed, r.active), ("failure", True, serving[-1][1]), r.log)
                 self.assertNotIn("hyperdrive", r.calls)
                 self.assertNotIn("psql", r.calls)
+
+    def test_workers_with_different_lease_times_are_refused_in_both_directions(self):
+        for old, new, rule in ((OLD, OLD_180, False), (NEW, NEW_180, True)):
+            for serving, target, secs in ((old, new, 180), (new, old, 120)):
+                with self.subTest(rule=rule, secs=secs):
+                    self.assert_refused_before_the_deploy(self.rehearse(serving, rule, permit_secs=secs), "lease times")
+                    by_hand = Rehearsal(self, serving, rule).check(serving, target)
+                    self.assertEqual((by_hand.returncode, by_hand.stdout), (1, ""), by_hand.stderr)
+                    self.assertIn("lease times", by_hand.stderr)
 
     def test_the_first_worker_with_the_rule_deploys_and_rolls_back_over_a_live_guard(self):
         for serving, build in ((OLD, True), (NEW, False), (HAND, True), (HAND, False)):
@@ -273,12 +301,48 @@ class DeployJobTest(unittest.TestCase):
             "PGUSER must name kofra_ro": {"connection": CONNECTION.replace("kofra_ro", "kofra_migrate")},
             "wrangler hyperdrive get failed (exit 1, code 10000)": {"fails": ["hyperdrive get"]},
             "other lease times than the guard": {"permit_secs": 180},
+            "has no plain port number": {"cloud": {"origin": {k: v for k, v in ORIGIN.items() if k != "port"}}},
         }
         for reason, options in cases.items():
             with self.subTest(reason=reason):
                 r = self.rehearse(OLD, True, **options)
                 self.assert_refused_before_the_deploy(r, reason)
                 self.assertNotIn("branch1", r.log)
+
+    def test_a_guard_on_another_port_of_the_same_host_does_not_count(self):
+        on_5433, moved = CONNECTION + "PGPORT=5433\n", {"origin": {**ORIGIN, "port": 5433}}
+        # The Worker uses the server without the guard, and the secret names the one that has it.
+        for options in ({"facts": "live", "other": "absent", "cloud": moved}, {"facts": "absent", "other": "live", "connection": on_5433}):
+            for serving, build in ((OLD, True), (NEW, False)):
+                with self.subTest(serving=serving, **options):
+                    r = self.rehearse(serving, build, **options)
+                    self.assert_refused_before_the_deploy(r, "names another database")
+                    self.assertNotIn("psql", r.calls)
+        # Each version has its own Hyperdrive config, and only one of the two servers has the guard.
+        for secret in (CONNECTION, on_5433):
+            r = Rehearsal(self, OLD, True, facts="live", connection=secret)
+            r.set_facts("absent" if secret == CONNECTION else "live", "facts.5433")
+            r.cloud["versions"][OLD]["hyperdrive"] = "hyper2"
+            for versions in ((OLD, NEW), (NEW, OLD)):
+                self.assertIn("names another database", r.check(*versions).stderr)
+            r.result, r.ran = r.deploy()
+            r.deployed = r.cloud["new"] in r.cloud["versions"]
+            self.assert_refused_before_the_deploy(r, "names another database")
+        # Both name the same server, on the default port and on another one.
+        for port, options in ((5432, {"facts": "live", "other": "absent"}),
+                              (5433, {"facts": "absent", "other": "live", "connection": on_5433, "cloud": moved})):
+            for ending, result in (({}, "success"), ({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
+                with self.subTest(port=port, **ending):
+                    r = self.rehearse(OLD, True, **options, **ending)
+                    self.assertEqual((r.result, r.active), (result, r.cloud["new"] if result == "success" else OLD), r.log)
+                    self.assertEqual(set(re.findall("psql .*", r.calls)), {f"psql {port}"})
+        # The Worker's database changes to the server without the guard while the new version is live.
+        for ending, result in (({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
+            with self.subTest(moved=True, **ending):
+                r = self.rehearse(OLD, True, facts="live", other="absent", cloud={"moves at": "deploy -c"}, **ending)
+                self.assertEqual((r.result, r.active), (result, r.cloud["new"]), r.log)
+                self.assertIn("names another database", r.log)
+                self.assertNotIn("rollback", r.calls)
 
     def test_a_rollback_is_refused_when_the_guard_is_gone_since_the_deploy(self):
         for later, reason in (("absent", "not installed"), ("altered", "enabled")):
@@ -305,6 +369,53 @@ class DeployJobTest(unittest.TestCase):
         self.assertIn("CATALOG_PG_W", [h["binding"] for h in config["hyperdrive"]])
 
 
+class DecisionTest(unittest.TestCase):
+    def assert_refused(self, reason, call, *args):
+        with self.assertRaisesRegex(permit_rollout.Failure, reason), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            call(*args)
+
+    def test_only_equal_and_plain_ports_name_the_same_database(self):
+        production = permit_rollout.Production("wrangler.toml")
+        worker = permit_rollout.Worker("version", True, None, True, "hyper1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pg.env"
+            path.touch(mode=0o600)
+
+            def compare(in_file, in_hyperdrive):
+                path.write_text(CONNECTION + ("" if in_file is None else f"PGPORT={in_file}\n"))
+                production.wrangler = lambda *_: {"origin": {**ORIGIN, "port": in_hyperdrive}}
+                production.require_same_database(worker, path, "kofra_ro")
+
+            for ports in ((None, 5432), ("5432", 5432), ("5433", 5433), ("5433", "5433"), ("65535", 65535)):
+                compare(*ports)
+            for ports in ((None, 5433), ("5432", 5433), ("5433", 5432)):
+                with self.subTest(ports=ports):
+                    self.assert_refused("names another database", compare, *ports)
+            for ports in (("", 5432), ("5433 ", 5433), ("05433", 5433), ("5432,5433", 5432), ("0", 0), ("65536", 65536),
+                          ("x", "x"), ("5432", None), ("5432", True), ("5432", 5432.5)):
+                with self.subTest(ports=ports):
+                    self.assert_refused("has no plain port number", compare, *ports)
+
+    def test_every_lease_time_must_be_known_and_equal(self):
+        times = permit_guard.lease_times()
+
+        def move(rule, *leases, postgres=True):
+            with redirect_stdout(io.StringIO()) as answer, redirect_stderr(io.StringIO()):
+                permit_rollout.move(None, *(permit_rollout.Worker("version", rule, own, postgres, "hyper1") for own in leases))
+            return answer.getvalue()
+
+        for rule in (False, True):
+            self.assertEqual(move(rule, times, times), "false\n")
+            for n in range(3):
+                changed = (*times[:n], times[n] + 1000, *times[n + 1:])
+                self.assertEqual(move(rule, changed, changed), "false\n")
+                self.assertEqual(move(rule, times, changed, postgres=False), "false\n")
+                unread = (*times[:n], 0, *times[n + 1:])
+                for leases in ((times, changed), (changed, times), (unread, unread)):
+                    with self.subTest(rule=rule, leases=leases):
+                        self.assert_refused("lease times", move, rule, *leases)
+
+
 @unittest.skipUnless(os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1", "needs the cluster of test_pg_migrate.py")
 class RemovalTest(unittest.TestCase):
     """--permit-guard remove against a real database that the made-up production uses."""
@@ -325,7 +436,9 @@ class RemovalTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.env_file = Path(tmp.name) / "pg.env"
         cls.env_file.touch(mode=0o600)
-        cls.env_file.write_text(f"PGHOST={os.environ['PGHOST']}\nPGPORT={os.environ.get('PGPORT', '5432')}\n"
+        cls.origin = {"host": os.environ["PGHOST"], "port": int(os.environ.get("PGPORT", "5432")), "database": cls.database,
+                      "user": "kofra_app"}
+        cls.env_file.write_text(f"PGHOST={cls.origin['host']}\nPGPORT={cls.origin['port']}\n"
                                 f"PGDATABASE={cls.database}\nPGUSER=kofra_migrate\n")
         cls.migrate()
 
@@ -337,22 +450,26 @@ class RemovalTest(unittest.TestCase):
 
     def remove(self, served, **cloud):
         r = Rehearsal(self, served, True)
-        r.cloud.update({"origin": {"host": os.environ["PGHOST"], "database": self.database, "user": "kofra_app"}, **cloud})
+        r.cloud.update({"origin": self.origin, "moved": {**self.origin, "port": self.origin["port"] + 1}, **cloud})
         (r.root / "cloud.json").write_text(json.dumps(r.cloud))
         return self.migrate("--permit-guard", "remove", rehearsal=r)
 
     def test_the_guard_is_removed_only_when_no_older_worker_can_still_run(self):
         self.assertEqual(self.migrate("--permit-guard", "install").returncode, 0)
-        elsewhere = {"host": os.environ["PGHOST"], "database": "another", "user": "kofra_app"}
+        elsewhere, other_port = {**self.origin, "database": "another"}, {**self.origin, "port": self.origin["port"] + 1}
         refusals = (
             ("is from before the pool rule", [(48, OLD)], {}),
             ("is from before the pool rule", [(48, OLD), (3, NEW)], {}),
             ("its source is not known", [(48, HAND)], {}),
             ("does not list every version", [(n / 10, NEW) for n in range(10, 0, -1)], {}),
             ("names another database", [(48, NEW)], {"origin": elsewhere}),
+            ("names another database", [(48, NEW)], {"origin": other_port}),
+            ("lease times", [(48, NEW_180), (3, NEW)], {}),
             ("wrangler deployments list failed", [(48, NEW)], {"fails": ["deployments list"]}),
             # A rollback to an older Worker while the guard is taken out: it is put back.
             ("the guard was installed again", [(48, NEW)], {"next": True}),
+            # The Worker's database changes in the same moment.
+            ("the guard was installed again", [(48, NEW)], {"moves at": "hyperdrive get"}),
         )
         for reason, served, cloud in refusals:
             with self.subTest(reason=reason, served=served):
