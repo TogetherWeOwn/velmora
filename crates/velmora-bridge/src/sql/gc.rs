@@ -295,13 +295,23 @@ macro_rules! open_row {
     };
 }
 
-const ENQUEUE_SCRUB_SAFETY: &str = concat!(
+macro_rules! unreferenced {
+    ($select:literal) => {
+        concat!(
+            $select,
+            " FROM extents e \
+             JOIN buckets b ON b.id = e.bucket_id \
+             WHERE e.id = ?1 AND e.generation_id IS NOT NULL \
+               AND b.disposable = 1 AND NOT ",
+            in_use!()
+        )
+    };
+}
+
+const UNREFERENCED: &str = unreferenced!("SELECT 1");
+const ENQUEUE_SCRUB_SAFETY: &str = unreferenced!(
     "INSERT INTO gc(extent_id, action, due_at) \
-     SELECT e.id, 'delete_safety', ?2 FROM extents e \
-     JOIN buckets b ON b.id = e.bucket_id \
-     WHERE e.id = ?1 AND e.generation_id IS NOT NULL \
-       AND b.disposable = 1 AND NOT ",
-    in_use!()
+     SELECT e.id, 'delete_safety', ?2"
 );
 
 /// The old row may already have deleted its blob, even if it is still
@@ -312,6 +322,12 @@ pub(super) async fn gc_enqueue_scrub_safety<S: Sql>(
     extent: &ExtentId,
     now: UnixMs,
 ) -> Result<()> {
+    // A read first, so a download of a live object does not wait for the
+    // writer lock. A delete that commits after it enqueues its own row.
+    let unreferenced = c.sql.query(UNREFERENCED, &[text(extent.as_str())]).await;
+    if unreferenced.is_ok_and(|rows| rows.is_empty()) {
+        return Ok(());
+    }
     let params = [text(extent.as_str()), ms(now)];
     // Scrub will not visit a retired extent again. Retry once on error;
     // if the first insert committed but lost its reply, both rows are
@@ -893,6 +909,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (CLAIM_IN_BUCKET.to_owned(), vec![T, I, I, T]),
         (GUARD_BUCKET_FOUND_CLEAN_PG.to_owned(), vec![T, I]),
         (GC_DUE.to_owned(), vec![I, I, I]),
+        (UNREFERENCED.to_owned(), vec![T]),
         (ENQUEUE_SCRUB_SAFETY.to_owned(), vec![T, I]),
         (MARK_KEY_GC_DONE.to_owned(), vec![I, I]),
         (GC_OPEN_QUERY.to_owned(), vec![T, I, T]),
