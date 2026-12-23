@@ -410,3 +410,86 @@ async fn a_record_that_others_write_too_is_written_again_and_else_by_the_next_jo
         r.recovers(&o, &plan, "written in the end").await;
     }
 }
+
+impl Relayed {
+    /// Runs `call` until it has stored the plan the catalogue has by then
+    /// in one of the two layouts, where its Worker is gone. The record in
+    /// the other one opens and still says `before`.
+    async fn cut_between_layouts(&self, o: &Obj, call: impl Future, before: &[String]) {
+        let second = hold_record(self, 1);
+        let mut call = Box::pin(call);
+        assert!(!ended(call.as_mut(), || second.held.get()).await);
+        drop(call);
+        let mut said = Vec::new();
+        for layout in Layout::all() {
+            let mut alone = self.records();
+            assert!(alone.remove(&layout.article_key(&o.extent)).is_some());
+            let other = self.rebuilt(&alone).await;
+            let plan = other.bridge.catalog.articles(&o.extent).await.unwrap();
+            said.push(ids(&plan));
+        }
+        let plan = ids(&self.w.plan(o).await);
+        assert!(said.contains(&plan) && said.contains(&before.to_vec()));
+    }
+
+    /// Runs the row until the fresh plan is its plan and on no record.
+    pub(super) async fn swapped(&self, o: &Obj) {
+        while self.plan_rev(o).await == "1" {
+            let stage = self.step(o).await;
+            assert!(stage == "verify" || stage == "post", "{stage}");
+            self.carry(0).await;
+            self.carry(1).await;
+        }
+        assert_eq!(self.w.stage(o).await, "post");
+        self.due(o).await;
+    }
+}
+
+/// The catalogue and every safety copy are lost between the two puts of a
+/// plan's record, and the networks have the articles of that plan only.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_stored_in_one_of_two_layouts_is_the_one_a_rebuild_reads() {
+    let mut wrong = Vec::new();
+    for [stored, now] in layouts() {
+        let mut r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+        cfg_mut(&mut r.w).records = stored.clone();
+        let o = r.uploaded("a", 243).await;
+        r.recorded_twice(&o, &stored).await;
+        r.release(&o).await;
+        r.lose_on_beta(std::slice::from_ref(&o)).await;
+        cfg_mut(&mut r.w).records = now.clone();
+        assert_eq!(r.finish(&o, &[0, 1]).await, "dead");
+        let target = [r.target(&o).await];
+        let old = ids(&r.w.plan(&o).await);
+        let mut rebuilt_to = async |plan: &[String], lost: &[String], step: &str| {
+            r.serve(plan, lost).await;
+            let restored = r.restored(&r.records(), &o).await;
+            if restored != (plan.to_vec(), true) {
+                let case = format!("{step}: uploaded under {stored:?}, now {now:?}");
+                wrong.push(format!("{case}: reads back: {}", restored.1));
+            }
+            r.serve(lost, &[]).await;
+            r.w.servers[1].hide(&old[0]).await;
+        };
+
+        assert_eq!(r.admin("arm", &target).await, ["armed"]);
+        r.swapped(&o).await;
+        let fresh = ids(&r.w.plan(&o).await);
+        r.cut_between_layouts(&o, r.job(&o), &old).await;
+        rebuilt_to(&fresh, &old, "replaced").await;
+
+        r.replaced(&o).await;
+        let live = [r.live(&o).await];
+        r.cut_between_layouts(&o, r.admin("undo", &live), &fresh)
+            .await;
+        rebuilt_to(&old, &fresh, "undone").await;
+
+        assert_eq!(r.admin("undo", &live).await, ["undone"]);
+        assert_eq!(r.admin("arm", &target).await, ["armed"]);
+        r.swapped(&o).await;
+        assert_eq!(ids(&r.w.plan(&o).await), fresh);
+        r.cut_between_layouts(&o, r.job(&o), &old).await;
+        rebuilt_to(&fresh, &old, "replaced again").await;
+    }
+    assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
+}

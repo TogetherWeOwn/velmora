@@ -295,6 +295,28 @@ impl Relayed {
         }
     }
 
+    /// The networks have the articles `kept` again and none has `lost`.
+    async fn serve(&self, kept: &[String], lost: &[String]) {
+        for server in &self.w.servers {
+            for id in kept {
+                server.unhide(id).await;
+            }
+            for id in lost {
+                server.hide(id).await;
+            }
+        }
+    }
+
+    /// Stores the plan record of an upload under `stored` in the other
+    /// layout too, as a change of the setting between two `post` jobs does.
+    async fn recorded_twice(&mut self, o: &Obj, stored: &Layout) {
+        let other = Layout::all().into_iter().find(|l| l != stored);
+        cfg_mut(&mut self.w).records = other.unwrap();
+        self.w.run(o, OutboxStage::Post).await;
+        self.change("UPDATE outbox SET stage = 'post', next_at = 0, lease_until = NULL");
+        cfg_mut(&mut self.w).records = stored.clone();
+    }
+
     /// The article plan a catalogue rebuilt from the recovery records has.
     async fn rebuilt_plan(&self, o: &Obj) -> Vec<String> {
         let other = self.rebuilt(&self.records()).await;

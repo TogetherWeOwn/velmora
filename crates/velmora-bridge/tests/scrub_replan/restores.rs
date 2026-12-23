@@ -392,3 +392,33 @@ async fn an_undo_sent_again_after_a_restore_leaves_the_released_plan_on_record()
     r.recovers(&o, &fresh, "released since").await;
     assert_eq!(said, ["released"]);
 }
+
+/// The whole catalogue is lost while an undo has stored the record in one of
+/// the two layouts. The row of the rebuilt one has a `post` job to run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuilt_row_keeps_the_plan_an_undo_put_back_before_it_was_cut_off() {
+    for [stored, now] in layouts() {
+        let case = format!("{stored:?}, then {now:?}");
+        let mut r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
+        r.save();
+        cfg_mut(&mut r.w).records = stored;
+        let o = r.lost_on_beta(&[("a", 244)]).await.remove(0);
+        cfg_mut(&mut r.w).records = now;
+        assert_eq!(r.finish(&o, &[0, 1]).await, "dead");
+        let old = ids(&r.w.plan(&o).await);
+        assert_eq!(r.admin("arm", &[r.target(&o).await]).await, ["armed"]);
+        r.replaced(&o).await;
+        let undo = [r.live(&o).await];
+        let second = hold_record(&r, 1);
+        let mut call = Box::pin(r.admin("undo", &undo));
+        assert!(!ended(call.as_mut(), || second.held.get()).await);
+        drop(call);
+
+        r.restore(0).await;
+        assert_eq!(ids(&r.w.plan(&o).await), old, "{case}: rebuilt");
+        assert_eq!(r.w.stage(&o).await, "post");
+        assert_eq!(r.step(&o).await, "verify", "{case}");
+        assert_eq!(ids(&r.w.plan(&o).await), old, "{case}: posted");
+        r.recovers(&o, &old, &case).await;
+    }
+}

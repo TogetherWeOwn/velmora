@@ -1,6 +1,7 @@
 //! The recovery copy after a plan was replaced: what a catalogue rebuilt
 //! from the records of the other store alone has and reads.
 
+use tokio::sync::oneshot;
 use velmora_bridge::config::Maintenance;
 use velmora_bridge::copy::{plan_hint, Copier, PASS_INTERVAL_MS, WALK_INTERVAL_MS};
 use velmora_bridge::remote::{
@@ -8,14 +9,28 @@ use velmora_bridge::remote::{
 };
 use velmora_bridge::testkit::FakeJobs;
 
-use super::records::{dead_under, layouts, Under};
+use super::records::{dead_under, layouts, Late, Under};
 use super::*;
 
 const PREFIX: &str = "drill-1/";
 
 /// The other store, in memory.
 #[derive(Default)]
-struct OffSite(RefCell<Records>);
+struct OffSite {
+    records: RefCell<Records>,
+    gate: RefCell<Option<Gate>>,
+    /// The late put is stored and its sender still waits.
+    unanswered: Cell<bool>,
+}
+
+/// A put of a plan that is on its way to the other store.
+struct Gate {
+    skip: u32,
+    held: Rc<Cell<bool>>,
+    open: oneshot::Receiver<()>,
+    /// Whether a sender still waits for the answer, or is gone by then.
+    answered: bool,
+}
 
 impl HttpSend for &OffSite {
     async fn send(
@@ -27,11 +42,23 @@ impl HttpSend for &OffSite {
             ("GET", Some((_, query))) => (200, vec![], self.list(query).into_bytes()),
             ("PUT", None) => {
                 let name = target[1..].strip_prefix(PREFIX).unwrap().to_owned();
-                self.0.borrow_mut().insert(name, request.body.clone());
+                let late = self.waits(&name);
+                let answered = match late {
+                    Some(late) => {
+                        late.open.await.unwrap();
+                        late.answered
+                    }
+                    None => true,
+                };
+                self.records.borrow_mut().insert(name, request.body.clone());
+                if !answered {
+                    self.unanswered.set(true);
+                    std::future::pending::<()>().await;
+                }
                 (200, vec![], vec![])
             }
             ("HEAD", None) => match self
-                .0
+                .records
                 .borrow()
                 .get(target[1..].strip_prefix(PREFIX).unwrap())
             {
@@ -68,7 +95,7 @@ impl OffSite {
             own("start-after").unwrap_or_default(),
         );
         let most: usize = field("max-keys").unwrap().parse().unwrap();
-        let records = self.0.borrow();
+        let records = self.records.borrow();
         let listed = records
             .iter()
             .filter(|(k, _)| k.starts_with(&prefix) && **k > after);
@@ -83,7 +110,69 @@ impl OffSite {
     }
 
     fn records(&self) -> Records {
-        self.0.borrow().clone()
+        self.records.borrow().clone()
+    }
+
+    /// The put of a plan that comes after `skip` others waits on its way,
+    /// and its sender gets no answer unless `answered`.
+    fn hold(&self, skip: u32, answered: bool) -> Late {
+        let held = Rc::new(Cell::new(false));
+        let (go, open) = oneshot::channel();
+        self.gate.replace(Some(Gate {
+            skip,
+            held: Rc::clone(&held),
+            open,
+            answered,
+        }));
+        Late { held, go }
+    }
+
+    fn waits(&self, name: &str) -> Option<Gate> {
+        let mut gate = self.gate.borrow_mut();
+        let next = gate.as_mut().filter(|_| is_plan_record(name))?;
+        if next.skip > 0 {
+            next.skip -= 1;
+            return None;
+        }
+        next.held.set(true);
+        gate.take()
+    }
+
+    /// Runs `job` until its put of a plan is on its way, as in `hold`, then
+    /// `change` to its end, and then the put arrives. A job whose Worker is
+    /// gone by then is delivered again.
+    async fn overtaken(
+        &self,
+        r: &Relayed,
+        job: Job,
+        skip: u32,
+        answered: bool,
+        change: impl Future,
+    ) {
+        let late = self.hold(skip, answered);
+        let mut stale = Box::pin(self.run(r, job.clone()));
+        assert!(!ended(stale.as_mut(), || late.held.get()).await);
+        change.await;
+        self.unanswered.set(false);
+        late.go.send(()).unwrap();
+        let ends = ended(stale.as_mut(), || self.unanswered.get()).await;
+        assert_eq!(ends, answered);
+        drop(stale);
+        if !answered {
+            self.run(r, job).await;
+        }
+    }
+
+    /// Whether the plans of `o` over there are the records of here.
+    fn equal(&self, r: &Relayed, o: &Obj) -> bool {
+        let (here, there) = (r.records(), self.records());
+        let mut names = Layout::all().map(|l| l.article_key(&o.extent)).into_iter();
+        names.all(|name| here.get(&name) == there.get(&name))
+    }
+
+    /// The plans sent before never arrived.
+    fn lose_plans(&self) {
+        self.records.borrow_mut().retain(|n, _| !is_plan_record(n));
     }
 
     /// Runs `job` of the recovery copy and the ones it sends, all to their
@@ -130,12 +219,16 @@ impl OffSite {
     }
 
     async fn pass(&self, r: &Relayed) -> u64 {
-        let job = Job::RecoveryCopy {
-            v: JOB_VERSION,
-            pass: r.w.bridge().clock.now(),
-            cursor: String::new(),
-        };
-        self.run(r, job).await
+        self.run(r, pass(r)).await
+    }
+}
+
+/// The first job of a pass that starts now.
+fn pass(r: &Relayed) -> Job {
+    Job::RecoveryCopy {
+        v: JOB_VERSION,
+        pass: r.w.bridge().clock.now(),
+        cursor: String::new(),
     }
 }
 
@@ -159,11 +252,7 @@ async fn copied([stored, now]: &Under, both: bool, seed: u8) -> (Relayed, Obj, O
     cfg_mut(&mut r.w).records = stored.clone();
     let o = r.uploaded("a", seed).await;
     if both {
-        let other = Layout::all().into_iter().find(|l| l != stored);
-        cfg_mut(&mut r.w).records = other.unwrap();
-        r.w.run(&o, OutboxStage::Post).await;
-        r.change("UPDATE outbox SET stage = 'post', next_at = 0, lease_until = NULL");
-        cfg_mut(&mut r.w).records = stored.clone();
+        r.recorded_twice(&o, stored).await;
     }
     r.release(&o).await;
     let plans = Layout::all().map(|l| r.records().contains_key(&l.article_key(&o.extent)));
@@ -276,4 +365,106 @@ async fn a_replacement_that_is_taken_back_reads_from_the_copy_all_the_way() {
         let copy = r.restored(&store.records(), &o).await;
         assert_eq!(copy, (fresh, true), "{case}: live again");
     }
+}
+
+/// The jobs that may read a plan too early: a hint, and a pass that walks.
+fn jobs(r: &Relayed, o: &Obj) -> [(&'static str, Job); 2] {
+    [("hint", hint(r, o)), ("walk", pass(r))]
+}
+
+/// A job of the copy has read the plan just before the record of the
+/// replacement is stored. That one goes over in full, and then the put of
+/// the first job arrives.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_sent_late_does_not_stay_over_the_one_that_replaced_it() {
+    let mut wrong = Vec::new();
+    for under in layouts() {
+        for (both, skip, by, answered) in [
+            (false, 0, 0, true),
+            (false, 0, 1, true),
+            (true, 0, 0, true),
+            (true, 1, 0, true),
+            (true, 0, 1, true),
+            (true, 1, 1, true),
+            (true, 0, 0, false),
+            (true, 1, 1, false),
+        ] {
+            let (r, o, store) = copied(&under, both, 245).await;
+            let old = ids(&r.w.plan(&o).await);
+            r.w.advance_secs(DAY_SECS);
+            store.lose_plans();
+            r.swapped(&o).await;
+            let fresh = ids(&r.w.plan(&o).await);
+            let (by, job) = jobs(&r, &o)[by].clone();
+            let case = format!("{under:?}, both: {both}, {by} {skip}, answered: {answered}");
+            let replaced = async {
+                r.replaced(&o).await;
+                store.run(&r, hint(&r, &o)).await;
+                r.serve(&fresh, &old).await;
+                let copy = r.restored(&store.records(), &o).await;
+                assert_eq!(copy, (fresh.clone(), true), "{case}: delivered");
+            };
+            store.overtaken(&r, job, skip, answered, replaced).await;
+            let copy = r.restored(&store.records(), &o).await;
+            if copy != (fresh, true) || !store.equal(&r, &o) {
+                wrong.push(format!("{case}: reads back: {}", copy.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
+}
+
+/// The same around an undo, which only the walk brings over, and around the
+/// replacement that goes live again after it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_sent_late_does_not_stay_over_the_one_an_undo_put_back() {
+    let mut wrong = Vec::new();
+    for under in layouts() {
+        for (skip, by) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (r, o) = dead_under(&under, 246).await;
+            let store = OffSite::default();
+            store.pass(&r).await;
+            let old = ids(&r.w.plan(&o).await);
+            let target = [r.target(&o).await];
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+            r.replaced(&o).await;
+            let fresh = ids(&r.w.plan(&o).await);
+            let live = [r.live(&o).await];
+            r.w.advance_secs(DAY_SECS);
+
+            let (name, job) = jobs(&r, &o)[by].clone();
+            let case = format!("{under:?}, {name} {skip}");
+            let undone = async {
+                assert_eq!(r.admin("undo", &live).await, ["undone"]);
+                store.pass(&r).await;
+                r.serve(&old, &fresh).await;
+                let copy = r.restored(&store.records(), &o).await;
+                assert_eq!(copy, (old.clone(), true), "{case}: undone");
+            };
+            store.overtaken(&r, job, skip, true, undone).await;
+            let copy = r.restored(&store.records(), &o).await;
+            if copy != (old.clone(), true) || !store.equal(&r, &o) {
+                wrong.push(format!("{case}, undone: reads back: {}", copy.1));
+            }
+
+            r.serve(&fresh, &old[..1]).await;
+            r.w.servers[0].unhide(&old[0]).await;
+            r.w.advance_secs(DAY_SECS);
+            store.lose_plans();
+            assert_eq!(r.admin("arm", &target).await, ["armed"]);
+            r.swapped(&o).await;
+            let (_, job) = jobs(&r, &o)[by].clone();
+            let again = async {
+                r.replaced(&o).await;
+                store.run(&r, hint(&r, &o)).await;
+                r.serve(&fresh, &old).await;
+            };
+            store.overtaken(&r, job, skip, true, again).await;
+            let copy = r.restored(&store.records(), &o).await;
+            if copy != (fresh, true) || !store.equal(&r, &o) {
+                wrong.push(format!("{case}, live again: reads back: {}", copy.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
 }
