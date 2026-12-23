@@ -51,7 +51,7 @@ REQUIRED_BACKBONES = "2"
 # (VERIFY_ESCALATE_SECS) still reaches extents that passed on STAT
 # alone: a raise covers only extents still held. At 0 it reaches none
 # released before it.
-SAFETY_MIN_AGE_SECS = "0"
+SAFETY_MIN_AGE_SECS = "2592000"
 VERIFY_DELAY_SECS = "120"
 # RELEASE_AT_VERIFY (off): off | on. Who releases a copy whose verify round
 # passed when SAFETY_MIN_AGE_SECS is already over (always, when it is 0).
