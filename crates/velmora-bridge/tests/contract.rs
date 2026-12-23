@@ -240,7 +240,7 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_extent_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.inflight_budget_bytes, 48 * 1024 * 1024);
     assert_eq!(cfg.job_budget_bytes, 90 * 1024 * 1024);
-    assert_eq!(cfg.safety_min_age_secs, 0);
+    assert_eq!(cfg.safety_min_age_secs, 2_592_000);
     assert_eq!(cfg.verify_delay_secs, 120);
     assert!(!cfg.release_at_verify);
     assert_eq!(

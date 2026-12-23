@@ -1603,7 +1603,8 @@ async fn bench_trace_switches_the_counters_on_first() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_smoke() {
-    let b = scenario(&SMOKE, None, false, &[]).await;
+    let set = [("SAFETY_MIN_AGE_SECS", "0")];
+    let b = scenario(&SMOKE, None, false, &set).await;
     sanity(&b);
     let json = report(&b, "smoke");
     let calls = if json["backend"] == "pg" {
@@ -1660,7 +1661,8 @@ async fn bench_counts_smoke_release_at_verify() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_smoke() {
-    let b = scenario(&SMOKE, None, true, &[("GC_ORPHANS", "on")]).await;
+    let set = [("SAFETY_MIN_AGE_SECS", "0"), ("GC_ORPHANS", "on")];
+    let b = scenario(&SMOKE, None, true, &set).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
 }
