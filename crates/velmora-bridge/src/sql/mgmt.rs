@@ -14,6 +14,13 @@ pub(crate) struct OwnedBucket {
     pub(crate) objects: u64,
 }
 
+/// An owned bucket without its totals, for work that must not wait for a
+/// measurement.
+pub(crate) struct BucketIdentity {
+    pub(crate) id: BucketId,
+    pub(crate) name: String,
+}
+
 fn bucket(row: Row) -> Result<OwnedBucket> {
     let mut c = Cols::new(row);
     Ok(OwnedBucket {
@@ -41,6 +48,22 @@ impl<S: Sql> SqlCatalog<S> {
             None | Some(SqlValue::Int(1)) => Ok(rows),
             Some(_) => self.sql.query(statement.tables, params).await,
         }
+    }
+
+    pub(crate) async fn mgmt_bucket_identity(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<BucketIdentity>> {
+        let rows = self.sql.query(IDENTITY, &[text(owner), text(id)]).await?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let mut c = Cols::new(row);
+        Ok(Some(BucketIdentity {
+            id: BucketId::new(c.text()?),
+            name: c.text()?,
+        }))
     }
 
     pub(crate) async fn mgmt_bucket_by_id(
@@ -108,7 +131,7 @@ impl<S: Sql> SqlCatalog<S> {
     pub(crate) async fn mgmt_delete_bucket(
         &self,
         owner: &str,
-        bucket: &OwnedBucket,
+        bucket: &BucketIdentity,
     ) -> Result<Guard<()>> {
         let result = auth::delete_bucket_guarded(
             self,
@@ -166,6 +189,7 @@ macro_rules! page {
     };
 }
 
+const IDENTITY: &str = "SELECT id, name FROM buckets WHERE owner = ?1 AND id = ?2";
 const BY_ID: Stored = bucket_where!("b.owner = ?1 AND b.id = ?2");
 const BY_NAME: Stored = bucket_where!("b.owner = ?1 AND b.name = ?2");
 // Keep the usage probes correlated to the limited owner page. PostgreSQL
@@ -206,6 +230,7 @@ const GUARD_OWNER: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     super::pg_manifest(&[
+        (IDENTITY, "TT"),
         (BY_ID.counters, "TT"),
         (BY_ID.tables, "TT"),
         (BY_NAME.counters, "TT"),
@@ -240,7 +265,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let stale = cat.mgmt_bucket_by_id(OWNER, ID).await.unwrap().unwrap();
+        let stale = cat.mgmt_bucket_identity(OWNER, ID).await.unwrap().unwrap();
         cat.sql
             .fixture_exec(
                 "UPDATE buckets SET owner = ?1 WHERE id = ?2",
@@ -338,6 +363,13 @@ mod tests {
         )
         .unwrap();
         let cases = [
+            (
+                "bucket-identity",
+                IDENTITY,
+                vec![text("owner-1"), text("bucket-id-1")],
+                "buckets_pkey",
+                "sqlite_autoindex_buckets_1",
+            ),
             (
                 "bucket-by-id",
                 BY_ID.counters,
@@ -443,7 +475,7 @@ mod tests {
                     2,
                     "{label}: {plan}"
                 );
-            } else if statement != GUARD_OWNER {
+            } else if statement.contains("usage_buckets") {
                 assert!(plan.contains(usage_index), "{label}: {plan}");
             }
         }

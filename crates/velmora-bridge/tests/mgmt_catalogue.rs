@@ -1022,6 +1022,25 @@ async fn values_above_the_wire_integer_limit_are_not_returned() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_failed_measurement_does_not_stop_a_delete() {
+    let cat = fixture().await;
+    bucket(&cat, TENANT, EMPTY_B, "unused").await;
+    cat.sql
+        .fixture_script(
+            "INSERT INTO usage_buckets(kind, bucket_id, live_objects, live_bytes) \
+             VALUES (1, 'b_0000000000000004', 0, 0); \
+             UPDATE usage_buckets SET live_bytes = -1;",
+        )
+        .unwrap();
+    for (id, status, code) in [(BUCKET, 409, "bucket_not_empty"), (EMPTY_B, 204, "")] {
+        let read = get(&cat, &format!("/buckets/{id}")).await;
+        assert_eq!((read.status, read.code), (503, "service_unavailable"));
+        let deleted = delete(&cat, id, CONF, Some(id)).await;
+        assert_eq!((deleted.status, deleted.code), (status, code));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn delete_refuses_an_empty_bucket_with_retained_history() {
     let cat = fixture().await;
     cat.sql
