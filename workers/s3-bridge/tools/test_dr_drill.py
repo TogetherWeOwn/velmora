@@ -743,6 +743,11 @@ class ListingTest(unittest.TestCase):
                 "result": first if page == 1 else [], "result_info": {"total_pages": 3}},
             "no rows and no totals": lambda page, answer: {"success": True, "result": None},
             "rows without an id": lambda page, answer: {"result": [{"name": "a", "queue_name": "a"}]},
+            "an id that is no text": lambda page, answer: {"result": [{"id": [], "queue_id": []}]},
+            "a row that is no object": lambda page, answer: {"result": ["a"]},
+            "a page that is no number": info(page=[1]),
+            "a total that is no number": info(total_count="5"),
+            "a last page that is no number": info(total_pages="3"),
         }.items():
             for kind in self.KINDS:
                 with self.subTest(case, kind=kind):

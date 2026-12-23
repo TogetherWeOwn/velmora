@@ -191,13 +191,16 @@ def every_page(name, key, read):
     seen, total = set(), None
     for page in range(1, MAX_PAGES + 1):
         rows, answered, count, pages, more = read(page)
+        if (not isinstance(rows, list)
+                or not all(isinstance(row, dict) and isinstance(row.get(key), str) for row in rows)
+                or any(said is not None and type(said) is not int for said in (answered, count, pages))):
+            raise DrillError(f"{name}, page {page}: a row or a number is unreadable")
         total = count if total is None else total
-        ids = [row.get(key) for row in rows] if isinstance(rows, list) else [None]
-        new = set(ids) - seen - {None}
+        new = {row[key] for row in rows} - seen
         seen |= new
         last = not more if more is not None else not rows or len(seen) == total
         for wrong, why in (
-            (len(new) != len(ids), "rows are repeated or unreadable"),
+            (len(new) != len(rows), "rows are repeated"),
             (answered not in (None, page), f"the answer is page {answered}"),
             (count not in (None, total), f"the total went from {total} to {count}"),
             (total is not None and (len(seen) > total or last and len(seen) < total), f"{len(seen)} of {total} rows"),
