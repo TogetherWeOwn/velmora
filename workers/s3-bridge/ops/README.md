@@ -2521,6 +2521,24 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
     ORDER BY o.updated_at, e.id;
    ```
 
+   Before any of them is armed, also record where its bytes are and their digest, for steps 5 and 6. This lists every version that uses the extent. The output has object keys, so keep it private:
+
+   ```sql
+   SELECT ge.extent_id AS extent, b.name AS bucket, g.key, g.id AS generation, g.size,
+          COALESCE(p.generation_id = g.id, false) AS is_current,
+          ge.plain_offset AS first, ge.plain_offset + e.plain_size - 1 AS last,
+          encode(e.plain_sha256, 'hex') AS plain_sha256
+     FROM generation_extents ge
+     JOIN extents e ON e.id = ge.extent_id
+     JOIN generations g ON g.id = ge.generation_id AND g.state = 'live'
+     JOIN buckets b ON b.id = g.bucket_id
+     LEFT JOIN objects p ON p.bucket_id = g.bucket_id AND p.key = g.key
+    WHERE ge.extent_id IN ('<extent>')
+    ORDER BY ge.extent_id, g.id;
+   ```
+
+   The drill reads the current version of a key and no other. Do not arm a row when `is_current` is false for any version here: it could not be proven. Report it.
+
 3. Write one of them to a file and ask what would be done. This changes nothing:
 
    ```json
@@ -2534,12 +2552,47 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
 
    Go on only with the outcome `ready`. Any other outcome names what keeps the row from it, such as `no-safety-copy`, `no-unpostable-loss` or `another-generation`. Leave that row as it is and report it.
 4. Send the same file with `"action": "arm"`. The outcome is `armed`. A second call answers `running` and changes nothing, so a call without an answer can be sent again.
-5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `release`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The plan is replaced when the outcome is `replaced` and `stage` is `release`. The row waits there, with its copy held, until the minimum age is over. Read its object back from Usenet now, with `POST /_admin/drill/<bucket>/<key>`. The answer must have `"match": true`. A `503` says nothing, so ask again. With `"match": false` take the plan back (below). The row is `done` when its copy is released.
+5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `release`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The plan is replaced when the outcome is `replaced` and `stage` is `release`. The row waits there, with its copy held, until the minimum age is over. It is `done` when its copy is released.
 
-   The outcome `not-dead` with the stage `done` means that the network has the article again. No plan was replaced, and the copy is released, also during a hold when its articles are older than the age.
-6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every object of the last one was read back with `"match": true`. End the hold after the last one.
+   Now prove the extent, by reading exactly its bytes back from Usenet. Do all four parts in order, for every replaced extent:
 
-Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
+   1. Send `inspect` with the entry from step 3, unchanged. It must answer `replaced`, with `stage` `release`, `step` `live` and a `plan_rev` one above that of the entry. Note `live_at`. Then run this, read-only:
+
+      ```sql
+      SELECT e.id AS extent, o.generation_id AS generation, o.stage, o.next_at, e.safety_state,
+             e.plan_rev, encode(sha256(e.plan), 'hex') AS plan_sha256,
+             encode(sha256(e.parity), 'hex') AS parity_sha256,
+             encode(e.cipher_sha256, 'hex') AS cipher_sha256,
+             encode(e.plain_sha256, 'hex') AS plain_sha256
+        FROM outbox o JOIN extents e ON e.id = o.extent_id
+       WHERE e.id = '<extent>';
+      ```
+
+      `generation`, `cipher_sha256` and `plain_sha256` must be those recorded in step 2, `safety_state` must be `held`, and `stage` and `plan_rev` those of `inspect`.
+   2. Send `POST /_admin/drill/<bucket>/<key>?range=<first>-<last>` with the `bucket`, `key`, `first` and `last` recorded in step 2 for that generation. Both ends are included.
+   3. The answer must be a `200` with `"source": "nntp"`, `"match": true`, `"extents": 1`, the recorded `generation` and `size`, a `range` of exactly the recorded `first` and `last`, and a `plaintext_sha256` equal to the `plain_sha256` recorded in step 2. Do not use `running`: it is `null` for a range that starts later in the object and was sent without `state`.
+   4. Repeat part 1. Nothing but `next_at` may differ from the first time, and `live_at` and the digests of the plan must be the same. If anything else differs, the read proves nothing, whatever it answered: stop and report it.
+
+   Any other answer to the read is no proof:
+
+   - A `503`, or no answer, says nothing. Wait 10 minutes and do all four parts again, 5 times at most in all. After the fifth, stop and report it. Never take a plan back for a `503`.
+   - `"match": false`, or another `plaintext_sha256` for the right generation, size and range: stop. When part 4 finds nothing changed, take back this row and no other (below), with the `live_at` from part 1.
+   - Any other status, or a `200` that differs in anything else: stop and report it. Do not take the plan back for it.
+
+   A proof says that these bytes could be read from Usenet through this plan at that moment. It does not say how many networks have them: the read takes each article from any one provider, and can rebuild a lost one from parity (`rebuilt`). It says nothing of the rest of the object.
+
+   The outcome `not-dead` with the stage `done` means that the network has the article again. No plan was replaced, and the copy is released, also during a hold when its articles are older than the age. Read these bytes back too, with parts 2 and 3 and the same limit for a `503`. There is no plan to take back: on any other answer, stop and report it.
+6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every extent of the last one was read back as step 5 asks, and nothing is stopped. Before each batch, look at the date of the first release ("Holding every safety copy", 4). It must leave time for the batches that remain and for the full reads below. When it does not, raise the age and deploy first.
+
+   After the last batch, and before that first release, read every version listed in step 2 in full from Usenet. The reads of single extents do not replace this. Take one version at a time:
+
+   1. Do part 1 of step 5 for each replaced extent of the version.
+   2. Read the version with the drill in ranges that follow each other without a gap, from byte `0` to `size - 1`. Send the first without `state`, and each later one with `&state=<state>` from the answer before it. Each answer must be a `200` with `"source": "nntp"`, `"match": true`, the recorded `generation` and `size`, exactly the `range` that was sent, and a `running.bytes` one above its last byte. The last one must have `running.bytes` equal to `size`. Repeat a range that got a `503` with the same `state`, with the wait and limit of step 5.
+   3. Do part 1 of step 5 again. Nothing but `next_at` may differ from the first time.
+
+   On any other answer, stop. When it is `"match": false`, do step 5 again for each replaced extent in that range, and take back only one that fails there. A version that still has a `dead` row, or is no longer the current one of its key, is not proven: keep the hold and report it. When the first release comes near before all are read, raise the age and deploy in time. End the hold only when every version was read in full.
+
+Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, a read in step 5 or 6 says to stop, or a `scrub-incident` is logged. Keep the hold until it is settled. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
 *Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, send `inspect` with the `plan_rev` of the plan that was replaced, add the `live_at` it answers to the row, and send that with `"action": "undo"`:
 
