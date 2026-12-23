@@ -342,6 +342,44 @@ async fn plans_with_lost_hints_are_all_over_there_by_the_next_early_walk() {
     }
 }
 
+/// No pass can tell that an unrelated plan was replaced, or written late, when
+/// its hint is lost: only the walk finds it. So a hold that expires has to bring
+/// the walk even when its own plans are all written.
+#[tokio::test(flavor = "current_thread")]
+async fn every_expired_hold_brings_the_walk_for_plans_whose_hints_were_lost() {
+    for own_plan_written in [true, false] {
+        for replaced in [true, false] {
+            let w = World::with_parallel_fresh(true);
+            let key = generation(SIX_HOURS, "_expired");
+            w.generation(&key, &["x_own"]).await;
+            if own_plan_written {
+                w.record("m/art/x_own", b"plan").await;
+            }
+            save_held(&w, [held(&key)]).await;
+            let (other, plan) = (generation(5 * SIX_HOURS, "_other"), "m/art/x_other");
+            let copied = w.generation(&other, &["x_other"]).await;
+            w.e2.set(&other, &copied);
+            if replaced {
+                let first = w.record(plan, b"first plan").await;
+                w.e2.set(plan, &first);
+            }
+            let written = w.record(plan, b"plan from a lost hint").await;
+            rest(&w, UnixMs(NOW)).await;
+
+            for i in 0..=WALK_SOON_MS / PASS_INTERVAL_MS {
+                let at = UnixMs(NOW + i * PASS_INTERVAL_MS);
+                w.clock.set(at);
+                pass(&w, at).await;
+            }
+            assert_eq!(
+                w.e2.get(plan),
+                Some(written),
+                "own plan written: {own_plan_written}, other plan replaced: {replaced}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn held_entries_take_cap_slots_and_overflow_requests_the_walk() {
     let w = World::with_parallel_fresh(true);
