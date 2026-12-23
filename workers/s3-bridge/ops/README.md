@@ -2612,6 +2612,10 @@ The migration creates empty tables and reads nothing. The counters are
 off until the first recount has gone over every row, and a Worker from
 before the migration runs on the new schema unchanged.
 
+While the counters are off, the management usage and bucket answers
+count the tenant's live rows instead, so they stay right but cost a read
+of every live object of the tenant.
+
 Switching them on (once, after the migration):
 
 1. `POST /_admin/usage/recount` (admin bearer). It starts a recount and
