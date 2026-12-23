@@ -2468,7 +2468,10 @@ Take the first snapshot under "Watching it" before the merge, the next an hour a
 
 Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If fewer due checks are answered than come due over a day ("Watching it" has both in the same unit), the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
 
-To roll it back, deploy the Worker from before it. `SCRUB` can stay on, no fence is needed, and the indexes can stay. Every deadline and loss time it wrote means the same to the older Worker, which goes back to looking at confirmations in order of their deadline.
+To roll it back, deploy the Worker from before it. `SCRUB` can stay on, no fence is needed, and the indexes can stay. Every deadline and loss time it wrote means the same to the older Worker, which goes back to looking at confirmations in order of their deadline. Two things to know:
+
+- Run `ops/pg-migrate.sh`, `--verify` included, from a checkout that has `0020`, also while the older Worker runs. An older checkout refuses the database with "applied migration history does not match the shipped files". That says nothing about the Worker.
+- A `scrub-incident` can be logged for a time. In the old order the losses that wait can come up in one bunch, which is enough to trip the breaker. Treat it as any other incident: it ends once enough clean checks follow, and until then that backbone gets one repair a run.
 
 **Rolling back below the age sample's release.** In this order:
 
