@@ -39,7 +39,10 @@ impl Relayed {
     /// The plan in the recovery records for a Worker from before `replan`:
     /// that of the first record it finds, the layout `first` before the other.
     pub(super) fn recorded(&self, o: &Obj, first: &Layout) -> Vec<String> {
-        let records = self.records();
+        self.recorded_in(&self.records(), o, first)
+    }
+
+    pub(super) fn recorded_in(&self, records: &Records, o: &Obj, first: &Layout) -> Vec<String> {
         let mut layouts = Layout::all();
         layouts.sort_by_key(|l| l != first);
         let mut names = layouts.iter().map(|l| l.article_key(&o.extent));

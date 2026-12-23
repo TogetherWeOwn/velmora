@@ -82,8 +82,8 @@
 //!   (`extra`) and left alone.
 //! - **A record is copied only if it opens** under the KEK and its own
 //!   name. One that does not is counted (`source_unreadable`) and never
-//!   replaces a copy. For a flat article plan the tenant one goes over
-//!   under the flat name, as a rebuild of the safety bucket reads it.
+//!   replaces a copy. For an article plan the one of the other layout is
+//!   sent under its name, as a rebuild of the safety bucket reads it.
 //! - **A generation record is copied once its id is two minutes old.**
 //!   The record of a refused publication is removed in the request that
 //!   wrote it ([`crate::recovery::discard_generation`]); the wait keeps
@@ -2203,9 +2203,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         Copied::Failed
     }
 
-    /// What the copy gets for the record `read` at `key`. A rebuild takes the
-    /// tenant plan where the flat one does not open. An older flat one over
-    /// there would go before it, so that name gets the tenant plan too.
+    /// What the copy gets for the record `read` at `key`. Where one layout
+    /// does not open, a rebuild takes the plan of the other. An older plan
+    /// over there must not go before it, so it is sent under both names.
     async fn plan_for<'r>(
         &self,
         key: &str,
@@ -2214,9 +2214,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if open_manifest(self.kek, key, read).is_ok() {
             return Ok(Cow::Borrowed(read));
         }
-        let flat = record_name(key).is_some_and(|n| n.layout.is_flat());
-        let other = other_plan_key(key).filter(|_| flat);
-        let other = other.ok_or(Copied::Unreadable)?;
+        let other = other_plan_key(key).ok_or(Copied::Unreadable)?;
         let sealed = match self.safety.get(&other, None).await {
             Ok(Some(sealed)) => sealed,
             Ok(None) => return Err(Copied::Unreadable),

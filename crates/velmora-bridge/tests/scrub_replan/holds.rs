@@ -139,7 +139,10 @@ async fn a_replaced_plan_is_put_back_at_any_time_of_a_hold() {
     assert_eq!(r.w.stage(&o).await, "dead");
     assert_eq!(ids(&r.w.plan(&o).await), old);
     r.holds(&o, "undone").await;
+    r.w.servers[0].hide(&old[0]).await;
+    r.w.bridge().cache.inner.lose(&o.extent.cache_key());
     r.w.read_back("a", &o).await;
+    r.w.servers[0].unhide(&old[0]).await;
 
     assert_eq!(r.release_job(&o, due + 1).await, "dead");
     r.holds(&o, "dead").await;
@@ -155,12 +158,14 @@ async fn a_replaced_plan_is_put_back_at_any_time_of_a_hold() {
     assert_eq!(ids(&r.w.plan(&o).await), fresh);
 }
 
-/// A hold that begins while rows are on their way keeps every copy that is
-/// not released yet. One that is stays only while eviction is paused.
+/// A hold that begins while rows are on their way keeps the copies that are
+/// not released yet and whose newest article is younger than the hold. The
+/// others stay as long as eviction is paused.
 #[tokio::test(flavor = "current_thread")]
 async fn a_hold_keeps_the_copies_not_yet_released_and_a_paused_eviction_the_others() {
     let mut r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;
-    let o = r.dead(&[("a", 252)]).await.remove(0);
+    let mut objs = r.dead(&[("a", 252), ("e", 217)]).await;
+    let (o, healed) = (objs.remove(0), objs.remove(0));
     assert_eq!(r.admin("arm", &[r.target(&o).await]).await, ["armed"]);
     let at_once = r.waits(&o).await;
     let gone = r.uploaded("b", 253).await;
@@ -181,17 +186,24 @@ async fn a_hold_keeps_the_copies_not_yet_released_and_a_paused_eviction_the_othe
         r.holds(o, key).await;
         r.drilled(key, o, key).await;
     }
+    let back = r.w.plan(&healed).await[0].message_id.clone();
+    r.w.servers[1].unhide(&back).await;
+    assert_eq!(r.admin("arm", &[r.target(&healed).await]).await, ["armed"]);
+    assert_eq!(r.finish(&healed, &[]).await, "done", "beta has it again");
+    assert_eq!(r.plan_rev(&healed).await, "1");
+    assert_eq!(r.inspected(&healed).await, ["not-dead", "done"]);
     r.w.advance_secs(DAY_SECS);
     r.evicts().await;
-    assert_eq!(r.w.safety_state(&gone).await, "released");
-    assert!(r.w.has_safety(&gone), "eviction is paused");
+    for o in [&gone, &healed] {
+        assert_eq!(r.w.safety_state(o).await, "released");
+        assert!(r.w.has_safety(o), "eviction is paused");
+    }
 
     cfg_mut(&mut r.w).eviction_paused = false;
     r.evicts().await;
-    assert!(
-        !r.w.has_safety(&gone),
-        "the age is no hold on a released copy"
-    );
+    for o in [&gone, &healed] {
+        assert!(!r.w.has_safety(o), "the age does not hold it");
+    }
     for (key, o) in [("a", &o), ("c", &sent), ("d", &fresh)] {
         r.holds(o, key).await;
     }

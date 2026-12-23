@@ -474,56 +474,64 @@ async fn a_plan_sent_late_does_not_stay_over_the_one_an_undo_put_back() {
     assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
 }
 
-/// The flat record of `o` in the safety store no longer opens.
-fn damage(r: &Relayed, o: &Obj) {
-    let name = Layout::flat().article_key(&o.extent);
+/// The record of `o` under `layout` in the safety store no longer opens.
+fn damage(r: &Relayed, o: &Obj, layout: &Layout) {
     let flip = |bytes: &mut Vec<u8>| *bytes.last_mut().unwrap() ^= 1;
+    let name = layout.article_key(&o.extent);
     assert!(r.w.bridge().safety.inner.corrupt(&name, flip));
 }
 
-/// The flat record is damaged after a plan was replaced or put back and
-/// before the copy has it. A rebuild from the records of here then takes
-/// the tenant one, and so does one from the copy.
+/// Whether the copy has `plan` for every reader, and reads back through it.
+async fn gives(r: &Relayed, store: &OffSite, o: &Obj, plan: &[String]) -> bool {
+    let records = store.records();
+    let firsts = Layout::all().map(|first| r.recorded_in(&records, o, &first));
+    let restored = r.restored(&records, o).await;
+    firsts.iter().all(|found| found == plan) && restored == (plan.to_vec(), true)
+}
+
+/// A record is damaged after a plan was replaced or put back and before
+/// the copy has it. A rebuild from the records of here then takes the plan
+/// of the other layout, and so does one from the copy.
 #[tokio::test(flavor = "current_thread")]
-async fn a_plan_whose_flat_record_is_damaged_here_reads_the_same_from_the_copy() {
+async fn a_plan_whose_record_is_damaged_here_reads_the_same_from_the_copy() {
     let mut wrong = Vec::new();
     for under in layouts() {
-        for (both, by) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
-            let (r, o, store) = copied(&under, both, 247).await;
-            let old = ids(&r.w.plan(&o).await);
-            r.replaced(&o).await;
-            let fresh = ids(&r.w.plan(&o).await);
-            damage(&r, &o);
-            r.w.advance_secs(DAY_SECS);
-            r.serve(&fresh, &old).await;
-            let (name, job) = jobs(&r, &o)[by].clone();
-            let case = format!("{under:?}, both: {both}, {name}");
-            let here = r.restored(&r.records(), &o).await;
-            assert_eq!(here, (fresh.clone(), true), "{case}: here");
+        for damaged in Layout::all() {
+            for (both, by) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+                let (r, o, store) = copied(&under, both, 247).await;
+                let old = ids(&r.w.plan(&o).await);
+                r.replaced(&o).await;
+                let fresh = ids(&r.w.plan(&o).await);
+                damage(&r, &o, &damaged);
+                r.w.advance_secs(DAY_SECS);
+                r.serve(&fresh, &old).await;
+                let (name, job) = jobs(&r, &o)[by].clone();
+                let case = format!("{under:?}, {damaged:?}, both: {both}, {name}");
+                let here = r.restored(&r.records(), &o).await;
+                assert_eq!(here, (fresh.clone(), true), "{case}: here");
 
-            let (_, unreadable) = store.counted(&r, job).await;
-            assert!(unreadable > 0, "{case}: the damage is counted");
-            let copy = r.restored(&store.records(), &o).await;
-            if copy != (fresh, true) {
-                wrong.push(format!("{case}: reads back: {}", copy.1));
+                let (_, unreadable) = store.counted(&r, job).await;
+                assert!(unreadable > 0, "{case}: the damage is counted");
+                if !gives(&r, &store, &o, &fresh).await {
+                    wrong.push(case);
+                }
             }
-        }
 
-        let (r, o) = dead_under(&under, 248).await;
-        let store = OffSite::default();
-        let old = ids(&r.w.plan(&o).await);
-        assert_eq!(r.admin("arm", &[r.target(&o).await]).await, ["armed"]);
-        r.replaced(&o).await;
-        store.pass(&r).await;
-        let fresh = ids(&r.w.plan(&o).await);
-        assert_eq!(r.admin("undo", &[r.live(&o).await]).await, ["undone"]);
-        damage(&r, &o);
-        r.w.advance_secs(DAY_SECS);
-        r.serve(&old, &fresh).await;
-        store.counted(&r, pass(&r)).await;
-        let copy = r.restored(&store.records(), &o).await;
-        if copy != (old, true) {
-            wrong.push(format!("{under:?}, undone: reads back: {}", copy.1));
+            let (r, o) = dead_under(&under, 248).await;
+            let store = OffSite::default();
+            let old = ids(&r.w.plan(&o).await);
+            assert_eq!(r.admin("arm", &[r.target(&o).await]).await, ["armed"]);
+            r.replaced(&o).await;
+            store.pass(&r).await;
+            let fresh = ids(&r.w.plan(&o).await);
+            assert_eq!(r.admin("undo", &[r.live(&o).await]).await, ["undone"]);
+            damage(&r, &o, &damaged);
+            r.w.advance_secs(DAY_SECS);
+            r.serve(&old, &fresh).await;
+            store.counted(&r, pass(&r)).await;
+            if !gives(&r, &store, &o, &old).await {
+                wrong.push(format!("{under:?}, {damaged:?}, undone"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
@@ -539,7 +547,7 @@ async fn a_plan_sent_for_a_damaged_record_does_not_stay_over_the_next_one() {
             let old = ids(&r.w.plan(&o).await);
             r.swapped(&o).await;
             let fresh = ids(&r.w.plan(&o).await);
-            damage(&r, &o);
+            damage(&r, &o, &Layout::flat());
             r.w.advance_secs(DAY_SECS);
             store.lose_plans();
             let (name, job) = jobs(&r, &o)[by].clone();
