@@ -39,6 +39,7 @@ root = os.environ["FAKE"]
 cloud = json.load(open(root + "/cloud.json"))
 args = sys.argv[1:]
 open(root + "/calls", "a").write(" ".join(args[:3]) + "\n")
+if os.environ.get("VELMORA_PG_CHECK_CONNECTION"): sys.exit("the login of the database reached wrangler")
 def save(): json.dump(cloud, open(root + "/cloud.json", "w"))
 def serve(version):
     cloud["deployments"].append({"created_on": cloud["now"], "versions": [{"version_id": version, "percentage": 100}]}); save()
@@ -72,6 +73,7 @@ elif args[0] == "rollback":
     serve(args[1])
 elif what != "d1 migrations":
     sys.exit("unexpected command: " + " ".join(args))
+if nth in cloud["breaks"]: cloud["fails"].append(cloud["breaks"][nth]); save()
 if nth in cloud["serves"]: serve(cloud["serves"][nth])
 '''
 # Two servers on one host that differ in the port only: 5433 has its own facts, or those of the other.
@@ -127,8 +129,9 @@ class Rehearsal:
         self.git("init", "-q", str(self.root / "repo"))
         self.git("-C", str(self.root / "repo"), "fetch", "-q", "--depth=1", f"file://{origin}", self.head)
         self.git("-C", str(self.root / "repo"), "checkout", "-q", "FETCH_HEAD")
-        for path, text in ((self.bridge / "node_modules/.bin/wrangler", WRANGLER), (self.root / "bin/psql", PSQL)):
-            path.parent.mkdir(parents=True)
+        for path, text in ((self.bridge / "node_modules/.bin/wrangler", WRANGLER), (self.root / "bin/psql", PSQL),
+                           (self.root / "bin/sleep", "#!/bin/sh\n")):
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
             path.chmod(0o755)
         for name in ("wrangler.toml", "wrangler.deploy.toml"):
@@ -144,7 +147,7 @@ class Rehearsal:
             return {"message": f"ci 7.1 {self.commits[rule, secs]}" if message else None, "etag": etag, "backend": backend}
 
         self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:],
-                      "deploy": "ok", "fails": [], "runs": {}, "serves": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
+                      "deploy": "ok", "fails": [], "runs": {}, "serves": {}, "breaks": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
                                    SECRET_PUT: version(False, "old", message=False),
@@ -413,11 +416,28 @@ class DeployJobTest(unittest.TestCase):
         self.assertIn("git fetch failed", r.log)
 
     def test_a_version_that_another_person_deploys_during_the_last_check_is_not_rolled_back(self):
+        # The job sees the other version, or its last look at the serving version fails.
+        for ending, result in (({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
+            for breaks, seen in (({}, HAND), ({"hyperdrive get 2": "deployments status"}, "unknown")):
+                with self.subTest(seen=seen, **ending):
+                    r = self.rehearse(OLD, True, cloud={"serves": {"hyperdrive get 2": HAND}, "breaks": breaks}, **ending)
+                    self.assertEqual((r.result, r.active), (result, HAND), r.log)
+                    self.assertIn(f"the active version is '{seen}'", r.log)
+
+    def test_a_version_that_another_person_deploys_during_the_first_check_stops_the_deploy(self):
+        for serving, build, at in ((OLD, True, "hyperdrive get 1"), (NEW, True, "versions view 1")):
+            with self.subTest(serving=serving):
+                r = self.rehearse(serving, build, cloud={"serves": {at: HAND}})
+                self.assertEqual((r.result, r.deployed, r.active), ("failure", False, HAND), r.log)
+                self.assertIn("went live during the check", r.log)
+
+    def test_the_rollback_knows_a_secret_change_whose_first_version_is_no_longer_listed(self):
+        # wrangler lists ten deployments, and the deploy itself is the eleventh.
+        served = [(48, OLD), *((n, NEW) for n in range(20, 12, -1)), (2, SECRET_PUT)]
         for ending, result in (({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
             with self.subTest(**ending):
-                r = self.rehearse(OLD, True, cloud={"serves": {"hyperdrive get 2": HAND}}, **ending)
-                self.assertEqual((r.result, r.active), (result, HAND), r.log)
-                self.assertIn("went live during the check", r.log)
+                r = self.rehearse(served, True, **ending)
+                self.assertEqual((r.result, r.deployed, r.active), (result, True, SECRET_PUT), r.log)
 
     def test_d1_and_the_first_deploy_are_left_as_they_were(self):
         r = self.rehearse(OLD, True, backend="d1", d1="true", connection="", facts=None, smoke=False)
@@ -599,9 +619,7 @@ class RemovalTest(unittest.TestCase):
             ("wrangler deployments list failed", [(48, NEW)], {"fails": ["deployments list"]}),
             # An older Worker goes live during the check, or the last look at production fails.
             ("production changed during the check", [(48, NEW)], {"serves": {"deployments list 1": OLD}}),
-            ("wrangler deployments list failed", [(48, NEW)], {"runs": {"hyperdrive get 1": [
-                "sh", "-c", """printf '#!/bin/sh\nexit 1\n' > "$FAKE/dead"; chmod +x "$FAKE/dead"; """
-                """mv "$FAKE/dead" "$FAKE/repo/workers/s3-bridge/node_modules/.bin/wrangler" """]}}),
+            ("wrangler deployments list failed", [(48, NEW)], {"breaks": {"hyperdrive get 1": "deployments list"}}),
             ("", [(48, NEW)], {"runs": {"deployments list 1": kill}}), ("", [(48, NEW)], {"runs": {"hyperdrive get 1": kill}}),
             ("", [(48, NEW)], {"runs": {"deployments list 2": kill}}),
         )

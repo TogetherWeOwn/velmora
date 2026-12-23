@@ -714,6 +714,14 @@ jobs:
         run: |
           set -euo pipefail
           needed=$(python3 -I ops/permit_rollout.py wrangler.deploy.toml "$PREV_VERSION")
+          # That check can take two minutes, enough for a deploy by hand.
+          unset VELMORA_PG_CHECK_CONNECTION
+          now=$(./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" \
+            | jq -r '[.versions[].version_id] | join(" ")')
+          if [ "$now" != "$PREV_VERSION" ]; then
+            echo "::error::version ${now} went live during the check of ${PREV_VERSION}; the S3 Worker and D1 are left as they are. Run the job again"
+            exit 1
+          fi
           echo "needed=${needed}" >> "$GITHUB_OUTPUT"
       - name: Apply D1 migrations (remote)
         if: steps.fresh.outputs.fresh == 'true' && steps.d1-migrations.outputs.apply == 'true'
@@ -765,12 +773,12 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           VELMORA_PG_CHECK_CONNECTION: ${{ secrets.VELMORA_PG_CHECK_CONNECTION }}
-          VELMORA_WORKER_SOURCE: ${{ vars.VELMORA_WORKER_SOURCE }}
           PREV_VERSION: ${{ steps.prev.outputs.version }}
           GUARD_NEEDED: ${{ steps.permit-guard.outputs.needed }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
         run: |
           set -euo pipefail
+          export -n VELMORA_PG_CHECK_CONNECTION  # For the check only, not for wrangler.
           deployed=""
           if [ -f "$WRANGLER_OUTPUT_FILE_PATH" ]; then
             deployed=$(jq -r 'select(.type == "deploy") | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH" | tail -n 1)
@@ -812,18 +820,26 @@ jobs:
           fi
           # The database can have changed since the deploy, so an earlier
           # "live" does not count: look again just before the rollback.
-          if [ "$GUARD_NEEDED" != false ] && ! python3 -I ops/permit_rollout.py wrangler.deploy.toml "$deployed" "$PREV_VERSION"; then
+          if [ "$GUARD_NEEDED" != false ] && ! VELMORA_PG_CHECK_CONNECTION="$VELMORA_PG_CHECK_CONNECTION" \
+            python3 -I ops/permit_rollout.py wrangler.deploy.toml "$deployed" "$PREV_VERSION"; then
             {
               echo "::error::rollback refused: without the permit pool guard, version ${PREV_VERSION} can put a provider pool over its limit. Version ${deployed} still serves."
               echo "To recover: ops/pg-migrate.sh CONNECTION_FILE --permit-guard install, then the check and 'wrangler rollback ${PREV_VERSION}' as in 'The permit pool guard' in workers/s3-bridge/pg/README.md."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          # That check can take two minutes, enough for a deploy by hand.
-          now=$(./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" \
-            | jq -r '[.versions[].version_id] | join(" ")' || true)
-          if [ -n "$now" ] && [ "$now" != "$deployed" ]; then
-            echo "::error::rollback: version ${now} went live during the check and is not this run's ${deployed}; not rolling back, check manually"
+          # Look at the active version again after that check. When the guard
+          # is needed, an answer is too: the check counts for no other version.
+          now=""
+          for _ in 1 2 3; do
+            if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out"; then
+              now=$(jq -r '[.versions[].version_id] | join(" ")' "$out")
+              break
+            fi
+            sleep 5
+          done
+          if [ "$now" != "$deployed" ] && { [ -n "$now" ] || [ "$GUARD_NEEDED" != false ]; }; then
+            echo "::error::rollback: after the check, the active version is '${now:-unknown}', not this run's ${deployed}; not rolling back, check manually"
             exit 1
           fi
           # active is this run's version, or could not be read after a

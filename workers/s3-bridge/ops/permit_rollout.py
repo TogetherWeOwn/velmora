@@ -127,44 +127,49 @@ class Production:
         return None
 
     def source(self, commit):
-        """(rule, leases) in the Worker's source at a commit of the public repository. A commit never
-        changes, so the checkout or an earlier check of the job can hold it: the rollback then needs no network."""
-        def git(repository, *args, final=range(256)):
+        """(rule, leases) in the Worker's source at a commit of the public repository, or of this checkout."""
+        def git(repository, *args, final=(0,)):
             done = self.run(["git", "-C", str(repository), *args], 60, final=final)
             require(done.returncode == 0, f"git {args[0]} failed for commit {commit[:12]}")
             return done.stdout
 
         def read(repository):
-            return read_source(lambda path: git(repository, "show", f"{commit}:{path}"))
+            return read_source(lambda path: git(repository, "show", f"{commit}:{path}", final=range(256)))
 
         if commit not in self.sources:
             with tempfile.TemporaryDirectory() as tmp:
-                fetched = Path(os.environ.get("RUNNER_TEMP") or tmp) / "velmora-worker-source.git"
-                for repository in (BRIDGE, fetched):
-                    try:
-                        self.sources[commit] = read(repository)
-                        break
-                    except Failure:
-                        continue
-                else:
-                    git(tmp, "init", "-q", "--bare", str(fetched))
-                    git(fetched, "fetch", "-q", "--depth=1", "--no-tags", REPOSITORY, commit, final=(0,))
-                    self.sources[commit] = read(fetched)
+                try:
+                    self.sources[commit] = read(BRIDGE)
+                except Failure:
+                    git(tmp, "init", "-q", "--bare")
+                    git(tmp, "fetch", "-q", "--depth=1", "--no-tags", REPOSITORY, commit)
+                    self.sources[commit] = read(tmp)
         return self.sources[commit]
+
+    def facts(self, version):
+        """(rule, leases) of a version. They never change, so a deploy job keeps them for its rollback. By
+        then GitHub can be gone, and the deploy has moved the oldest version out of the list."""
+        kept = os.environ.get("RUNNER_TEMP") and Path(os.environ["RUNNER_TEMP"]) / f"velmora-worker-{version}.json"
+        try:
+            with readable():
+                if kept and kept.exists():
+                    rule, leases = json.loads(kept.read_text(encoding="utf-8"))
+                    return rule, tuple(leases)
+                commit = self.commit(version)
+                require(commit, "its message names no commit")
+                rule, leases = self.source(commit)
+                if kept:
+                    kept.write_text(json.dumps([rule, leases]), encoding="utf-8")
+                return rule, leases
+        except Failure as unread:
+            say(f"{unread}; version {version} counts as unknown")
+            return None, None
 
     def deployed(self, version):
         view = self.view(version)
         bindings = {b["name"]: b for b in view["resources"]["bindings"]}
-        rule, leases = None, None
-        try:
-            with readable():
-                commit = self.commit(version)
-            if commit:
-                rule, leases = self.source(commit)
-        except Failure as unread:
-            say(f"{unread}; version {version} counts as unknown")
         backend = bindings.get("CATALOG_BACKEND")
-        return Worker(f"version {version}", rule, leases,
+        return Worker(f"version {version}", *self.facts(version),
                       on_postgres(f"version {version}", backend and (backend.get("text") or "")),
                       bindings.get("CATALOG_PG_W", {}).get("id"))
 

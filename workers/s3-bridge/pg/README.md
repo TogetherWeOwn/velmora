@@ -248,7 +248,10 @@ their commits. When only one of the two has the pool rule, the guard must be
 live in the database behind `CATALOG_PG_W`. Two versions of the same kind with
 the same lease times, D1, and a first deploy do not need it. On PostgreSQL a
 version whose source cannot be read is refused, with or without the guard: the
-guard is right only for Workers with its own lease times.
+guard is right only for Workers with its own lease times. After each check the
+job looks at the serving version again, and stops when someone else deployed in
+the meantime. It cannot see a deploy by hand after that look, so do not deploy
+by hand while the job runs.
 
 - **The deploy is refused.** The S3 Worker and D1 are as they were. The
   telemetry receiver, which comes first, can be new. Follow the reason in the
