@@ -301,6 +301,27 @@ fn an_answer_takes_a_field_it_does_not_know() {
 }
 
 #[test]
+fn a_usage_day_tells_measured_zero_placeholder_and_unknown_apart() {
+    let old = r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#;
+    let unknown = round_trip::<UsageDay>(old);
+    assert_eq!(unknown.peak_stored_bytes_measured, None);
+    assert_eq!(unknown.uploaded_bytes_measured, None);
+    for (peak, uploaded) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut json: Value = serde_json::from_str(old).unwrap();
+        json["peak_stored_bytes_measured"] = peak.into();
+        json["uploaded_bytes_measured"] = uploaded.into();
+        assert_eq!(
+            round_trip::<UsageDay>(&json.to_string()),
+            UsageDay {
+                peak_stored_bytes_measured: Some(peak),
+                uploaded_bytes_measured: Some(uploaded),
+                ..unknown.clone()
+            }
+        );
+    }
+}
+
+#[test]
 fn request_checks() {
     let tc = |j: &str| parse_request::<TenantCreate>(j.as_bytes()).map(|_| ());
     let longest = "w".repeat(ids::MAX_EXTERNAL_REF_BYTES);

@@ -295,8 +295,10 @@ pub const EXAMPLES: &[Example] = &[
         request: None,
         status: 200,
         answer: Some(
-            r#"{"items": [{"day": "2026-11-21", "status": "final", "peak_stored_bytes": 52428800,
-  "uploaded_bytes": 1048576, "downloaded_bytes": 0, "requests_approx": 310}], "next": "d2026-11-21"}"#,
+            r#"{"items": [{"day": "2026-11-21", "status": "final",
+  "peak_stored_bytes": 0, "peak_stored_bytes_measured": false,
+  "uploaded_bytes": 0, "uploaded_bytes_measured": false,
+  "downloaded_bytes": 0, "requests_approx": 310}], "next": "d2026-11-21"}"#,
         ),
     },
     Example {

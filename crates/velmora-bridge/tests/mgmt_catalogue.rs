@@ -1425,21 +1425,43 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     meter.ledger_clock.set(UnixMs(settled));
     let ready = body(&read(TENANT, page, settled, STD).await);
     assert_eq!(ready["next"], "d2026-11-30");
-    assert_eq!(
-        ready["items"][0],
+    let closed = |day, downloaded, requests| {
         json!({
-            "day": "2026-11-29", "status": "final", "peak_stored_bytes": 0,
-            "uploaded_bytes": 0, "downloaded_bytes": 0, "requests_approx": 0
+            "day": day, "status": "final",
+            "peak_stored_bytes": 0, "peak_stored_bytes_measured": false,
+            "uploaded_bytes": 0, "uploaded_bytes_measured": false,
+            "downloaded_bytes": downloaded, "requests_approx": requests
         })
+    };
+    assert_eq!(
+        ready["items"],
+        json!([closed("2026-11-29", 0, 0), closed("2026-11-30", 23, 2)])
     );
-    assert_eq!(ready["items"][1]["status"], "final");
-    assert_eq!(ready["items"][1]["downloaded_bytes"], 23);
-    assert_eq!(ready["items"][1]["requests_approx"], 2);
-
-    let other = body(&read(OTHER_T, page, settled, STD).await);
-    assert_eq!(other["items"][1]["status"], "final");
-    assert_eq!(other["items"][1]["downloaded_bytes"], 0);
-    assert_eq!(other["items"][1]["requests_approx"], 0);
+    let example = examples::EXAMPLES
+        .iter()
+        .find(|e| e.call == "usage_days")
+        .unwrap();
+    let example: Value = serde_json::from_str(example.answer.unwrap()).unwrap();
+    assert_eq!(example["items"], json!([closed("2026-11-21", 0, 310)]));
+    let idle = json!([closed("2026-11-29", 0, 0), closed("2026-11-30", 0, 0)]);
+    let empty = "t_0000000000000003";
+    tenant(&cat, empty, "workspace-empty").await;
+    for (id, stored) in [(OTHER_T, 123), (empty, 0)] {
+        assert_eq!(
+            body(&read(id, "", settled, STD).await)["stored_bytes"],
+            stored
+        );
+        assert_eq!(body(&read(id, page, settled, STD).await)["items"], idle);
+    }
+    let since_2025 = "/days?after_day=2025-11-20&limit=1000";
+    let history = body(&read(TENANT, since_2025, settled, STD).await);
+    let days = history["items"].as_array().unwrap();
+    assert_eq!(days.first().unwrap()["day"], "2025-11-21");
+    assert_eq!(days.last().unwrap()["day"], "2026-12-01");
+    for day in days {
+        assert_eq!(day["peak_stored_bytes_measured"], false, "{day}");
+        assert_eq!(day["uploaded_bytes_measured"], false, "{day}");
+    }
     let today = body(&read(TENANT, "/days?after=d2026-11-30", settled, STD).await);
     assert_eq!(today["items"][0]["day"], "2026-12-01");
     assert_eq!(today["items"][0]["status"], "provisional");
@@ -1461,6 +1483,7 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     assert_eq!(flagged["items"][1]["downloaded_bytes"], 23);
     let november = body(&read(TENANT, "", midnight - 1, STD).await);
     assert_eq!(november["storage_limit_bytes"], 1_u64 << 40);
+    assert_eq!(november["stored_bytes"], 52_428_800);
     assert_eq!(november["downloads"]["used_bytes"], 42);
     let december = body(&read(TENANT, "", settled, STD).await);
     assert_eq!(december["downloads"]["period_start_ms"], midnight);
