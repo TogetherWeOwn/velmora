@@ -2476,6 +2476,26 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
+**Holding every safety copy.** Production ships with a minimum age of `0`. A copy is then released minutes after its extent passed verify, and eviction can delete it. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings:
+
+| Setting | What it keeps | What it does not keep |
+|---|---|---|
+| `SAFETY_MIN_AGE_SECS` above `0` | A copy stays `held` until its newest article is that old. | A copy that is released already, or whose newest article is older than the age. Such a copy is released by the usual rules. |
+| `EVICTION=paused` | The bytes of every copy, `held` or `released`. | The state. A copy is still released, and `undo` then answers `released`. |
+
+1. Set `SAFETY_MIN_AGE_SECS` in `wrangler.toml` to more than the work and its check will take, for example `2592000` (30 days). The deploy workflow has no variable for it, so this is a commit. Set the variable `VELMORA_EVICTION` to `paused`. Deploy both.
+2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before.
+3. Do the work and check its result in full.
+4. When it takes longer, raise the age and deploy before the first row is due. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
+
+   ```sql
+   SELECT min(next_at) FROM outbox WHERE stage = 'release';
+   ```
+
+5. To end the hold, set the age back, set `VELMORA_EVICTION` to `on`, and deploy. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+
+The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
+
 **A repair no provider can post (`SCRUB_REPLAN`, `SCRUB_REPLAN_RECOVERY`).** Verify repairs a loss by posting the article again to the network that lost it. A network that only takes reads has no provider to post to, and the same message-id posted elsewhere does not reach it, because the networks that still have the article take it for a duplicate. Verify then reads the loss again round after round until the row is out of attempts and `dead`, with the safety copy still held (`scrub-unpostable`, then `scrub-stalled`). For such an extent verify can replace the article plan (`src/replan.rs` in the bridge crate): the sealed bytes of the safety copy, checked against the extent's SHA-256, are posted under new message-ids by the providers that do post. The extent keeps its plan until every article of the new one was read in full from `REQUIRED_BACKBONES` networks that count. One guarded batch then replaces the plan. The row goes back to `post`, whose job posts nothing here and stores the plan's recovery record, and then to `verify`, which decides the release by the usual rules. The safety copy is held up to that release.
 
 Both switches are off by default and a deploy starts nothing. Neither changes the release rule, so neither needs the durability fence.
@@ -2485,7 +2505,9 @@ Both switches are off by default and a deploy starts nothing. Neither changes th
 
 A row has the attempts of any verify row for all of it. It posts one plan at most, and sends an article again only when the provider it goes to answers that it lacks it. The replaced plan stays on record in `scan_cursors` (`replan:<extent>:<plan_rev>`).
 
-*Dead rows, one and then a few.* Do this only when Engineering has approved the rows.
+*Dead rows, one and then a few.* Do this only when Engineering has approved the rows, and only during a hold ("Holding every safety copy", above). With a minimum age of `0` the copy is released, and `undo` refused, before anyone has read the object back through its new plan.
+
+These rows can wait. A `dead` row keeps its copy `held` until it is armed, with both switches off too, and reads are served from that copy. When a full copy of the data to another place is wanted first, finish and check that one before step 1.
 
 1. Set `VELMORA_SCRUB_REPLAN_RECOVERY` to `1` and deploy. This changes no row.
 2. List the rows, read-only, and keep the output:
@@ -2512,8 +2534,10 @@ A row has the attempts of any verify row for all of it. It posts one plan at mos
 
    Go on only with the outcome `ready`. Any other outcome names what keeps the row from it, such as `no-safety-copy`, `no-unpostable-loss` or `another-generation`. Leave that row as it is and report it.
 4. Send the same file with `"action": "arm"`. The outcome is `armed`. A second call answers `running` and changes nothing, so a call without an answer can be sent again.
-5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `done`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The row is done, and its extent released, when the outcome is `replaced` and `stage` is `done`. Read its object back from Usenet with `POST /_admin/drill/<bucket>/<key>`.
-6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every row of the last one is `done`.
+5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `release`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The plan is replaced when the outcome is `replaced` and `stage` is `release`. The row waits there, with its copy held, until the minimum age is over. Read its object back from Usenet now, with `POST /_admin/drill/<bucket>/<key>`. The answer must have `"match": true`. A `503` says nothing, so ask again. With `"match": false` take the plan back (below). The row is `done` when its copy is released.
+
+   The outcome `not-dead` with the stage `done` means that the network has the article again. No plan was replaced, and the copy is released, also during a hold when its articles are older than the age.
+6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every object of the last one was read back with `"match": true`. End the hold after the last one.
 
 Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
@@ -2528,7 +2552,7 @@ That works while the safety copy is held, that is, until the release (`released`
 
 *The recovery record* (`m/art/<extent>`) follows the catalogue. A replacement is on record when its row leaves `post`, and an `undo` when it answered `undone`. Until then the record still names the plan before. A rebuild from the records in that time gives that plan, with the safety copy held: the new plan was read in full, and the old one is served by the networks that did not lose it. The record is stored in both layouts, the flat one first, and a rebuild reads the flat one first. So it takes the later plan when a call ended between the two puts, also after an `undo`, whose plan has the lower `plan_rev`. The next `post` job, `undo` or `arm` stores a record that a call left behind. Each put names the record it replaces, and R2 refuses it when another one is there by then. A put that arrives late therefore never brings back a plan that was replaced or undone since. A record of a later revision than the catalogue has had stays as it is, also after an `undo`: the catalogue was restored from before it. A catalogue restored from between a replacement and its `undo` makes the replacement live again, and its `post` job puts it on record. Send the `undo` again when you still want it.
 
-With the recovery copy on (`RECOVERY_COPY`), the `post` job also queues a job that sends the new record to the other store, in both layouts. A job of the copy reads the record again after its put, and sends it again when it was stored anew meanwhile. A plan it read before the change does not stay over there when its put arrives last: it is there only until the next put, and a restore in that moment can read it. When the record changed during each of three puts, the job fails and is tried again, or a walk is asked for. The job of the new record can be lost, and an `undo` queues none. The copy then keeps the plan it has until its next walk, once a day. The same holds for a put that the other store takes after its sender gave up on it. A restore from the copy alone gives that plan until then: the one that was replaced after a lost job, which can lack articles by that time, and the replacement after an `undo`, which was read in full.
+With the recovery copy on (`RECOVERY_COPY`), the `post` job also queues a job that sends the new record to the other store, in both layouts. A job of the copy reads the record again after its put, and sends it again when it was stored anew meanwhile. A plan it read before the change does not stay over there when its put arrives last: it is there only until the next put, and a restore in that moment can read it. When the record changed during each of three puts, the job fails and is tried again, or a walk is asked for. The job of the new record can be lost, and an `undo` queues none. The copy then keeps the plan it has until its next walk, once a day. The same holds for a put that the other store takes after its sender gave up on it. A restore from the copy alone gives that plan until then: the one that was replaced after a lost job, which can lack articles by that time, and the replacement after an `undo`, which was read in full. When the record of one layout no longer opens here, the job counts it (`source_unreadable`) and sends the plan of the other layout under its name, which is the plan a rebuild here takes.
 
 *Going back to an older Worker.* It reads a replaced plan as any packed plan. A row it finds in `verify` halfway ends its round and starts over on the plan the extent has. It stores a plan's record under the current `RECORD_LAYOUT` only, and over whatever is there. A rebuild it makes reads the layout of the generation record first, and the two can differ while an `undo` has no answer. So turn both switches off first, send each `undo` that had no answer again, and wait 15 minutes: a job that started before can run that long, and still replace a plan. Then deploy the older Worker when this is `0`:
 
