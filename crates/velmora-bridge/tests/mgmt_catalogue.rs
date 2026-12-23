@@ -1344,6 +1344,8 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     let settled = midnight + SETTLE_MS;
     struct MeterFixture {
         today: i64,
+        downloaded_bytes: u64,
+        requests: u64,
         ledger_clock: Cell<UnixMs>,
         late_bytes: Cell<u64>,
     }
@@ -1366,9 +1368,9 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
             let rows = if tenant == TENANT && (first..=last).contains(&day) {
                 vec![TrafficDay {
                     day,
-                    downloaded_bytes: 23,
+                    downloaded_bytes: self.downloaded_bytes,
                     late_downloaded_bytes: self.late_bytes.get(),
-                    requests: 2,
+                    requests: self.requests,
                     under_review: self.late_bytes.get() != 0,
                 }]
             } else {
@@ -1388,6 +1390,8 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     let safety = MemBlobStore::new();
     let meter = MeterFixture {
         today: dec1,
+        downloaded_bytes: 23,
+        requests: 2,
         ledger_clock: Cell::new(UnixMs(settled - 1)),
         late_bytes: Cell::new(0),
     };
@@ -1441,8 +1445,39 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
         .iter()
         .find(|e| e.call == "usage_days")
         .unwrap();
-    let example: Value = serde_json::from_str(example.answer.unwrap()).unwrap();
-    assert_eq!(example["items"], json!([closed("2026-11-21", 0, 310)]));
+    let example_meter = MeterFixture {
+        today: day_index(Day::parse("2026-11-22").unwrap()),
+        downloaded_bytes: 0,
+        requests: 310,
+        ledger_clock: Cell::new(UnixMs(settled)),
+        late_bytes: Cell::new(0),
+    };
+    let replayed = gate::serve(
+        &gate::Plane {
+            meter: Some(&example_meter),
+            ..self::plane(&cat, &safety)
+        },
+        &config(),
+        request(
+            example.method,
+            example.path,
+            STD,
+            example.acting,
+            example.idempotency_key,
+            example.request,
+        ),
+        UnixMs(settled),
+        &TestKek::new(),
+        |_| {},
+        |_| {},
+    )
+    .await
+    .answer;
+    assert_eq!(replayed.status, example.status);
+    assert_eq!(
+        body(&replayed),
+        serde_json::from_str::<Value>(example.answer.unwrap()).unwrap()
+    );
     let idle = json!([closed("2026-11-29", 0, 0), closed("2026-11-30", 0, 0)]);
     let empty = "t_0000000000000003";
     tenant(&cat, empty, "workspace-empty").await;
