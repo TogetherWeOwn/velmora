@@ -762,10 +762,10 @@ jobs:
           fi
           bash smoke/unsigned-get.sh "${hosts[@]}"
       # On any failure or cancellation after the rollback target was
-      # recorded: roll back to that exact version, but only when the active
-      # version is the one this run deployed (from the wrangler output), so
-      # a deployment made outside this job is never replaced. Any other
-      # state fails the step for a manual check.
+      # recorded: roll back to that exact version, but only when Cloudflare
+      # says just before it that the version this run deployed serves alone.
+      # Any other answer, or none, fails the step for a manual check. wrangler
+      # cannot tie a rollback to that answer, so a deploy after it is not seen.
       - name: Roll back to the recorded version
         if: ${{ (failure() || cancelled()) && steps.prev.outputs.version != '' }}
         working-directory: workers/s3-bridge
@@ -784,15 +784,28 @@ jobs:
             deployed=$(jq -r 'select(.type == "deploy") | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH" | tail -n 1)
           fi
           out="${RUNNER_TEMP}/deployments-after.json"
-          active=""
-          for _ in 1 2 3; do
-            if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out"; then
-              active=$(jq -r 'if (.versions | length) == 1 and .versions[0].percentage == 100 then .versions[0].version_id else empty end' "$out")
-              break
-            fi
-            sleep 5
-          done
-          if [ -n "$active" ] && [ "$active" = "$PREV_VERSION" ]; then
+          # Prints the version that serves alone, at 100%. Otherwise it prints
+          # the split, or "unknown" after three tries without an answer.
+          serving() {
+            for _ in 1 2 3; do
+              if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out" \
+                && jq -er 'if (.versions | length) == 1 and .versions[0].percentage == 100 then .versions[0].version_id
+                  else [.versions[] | "\(.version_id) at \(.percentage)%"] | join(", ") end' "$out"; then
+                return
+              fi
+              sleep 5
+            done
+            echo unknown
+          }
+          stop() {
+            {
+              echo "::error::rollback: $1; not rolling back, check manually"
+              echo "To recover: 'The rollback is not confirmed' in workers/s3-bridge/pg/README.md. Find out what serves first: 'wrangler rollback ${PREV_VERSION}' replaces any version, also one that someone deployed by hand."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          active=$(serving)
+          if [ "$active" = "$PREV_VERSION" ]; then
             echo "rollback: active version is still ${PREV_VERSION}; nothing to roll back"
             exit 0
           fi
@@ -800,7 +813,7 @@ jobs:
           # and queue-consumer updates, so a failure or cancellation there
           # leaves no id although the new version is live. Adopt the active
           # version only if its message is exactly this run's.
-          if [ -z "$deployed" ] && [ -n "$active" ]; then
+          if [ -z "$deployed" ] && [[ "$active" =~ ^[0-9a-f-]{36}$ ]]; then
             message=""
             if ./node_modules/.bin/wrangler versions view "$active" --json -c wrangler.deploy.toml --env="" > "${RUNNER_TEMP}/active-version.json"; then
               message=$(jq -r '.annotations["workers/message"] // empty' "${RUNNER_TEMP}/active-version.json")
@@ -811,39 +824,28 @@ jobs:
             fi
           fi
           if [ -z "$deployed" ]; then
-            echo "::error::rollback: this run has no deployed version id and the active version is '${active:-unknown}', not ${PREV_VERSION}; not rolling back, check manually"
-            exit 1
+            stop "this run has no deployed version id and the active version is '${active}', not ${PREV_VERSION}"
           fi
-          if [ -n "$active" ] && [ "$active" != "$deployed" ]; then
-            echo "::error::rollback: active version ${active} is neither ${PREV_VERSION} nor this run's ${deployed}; not rolling back, check manually"
-            exit 1
+          if [ "$active" != unknown ] && [ "$active" != "$deployed" ]; then
+            stop "the active version is '${active}', neither ${PREV_VERSION} nor this run's ${deployed}"
           fi
           # The database can have changed since the deploy, so an earlier
           # "live" does not count: look again just before the rollback.
           if [ "$GUARD_NEEDED" != false ] && ! VELMORA_PG_CHECK_CONNECTION="$VELMORA_PG_CHECK_CONNECTION" \
             python3 -I ops/permit_rollout.py wrangler.deploy.toml "$deployed" "$PREV_VERSION"; then
             {
-              echo "::error::rollback refused: without the permit pool guard, version ${PREV_VERSION} can put a provider pool over its limit. Version ${deployed} still serves."
+              echo "::error::rollback refused: without the permit pool guard, version ${PREV_VERSION} can put a provider pool over its limit. Version ${deployed} was not replaced."
               echo "To recover: ops/pg-migrate.sh CONNECTION_FILE --permit-guard install, then the check and 'wrangler rollback ${PREV_VERSION}' as in 'The permit pool guard' in workers/s3-bridge/pg/README.md."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          # Look at the active version again after that check. When the guard
-          # is needed, an answer is too: the check counts for no other version.
-          now=""
-          for _ in 1 2 3; do
-            if ./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" > "$out"; then
-              now=$(jq -r '[.versions[].version_id] | join(" ")' "$out")
-              break
-            fi
-            sleep 5
-          done
-          if [ "$now" != "$deployed" ] && { [ -n "$now" ] || [ "$GUARD_NEEDED" != false ]; }; then
-            echo "::error::rollback: after the check, the active version is '${now:-unknown}', not this run's ${deployed}; not rolling back, check manually"
-            exit 1
+          # Whether the guard is needed was decided for this run's version only.
+          # So this last look needs an answer in both cases, also when the
+          # first look had one: a deploy by hand can come at any time.
+          now=$(serving)
+          if [ "$now" != "$deployed" ]; then
+            stop "just before the rollback, the active version is '${now}', not this run's ${deployed} alone"
           fi
-          # active is this run's version, or could not be read after a
-          # deploy this run made: restore the recorded version.
           ./node_modules/.bin/wrangler rollback "$PREV_VERSION" -c wrangler.deploy.toml --env="" \
             --message "automatic rollback: deploy job failed or was cancelled" -y
           echo "Deploy failed or was cancelled; rolled back from \`${deployed}\` to Worker version \`${PREV_VERSION}\`." >> "$GITHUB_STEP_SUMMARY"

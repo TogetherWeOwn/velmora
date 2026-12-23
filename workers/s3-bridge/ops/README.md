@@ -822,12 +822,12 @@ fails the job before the deploy). Step 2 in production:
    version that serves production carries this run's message. A job
    that fails after the deploy rolls back to the version before it,
    but not always: with no version recorded before the deploy, the
-   rollback is skipped; when this run's version is not known and the
-   serving one is not the one before, or when a third version serves,
-   the step stops with an error and rolls nothing back; and the
-   rollback command itself can fail. When this run's version is known
-   but the serving one could not be read, it rolls back without that
-   check. A failed job sends the deploy alert only where its settings
+   rollback is skipped; when Cloudflare does not confirm just before the
+   rollback that this run's version serves alone, the step stops with an
+   error and rolls nothing back ("The rollback is not confirmed" in
+   `pg/README.md` says what to do then); the pool guard check can refuse
+   it; and the rollback command itself can fail.
+   A failed job sends the deploy alert only where its settings
    are present, and a failed send is only a warning in the log. So
    after a failed job, read which version serves before taking
    production as restored.

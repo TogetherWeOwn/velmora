@@ -248,10 +248,12 @@ their commits. When only one of the two has the pool rule, the guard must be
 live in the database behind `CATALOG_PG_W`. Two versions of the same kind with
 the same lease times, D1, and a first deploy do not need it. On PostgreSQL a
 version whose source cannot be read is refused, with or without the guard: the
-guard is right only for Workers with its own lease times. After each check the
-job looks at the serving version again, and stops when someone else deployed in
-the meantime. It cannot see a deploy by hand after that look, so do not deploy
-by hand while the job runs.
+guard is right only for Workers with its own lease times. After the first check
+the job looks at the serving version again, and stops when someone else deployed
+in the meantime. The rollback needs more, on D1 too and also when no guard is
+needed: just before it, Cloudflare must answer that the version of this run
+serves alone, at 100%. The job cannot see a deploy by hand after its last look,
+so do not deploy by hand while the job runs.
 
 - **The deploy is refused.** The S3 Worker and D1 are as they were. The
   telemetry receiver, which comes first, can be new. Follow the reason in the
@@ -259,10 +261,21 @@ by hand while the job runs.
 - **The lease times of a version are not known.** Its commit could not be
   fetched, or its message names no commit because it was deployed by hand. See
   the next part.
-- **The rollback is refused.** The new version still serves. Repair the guard
+- **The rollback is refused.** The job replaced nothing. Repair the guard
   first, then roll back by hand as below. If the reason is another database, set
   the secret to the one that the Worker uses and install the guard there. If the
   guard cannot be repaired, fix forward with a Worker that has the pool rule.
+- **The rollback is not confirmed.** Cloudflare did not answer that this run's
+  version serves alone. The job replaced nothing, so the version that failed can
+  still serve. The error names the versions. If it does not know this run's
+  version, look for the message `ci <run>.<attempt> <commit>` in
+  `wrangler versions list`. Run `wrangler deployments status` until it answers.
+  `wrangler rollback` replaces whatever serves, so do not use it before that.
+  - The version before the deploy serves: there is nothing to roll back.
+  - This run's version serves alone: roll back by hand as below.
+  - Another version or a split serves: someone deployed by hand. Leave it, and
+    ask them. To replace it, use the check below with the version that serves,
+    not with this run's. In a split, check each version that serves.
 
 Before you roll back by hand, run the same check from `workers/s3-bridge`:
 
@@ -270,6 +283,9 @@ Before you roll back by hand, run the same check from `workers/s3-bridge`:
 VELMORA_PG_CHECK_CONNECTION="$(cat "$KOFRA_RO_FILE")" \
   python3 -I ops/permit_rollout.py wrangler.toml "$SERVING_VERSION" "$TARGET_VERSION"
 ```
+
+When it passes, run `wrangler deployments status` once more. Only if it still
+names that serving version, run `wrangler rollback "$TARGET_VERSION"`.
 
 ### A version that was deployed by hand
 

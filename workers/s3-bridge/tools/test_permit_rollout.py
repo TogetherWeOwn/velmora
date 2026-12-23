@@ -41,15 +41,17 @@ args = sys.argv[1:]
 open(root + "/calls", "a").write(" ".join(args[:3]) + "\n")
 if os.environ.get("VELMORA_PG_CHECK_CONNECTION"): sys.exit("the login of the database reached wrangler")
 def save(): json.dump(cloud, open(root + "/cloud.json", "w"))
-def serve(version):
-    cloud["deployments"].append({"created_on": cloud["now"], "versions": [{"version_id": version, "percentage": 100}]}); save()
+def serve(version):  # An id, or a list of [id, percentage].
+    split = [[version, 100]] if isinstance(version, str) else version
+    cloud["deployments"].append({"created_on": cloud["now"], "versions": [{"version_id": v, "percentage": p} for v, p in split]}); save()
 what = " ".join(args[:2])
 origin = cloud["origin"]
 if what.startswith(cloud["moves at"]): cloud.update({"origin": cloud["moved"], "moves at": "-"}); save()
 nth = f"{what} {open(root + '/calls').read().count(what)}"
 if nth in cloud["runs"]: subprocess.run(cloud["runs"][nth], check=True)
-if what in cloud["fails"]:
+if what in cloud["fails"] or cloud["answers"].get(nth, "") is None:
     sys.exit("request failed [code: 10000]")
+if nth in cloud["answers"]: print(cloud["answers"][nth]); sys.exit()
 if what == "deployments status":
     if not cloud["deployments"]: sys.exit("This Worker does not exist [code: 10007]")
     print(json.dumps(cloud["deployments"][-1]))
@@ -67,14 +69,15 @@ elif what == "hyperdrive get":
 elif args[0] == "deploy":
     cloud["versions"][cloud["new"]] = {"message": args[args.index("--message") + 1], "etag": "new", "backend": cloud["backend"]}
     serve(cloud["new"])
-    if cloud["deploy"] == "cancelled": os.kill(os.getppid(), signal.SIGTERM); sys.exit(143)
-    open(os.environ["WRANGLER_OUTPUT_FILE_PATH"], "a").write(json.dumps({"type": "deploy", "version_id": cloud["new"]}) + "\n")
+    if cloud["deploy"] != "cancelled":
+        open(os.environ["WRANGLER_OUTPUT_FILE_PATH"], "a").write(json.dumps({"type": "deploy", "version_id": cloud["new"]}) + "\n")
 elif args[0] == "rollback":
     serve(args[1])
 elif what != "d1 migrations":
     sys.exit("unexpected command: " + " ".join(args))
 if nth in cloud["breaks"]: cloud["fails"].append(cloud["breaks"][nth]); save()
 if nth in cloud["serves"]: serve(cloud["serves"][nth])
+if args[0] == "deploy" and cloud["deploy"] == "cancelled": os.kill(os.getppid(), signal.SIGTERM); sys.exit(143)
 '''
 # Two servers on one host that differ in the port only: 5433 has its own facts, or those of the other.
 PSQL = '''#!/bin/sh
@@ -139,7 +142,7 @@ class Rehearsal:
                                             '[[hyperdrive]]\nbinding = "CATALOG_PG_W"\nid = "hyper1"\n')
         smoke = self.bridge / "smoke/unsigned-get.sh"
         smoke.parent.mkdir()
-        smoke.write_text('cp "$FAKE/facts.later" "$FAKE/facts" 2>/dev/null\n[ -f "$FAKE/healthy" ]\n')
+        smoke.write_text('cp "$FAKE/facts.later" "$FAKE/facts" 2>/dev/null\n[ ! -f "$FAKE/cancel" ] || kill -TERM $PPID\n[ -f "$FAKE/healthy" ]\n')
         (self.root / "healthy").touch()
         (self.root / "calls").touch()
 
@@ -147,7 +150,7 @@ class Rehearsal:
             return {"message": f"ci 7.1 {self.commits[rule, secs]}" if message else None, "etag": etag, "backend": backend}
 
         self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:],
-                      "deploy": "ok", "fails": [], "runs": {}, "serves": {}, "breaks": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
+                      "deploy": "ok", "fails": [], "answers": {}, "runs": {}, "serves": {}, "breaks": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
                                    SECRET_PUT: version(False, "old", message=False),
@@ -244,7 +247,8 @@ class Rehearsal:
 
     @property
     def active(self):
-        return self.cloud["deployments"][-1]["versions"][0]["version_id"] if self.cloud["deployments"] else None
+        """The version that serves, or all of them in a split."""
+        return " ".join(v["version_id"] for v in self.cloud["deployments"][-1]["versions"]) if self.cloud["deployments"] else None
 
 
 class DeployJobTest(unittest.TestCase):
@@ -260,6 +264,8 @@ class DeployJobTest(unittest.TestCase):
             r.set_facts(other, "facts.5433")
         if not smoke:
             (r.root / "healthy").unlink()
+        if smoke == "cancelled":
+            (r.root / "cancel").touch()
         if later:
             r.set_facts(later, "facts.later")
         r.result, r.ran = r.deploy(d1)
@@ -423,6 +429,44 @@ class DeployJobTest(unittest.TestCase):
                     r = self.rehearse(OLD, True, cloud={"serves": {"hyperdrive get 2": HAND}, "breaks": breaks}, **ending)
                     self.assertEqual((r.result, r.active), (result, HAND), r.log)
                     self.assertIn(f"the active version is '{seen}'", r.log)
+
+    def test_the_rollback_needs_an_answer_that_this_version_serves_alone(self):
+        # Status is read before the deploy (1, 2), and in the rollback up to three times at each of its two looks (from 3 on).
+        def reads(answer, *numbers):
+            return {"answers": {f"deployments status {n}": answer for n in numbers}}
+
+        new, down = "9" + OLD[1:], {"breaks": {"deployments status 2": "deployments status"}}
+        by_hand, between = {"serves": {"deploy -c 1": HAND}}, {"serves": {"deployments status 3": HAND}}
+        cases = (  # What happens, and the version that must serve at the end.
+            ("always readable", {}, OLD),
+            ("twice unreadable at each look", reads(None, 3, 4, 6, 7), OLD),
+            ("unreadable at the first look only", reads(None, 3, 4, 5), OLD),
+            ("unreadable at the last look", reads(None, 4, 5, 6), new),
+            ("no JSON at the last look", reads("<html>", 4, 5, 6), new),
+            ("at 50% at the last look", reads(json.dumps({"versions": [{"version_id": new, "percentage": 50}]}), 4), new),
+            ("unreadable since the deploy", down, new),
+            ("deployed by hand, then unreadable", {**by_hand, **down}, HAND),
+            ("deployed by hand, readable at the last look only", {**by_hand, **reads(None, 3, 4, 5)}, HAND),
+            ("deployed by hand between the looks", between, HAND),
+            ("deployed by hand between the looks, then unreadable", {**between, **reads(None, 4, 5, 6)}, HAND),
+            ("split by hand between the looks", {"serves": {"deployments status 3": [[new, 90], [HAND, 10]]}}, f"{new} {HAND}"),
+        )
+        endings = (({"smoke": False}, "failure"), ({"smoke": "cancelled"}, "cancelled"), ({"deploy": "cancelled"}, "cancelled"))
+        for n, (name, cloud, live) in enumerate(cases):
+            for m, build in enumerate((False, True)):  # The guard is not needed, and needed.
+                ending, result = endings[(n + m) % 3]
+                # Stopped before wrangler named the version: only the first look can find out that it is this run's.
+                expected = new if name == "unreadable at the first look only" and "deploy" in ending else live
+                with self.subTest(name, guard_needed=build, **ending):
+                    r = self.rehearse(OLD, build, cloud=cloud, **ending)
+                    self.assertEqual((r.result, r.deployed, r.active), (result, True, expected), r.log)
+                    self.assertEqual("psql" in r.calls, build)
+                    calls = [" ".join(call.split()[:2]) for call in r.calls.splitlines()]
+                    if expected == OLD:
+                        self.assertEqual(calls[-2:], ["deployments status", f"rollback {OLD}"])
+                    else:
+                        self.assertNotIn(f"rollback {OLD}", calls)
+                        self.assertIn("To recover: 'The rollback is not confirmed'", (r.root / "summary").read_text())
 
     def test_a_version_that_another_person_deploys_during_the_first_check_stops_the_deploy(self):
         for serving, build, at in ((OLD, True, "hyperdrive get 1"), (NEW, True, "versions view 1")):
