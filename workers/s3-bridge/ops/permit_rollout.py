@@ -1,0 +1,253 @@
+"""Whether production may move between two versions of the S3 Worker without the permit pools
+going over their limit, and whether the permit pool guard may be removed.
+
+    permit_rollout.py CONFIG SERVING [TARGET]
+
+SERVING and TARGET are Worker version ids. Without TARGET, the target is the build of this
+checkout with CONFIG, and the answer covers the deploy and its rollback. Prints `true` when
+the move needs the guard and the guard is live, `false` when the move does not need it.
+Any other outcome is a refusal: exit 1 and the reason.
+
+Workers from before #538 renew a permit without the pool rule. A move between one of those
+and a Worker that has the rule needs the guard in the database that both use. A move between
+two Workers of the same kind changes nothing, so it is never held up."""
+
+from collections import namedtuple
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves it out.
+from pg_catalog import Failure, pg_settings, require
+import permit_guard
+
+BRIDGE = Path(__file__).resolve().parent.parent
+REPOSITORY = "https://github.com/TogetherWeOwn/velmora"
+CONNECTION = "VELMORA_PG_CHECK_CONNECTION"
+RULE = "other.pool = provider_permits.pool"
+CRATE = "crates/velmora-bridge/src"
+CI_MESSAGE = re.compile(r"ci [0-9]+\.[0-9]+ ([0-9a-f]{40})")
+# A job of a replaced version can go on for 15 minutes, a download for as long as its client reads.
+DRAIN = timedelta(hours=24)
+LISTED = 10  # `wrangler deployments list` shows no more than this.
+SECRETS = ("CLOUDFLARE_API_TOKEN", CONNECTION)
+
+# rule and leases (as in permit_guard.lease_times) are None when the source of the version is not known.
+Worker = namedtuple("Worker", "name rule leases postgres hyperdrive")
+
+
+def say(text):
+    print(f"permit pool guard: {text}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def readable():
+    """An answer of another shape than expected is a refusal, without a trace of its contents."""
+    try:
+        yield
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+        raise Failure(f"an answer could not be read ({type(error).__name__})") from None
+
+
+class Production:
+    """Reads the live Worker through wrangler, and nothing else. All reads share one time limit."""
+
+    def __init__(self, config, seconds=120):
+        self.config, self.end = config, time.monotonic() + seconds
+        self.views, self.sources = {}, {}
+
+    def run(self, command, seconds, *, final=(0,), secret=None, cwd=None):
+        """Up to three tries until the exit code is a final one. Only a named secret reaches the child."""
+        env = {k: v for k, v in os.environ.items() if k not in SECRETS or k == secret}
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1)
+            left = min(seconds, self.end - time.monotonic())
+            require(left > 0, "the checks took too long")
+            try:
+                done = subprocess.run(command, capture_output=True, text=True, timeout=left, stdin=subprocess.DEVNULL,
+                                      check=False, env=env, cwd=cwd)
+            except subprocess.TimeoutExpired:
+                raise Failure(f"{Path(command[0]).name} did not answer in time") from None
+            if done.returncode in final:
+                break
+        return done
+
+    def wrangler(self, *args):
+        done = self.run([str(BRIDGE / "node_modules/.bin/wrangler"), *args, "-c", self.config, "--env="], 30,
+                        secret="CLOUDFLARE_API_TOKEN", cwd=BRIDGE)
+        # Only the API's code is shown: the text can name the account and the database.
+        codes = re.findall(r"\[code: ([0-9]+)\]", done.stderr + done.stdout)
+        require(done.returncode == 0, f"wrangler {args[0]} {args[1]} failed (exit {done.returncode}"
+                + (f", code {codes[-1]})" if codes else ")"))
+        start = re.search(r"^[\[{]", done.stdout, re.M)  # Some commands print a banner first.
+        require(start, f"wrangler {args[0]} {args[1]} gave no JSON")
+        return json.loads(done.stdout[start.start():])
+
+    def view(self, version):
+        require(re.fullmatch(r"[0-9a-f-]{36}", version), "a Worker version id is needed")
+        if version not in self.views:
+            self.views[version] = self.wrangler("versions", "view", version, "--json")
+        return self.views[version]
+
+    def deployments(self):
+        return sorted(self.wrangler("deployments", "list", "--json"), key=lambda d: d["created_on"], reverse=True)
+
+    def commit(self, version):
+        """The commit in the message of CI's deploy. `wrangler secret put` makes a version
+        without that message: it counts as the listed CI version with the same script."""
+        def named(view):
+            return CI_MESSAGE.fullmatch((view.get("annotations") or {}).get("workers/message") or "")
+
+        view = self.view(version)
+        if named(view):
+            return named(view)[1]
+        script = view["resources"].get("script")
+        for listed in dict.fromkeys(v["version_id"] for d in self.deployments() for v in d["versions"]):
+            other = self.view(listed)
+            if named(other) and script and script.get("etag") and other["resources"]["script"].get("etag") == script["etag"]:
+                return named(other)[1]
+        return None
+
+    def source(self, commit):
+        """(rule, leases) in the Worker's source at a commit of the public repository."""
+        if commit not in self.sources:
+            with tempfile.TemporaryDirectory() as tmp:
+                def git(*args):
+                    done = self.run(["git", "-C", tmp, *args], 60)
+                    require(done.returncode == 0, f"git {args[0]} failed for commit {commit[:12]}")
+                    return done.stdout
+
+                git("init", "-q", "--bare")
+                git("fetch", "-q", "--depth=1", "--no-tags", REPOSITORY, commit)
+                self.sources[commit] = read_source(lambda path: git("show", f"FETCH_HEAD:{path}"))
+        return self.sources[commit]
+
+    def deployed(self, version):
+        view = self.view(version)
+        bindings = {b["name"]: b for b in view["resources"]["bindings"]}
+        rule, leases = None, None
+        try:
+            with readable():
+                commit = self.commit(version)
+            if commit:
+                rule, leases = self.source(commit)
+        except Failure as unread:
+            say(f"{unread}; version {version} counts as unknown")
+        return Worker(f"version {version}", rule, leases,
+                      bindings.get("CATALOG_BACKEND", {}).get("text") not in ("d1", "d1-frozen"),
+                      bindings.get("CATALOG_PG_W", {}).get("id"))
+
+    def built(self):
+        with open(BRIDGE / self.config, "rb") as config_file:
+            config = tomllib.load(config_file)
+        rule, leases = read_source(lambda path: (BRIDGE.parent.parent / path).read_text(encoding="utf-8"))
+        return Worker("this build", rule, leases, config["vars"].get("CATALOG_BACKEND") not in ("d1", "d1-frozen"),
+                      next((h["id"] for h in config.get("hyperdrive", ()) if h["binding"] == "CATALOG_PG_W"), None))
+
+    def require_same_database(self, worker, connection_file, role):
+        """The database of the connection file must be the one that this version writes to."""
+        require(worker.hyperdrive, f"{worker.name} has no CATALOG_PG_W binding")
+        settings, schema, _ = pg_settings(connection_file, role)
+        origin = self.wrangler("hyperdrive", "get", worker.hyperdrive)["origin"]
+
+        def place(host, database, user):
+            return str(host).lower(), database, str(user).partition(".")[2]  # The branch is in the login name.
+
+        require(schema == "public" and place(origin.get("host"), origin.get("database"), origin.get("user"))
+                == place(settings["host"], settings["dbname"], settings["user"]),
+                f"the connection file names another database than the one {worker.name} uses")
+
+
+def read_source(read):
+    statement = re.search(r'\bconst RENEW_PERMIT: &str = "(.*?)";', read(f"{CRATE}/sql/permits.rs"), re.S)
+    require(statement, "the Worker source has no RENEW_PERMIT statement")
+    ports, gate = read(f"{CRATE}/ports.rs"), read(f"{CRATE}/gate.rs")
+
+    def number(name, text):
+        found = re.search(rf"\bconst {name}: \w+ = ([0-9_]+);", text)
+        return int(found[1]) if found else 0
+
+    return RULE in statement[1], (number("PERMIT_SECS", ports) * 1000, number("READ_PERMIT_SECS", ports) * 1000,
+                                  number("SEIZED_UNTIL_MS", gate))
+
+
+def require_live_guard(production, workers):
+    text = os.environ.get(CONNECTION, "")
+    require(text, f"the guard is needed and {CONNECTION} is not set, so the database cannot be checked")
+    with tempfile.TemporaryDirectory() as tmp:
+        connection_file = Path(tmp) / "pg.env"
+        connection_file.touch(mode=0o600)
+        connection_file.write_text(text, encoding="utf-8")
+        for worker in {w.hyperdrive: w for w in workers}.values():
+            production.require_same_database(worker, connection_file, "kofra_ro")
+        done = production.run(["bash", str(BRIDGE / "ops/pg-migrate.sh"), str(connection_file), "--permit-guard", "check"],
+                              30, final=(0, 3))
+        # The runner's own words only: it never passes on what the server or libpq said.
+        said = (done.stderr or done.stdout).strip().splitlines() or ["the check of the guard gave no answer"]
+        require(done.returncode == 0, said[-1])
+
+
+def move(production, one, other):
+    """Prints whether the move, in either direction, needs the guard. Refuses it without one."""
+    for worker in (one, other):
+        say(f"{worker.name}: " + ("no PostgreSQL catalogue" if not worker.postgres else
+                                  {True: "has the pool rule", False: "from before the pool rule",
+                                   None: "source not known"}[worker.rule]))
+    if not (one.postgres and other.postgres) or (one.rule is other.rule and one.rule is not None):
+        say("not needed: both sides treat a late renewal alike")
+        print("false")
+        return
+    for worker in (one, other):
+        require(worker.leases in (None, permit_guard.lease_times()),
+                f"{worker.name} uses other lease times than the guard")
+        if worker.leases is None:
+            say(f"{worker.name}: its lease times could not be compared with those of the guard")
+    require_live_guard(production, (one, other))
+    say("needed, and live in the database that both sides use")
+    print("true")
+
+
+def require_removable(connection_file):
+    """Every version that served in the last day must have the pool rule itself, and the
+    serving one must use the database of the connection file."""
+    production = Production("wrangler.toml")
+    with readable():
+        listed = production.deployments()
+        recent, since = [], datetime.now(timezone.utc) - DRAIN
+        for deployment in listed:
+            recent += [v["version_id"] for v in deployment["versions"]]
+            if datetime.fromisoformat(deployment["created_on"]) <= since:
+                break
+        else:
+            require(0 < len(listed) < LISTED, "wrangler does not list every version that served in the last 24 hours")
+        for version in dict.fromkeys(recent):
+            worker = production.deployed(version)
+            require(worker.rule is True, f"{worker.name} served in the last 24 hours and "
+                    + ("is from before the pool rule" if worker.rule is False else "its source is not known")
+                    + "; the guard stays")
+        for version in {v["version_id"] for v in listed[0]["versions"]}:
+            production.require_same_database(production.deployed(version), connection_file, "kofra_migrate")
+
+
+def main(argv):
+    require(len(argv) in (2, 3), "usage: permit_rollout.py CONFIG SERVING [TARGET]")
+    production = Production(argv[0])
+    with readable():
+        move(production, production.deployed(argv[1]), production.deployed(argv[2]) if argv[2:] else production.built())
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Failure as refused:
+        say(f'REFUSED: {refused}. "The permit pool guard" in workers/s3-bridge/pg/README.md says what to do.')
+        sys.exit(1)

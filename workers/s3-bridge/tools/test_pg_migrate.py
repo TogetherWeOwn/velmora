@@ -679,6 +679,65 @@ ORDINARY_MISMATCH = 'existing index definition does not match the migration'
 TABLE_BUSY = 'index table busy; retry later'
 
 
+# The statements of a Worker from before the pool rule, from permits.rs at 42837138
+# with their parameters named: a pool with one place, no address limit.
+OLD_RENEW = """UPDATE provider_permits
+         SET lease_until = {now} + CASE background WHEN 1 THEN 120000 ELSE 35000 END
+         WHERE provider_id = '{provider}' AND slot = 0 AND token = {token} AND lease_until >= {now} RETURNING token"""
+OLD_ACQUIRE = """UPDATE provider_permits SET token = token + 1, holder = '{holder}', lease_until = {until},
+               pool = 'pool', background = {background}
+             WHERE provider_id = '{provider}' AND slot = (SELECT slot FROM provider_permits
+               WHERE provider_id = '{provider}' AND slot < 1 AND lease_until < {now}
+               ORDER BY slot LIMIT 1)
+               AND ('pool' IS NULL OR (SELECT COUNT(*) FROM provider_permits
+                 WHERE pool = 'pool' AND lease_until >= {now}) < 1)
+             RETURNING token"""
+
+
+class WorkerSession:
+    """One psql session of kofra_app that stays open between statements."""
+
+    def __init__(self, schema):
+        env = libpq_env()
+        env.update(PGUSER="kofra_app", PGAPPNAME="worker_" + secrets.token_hex(8))
+        self.name = env["PGAPPNAME"]
+        self.psql = subprocess.Popen(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        self.run(f'SET search_path TO "{schema}", pg_temp')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.psql.stdin.close()
+        self.psql.stdout.close()
+        self.psql.wait(timeout=10)
+
+    def send(self, sql):
+        self.psql.stdin.write(sql + ";\n\\echo ---\n")
+        self.psql.stdin.flush()
+
+    def read(self):
+        rows = []
+        while (line := self.psql.stdout.readline().rstrip("\n")) != "---":
+            if self.psql.poll() is not None and not line:
+                raise AssertionError(f"the session ended: {rows}")
+            rows.append(line)
+        return rows
+
+    def run(self, sql):
+        self.send(sql)
+        return self.read()
+
+    def wait_until_blocked(self):
+        deadline = time.monotonic() + 10
+        while psql(f"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{self.name}' "
+                   "AND wait_event_type = 'Lock'").stdout.strip() != "1":
+            if time.monotonic() > deadline:
+                raise AssertionError("the session never waited for the lock")
+            time.sleep(0.02)
+
+
 @unittest.skipUnless(os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
                      "set VELMORA_TEST_PG_MIGRATE=1 and PG* for a disposable local cluster that serves nothing else")
 class PgMigrate(unittest.TestCase):
@@ -1502,6 +1561,184 @@ os.execv({shutil.which('psql')!r}, [{shutil.which('psql')!r}, *sys.argv[1:]])
             psql("ALTER SYSTEM RESET pgaudit.log")
             psql("SELECT pg_reload_conf()")
             reloaded("pgaudit.log", "")
+
+    def live_catalogue(self):
+        self.migrate("--activate")
+
+    def guard(self, action, **options):
+        return self.migrate("--permit-guard", action, **options)
+
+    def guard_oids(self):
+        return self.owner_sql("SELECT oid FROM pg_trigger WHERE tgname = 'permit_pool_guard' "
+                              "AND tgrelid = 'provider_permits'::regclass UNION ALL SELECT oid FROM pg_proc WHERE "
+                              "proname = 'permit_pool_guard' AND pronamespace = current_schema()::regnamespace").stdout
+
+    def as_role(self, role):
+        env = self.env.with_name(f"{role}.env")
+        env.write_text(self.env.read_text().replace("PGUSER=kofra_migrate", f"PGUSER={role}"))
+        env.chmod(0o600)
+        return env
+
+    def test_permit_guard_is_installed_verified_and_left_alone_when_live(self):
+        self.live_catalogue()
+        absent = self.migrate("--permit-guard", "check", ok=False)
+        self.assertEqual((absent.returncode, absent.stdout.splitlines()[-1]), (3, "permit pool guard: not installed"))
+        self.assertIn("Permit pool guard: not installed", self.migrate("--verify").stdout)
+        self.assertIn("permit pool guard: installed", self.guard("install").stdout)
+        first = self.guard_oids()
+        self.assertEqual(len(first.split()), 2)
+        self.assertIn("already live; nothing changed", self.guard("install").stdout)
+        self.assertEqual(self.guard_oids(), first)
+        self.assertIn("Permit pool guard: live, exactly as shipped", self.migrate("--verify").stdout)
+        self.assertEqual(self.ledger(), STAGES)
+        self.assertIn("live, exactly as shipped", self.guard("check", env_file=self.as_role("kofra_ro")).stdout)
+        # What an interrupted repair by hand can leave: the rest is put back.
+        self.owner_sql("DROP TRIGGER permit_pool_guard ON provider_permits")
+        self.assertEqual(self.guard("check", ok=False).returncode, 3)
+        self.assertIn("permit pool guard is incomplete", self.migrate("--verify", ok=False).stderr)
+        self.guard("install")
+        self.guard("check")
+
+    def test_permit_guard_needs_the_owner_login(self):
+        self.live_catalogue()
+        for role, action in (("kofra_ro", "install"), ("kofra_ro", "remove"), ("kofra_app", "install"), ("kofra_app", "check")):
+            with self.subTest(role=role, action=action):
+                self.assertIn("PGUSER=", self.guard(action, ok=False, env_file=self.as_role(role)).stderr)
+        self.assertEqual(self.guard_oids(), "")
+
+    def test_permit_guard_refuses_every_other_definition(self):
+        self.live_catalogue()
+        when = "NEW.token = OLD.token AND NEW.lease_until > OLD.lease_until AND OLD.pool IS NOT NULL"
+        body = (BRIDGE / "pg" / "permit_pool_guard.sql").read_text().split("$$")[1]
+        function = ("CREATE OR REPLACE FUNCTION permit_pool_guard() RETURNS trigger LANGUAGE plpgsql "
+                    f"SET search_path = {self.schema}, pg_temp AS $$%s$$")
+        trigger = "CREATE OR REPLACE TRIGGER permit_pool_guard %s ON provider_permits FOR EACH ROW WHEN (%s) EXECUTE FUNCTION permit_pool_guard()"
+        timing = "BEFORE UPDATE OF lease_until"
+        cases = {
+            "trigger permit_pool_guard: enabled": (
+                "ALTER TABLE provider_permits DISABLE TRIGGER permit_pool_guard",
+                "ALTER TABLE provider_permits ENABLE TRIGGER permit_pool_guard",
+                "ALTER TABLE provider_permits ENABLE REPLICA TRIGGER permit_pool_guard"),
+            "trigger permit_pool_guard: enabled, definition": (
+                trigger % (timing, "NEW.token < OLD.token"), trigger % ("AFTER UPDATE OF lease_until", when),
+                trigger % ("BEFORE UPDATE", when)),
+            "permit_pool_guard(): body": (
+                function % " BEGIN RETURN NEW; END ", function % body.replace("120000", "180000")),
+            "permit_pool_guard(): settings": ("ALTER FUNCTION permit_pool_guard() RESET search_path",),
+            "permit_pool_guard(): security definer": ("ALTER FUNCTION permit_pool_guard() SECURITY DEFINER",),
+            "permit_pool_guard(): PUBLIC may run it": ("GRANT EXECUTE ON FUNCTION permit_pool_guard() TO PUBLIC",),
+            "unexpected trigger other": (
+                "CREATE TRIGGER other BEFORE UPDATE ON provider_permits FOR EACH ROW EXECUTE FUNCTION permit_pool_guard()",),
+            "unexpected function": (
+                "CREATE FUNCTION permit_pool_guard(bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1'",),
+            "app rights of provider_permits": ("GRANT TRIGGER ON provider_permits TO kofra_app",),
+            "table of provider_permits": ("ALTER TABLE provider_permits ENABLE ROW LEVEL SECURITY",),
+        }
+        for message, changes in cases.items():
+            for change in changes:
+                with self.subTest(message=message, change=change):
+                    self.guard("install")
+                    self.owner_sql(change)
+                    changed = self.guard_oids()
+                    for args in (("--permit-guard", "check"), ("--permit-guard", "install"), ("--permit-guard", "remove"), ("--verify",)):
+                        refused = self.migrate(*args, ok=False)
+                        self.assertEqual(refused.returncode, 1)
+                        self.assertIn(message, refused.stderr)
+                    self.assertEqual(self.guard_oids(), changed)
+                    self.owner_sql("DROP FUNCTION permit_pool_guard() CASCADE; DROP FUNCTION IF EXISTS permit_pool_guard(bigint); "
+                                   "REVOKE TRIGGER ON provider_permits FROM kofra_app; "
+                                   "ALTER TABLE provider_permits DISABLE ROW LEVEL SECURITY")
+        self.guard("install")
+        self.migrate("--verify")
+
+    def test_permit_guard_refuses_a_missing_or_wrong_target(self):
+        missing = "table of provider_permits"
+        self.assertIn(missing, self.guard("install", ok=False).stderr)
+        self.migrate("--to", "0002")
+        self.assertIn("not all requested migrations have been applied", self.guard("install", ok=False).stderr)
+        self.migrate()
+        elsewhere = self.env.with_name("elsewhere.env")
+        elsewhere.write_text(self.env.read_text().replace(f"PGDATABASE={os.environ['PGDATABASE']}", "PGDATABASE=postgres"))
+        elsewhere.chmod(0o600)
+        self.assertIn("target schema must be owned by kofra_migrate", self.guard("install", ok=False, env_file=elsewhere).stderr)
+        self.owner_sql("ALTER TABLE provider_permits RENAME TO moved; CREATE VIEW provider_permits AS SELECT * FROM moved")
+        self.assertIn(missing, self.guard("install", ok=False).stderr)
+        self.owner_sql("DROP VIEW provider_permits; ALTER TABLE moved RENAME TO provider_permits")
+        shipped = self.baseline_script.parents[1] / "pg" / "permit_pool_guard.sql"
+        shipped.write_text(shipped.read_text() + "GRANT ALL ON provider_permits TO PUBLIC;\n")
+        self.assertIn("is not the pinned permit pool guard", self.guard("install", ok=False).stderr)
+        self.assertEqual(self.guard_oids(), "")
+
+    def test_permit_guard_waits_one_second_at_a_time_for_an_open_write(self):
+        self.live_catalogue()
+        self.owner_sql("INSERT INTO provider_permits (provider_id, slot) VALUES ('fixture', 0)")
+        with WorkerSession(self.schema) as writer:
+            # Longer than the 5 s after which the server ends an idle transaction of the app.
+            writer.run("SET idle_in_transaction_session_timeout = 0; BEGIN READ WRITE; "
+                       "UPDATE provider_permits SET lease_until = 1")
+            busy = self.guard("install", ok=False)
+            self.assertEqual(busy.stderr.count("SQLSTATE 55P03, retry"), 5)
+            self.assertIn("permit pool guard: SQLSTATE 55P03", busy.stderr)
+            self.assertEqual(self.guard_oids(), "")
+            writer.run("COMMIT")
+        self.guard("install")
+        self.guard("check")
+
+    def permit_race(self, renews, acquires, first):
+        """An account's renewal, its clock read just before its permit ended, against another account's
+        acquire just after. The writer lock serializes them, so `first` decides the order."""
+        lease = {"read": (0, 35_000), "background": (1, 120_000)}
+        ended, taken = 1_000_000_000_000, 1_000_000_000_001
+        self.owner_sql("TRUNCATE provider_permits; INSERT INTO provider_permits "
+                       "(provider_id, slot, token, holder, lease_until, pool, background) VALUES "
+                       f"('a', 0, 1, 'holder-a', {ended}, 'pool', {lease[renews][0]}), ('b', 0, 0, NULL, 0, NULL, 0)")
+        renewal = OLD_RENEW.format(provider="a", token=1, now=ended - 1)
+        background, life = lease[acquires]
+        acquire = OLD_ACQUIRE.format(provider="b", holder="holder-b", until=taken + life, now=taken, background=background)
+        begin = f"BEGIN READ WRITE; SELECT 1 FROM (SELECT pg_advisory_xact_lock({self.lock})) locked"
+        statements = {"renewal": renewal, "acquire": acquire}
+        second = "acquire" if first == "renewal" else "renewal"
+        with WorkerSession(self.schema) as one, WorkerSession(self.schema) as two:
+            one.run(begin)
+            changed = {first: one.run(statements[first])}
+            two.send(f"{begin}; {statements[second]}")
+            two.wait_until_blocked()
+            one.run("COMMIT")
+            changed[second] = two.read()[1:]
+            two.run("COMMIT")
+        held = self.owner_sql(f"SELECT count(*) FROM provider_permits WHERE pool = 'pool' AND lease_until >= {taken}").stdout
+        return bool(changed["renewal"]), bool(changed["acquire"]), int(held)
+
+    def test_permit_guard_holds_the_pool_limit_for_workers_from_before_the_pool_rule(self):
+        self.live_catalogue()
+        kinds = [(a, b) for a in ("read", "background") for b in ("read", "background")]
+        for guarded in (False, True, False, True):
+            if guarded:
+                self.guard("install")
+            else:
+                self.owner_sql("DROP FUNCTION IF EXISTS permit_pool_guard() CASCADE")
+            for renews, acquires in kinds:
+                with self.subTest(guarded=guarded, renews=renews, acquires=acquires):
+                    self.assertEqual(self.permit_race(renews, acquires, "renewal"), (True, False, 1))
+                    # Without the guard both hold a permit of a pool with one place.
+                    expected = (False, True, 1) if guarded else (True, True, 2)
+                    self.assertEqual(self.permit_race(renews, acquires, "acquire"), expected)
+
+    def test_permit_guard_leaves_renewals_in_time_alone(self):
+        self.live_catalogue()
+        self.guard("install")
+        end = 1_000_000_035_000
+        self.owner_sql("INSERT INTO provider_permits (provider_id, slot, token, holder, lease_until, pool, background) VALUES "
+                       f"('a', 0, 1, 'x', {end}, 'pool', 0), "
+                       # Acquired in the last moment of a's lease, seized by a gate, another pool, no pool.
+                       f"('b', 0, 1, 'y', {end + 35_000}, 'pool', 0), ('c', 0, 1, 'z', {end + 120_000}, 'pool', 1), "
+                       "('d', 0, 1, 'gate', 4102444800000, 'pool', 0), "
+                       f"('e', 0, 1, 'v', {end}, 'other', 0), ('f', 0, 1, 'w', {end}, NULL, 0)")
+        with WorkerSession(self.schema) as worker:
+            for provider in "abcef":
+                with self.subTest(provider=provider):
+                    renewal = OLD_RENEW.format(provider=provider, token=1, now=end)
+                    self.assertEqual(worker.run(f"BEGIN READ WRITE; {renewal}; COMMIT"), ["1"])
 
     def test_import_mode_applies_the_statement_triggers_before_activation(self):
         self.migrate("--to", "0001", "--import-mode")

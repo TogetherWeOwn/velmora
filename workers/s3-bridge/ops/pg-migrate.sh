@@ -22,6 +22,8 @@ LOCAL = PG.parent / 'migrations-local'
 # -I excludes the current directory; import only from the runner's own directory.
 sys.path.insert(0, str(PG.parent / 'ops'))
 from pg_catalog import CUTOVER_BASELINE, Failure, lint_additive, replay_sqlite_twins, verify_post_cutover
+import permit_guard
+import permit_rollout
 
 W1 = 7413000001
 MIGRATOR = 7413000002
@@ -42,6 +44,10 @@ ERRORS = {
     'VL021': 'existing concurrent index definition does not match the migration',
     'VL022': 'existing index definition does not match the migration',
     'VL023': 'index table busy; retry later',
+    'VL030': 'provider_permits is not the table that the permit pool guard was made for; nothing was changed',
+    'VL031': 'the permit pool guard or another trigger on provider_permits differs from the shipped guard; '
+             'nothing was changed. --permit-guard check names the difference',
+    'VL032': 'the permit pool guard did not end up as shipped; the change was rolled back',
     'VLM01': 'migration changed schema or search_path',
     '25P04': 'SQLSTATE 25P04: online migration exceeded the 3 s transaction budget',
     '57014': 'SQLSTATE 57014: an online migration statement exceeded the 3 s statement budget or was canceled',
@@ -108,7 +114,7 @@ def digest(data):
 def sql_files(root):
     result = {}
     for f in sorted(root.glob('*.sql')):
-        if root == PG and f.name in {'roles.sql', 'check_schema.sql', 'test_triggers.sql'}:
+        if root == PG and f.name in {'roles.sql', 'check_schema.sql', 'test_triggers.sql', permit_guard.FILE.name}:
             continue
         if not re.fullmatch(r'[0-9]{4}_[a-z0-9_]+\.sql', f.name) or f.name[:4] in result:
             die(f'invalid or duplicate migration filename: {f.name}')
@@ -161,7 +167,7 @@ def lock_key(raw, setting):
     return int(raw)
 
 
-def connection(path):
+def connection(path, roles=('kofra_migrate',)):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, encoding='utf-8') as f:
@@ -194,11 +200,10 @@ def connection(path):
     branch = values.pop('PGBRANCHID', None)
     if branch is not None and not re.fullmatch(r'[a-z0-9]{1,63}', branch):
         die('PGBRANCHID must be a nonempty literal branch id')
-    allowed_users = {'kofra_migrate'}
-    if branch is not None:
-        allowed_users.add(f'kofra_migrate.{branch}')
-    if values.get('PGUSER') not in allowed_users or not values.get('PGHOST') or not values.get('PGDATABASE'):
-        die('PGHOST, PGDATABASE and PGUSER=kofra_migrate (optionally suffixed with the exact PGBRANCHID) are required')
+    users = {user: role for role in roles for user in (role, f'{role}.{branch}' if branch is not None else role)}
+    role = users.get(values.get('PGUSER'))
+    if role is None or not values.get('PGHOST') or not values.get('PGDATABASE'):
+        die(f'PGHOST, PGDATABASE and PGUSER={" or ".join(roles)} (optionally suffixed with the exact PGBRANCHID) are required')
     host = values['PGHOST']
     if ',' in host or not re.fullmatch(r'[A-Za-z0-9_.-]+', values['PGDATABASE']):
         die('only one host and a literal database name are supported')
@@ -208,7 +213,7 @@ def connection(path):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PG')}
     env.update(PGAPPNAME='velmora-pg-migrate', PGCONNECT_TIMEOUT='5', PGCLIENTENCODING='UTF8', LC_ALL='C')
     env.update(values)
-    return env, schema, lock, migration_lock
+    return env, schema, lock, migration_lock, role
 
 
 def check(condition, code):
@@ -649,7 +654,8 @@ def test_triggers(run, begin, history, complete, d1):
 
 
 def main():
-    p = argparse.ArgumentParser(prog='pg-migrate.sh', usage='%(prog)s ENV-FILE [--to NNNN | --pending | --verify | --test] '
+    p = argparse.ArgumentParser(prog='pg-migrate.sh', usage='%(prog)s ENV-FILE [--to NNNN | --pending | --verify | --test | '
+                                     '--permit-guard {install,check,remove}] '
                                      '[--import-mode | --activate], or %(prog)s --check-migrations',
         epilog='If a pending concurrent index is refused, inspect its pg_catalog.pg_get_indexdef output. '
                'A PostgreSQL rewrite of an otherwise matching definition may be refused. '
@@ -662,6 +668,7 @@ def main():
     mode.add_argument('--verify', action='store_true')
     mode.add_argument('--test', action='store_true')
     mode.add_argument('--check-migrations', action='store_true')
+    mode.add_argument('--permit-guard', choices=('install', 'check', 'remove'))
     activation = p.add_mutually_exclusive_group()
     activation.add_argument('--activate', action='store_true')
     activation.add_argument('--import-mode', action='store_true')
@@ -701,12 +708,16 @@ def main():
         if args.env_file or args.activate or args.import_mode:
             p.error('--check-migrations does not take a connection file or other flags')
         return
-    if not args.env_file or ((args.pending or args.verify or args.test) and (args.activate or args.import_mode)):
-        p.error('provide a connection file; --pending, --verify and --test do not change migration or activation state')
+    if not args.env_file or ((args.pending or args.verify or args.test or args.permit_guard)
+                             and (args.activate or args.import_mode)):
+        p.error('provide a connection file; --pending, --verify, --test and --permit-guard '
+                'do not change migration or activation state')
     target = max(files) if args.to is None else args.to
     if target not in files or (args.activate and target != max(files)):
         p.error('--to must name a shipped version; activation requires the full schema')
-    env, schema, lock, migration_lock = connection(args.env_file)
+    # Only the read of the guard is open to the read-only login.
+    roles = ('kofra_ro', 'kofra_migrate') if args.permit_guard == 'check' else ('kofra_migrate',)
+    env, schema, lock, migration_lock, role = connection(args.env_file, roles)
     if not args.pending:
         print(f'Catalogue schema: {schema}; W1 key: {lock}; migrator key: {migration_lock}', flush=True)
     ledger = f'"{schema}".schema_migrations'
@@ -717,10 +728,10 @@ def main():
     seeds = f'(SELECT pg_catalog.count(*) FROM {usage_global} WHERE id IN (1, 2)) = 2'
     bad_index = f'''EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
         WHERE c.relnamespace = {namespace} AND NOT (i.indisvalid AND i.indisready))'''
-    setup_check = check(f'''current_user <> 'kofra_migrate' OR session_user <> current_user
+    setup_check = check(f'''current_user <> '{role}' OR session_user <> current_user
         OR pg_catalog.current_schema() IS DISTINCT FROM '{schema}' OR NOT EXISTS (
             SELECT FROM pg_catalog.pg_namespace n WHERE n.nspname = '{schema}'
-                AND n.nspowner = current_user::pg_catalog.regrole AND NOT EXISTS (
+                AND n.nspowner = 'kofra_migrate'::pg_catalog.regrole AND NOT EXISTS (
                     SELECT FROM pg_catalog.aclexplode(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
                     WHERE a.grantee = 0))''', 'VL010')
     # SET drops redundant identifier quotes. Use the same canonical spelling,
@@ -933,10 +944,65 @@ SET {scope}client_min_messages = error;
             return 3
         return
 
-    verify_sql = read_history + complete + (PG / 'check_schema.sql').read_text() + '\nCOMMIT;\n'
+    guard_facts = index_deparse_path + f'SELECT {permit_guard.facts_sql(schema)};\n'
+
+    def guard_state(facts):
+        state, differences = permit_guard.state(json.loads(facts), schema)
+        if differences:
+            die('permit pool guard refused: ' + '; '.join(differences)
+                + '. See "The permit pool guard" in pg/README.md before changing anything')
+        return state
+
+    def read_guard():
+        return guard_state(run('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n' + transactional_prefix
+                               + "SET LOCAL lock_timeout = '2s';\nSET LOCAL statement_timeout = '5s';\n"
+                               + guard_facts + 'COMMIT;\n', report='permit pool guard'))
+
+    def change_guard(install):
+        # One message, so a lost connection leaves the guard whole or absent. W1 is not
+        # taken: a writer that holds it is waited for at the table, for 1 s, then retried.
+        run(online_migrator_session + "BEGIN;\nSET LOCAL lock_timeout = '1s';\n" + transactional_prefix
+            + online_limits_sql + check(f'NOT ({ledger_exists})', 'VL017') + history
+            + check(f"NOT EXISTS (SELECT FROM {ledger} WHERE version = '{CUTOVER_BASELINE}')", 'VL017')
+            + permit_guard.change_sql(schema, install) + 'COMMIT;\n',
+            retry=True, report='permit pool guard', one_message=True)
+
+    if args.permit_guard:
+        state = read_guard()
+        if args.permit_guard == 'check':
+            print({'live': 'permit pool guard: live, exactly as shipped', 'absent': 'permit pool guard: not installed',
+                   'incomplete': 'permit pool guard: incomplete; --permit-guard install completes it'}[state])
+            return 0 if state == 'live' else 3
+        if args.permit_guard == 'install':
+            if state == 'live':
+                print('permit pool guard: already live; nothing changed')
+                return
+            change_guard(True)
+        elif state == 'absent':
+            print('permit pool guard: already absent; nothing changed')
+            return
+        else:
+            permit_rollout.require_removable(args.env_file)
+            change_guard(False)
+            try:
+                permit_rollout.require_removable(args.env_file)
+            except Failure as changed:
+                change_guard(True)
+                die(f'{changed}. Production changed during the removal, so the guard was installed again')
+        print(f'permit pool guard: {"installed" if args.permit_guard == "install" else "removed"}')
+        return
+
+    verify_sql = (read_history + complete + guard_facts + f'SET LOCAL search_path TO "{schema}", pg_temp;\n'
+                  + (PG / 'check_schema.sql').read_text() + '\nCOMMIT;\n')
 
     def verify(report):
-        manifest = json.loads(run(verify_sql, report=report))
+        facts, manifest = run(verify_sql, report=report).split('\n', 1)
+        manifest = json.loads(manifest)
+        guard = guard_state(facts)
+        if guard == 'incomplete':
+            die('permit pool guard is incomplete; --permit-guard install completes it')
+        # Judged above against its own definition. Every other trigger must have a D1 twin.
+        manifest['triggers'] = [r for r in manifest['triggers'] or () if r[:2] != ['provider_permits', permit_guard.NAME]]
         inherited = set(manifest['inherited_tables'] or ()) - post_cutover['tables']
         if inherited:
             die('historical catalogue tables cannot have inherited children: ' + ', '.join(sorted(inherited)))
@@ -945,6 +1011,7 @@ SET {scope}client_min_messages = error;
         compare(manifest, d1, {v: migrations[v] for v in baseline})
         if declarations:
             print('Post-cutover objects verified')
+        print(f'Permit pool guard: {"live, exactly as shipped" if guard == "live" else "not installed"}')
 
     # Verify uses the stdin transport (also works with psql 14).
     if args.verify:

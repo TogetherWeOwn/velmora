@@ -592,6 +592,8 @@ older Worker cannot enforce it on a direct replay call.
         `ops/pg-migrate.sh <branch connection file>`, then
         `ops/pg-migrate.sh <branch connection file> --verify` must pass
         and `--pending` must print nothing.
+        If production has the permit pool guard, install it here too:
+        `ops/pg-migrate.sh <branch connection file> --permit-guard install`.
      4. Close the catalogue:
         `psql -X -v ON_ERROR_STOP=1 -f ops/pg-restore-arm.sql` as the
         migration role on the branch.
@@ -1041,6 +1043,10 @@ the code real data relies on. Never roll back past the floor:
 
 Above the floor a rollback is still not free:
 
+- A version from before #538 can put a provider pool over its limit. The
+  permit pool guard in PostgreSQL prevents it. Before a rollback by hand,
+  run the check in "The permit pool guard" in `pg/README.md`. The automatic
+  rollback runs it itself and is refused without the guard.
 - A version from before `REAL_DATA_READY` was set refuses PutObject,
   CopyObject and DeleteObject on a real bucket (403), while multipart
   uploads still go through. Clients see failed writes until the

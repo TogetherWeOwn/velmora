@@ -696,6 +696,23 @@ jobs:
             cat "$err"
             exit 1
           fi
+      # Workers from before #538 can put a permit pool over its limit. Going
+      # from one to a Worker with the pool rule, or back, needs the guard in
+      # the database that both use. Without it nothing is deployed.
+      - id: permit-guard
+        name: Check the permit pool guard for this deploy and its rollback
+        if: steps.fresh.outputs.fresh == 'true' && steps.prev.outputs.version != ''
+        working-directory: workers/s3-bridge
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # The text of a connection file of the read-only login kofra_ro.
+          VELMORA_PG_CHECK_CONNECTION: ${{ secrets.VELMORA_PG_CHECK_CONNECTION }}
+          PREV_VERSION: ${{ steps.prev.outputs.version }}
+        run: |
+          set -euo pipefail
+          needed=$(python3 -I ops/permit_rollout.py wrangler.deploy.toml "$PREV_VERSION")
+          echo "needed=${needed}" >> "$GITHUB_OUTPUT"
       - name: Apply D1 migrations (remote)
         if: steps.fresh.outputs.fresh == 'true' && steps.d1-migrations.outputs.apply == 'true'
         working-directory: workers/s3-bridge
@@ -745,7 +762,9 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VELMORA_PG_CHECK_CONNECTION: ${{ secrets.VELMORA_PG_CHECK_CONNECTION }}
           PREV_VERSION: ${{ steps.prev.outputs.version }}
+          GUARD_NEEDED: ${{ steps.permit-guard.outputs.needed }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
         run: |
           set -euo pipefail
@@ -786,6 +805,15 @@ jobs:
           fi
           if [ -n "$active" ] && [ "$active" != "$deployed" ]; then
             echo "::error::rollback: active version ${active} is neither ${PREV_VERSION} nor this run's ${deployed}; not rolling back, check manually"
+            exit 1
+          fi
+          # The database can have changed since the deploy, so an earlier
+          # "live" does not count: look again just before the rollback.
+          if [ "$GUARD_NEEDED" != false ] && ! python3 -I ops/permit_rollout.py wrangler.deploy.toml "$deployed" "$PREV_VERSION"; then
+            {
+              echo "::error::rollback refused: without the permit pool guard, version ${PREV_VERSION} can put a provider pool over its limit. Version ${deployed} still serves."
+              echo "To recover: ops/pg-migrate.sh CONNECTION_FILE --permit-guard install, then the check and 'wrangler rollback ${PREV_VERSION}' as in 'The permit pool guard' in workers/s3-bridge/pg/README.md."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           # active is this run's version, or could not be read after a

@@ -189,6 +189,99 @@ types and non-null PKs, the three identities, the `yenc_name` regex,
 functions, and the statement-level usage triggers (`0003`). Source PKs that
 were nullable in SQLite require a copy census.
 
+## The permit pool guard
+
+Accounts of one provider can share a pool, with a limit on the permits that
+are live in it at once. A Worker from before #538 can renew a permit after it
+ended, when another account has already taken its place. The pool is then one
+over its limit. #538 fixes this in the Worker, and a rollback to an older
+Worker brings it back. The guard applies the same rule in the database: a
+trigger on `provider_permits` skips such a renewal, whichever Worker sends it.
+The Worker then drops that connection, as it does for every lease it lost.
+
+```sh
+ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard install  # as kofra_migrate
+ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard check    # read-only, also as kofra_ro
+ops/pg-migrate.sh "$CONNECTION_FILE" --permit-guard remove   # as kofra_migrate
+```
+
+The guard is not a numbered migration, so it can be taken out and put back.
+The runner installs only `permit_pool_guard.sql` with the SHA-256 that
+`ops/permit_guard.py` holds. A trigger in a numbered file is still refused.
+
+- `install` compares the table, its triggers, and the function with the shipped
+  guard, under the table lock. It adds what is missing and never replaces
+  something that differs. It waits 1 s at a time for open permit writes. After a
+  `55P03` or a lost connection, run it again. A live guard is left alone.
+- `check` exits 0 when the exact guard is live, 3 when it is not installed or
+  only half of it is there, and 1 when something differs or cannot be read.
+- `--verify` reports whether the guard is live. It accepts the exact guard or
+  none, and still refuses every other trigger that has no D1 twin.
+
+The guard holds the lifetimes of a permit (`PERMIT_SECS`, `READ_PERMIT_SECS`) and
+the `lease_until` of a seized slot (`SEIZED_UNTIL_MS`). A test fails when the
+Worker's numbers differ from these. To change one, change the guard and its
+SHA-256 in the same PR. Old and new Workers then disagree on the lifetime, so
+the deploy check refuses the deploy until that PR explains a safe order.
+
+### Before a deploy and a rollback
+
+Ship the guard in this order:
+
+1. Install the guard, then run `check` and `--verify`.
+2. Set the secret `VELMORA_PG_CHECK_CONNECTION` in the GitHub environment
+   `production`: the text of a connection file for `kofra_ro` and the database
+   that the Worker uses. The Cloudflare token of the job must be able to read
+   the Hyperdrive config.
+3. Deploy the first Worker that has the pool rule.
+
+The deploy job runs `ops/permit_rollout.py` before it changes anything, and
+again just before an automatic rollback, also after a cancellation. It reads
+the serving version from Cloudflare and the source of both versions from their
+commits. When only one of the two has the pool rule, or one is not known, the
+guard must be live in the database behind `CATALOG_PG_W`. Two versions of the
+same kind, D1, and a first deploy do not need it.
+
+- **The deploy is refused.** Nothing was deployed. Follow the reason in the log,
+  then run the job again.
+- **The rollback is refused.** The new version still serves. Repair the guard
+  first, then roll back by hand as below. If the guard cannot be repaired, fix
+  forward with a Worker that has the pool rule.
+
+Before you roll back by hand, run the same check from `workers/s3-bridge`:
+
+```sh
+VELMORA_PG_CHECK_CONNECTION="$(cat "$KOFRA_RO_FILE")" \
+  python3 -I ops/permit_rollout.py wrangler.toml "$SERVING_VERSION" "$TARGET_VERSION"
+```
+
+### When the guard differs
+
+`check` names what differs. Find out who changed it before you touch it. Then
+let `kofra_migrate` drop both parts in one transaction and install the guard
+again. Until then the pool has no guard, so start no deploy or rollback.
+
+```sql
+BEGIN;
+DROP TRIGGER IF EXISTS permit_pool_guard ON provider_permits;
+DROP FUNCTION IF EXISTS permit_pool_guard();
+COMMIT;
+```
+
+A database that was restored to a time before the guard does not have it.
+Install it before the restored database serves. A restored branch also needs a
+new `VELMORA_PG_CHECK_CONNECTION`.
+
+### Taking the guard out
+
+`remove` needs `npm ci`, a Cloudflare login that can read the Worker, and no
+deploy in progress. It refuses unless every version that served in the last
+24 hours has the pool rule and the serving one uses this database. A download
+on a replaced version can run for longer than that, so wait for a quiet day.
+After the removal it looks at production once more, and puts the guard back if
+an older Worker returned. Later, a deploy or rollback to an older Worker is
+refused until the guard is installed again.
+
 ## Bucket CORS
 
 Stage `0004` adds `bucket_cors`, keyed by bucket ID. Apply and verify it
