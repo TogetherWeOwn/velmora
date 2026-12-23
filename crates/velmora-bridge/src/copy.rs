@@ -59,10 +59,7 @@
 //!   answer, the record is read and its plans are looked at as above.
 //!   A plan that is written but whose hint was lost is so left to the
 //!   walk, which a hint that is given up asks for. The opt-in sweep
-//!   sends a small expired hold itself once its plans are over there.
-//!   A pass that leaves that hold, or others behind it, asks for the
-//!   walk ([`WANT_KEY`]). The walk can run before a missing plan is
-//!   written, so holds that expire in the next day ask for it too.
+//!   asks for the walk too, when it gives up a hold ([`WANT_KEY`]).
 //! - **A segmented generation record is sent after its segments.** Its
 //!   head stands where a record of one document stands, and names the
 //!   segments that hold its extents ([`GenerationHead`]). The job that
@@ -282,10 +279,6 @@ pub struct JobTiming {
     pub job_ms: u64,
     pub plan_checks: u64,
     pub plan_waits: u64,
-    /// Expired holds finished by point repair, and the holds left by slices
-    /// that asked for an early walk, at least one for each slice.
-    pub held_repaired: u64,
-    pub held_walk_requested: u64,
     pub plan_ms: u64,
     pub generation_reads: u64,
     pub generation_writes: u64,

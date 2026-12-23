@@ -1,7 +1,6 @@
 use super::*;
 
-const HOUR: i64 = 60 * 60 * 1000;
-const SIX_HOURS: i64 = 6 * HOUR;
+const SIX_HOURS: i64 = 6 * 60 * 60 * 1000;
 const QUOTA: usize = JOB_COPIES / 4;
 
 fn held(key: &str) -> (String, u32) {
@@ -217,54 +216,16 @@ async fn destination_cursor_prefix_is_trusted_only_at_its_destination_in_strict_
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn expired_hold_repairs_a_lost_hint_without_starting_an_early_walk() {
-    let w = World::with_parallel_fresh(true);
-    let key = generation(SIX_HOURS, "_expired");
-    let missed_hint = "m/art/x_missed_hint";
-    let replaced = "m/art/x_replaced";
-    w.generation(&key, &["x_missed_hint", "x_replaced"]).await;
-    let expected = w.record(missed_hint, b"plan from a lost hint").await;
-    let newer = w.record(replaced, b"plan after a repair").await;
-    w.e2.set(replaced, b"plan before it");
-    save_held(&w, [held(&key)]).await;
-    rest(&w, UnixMs(NOW - WALK_SOON_MS)).await;
-    let now = UnixMs(NOW);
-    w.clock.set(now);
-    no_gap(&w, now).await;
-
-    let (outcome, report) = w.copier().run_job_report(&w.jobs, now, "").await;
-    assert_eq!((outcome, report.error), (JobOutcome::Ack, None));
-    assert_eq!(report.timing.held_repaired, 1);
-    assert_eq!(report.timing.held_walk_requested, 0);
-    assert_eq!(w.e2.get(missed_hint), Some(expected));
-    assert_eq!(w.e2.get(replaced), Some(newer));
-    assert!(put_at(w.e2, missed_hint).unwrap() < put_at(w.e2, &key).unwrap());
-    assert!(put_at(w.e2, replaced).unwrap() < put_at(w.e2, &key).unwrap());
-    assert!(time_at(&w, WANT_KEY).await.is_none());
-    assert!(saved(&w).await.is_none());
-    assert!(!held_map(&w).await.contains_key(&held(&key).0));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn expired_hold_without_a_usable_plan_drops_only_after_requesting_the_walk() {
-    for (unsaved, absent) in [
-        (Some(WANT_KEY), false),
-        (None, false),
-        (Some(WANT_KEY), true),
-        (Some("rc/held-left"), true),
-        (None, true),
-    ] {
+async fn held_expiry_drops_a_key_only_after_requesting_the_walk() {
+    for fail in [true, false] {
         let w = World::with_parallel_fresh(true);
         let key = generation(SIX_HOURS, "_expired");
-        w.generation(&key, &["x_unusable"]).await;
-        if !absent {
-            w.raw("m/art/x_unusable", b"unreadable".to_vec()).await;
-        }
+        w.generation(&key, &["x_missing"]).await;
         let (held_key, stamped) = held(&key);
         save_held(&w, [(held_key.clone(), stamped)]).await;
         let now = UnixMs(NOW);
         rest(&w, now).await;
-        let source = NoMark(&w.safety, unsaved.unwrap_or("unused"));
+        let source = NoMark(&w.safety, if fail { WANT_KEY } else { "unused" });
         let copier = Copier {
             safety: &source,
             kek: &w.kek,
@@ -276,69 +237,16 @@ async fn expired_hold_without_a_usable_plan_drops_only_after_requesting_the_walk
             copier.run_job_report(&w.jobs, now, "").await.0,
             JobOutcome::Ack
         );
-        let asked = time_at(&w, WANT_KEY).await.is_some();
-        assert_eq!(asked, unsaved != Some(WANT_KEY));
-        assert_eq!(
-            held_map(&w).await.contains_key(&held_key),
-            unsaved.is_some()
-        );
+        assert_eq!(time_at(&w, WANT_KEY).await.is_none(), fail);
+        assert_eq!(held_map(&w).await.contains_key(&held_key), fail);
         assert!(w.e2.get(&key).is_none());
-        if unsaved.is_some() {
+        if fail {
             let next = UnixMs(NOW + PASS_INTERVAL_MS);
             rest(&w, next).await;
             pass(&w, next).await;
             assert_eq!(time_at(&w, WANT_KEY).await, Some(next.0.to_string()));
             assert!(!held_map(&w).await.contains_key(&held_key));
         }
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn plans_with_lost_hints_are_all_over_there_by_the_next_early_walk() {
-    const SEEN: i64 = 4;
-    // The holds expire in pass 0, the recent ones in pass 16. The walk runs in
-    // pass 8. In the last case it comes before the plans, and the recent hold
-    // has to bring the next one.
-    for (expired, recent, written, by) in [
-        (2 * QUOTA, 0, 0, 12),
-        (1, QUOTA, 0, 12),
-        (1, 0, 1, 12),
-        (1, 1, 9, 20),
-    ] {
-        let w = World::with_parallel_fresh(true);
-        let (mut holds, mut keys, mut plans) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..expired + recent {
-            let age = if i < expired { SIX_HOURS } else { 2 * HOUR };
-            let key = generation(age, &format!("_{i:03}"));
-            let ids: Vec<_> = (0..8).map(|n| format!("x_{i:03}_{n}")).collect();
-            let named: Vec<_> = ids.iter().map(String::as_str).collect();
-            w.generation(&key, &named).await;
-            plans.extend(ids.iter().map(|id| format!("m/art/{id}")));
-            holds.push(held(&key));
-            keys.push(key);
-        }
-        save_held(&w, holds).await;
-        rest(&w, UnixMs(NOW - SEEN * PASS_INTERVAL_MS)).await;
-
-        for i in -SEEN..=by {
-            if i == written {
-                for plan in &plans {
-                    w.record(plan, b"plan from a lost hint").await;
-                }
-            }
-            let at = UnixMs(NOW + i * PASS_INTERVAL_MS);
-            w.clock.set(at);
-            pass(&w, at).await;
-        }
-        let left = keys
-            .iter()
-            .chain(&plans)
-            .filter(|key| w.e2.get(key).is_none());
-        assert_eq!(
-            left.count(),
-            0,
-            "{expired} expired and {recent} recent holds, plans written in pass {written}"
-        );
     }
 }
 

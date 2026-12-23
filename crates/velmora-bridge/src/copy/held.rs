@@ -1,19 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    equal, generation, md5_hex, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget,
-    Clock, Copied, Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Plan, Read,
-    ReadChunk, Span, UnixMs, Walked, What, CONCURRENCY, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS,
-    WALK_INTERVAL_MS, WANT_KEY,
+    generation, minted_ms, put_mark, waiting_record, BlobEntry, BlobStore, Budget, Clock, Copied,
+    Copier, CopyCounts, HttpSend, Item, Kek, Known, Named, Phase, Place, Read, ReadChunk, Span,
+    UnixMs, Walked, What, JOB_COPIES, MAX_KEY_BYTES, SWEEP_RECORDS, WANT_KEY,
 };
 
 const PREFIX: &str = "h:";
 const AFTER_KEY: &str = "rc/held-after";
-/// When a pass last left an expired hold to the walk.
-const LEFT_KEY: &str = "rc/held-left";
 const QUOTA: usize = JOB_COPIES / 4;
 const MAX_AGE_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -76,10 +72,6 @@ pub(super) fn retain(
 }
 
 impl Known {
-    fn holds(&self, key: &str) -> bool {
-        self.plans.contains_key(&format!("{PREFIX}{key}"))
-    }
-
     pub(super) fn forget_hold(&mut self, key: &str) {
         self.forget(&format!("{PREFIX}{key}"));
     }
@@ -111,61 +103,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known.changed = true;
     }
 
-    /// Sends an old generation once every plan it names is over there,
-    /// including plans that arrived without a hint. A plan that is still
-    /// absent can lose its hint when it is written, so that hold is left to
-    /// the walk, as is one whose check fails.
-    async fn repair_expired(
-        &self,
-        key: &str,
-        bytes: &[u8],
-        plans: &[String],
-        budget: &mut Budget<'_>,
-        counts: &mut CopyCounts,
-    ) -> Option<Copied> {
-        for batch in plans.chunks(CONCURRENCY) {
-            if self.spent(budget.started) {
-                return None;
-            }
-            budget.copies += batch.len();
-            budget.timing.plan_checks += batch.len() as u64;
-            let started = self.clock.now();
-            let results = stream::iter(batch)
-                .map(|plan| self.plan(plan))
-                .buffer_unordered(CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await;
-            budget.timing.plan_ms += self.elapsed_ms(started);
-            counts.copied += results.iter().filter(|&&plan| plan == Plan::Sent).count() as u64;
-            if results
-                .iter()
-                .any(|plan| !matches!(plan, Plan::There | Plan::Sent))
-            {
-                return None;
-            }
-        }
-        if self.spent(budget.started) {
-            return None;
-        }
-        let started = self.clock.now();
-        let existing = self.remote.head(self.clock, key).await.ok()?;
-        let result = if equal(existing.as_ref(), bytes.len() as u64, &md5_hex(bytes)) {
-            Copied::Same
-        } else {
-            budget.timing.generation_writes += 1;
-            self.send(key, bytes).await
-        };
-        budget.timing.generation_ms += self.elapsed_ms(started);
-        Some(result)
-    }
-
-    async fn left_lately(&self, pass: UnixMs) -> bool {
-        match self.read_time(LEFT_KEY).await {
-            Ok(left) => left.is_some_and(|at| pass.0.saturating_sub(at) < WALK_INTERVAL_MS),
-            Err(_) => true,
-        }
-    }
-
     pub(super) async fn retry_held(
         &self,
         pass: UnixMs,
@@ -175,7 +112,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         known: &mut Known,
     ) -> Walked {
         self.load_known(known, span).await;
-        let mut keys: Vec<(String, i64)> = known
+        let keys: Vec<(String, i64)> = known
             .plans
             .keys()
             .filter_map(|entry| {
@@ -198,28 +135,34 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if after.pass >= pass.0 && !after.key.is_empty() {
             return Walked::End;
         }
-        let has_expired = |written: i64| pass.0.saturating_sub(written) >= MAX_AGE_MS;
         let start = keys.partition_point(|(key, _)| *key <= after.key);
-        keys.rotate_left(start);
-        let mut done = 0;
+        let mut last = None;
         let mut outage = false;
-        for (key, written) in &keys {
+        for (key, written) in keys[start..].iter().chain(&keys[..start]) {
             if budget.copies >= QUOTA || self.spent(budget.started) {
                 break;
             }
             let first = budget.copies == 0;
             let remaining = QUOTA - budget.copies;
             budget.copies += 1;
-            let expired = has_expired(*written);
+            if pass.0.saturating_sub(*written) >= MAX_AGE_MS {
+                if !self.ask_for_held_walk(known).await {
+                    break;
+                }
+                known.forget(key);
+                known.forget_hold(key);
+                last = Some(key);
+                continue;
+            }
 
-            let waiting = known.waiting(key).filter(|_| !expired);
+            let waiting = known.waiting(key).map(str::to_owned);
             if let Some(plan) = waiting {
-                if self.arrived(plan).await == Some(false) {
+                if self.arrived(&plan).await == Some(false) {
                     counts.records += 1;
                     counts.pending += 1;
                     counts.plan_blocked += 1;
                     budget.timing.plan_waits += 1;
-                    done += 1;
+                    last = Some(key);
                     continue;
                 }
             }
@@ -231,29 +174,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if matches!(read, Read::Is(Copied::Gone)) {
                 known.forget(key);
                 known.forget_hold(key);
-                done += 1;
-                continue;
-            }
-            if expired {
-                if let Read::Generation {
-                    bytes,
-                    named: Named::Plans(plans),
-                } = &read
-                {
-                    if plans.len() < remaining {
-                        let repaired = self.repair_expired(key, bytes, plans, budget, counts).await;
-                        if matches!(repaired, Some(Copied::Done | Copied::Same)) {
-                            counts.records += 1;
-                            counts.bytes += bytes.len() as u64;
-                            counts.copied += u64::from(repaired == Some(Copied::Done));
-                            counts.same += u64::from(repaired == Some(Copied::Same));
-                            budget.timing.held_repaired += 1;
-                            known.forget(key);
-                            known.forget_hold(key);
-                        }
-                    }
-                }
-                done += 1;
+                last = Some(key);
                 continue;
             }
             let mut place = Place::first(Phase::Held, pass);
@@ -296,37 +217,13 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if chunk.finished == 0 {
                 known.keep_for_retry(key, place.plans as usize, of);
             }
-            done += 1;
+            last = Some(key);
             outage = chunk.outage;
             if oversized || outage {
                 break;
             }
         }
-        // Once a hold has expired, later slices can take longer than the walk
-        // to settle what this one left. An expired hold goes only when that
-        // walk is asked for. The walk can run before a missing plan is written,
-        // so for a day each hold that expires asks for another.
-        let unrepaired = keys[..done]
-            .iter()
-            .filter(|(key, written)| has_expired(*written) && known.holds(key));
-        let left: Vec<_> = unrepaired.chain(&keys[done..]).collect();
-        let late = keys.iter().any(|(_, written)| has_expired(*written));
-        if late
-            && (!left.is_empty() || self.left_lately(pass).await)
-            && self.ask_for_held_walk(known).await
-        {
-            let expired: Vec<_> = left.iter().filter(|(_, at)| has_expired(*at)).collect();
-            if !expired.is_empty() && self.save_time(LEFT_KEY, pass).await.is_err() {
-                known.mark_failed = true;
-            } else {
-                for (key, _) in expired {
-                    known.forget(key);
-                    known.forget_hold(key);
-                }
-            }
-            budget.timing.held_walk_requested += left.len().max(1) as u64;
-        }
-        if let Some((key, _)) = keys[..done].last() {
+        if let Some(key) = last {
             let mark = Rotation {
                 pass: pass.0,
                 key: key.clone(),
