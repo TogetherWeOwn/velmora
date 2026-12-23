@@ -300,6 +300,10 @@ for the check by hand, to the version id, a space and the full commit. Run the
 job again. The check then reads the lease times of that commit, for this one
 version only.
 
+The variable names one version. If the serving version and the target both have
+no commit, the check refuses a rollback between them. Fix forward instead: name
+the serving version, and let the job deploy a repaired commit over it.
+
 Nothing can prove that the commit is right, so do not guess. If nobody knows it,
 or the build had changes that were never committed, no check can tell whether a
 move is safe. Leave the version in place and let the owner decide on a planned
