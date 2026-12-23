@@ -2456,17 +2456,19 @@ SELECT k, v FROM scan_cursors WHERE k >= 'scrub-sample:' AND k < 'scrub-sample;'
 4. Deploy `EVICTION=on` and restore `SCRUB_REPAIRS_PER_RUN`. Every eviction and re-pin from then on is decided under the new configuration, and every Worker still on an older one is paused and makes no re-pins.
 5. Wait for the sweep. The dispatcher's next eviction check (at most 30 minutes) finds that the rule's fingerprint (the backbones that count, `REQUIRED_BACKBONES`, `VERIFY_MODE` and `SCRUB`, which decides whether a loss on record keeps a row from promotion) differs from the one the last sweep covered and logs `evict-sweep-start rule=<fingerprint>`. Promote-only steps then walk the whole eviction order, whatever the cap, and write every kept cache fill to the safety store, including one whose safety count outlived its copy. The fence ends with `evict-sweep-done rule=<fingerprint>`. Drains wait meanwhile. On the 2026-11-25 snapshot a sweep reads about 217,000 rows in about 1,090 steps. Under the current rule it writes nothing. A switch to `VERIFY_MODE=body` would write 504 fills (8.2 GB): about $0.003 of R2 operations once, and $0.12 a month of storage until those extents are re-verified. The first check after this release finds no rule on record and runs a sweep as well, so the release depends on no count made before it. Each step reads one keyset window of at most 200 rows of `extents_evictable`.
 
-**Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is never looked at before its own deadline. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
+**Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn, a different one first in each run, and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is found by the deadline of the check that saw the loss, never by another check of the same copy, and is not looked at before it. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
 
-To roll it out:
+**Merging this change to `main` deploys it to production at once: no step after the merge waits for a person or checks for the migration.** All of these must hold before the merge:
 
-1. Apply `0020` with `ops/pg-migrate.sh`, then run `--verify`. It builds one partial index, `scrub_copies_loss_due`, concurrently, and `SCRUB` can stay on. If the build fails, drop the INVALID index by that name as described above and run it again. The Worker from before it does not use the index.
-2. Deploy the Worker. No setting changes. Without the index its lookup gives the same answer, but reads every overdue copy each run.
-3. Run the queries under "Watching it" before the deploy, an hour after it and each day until nothing is overdue.
+1. `0020` is applied with `ops/pg-migrate.sh`, and a `--verify` after it passes. It builds two partial indexes concurrently, `scrub_copies_stat_loss_due` and `scrub_copies_full_loss_due`, and `SCRUB` can stay on. If a build fails, drop the INVALID index by its name as described above and run it again. The Worker from before this change does not use them. Without them the new Worker gives the same answers, but every run scans the whole of `scrub_copies` twice for each backbone.
+2. Engineering has cleared the merge.
+3. The merge falls in a gap between repair batches: each extent of the last batch is `released` again or its failure is written down, and the next batch has not been started. Start none until the deploy has passed and an hour of runs looks right under "Watching it". The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are not a batch and go on.
 
-Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If `checked` a day stays below what comes due in a day, the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
+Take the first snapshot under "Watching it" before the merge, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
 
-To roll it back, deploy the Worker from before it. `SCRUB` can stay on, no fence is needed, and the index can stay. Every deadline and loss time it wrote means the same to the older Worker, which goes back to looking at confirmations in order of their deadline.
+Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If fewer due checks are answered than come due over a day ("Watching it" has both in the same unit), the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
+
+To roll it back, deploy the Worker from before it. `SCRUB` can stay on, no fence is needed, and the indexes can stay. Every deadline and loss time it wrote means the same to the older Worker, which goes back to looking at confirmations in order of their deadline.
 
 **Rolling back below the age sample's release.** In this order:
 
@@ -2583,22 +2585,34 @@ SELECT runs, checked, ok, suspect, repaired, unrecoverable, stalled, incidents, 
   FROM scrub_state;
 ```
 
-Whether it keeps up takes four numbers. The pieces checked in a day are `checked` now less `checked` a day ago. The others, for each backbone, read index ranges only:
+Whether it keeps up is a question per backbone and per kind of check (STAT and full). These queries read index ranges only. Each gives a **snapshot**, not a rate:
 
 ```sql
--- $1 = the backbone, $2 = now in ms. Overdue, and since when.
-SELECT count(*) AS overdue, min(LEAST(stat_at, full_at)) AS oldest_due_at
-  FROM scrub_copies WHERE backbone = $1 AND LEAST(stat_at, full_at) <= $2;
--- What comes due in the next day.
-SELECT count(*) AS due_next_day FROM scrub_copies
- WHERE backbone = $1 AND LEAST(stat_at, full_at) > $2 AND LEAST(stat_at, full_at) <= $2 + 86400000;
--- Loss confirmations that are due, and the first sighting of the oldest loss.
-SELECT count(*) AS losses_due, min(LEAST(stat_loss_at, full_loss_at)) AS oldest_loss_at
-  FROM scrub_copies WHERE backbone = $1 AND LEAST(stat_at, full_at) <= $2
-   AND (stat_loss_at IS NOT NULL OR full_loss_at IS NOT NULL);
+-- $1 = the backbone, $2 = now in ms. Single checks: overdue now, and those
+-- that today's deadlines put into the next day.
+SELECT count(*) FILTER (WHERE stat_at <= $2) AS stat_overdue,
+       count(*) FILTER (WHERE full_at <= $2) AS full_overdue,
+       min(LEAST(stat_at, full_at)) AS oldest_due_at,
+       count(*) FILTER (WHERE stat_at > $2 AND stat_at <= $2 + 86400000) AS stat_next_day,
+       count(*) FILTER (WHERE full_at > $2 AND full_at <= $2 + 86400000) AS full_next_day
+  FROM scrub_copies WHERE backbone = $1 AND LEAST(stat_at, full_at) <= $2 + 86400000;
+-- Single loss confirmations that are due, by the deadline of their own check.
+SELECT count(*) AS losses_due, min(due_at) AS oldest_due_at, min(loss_at) AS oldest_loss_at
+  FROM (SELECT stat_at AS due_at, stat_loss_at AS loss_at FROM scrub_copies
+         WHERE backbone = $1 AND stat_loss_at IS NOT NULL AND stat_at <= $2
+        UNION ALL
+        SELECT full_at, full_loss_at FROM scrub_copies
+         WHERE backbone = $1 AND full_loss_at IS NOT NULL AND full_at <= $2) l;
 ```
 
-Each run logs one `scrub: checked=... ended=...` line. `confirmed=` counts the due loss confirmations it looked at first, `loss_age_ms=` is the age of the oldest loss among the up to 8 due longest on each backbone when it began, and `due_wait_ms=` is how long its longest overdue check had waited (0 when nothing was due). `refetched=` counts articles recovered from a different provider during repair-source reads. Unreferenced extents are never read. A busy, unknown, or interrupted copy check leaves its deadline unchanged (a loss confirmation among the first looks of a run is moved to now) and removes that backbone from scheduled checks for the rest of the run. The next run can try it again. A repeatedly interrupted oldest BODY check can postpone STAT work on that same backbone across runs; other backbones continue. Visits without a completed check or repair watch do not spend the quota. Held extents' copy checks wait for their repair watch. A run that deferred due checks but could complete none logs `alert: scrub-no-progress`, even when it ends idle.
+The **flows** come from two snapshots and the log lines of the runs between them. For one backbone and one kind:
+
+- Answered: the sum of its number in `due_answered_by_backbone=` (`{"<backbone>": [STAT, full]}`), the checks that were due and got an answer, good or bad.
+- Came due: overdue at the end, less overdue at the start, plus answered.
+
+The backlog shrinks when more are answered than come due. A check moved without an answer (its extent was deleted, is being repaired or cannot be read) lowers "came due" by one, and so does an answer whose log line was lost. Do not compare either flow with `checked`: that counts visits to extents, and one visit can answer several checks. `stat_next_day` and `full_next_day` are a forecast from the deadlines on record, not arrivals: they leave out checks that a run moves into that day later, such as the confirmation of a loss not seen yet.
+
+Each run logs one `scrub: checked=... ended=...` line. `loss_visits=` counts the visits its first share completed, by extent: one can answer several confirmations and routine checks of that extent, and confirmations that the rest of the run answers are not in it. `loss_age_ms=` is the age of the oldest loss among the due confirmations it found for that share, up to 8 extents for each backbone. `due_wait_ms=` is how long the longest overdue check on the first page of the other work had waited, read after that share, and 0 when nothing was left due; it is not the longest wait of the whole run. `refetched=` counts articles recovered from a different provider during repair-source reads. Unreferenced extents are never read. A busy, unknown, or interrupted copy check leaves its deadline unchanged (a loss confirmation among the first looks of a run is moved to now) and removes that backbone from scheduled checks for the rest of the run. The next run can try it again. A repeatedly interrupted oldest BODY check can postpone STAT work on that same backbone across runs; other backbones continue. Visits without a completed check or repair watch do not spend the quota. Held extents' copy checks wait for their repair watch. A run that deferred due checks but could complete none logs `alert: scrub-no-progress`, even when it ends idle.
 
 **Alert lines** (`alert:` in the Worker logs; no key, bucket, message-id or host):
 
