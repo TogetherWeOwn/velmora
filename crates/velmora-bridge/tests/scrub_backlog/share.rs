@@ -281,3 +281,35 @@ async fn the_run_line_counts_visits_and_single_checks_apart() {
         assert!(log.contains(field), "{log}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_that_cannot_requeue_still_reports_the_visits_it_completed() {
+    let w = backlog_world(|cfg| cfg.scrub.extents_per_run = 24).await;
+    let good = w.original("good", 1).await;
+    let now = w.now_ms();
+    w.backlog(&good).await;
+    let first = [confirmation("alpha", now - 2_000)];
+    let first = w.clones(&good, "first", (1, 1), &first).await;
+    let half = [confirmation("alpha", now - 1_000), presence("beta", now)];
+    let half = w.clones(&good, "half", (1, 1), &half).await;
+    w.servers[1].drop_next_stats(usize::MAX).await;
+    let requeue = Some("AND stat_at = ?3 AND stat_loss_at = ?5");
+    w.bridge().catalog.sql.lose_batch_matching.set(requeue);
+    velmora_bridge::trace::log_scrub_runs(|line| {
+        RUN_LOG.with(|log| line.clone_into(&mut log.borrow_mut()))
+    });
+
+    let run = w.scrub().await;
+
+    assert_eq!((run.checked, run.ended), (1, ScrubEnd::Stopped), "{run:?}");
+    for o in [&first[0], &half[0]] {
+        assert_eq!(w.loss_at(o, "alpha").await, None, "answered");
+    }
+    let log = RUN_LOG.with(|log| log.borrow().clone());
+    for field in [
+        "loss_visits=2 ",
+        r#"due_answered_by_backbone={"alpha": [2, 0]} "#,
+    ] {
+        assert!(log.contains(field), "{log}");
+    }
+}

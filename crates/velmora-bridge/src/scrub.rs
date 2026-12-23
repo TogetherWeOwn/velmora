@@ -619,9 +619,8 @@ where
         let mut seen: Vec<ExtentId> = Vec::new();
         let losses = self.scrub_losses(reader, walk, &backbones, (deadline, due_quota), &mut seen);
         let cut = match Box::pin(losses).await {
-            Ok((visits, cut)) => {
-                walk.waits.loss_visits = visits;
-                taken += visits;
+            Ok(cut) => {
+                taken += walk.waits.loss_visits;
                 cut
             }
             Err(ended) => return ended,
@@ -692,8 +691,8 @@ where
 
     /// The run's share for due loss confirmations. It comes first so that the
     /// clean checks after it can still end an incident. A look that breaks off
-    /// closes the share for its backbone alone. Returns the looks completed,
-    /// and how the run ends at best when a look or a lookup failed.
+    /// closes the share for its backbone alone. Returns how the run ends at best
+    /// when a look or a lookup failed.
     async fn scrub_losses<'s>(
         &'s self,
         reader: &mut ColdReader<'s, C, N, T>,
@@ -701,7 +700,7 @@ where
         backbones: &[String],
         (deadline, quota): (UnixMs, u32),
         broke_off: &mut Vec<ExtentId>,
-    ) -> core::result::Result<(u32, Option<ScrubEnd>), ScrubEnd> {
+    ) -> core::result::Result<Option<ScrubEnd>, ScrubEnd> {
         let share = (quota / 4).min(CONFIRMS_PER_RUN);
         let now = self.clock.now();
         let until = now
@@ -729,11 +728,10 @@ where
         let commands = &walk.stat_confirms.remaining;
         commands.set(commands.get() - kept_back);
         let mut visited: Vec<ExtentId> = Vec::new();
-        let mut done = 0;
         'share: loop {
             let mut idle = true;
             for (backbone, queue) in &mut queues {
-                if done == share || self.clock.now() >= until {
+                if walk.waits.loss_visits == share || self.clock.now() >= until {
                     break 'share;
                 }
                 if walk.unavailable.contains(*backbone) {
@@ -751,7 +749,7 @@ where
                 let (closed, completed) = (walk.unavailable.len(), walk.completed_visits);
                 let halted = match self.scrub_one(reader, &candidate, backbones, walk).await {
                     Ok(observed) => {
-                        done += u32::from(observed);
+                        walk.waits.loss_visits += u32::from(observed);
                         if walk.unavailable.len() == closed {
                             continue;
                         }
@@ -759,7 +757,7 @@ where
                     }
                     // It can fail after its checks were answered and counted.
                     Err(halt) => {
-                        done += walk.completed_visits - completed;
+                        walk.waits.loss_visits += walk.completed_visits - completed;
                         Some(match halt {
                             Halt::Busy => ScrubEnd::Busy,
                             Halt::Deferred | Halt::Stopped => ScrubEnd::Stopped,
@@ -780,7 +778,7 @@ where
         walk.unavailable.clear();
         let commands = &walk.stat_confirms.remaining;
         commands.set(commands.get() + kept_back);
-        Ok((done, cut))
+        Ok(cut)
     }
 
     /// Puts unanswered confirmations behind the other due ones, so that one
