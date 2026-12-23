@@ -443,6 +443,71 @@ async fn usage_counts_owned_buckets_on_both_sides_of_the_batch_boundary() {
     assert_eq!(usage["stored_bytes"], 52_428_800 + 257 * 2);
 }
 
+async fn assert_stored(cat: &Cat, when: &str, objects: u64, bytes: u64) {
+    let usage = get(cat, "/usage").await;
+    assert_eq!(usage.status, 200, "{when}");
+    let mut answers = vec![("usage", body(&usage))];
+    for sub in ["/usage/buckets", "/buckets", "/buckets?name=photos"] {
+        let page = get(cat, sub).await;
+        assert_eq!(page.status, 200, "{when}: {sub}");
+        let page = body(&page);
+        let row = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["bucket"] == "photos" || row["name"] == "photos")
+            .unwrap();
+        answers.push((sub, row.clone()));
+    }
+    let one = get(cat, &format!("/buckets/{BUCKET}")).await;
+    assert_eq!(one.status, 200, "{when}");
+    answers.push(("bucket", body(&one)));
+    for (name, answer) in answers {
+        assert_eq!(
+            (&answer["object_count"], &answer["stored_bytes"]),
+            (&json!(objects), &json!(bytes)),
+            "{when}: {name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stored_totals_are_right_whether_or_not_the_counters_are_on() {
+    let cat = SqlCatalog::new(TestSql::with_schema_unarmed().unwrap());
+    tenant(&cat, TENANT, "workspace-a").await;
+    tenant(&cat, OTHER_T, "workspace-b").await;
+    bucket(&cat, TENANT, BUCKET, "photos").await;
+    bucket(&cat, TENANT, EMPTY_B, "unused").await;
+    bucket(&cat, OTHER_T, OTHER_B, "gone").await;
+    object(&cat, OTHER_B, "private", 1_000).await;
+    assert_stored(&cat, "empty, never counted", 0, 0).await;
+
+    object(&cat, BUCKET, "a", 20).await;
+    object(&cat, BUCKET, "b", 3).await;
+    assert_stored(&cat, "never counted", 2, 23).await;
+
+    assert!(cat
+        .usage_recount_start(NOW, false, false, false)
+        .await
+        .unwrap());
+    cat.usage_recount_step(1, NOW).await.unwrap();
+    object(&cat, BUCKET, "c", 100).await;
+    assert!(cat.usage_recounts().await.unwrap().0.running);
+    assert_stored(&cat, "first recount running", 3, 123).await;
+    while cat.usage_recounts().await.unwrap().0.running {
+        cat.usage_recount_step(1, NOW).await.unwrap();
+    }
+    assert_stored(&cat, "counters on", 3, 123).await;
+
+    cat.usage_off().await.unwrap();
+    object(&cat, BUCKET, "d", 1_000).await;
+    assert_stored(&cat, "counters off again", 4, 1_123).await;
+    cat.sql
+        .fixture_script("DELETE FROM objects; UPDATE generations SET state = 'superseded';")
+        .unwrap();
+    assert_stored(&cat, "emptied, counters off", 0, 0).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn management_dispatch_preserves_gate_checks_on_real_handlers() {
     let cat = fixture().await;
