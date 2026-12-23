@@ -211,7 +211,7 @@ def connection(path, roles=('kofra_migrate',)):
         if values.get('PGSSLMODE') != 'verify-full':
             die('remote connections require PGSSLMODE=verify-full')
     env = {k: v for k, v in os.environ.items() if not k.startswith('PG')}
-    env.update(PGAPPNAME='velmora-pg-migrate', PGCONNECT_TIMEOUT='5', PGCLIENTENCODING='UTF8', LC_ALL='C')
+    env.update(PGAPPNAME='velmora-pg-migrate', PGPORT='5432', PGCONNECT_TIMEOUT='5', PGCLIENTENCODING='UTF8', LC_ALL='C')
     env.update(values)
     return env, schema, lock, migration_lock, role
 

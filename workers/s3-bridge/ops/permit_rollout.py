@@ -10,7 +10,8 @@ Any other outcome is a refusal: exit 1 and the reason.
 
 Workers from before #538 renew a permit without the pool rule. A move between one of those
 and a Worker that has the rule needs the guard in the database that both use. A move between
-two Workers of the same kind changes nothing, so it is never held up."""
+two Workers of the same kind and with the same lease times changes nothing, so it needs no
+guard. A move between two PostgreSQL Workers with different lease times is always refused."""
 
 from collections import namedtuple
 from contextlib import contextmanager
@@ -159,11 +160,15 @@ class Production:
         settings, schema, _ = pg_settings(connection_file, role)
         origin = self.wrangler("hyperdrive", "get", worker.hyperdrive)["origin"]
 
-        def place(host, database, user):
-            return str(host).lower(), database, str(user).partition(".")[2]  # The branch is in the login name.
+        def place(whose, host, port, database, user):
+            # One host can run several servers. Without a port in the file, psql uses 5432. Hyperdrive has no
+            # such default: an origin behind Access names no port.
+            require(re.fullmatch(r"[1-9][0-9]{0,4}", str(port)) and int(port) < 65536, f"{whose} has no plain port number")
+            return host.lower(), int(port), database, user.partition(".")[2]  # The branch is in the login name.
 
-        require(schema == "public" and place(origin.get("host"), origin.get("database"), origin.get("user"))
-                == place(settings["host"], settings["dbname"], settings["user"]),
+        require(schema == "public"
+                and place(f"the database of {worker.name}", origin["host"], origin.get("port"), origin["database"], origin["user"])
+                == place("the connection file", settings["host"], settings["port"], settings["dbname"], settings["user"]),
                 f"the connection file names another database than the one {worker.name} uses")
 
 
@@ -196,13 +201,25 @@ def require_live_guard(production, workers):
         require(done.returncode == 0, said[-1])
 
 
+def require_same_leases(one, other):
+    """The pool rule takes the start of a permit from its end and the lease time. For a permit of
+    a Worker with another lease time that is wrong: a renewal in time is refused, or a late one
+    goes through. A number that was not found in the source is 0."""
+    require(one.leases == other.leases and all(one.leases),
+            f"the lease times of {one.name} and {other.name} differ or could not be read")
+
+
 def move(production, one, other):
     """Prints whether the move, in either direction, needs the guard. Refuses it without one."""
     for worker in (one, other):
         say(f"{worker.name}: " + ("no PostgreSQL catalogue" if not worker.postgres else
                                   {True: "has the pool rule", False: "from before the pool rule",
                                    None: "source not known"}[worker.rule]))
-    if not (one.postgres and other.postgres) or (one.rule is other.rule and one.rule is not None):
+    postgres = one.postgres and other.postgres
+    same_kind = one.rule is other.rule and one.rule is not None
+    if postgres and same_kind:
+        require_same_leases(one, other)
+    if not postgres or same_kind:
         say("not needed: both sides treat a late renewal alike")
         print("false")
         return
@@ -217,8 +234,8 @@ def move(production, one, other):
 
 
 def require_removable(connection_file):
-    """Every version that served in the last day must have the pool rule itself, and the
-    serving one must use the database of the connection file."""
+    """Every version that served in the last day must have the pool rule itself, all with the same
+    lease times, and the serving one must use the database of the connection file."""
     production = Production("wrangler.toml")
     with readable():
         listed = production.deployments()
@@ -234,6 +251,7 @@ def require_removable(connection_file):
             require(worker.rule is True, f"{worker.name} served in the last 24 hours and "
                     + ("is from before the pool rule" if worker.rule is False else "its source is not known")
                     + "; the guard stays")
+            require_same_leases(worker, production.deployed(recent[0]))
         for version in {v["version_id"] for v in listed[0]["versions"]}:
             production.require_same_database(production.deployed(version), connection_file, "kofra_migrate")
 

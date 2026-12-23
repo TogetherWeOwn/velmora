@@ -222,7 +222,10 @@ The guard holds the lifetimes of a permit (`PERMIT_SECS`, `READ_PERMIT_SECS`) an
 the `lease_until` of a seized slot (`SEIZED_UNTIL_MS`). A test fails when the
 Worker's numbers differ from these. To change one, change the guard and its
 SHA-256 in the same PR. Old and new Workers then disagree on the lifetime, so
-the deploy check refuses the deploy until that PR explains a safe order.
+the pool rule refuses renewals that are in time or lets a late one through. The
+deploy check therefore refuses every move between two PostgreSQL Workers with
+different numbers, in both directions, also when both have the pool rule or
+neither has it. That PR must bring a safe order and change the check for it.
 
 ### Before a deploy and a rollback
 
@@ -232,7 +235,9 @@ Ship the guard in this order:
 2. Set the secret `VELMORA_PG_CHECK_CONNECTION` in the GitHub environment
    `production`: the text of a connection file for `kofra_ro` and the database
    that the Worker uses. The Cloudflare token of the job must be able to read
-   the Hyperdrive config.
+   the Hyperdrive config. Host, port, database and branch must be the same in
+   both. Without `PGPORT` the file means port 5432. An origin without a plain
+   port number, such as one behind Cloudflare Access, is refused.
 3. Deploy the first Worker that has the pool rule.
 
 The deploy job runs `ops/permit_rollout.py` before it changes anything, and
@@ -240,13 +245,14 @@ again just before an automatic rollback, also after a cancellation. It reads
 the serving version from Cloudflare and the source of both versions from their
 commits. When only one of the two has the pool rule, or one is not known, the
 guard must be live in the database behind `CATALOG_PG_W`. Two versions of the
-same kind, D1, and a first deploy do not need it.
+same kind with the same lease times, D1, and a first deploy do not need it.
 
 - **The deploy is refused.** Nothing was deployed. Follow the reason in the log,
   then run the job again.
 - **The rollback is refused.** The new version still serves. Repair the guard
-  first, then roll back by hand as below. If the guard cannot be repaired, fix
-  forward with a Worker that has the pool rule.
+  first, then roll back by hand as below. If the reason is another database, set
+  the secret to the one that the Worker uses and install the guard there. If the
+  guard cannot be repaired, fix forward with a Worker that has the pool rule.
 
 Before you roll back by hand, run the same check from `workers/s3-bridge`:
 
@@ -275,12 +281,13 @@ new `VELMORA_PG_CHECK_CONNECTION`.
 ### Taking the guard out
 
 `remove` needs `npm ci`, a Cloudflare login that can read the Worker, and no
-deploy in progress. It refuses unless every version that served in the last
-24 hours has the pool rule and the serving one uses this database. A download
-on a replaced version can run for longer than that, so wait for a quiet day.
-After the removal it looks at production once more, and puts the guard back if
-an older Worker returned. Later, a deploy or rollback to an older Worker is
-refused until the guard is installed again.
+deploy in progress. It refuses unless every version that served in the last 24
+hours has the pool rule, all with the same lease times, and the serving one
+uses this database (host, port, name and branch). A download on a replaced
+version can run for longer than that, so wait for a quiet day. After the
+removal it looks at production once more, and puts the guard back if an older
+Worker returned or the database changed. Later, a deploy or rollback to an
+older Worker is refused until the guard is installed again.
 
 ## Bucket CORS
 
