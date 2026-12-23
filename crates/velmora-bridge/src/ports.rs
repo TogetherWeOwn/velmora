@@ -10,6 +10,7 @@ use crate::config::BridgeConfig;
 use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::R2Copies;
 pub use crate::types::Result;
@@ -298,6 +299,22 @@ pub trait BlobStore {
     /// never taken for one that did.
     async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
         Err(BridgeError::NotImplemented("create-only put"))
+    }
+    /// The store's name for the blob it has under `key` now, another one
+    /// after every put of other bytes; `None`: no blob is there.
+    async fn tag(&self, _key: &str) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("blob tag"))
+    }
+    /// [`BlobStore::put_new`], but over the blob that has the tag `seen`:
+    /// `false` = another one is there by now, or none, and it stays.
+    async fn put_over(
+        &self,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _meta: &BlobMeta<'_>,
+        _seen: &str,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("compare-and-swap put"))
     }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
@@ -2196,6 +2213,53 @@ pub trait Catalog {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     async fn scrub_drop_put_intent(&self, _key: &str) -> Result<()> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// What the catalogue says of an extent that may get a replacement
+    /// plan ([`crate::replan`]); `None`: no such extent or outbox row.
+    async fn replan_facts(&self, _extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Replaces the record of the replacement of plan `rev` under the
+    /// lease. `false`: the lease is gone, or the record is not `texts.0`.
+    async fn replan_save(
+        &self,
+        _l: &Lease,
+        _rev: u32,
+        _texts: (&str, &str),
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// How many of the `counting` backbones have, as their last check of
+    /// `plan`, a read of every article of it that matched.
+    async fn replan_passes(
+        &self,
+        _extent: &ExtentId,
+        _plan: &PlanForm,
+        _counting: &[String],
+    ) -> Result<u32> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Makes the replacement the extent's plan and the row's stage `post`.
+    /// One batch, or nothing: the lease is unexpired, the safety copy held,
+    /// plan, digest and record are the ones given and, with a `proof`, a live
+    /// generation references the extent in a scrub repair and it was passed.
+    async fn replan_cut_over(
+        &self,
+        _l: &Lease,
+        _cut: &ReplanCut<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// An operator's change to a row that no job holds. The same guards.
+    async fn replan_move(
+        &self,
+        _extent: &ExtentId,
+        _row: &ReplanMove<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Whether the re-pin made at `at` is the one on the extent's row: the

@@ -31,6 +31,7 @@ pub mod probe;
 pub mod reassign;
 pub mod recovery;
 pub mod remote;
+pub mod replan;
 pub mod replay;
 pub mod scrub;
 pub mod service;

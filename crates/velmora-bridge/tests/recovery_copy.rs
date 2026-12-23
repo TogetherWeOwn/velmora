@@ -3491,7 +3491,8 @@ async fn a_record_held_back_goes_on_after_the_plans_that_are_over_there() {
     let reads = Reads(&w.safety, RefCell::default());
     let counts = reads.pass(&w).await;
     assert_eq!((counts.pending, counts.copied), (1, 1));
-    assert_eq!(reads.of("m/"), ["m/art/x_0260"]);
+    let sent = ["m/art/x_0260"; 2];
+    assert_eq!(reads.of("m/"), sent, "before its put and after it");
     assert!(w.e2.get("m/art/x_0260").is_some());
 
     w.clock.advance_ms(PASS_INTERVAL_MS);
@@ -4499,6 +4500,73 @@ async fn a_hint_names_one_article_plan_and_nothing_else() {
     assert_eq!(time_at(&w, WANT_KEY).await, ms(NOW));
 }
 
+/// A plan that was replaced is stored again in both layouts.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hint_makes_an_article_plan_equal_in_both_layouts() {
+    let w = World::new();
+    let names = ["m/art/x_1".to_string(), in_tenant("m/art/x_1")];
+    for name in &names {
+        w.record(name, b"the plan before").await;
+    }
+    assert!(queued_pass(&w, &w.copier(), UnixMs(NOW)).await.is_empty());
+    let here = |name: &String| w.safety.stored(name).map(|blob| blob.bytes);
+    let equal = || names.each_ref().map(|name| w.e2.get(name) == here(name));
+    assert_eq!(equal(), [true, true]);
+    w.safety.lose(WANT_KEY);
+
+    for name in &names {
+        w.record(name, b"the plan of today").await;
+    }
+    assert_eq!(equal(), [false, false]);
+    let (pass, cursor) = hint_for(&w, "x_1");
+    let hinted = || async {
+        let (outcome, counts, why) = w.copier().run_job(&w.jobs, pass, &cursor).await;
+        let c = counts.unwrap();
+        (
+            outcome,
+            why,
+            [c.copied, c.same, c.failed, c.source_unreadable],
+        )
+    };
+    let done = |counts| (JobOutcome::Ack, None, counts);
+    let down = Some(StepError::Store(RemoteError::Unavailable));
+    let again = JobOutcome::Retry {
+        delay_secs: HINT_RETRY_SECS,
+    };
+    w.e2.put_500_keys.borrow_mut().push(names[1].clone());
+    assert_eq!(hinted().await, (again, down, [1, 0, 1, 0]));
+    assert_eq!(equal(), [true, false]);
+    w.clock.advance_ms(HINT_PAUSE_MS);
+    w.e2.put_500_keys.borrow_mut().clear();
+    assert_eq!(hinted().await, done([1, 1, 0, 0]));
+    assert_eq!(equal(), [true, true]);
+    assert_eq!(hinted().await, done([0, 2, 0, 0]));
+
+    // The first one arrives damaged. The second one is in order.
+    w.record(&names[0], b"the plan of today again").await;
+    w.e2.damage_puts.set(true);
+    let failed = Some(StepError::Hint);
+    assert_eq!(hinted().await, (again, failed, [0, 1, 1, 0]));
+    w.e2.damage_puts.set(false);
+    assert_eq!(hinted().await, done([1, 1, 0, 0]));
+    assert_eq!(time_at(&w, WANT_KEY).await, None);
+
+    w.raw(&names[0], b"does not open".to_vec()).await;
+    w.record(&names[1], b"the next plan").await;
+    assert_eq!(hinted().await, done([1, 0, 0, 1]));
+    assert_eq!(equal(), [false, true]);
+
+    // In an outage it asks for one of them, and then for the walk.
+    w.record(&names[0], b"the next plan").await;
+    w.e2.status.set(Some(503));
+    w.e2.log.borrow_mut().clear();
+    w.clock.set(UnixMs(NOW + HINT_RETRY_MS));
+    assert_eq!(hinted().await, (JobOutcome::Ack, down, [0, 0, 1, 0]));
+    assert!(w.e2.log.borrow().iter().all(|l| l.ends_with(&names[0])));
+    assert!(time_at(&w, WANT_KEY).await.is_some());
+    assert!(w.jobs.take().is_empty());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn what_the_sweep_and_the_hints_missed_in_an_outage_is_caught_by_the_walk() {
     let w = World::new();
@@ -5288,6 +5356,33 @@ async fn a_plan_of_the_other_layout_that_cannot_be_sent_holds_the_record_back() 
         w.clock.advance_ms(PASS_INTERVAL_MS);
         w.pass().await;
         assert!(put_at(w.e2, &plan) < put_at(w.e2, &record), "{record}");
+        assert!(w.e2.get(&record).is_some(), "{record}");
+    }
+}
+
+/// A new copy of an old object names an extent whose plan was replaced and
+/// whose hint was lost. A restore reads the flat record of the plan first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_record_waits_for_the_plan_a_restore_reads() {
+    for record in [
+        generation(600_000, "_r"),
+        in_tenant(&generation(600_000, "_r")),
+    ] {
+        let w = World::new();
+        let names = ["m/art/x_1".to_string(), in_tenant("m/art/x_1")];
+        for name in &names {
+            w.record(name, b"the plan before").await;
+        }
+        assert!(queued_pass(&w, &w.copier(), UnixMs(NOW)).await.is_empty());
+        for name in &names {
+            w.record(name, b"the plan of today").await;
+        }
+        w.generation(&record, &["x_1"]).await;
+        w.clock.advance_ms(PASS_INTERVAL_MS);
+        let pass = UnixMs(NOW + PASS_INTERVAL_MS);
+        assert!(queued_pass(&w, &w.copier(), pass).await.is_empty());
+        let here = w.safety.stored(&names[0]).map(|blob| blob.bytes);
+        assert_eq!(w.e2.get(&names[0]), here, "{record}");
         assert!(w.e2.get(&record).is_some(), "{record}");
     }
 }

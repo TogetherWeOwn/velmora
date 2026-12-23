@@ -224,6 +224,63 @@ fn parity_for_stale_packed_hint_is_omitted_without_losing_explicit_plan() {
     assert!(entries.iter().any(|e| matches!(e, Entry::Extent(e) if e.plan_rev == Some(1) && e.articles[0].payload_sha256[0] == 5 && e.parity.is_none())));
 }
 
+/// The bridge stores a plan again in the flat layout first. A call that ended
+/// before the other put leaves the plan before there, also after an undo.
+#[test]
+fn the_flat_plan_counts_when_the_two_layouts_differ() {
+    let key = Key(KekBytes::new([3; 32]));
+    let gid = "g_00000000000000000000000000003";
+    let plan = |rev| recovery::ArticleManifest {
+        v: 1,
+        extent_id: "x_1".into(),
+        plan_rev: rev,
+        articles: vec![recovery::ArticleRecord {
+            idx: 0,
+            message_id: format!("article-{rev}"),
+            newsgroup: "alt.binaries.test".into(),
+            headers: vec![],
+            cipher_offset: 0,
+            cipher_len: 65,
+            payload_sha256: vec![0; 32],
+            yenc_name: None,
+        }],
+        packed: None,
+        parity: None,
+    };
+    for (flat, tenant) in [(2, 1), (1, 2)] {
+        let records: BTreeMap<_, _> = [
+            (
+                format!("m/{gid}"),
+                serde_json::to_vec(&generation(gid, "k")).unwrap(),
+            ),
+            (
+                "m/art/x_1".to_owned(),
+                serde_json::to_vec(&plan(flat)).unwrap(),
+            ),
+            (
+                "m/x/t_0000000000000000/art/x_1".to_owned(),
+                serde_json::to_vec(&plan(tenant)).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, json)| {
+            let sealed = seal_manifest(&key, &name, &json, &mut SystemRng).unwrap();
+            (name, sealed)
+        })
+        .collect();
+        let names: Vec<String> = records.keys().cloned().collect();
+        for names in [names.clone(), names.into_iter().rev().collect()] {
+            let get = |n: &str| Ok(records.get(n).cloned());
+            let entries = build_entries(names, get, &key, &BuildAnnotations::default()).unwrap();
+            let extent = entries.iter().find_map(|e| match e {
+                Entry::Extent(e) => Some((e.plan_rev, e.articles[0].message_id.clone())),
+                _ => None,
+            });
+            assert_eq!(extent, Some((Some(flat), format!("article-{flat}"))));
+        }
+    }
+}
+
 #[test]
 fn authenticated_live_generation_needs_its_bucket_escrow_version() {
     let key = Key(KekBytes::new([2; 32]));

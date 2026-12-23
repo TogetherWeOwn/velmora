@@ -52,7 +52,8 @@ use crate::ports::{
     NntpSession, Permit, PermitClass, SizeOutcome, LEASE_SECS, MAX_QUEUE_DELAY_SECS,
     NNTP_CALL_SECS, PERMIT_SECS,
 };
-use crate::recovery::write_stored_plan;
+use crate::recovery::{read_article_plan, write_stored_plan, ArticleManifest, Layout};
+use crate::scrub::REPIN_MIN_LOSS_AGE_MS;
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ExtentRow, FailClass, JobExtent,
     JobOutcome, OutboxStage, ProviderConfig, Result, SafetyState, SizeCommand, UnixMs,
@@ -341,6 +342,20 @@ impl From<BridgeError> for Stop {
     }
 }
 
+/// How often a call puts the record of a plan while others put theirs,
+/// before it leaves that to its next run.
+const RECORD_TRIES: u32 = 4;
+
+/// What became of the recovery record of a plan.
+pub(crate) enum OnRecord {
+    Stored,
+    /// The catalogue has another plan by now.
+    Changed,
+    /// It names a later revision than this catalogue has had, which was
+    /// restored from before that one. It stays.
+    Newer(ArticleManifest),
+}
+
 pub(crate) fn backoff_secs(attempts: u32) -> u32 {
     let shift = attempts.saturating_sub(1).min(6);
     (RETRY_BASE_SECS << shift).min(RETRY_MAX_SECS)
@@ -442,7 +457,11 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn payload_of<'a>(cipher: &'a [u8], parity: &'a [Vec<u8>], row: &ArticleRow) -> Option<&'a [u8]> {
+pub(crate) fn payload_of<'a>(
+    cipher: &'a [u8],
+    parity: &'a [Vec<u8>],
+    row: &ArticleRow,
+) -> Option<&'a [u8]> {
     let start = usize::try_from(row.cipher_offset).ok()?;
     let len = usize::try_from(row.cipher_len).ok()?;
     match start.checked_sub(cipher.len()) {
@@ -473,7 +492,7 @@ fn parity_shards(cipher: &[u8], rows: &[u16]) -> Option<Vec<Vec<u8>>> {
 /// ciphertext. `None` = one of them is not the shard the addendum
 /// describes (its length, its SHA-256): the addendum is not of this
 /// ciphertext, and nothing of it may be posted.
-fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     let shards = parity_shards(cipher, &parity.rows)?;
     let same = shards.len() == parity.articles.len()
         && shards.iter().zip(&parity.articles).all(|(shard, a)| {
@@ -482,8 +501,8 @@ fn stored_shards(cipher: &[u8], parity: &ParityPlan) -> Option<Vec<Vec<u8>>> {
     same.then_some(shards)
 }
 
-struct DrawnParity {
-    addendum: Vec<u8>,
+pub(crate) struct DrawnParity {
+    pub(crate) addendum: Vec<u8>,
     shards: Vec<Vec<u8>>,
 }
 
@@ -848,9 +867,7 @@ where
         // The message-ids exist nowhere but the catalogue until this
         // record is stored: without it, a lost catalogue could not find
         // the extent on Usenet. Nothing is posted before it is durable.
-        write_stored_plan(&self.safety, &self.kek, &self.cfg.records, extent, &plan)
-            .await
-            .map_err(|_| Stop::fail(FailClass::BlobError))?;
+        self.put_on_record(lease, extent, &plan, &cipher).await?;
         let load_ms = self.clock.now().0 - started.0;
         crate::trace::note(&lease.extent, |t| t.load_ms = load_ms);
         let mut rows = plan.rows;
@@ -863,7 +880,66 @@ where
         })
     }
 
-    fn draw_parity(
+    /// Stores the recovery record of the extent's `plan`. `known` is the
+    /// last revision this catalogue has had: past the first one the record
+    /// goes to every layout, because the first record of an upload may still
+    /// arrive in either, and in the order [`read_article_plan`] reads them.
+    pub(crate) async fn record_plan(
+        &self,
+        extent: &ExtentRow,
+        plan: &StoredPlan,
+        known: u32,
+    ) -> Result<OnRecord> {
+        let layouts = Layout::all().into_iter();
+        for layout in layouts.filter(|l| known > 1 || *l == self.cfg.records) {
+            let stored = self.record_in(&layout, extent, plan, known).await?;
+            if !matches!(stored, OnRecord::Stored) {
+                return Ok(stored);
+            }
+        }
+        Ok(OnRecord::Stored)
+    }
+
+    /// A put may reach the store long after its call was given up. Whoever
+    /// changes the plan stores its record after that, so the order here is
+    /// the tag, the catalogue, the put: one sent for a plan that was changed
+    /// since has a tag from before the later record, and the store refuses it.
+    async fn record_in(
+        &self,
+        layout: &Layout,
+        extent: &ExtentRow,
+        plan: &StoredPlan,
+        known: u32,
+    ) -> Result<OnRecord> {
+        let name = layout.article_key(&extent.id);
+        // The scrub repairs no loss before it is this old, so no plan of a
+        // younger extent was replaced.
+        let replaceable = extent.created_at.plus_ms(REPIN_MIN_LOSS_AGE_MS) <= self.clock.now();
+        for run in 0..RECORD_TRIES {
+            let mut seen = None;
+            // The first record of a new extent only has to find none.
+            if known > 1 || run > 0 || replaceable {
+                seen = self.safety.tag(&name).await?;
+                let now = self.catalog.stored_plan(&extent.id).await?;
+                let [ids, wanted] = [&now, plan].map(|p| p.rows.iter().map(|a| &a.message_id));
+                if now.parity != plan.parity || !ids.eq(wanted) {
+                    return Ok(OnRecord::Changed);
+                }
+                let there = read_article_plan(&self.safety, &self.kek, &extent.id).await?;
+                let newer = |there: &ArticleManifest| there.plan_rev > known.max(1);
+                if let Some(newer) = there.record.filter(newer) {
+                    return Ok(OnRecord::Newer(newer));
+                }
+            }
+            let (safety, kek, seen) = (&self.safety, &self.kek, seen.as_deref());
+            if write_stored_plan(safety, kek, layout, extent, plan, seen).await? {
+                return Ok(OnRecord::Stored);
+            }
+        }
+        Err(BridgeError::Blob("the plan record is being written".into()))
+    }
+
+    pub(crate) fn draw_parity(
         &self,
         extent: &ExtentRow,
         cipher: &[u8],

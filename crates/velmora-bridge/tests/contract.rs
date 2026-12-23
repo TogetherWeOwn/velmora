@@ -3361,4 +3361,16 @@ fn scrub_settings_are_bounded() {
         with(&prod, &[("SCRUB_SOCKETS", "9")]).map(|_| ()),
         invalid("SCRUB_SOCKETS")
     );
+    let replan = |vars| with(&prod, vars).map(|c| (c.scrub.replan, c.scrub.replan_recovery));
+    assert_eq!(replan(&[]), Ok((false, 0)), "off as shipped");
+    assert_eq!(replan(&[("SCRUB_REPLAN", "on")]), Ok((true, 0)));
+    assert_eq!(replan(&[("SCRUB_REPLAN_RECOVERY", "8")]), Ok((false, 8)));
+    for (name, bad) in [
+        ("SCRUB_REPLAN", "1"),
+        ("SCRUB_REPLAN", "ON"),
+        ("SCRUB_REPLAN_RECOVERY", "9"),
+        ("SCRUB_REPLAN_RECOVERY", "on"),
+    ] {
+        assert_eq!(with(&prod, &[(name, bad)]).map(|_| ()), invalid(name));
+    }
 }

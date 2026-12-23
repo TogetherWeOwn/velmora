@@ -540,6 +540,11 @@ fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         ("POST", "/_admin/evict/scratch/k?include_safety=1", None),
         ("POST", "/_admin/drill/scratch/k", None),
         ("POST", "/_admin/pack-plans?limit=1", None),
+        (
+            "POST",
+            "/_admin/replan",
+            Some(r#"{"action":"inspect","extents":[]}"#),
+        ),
         ("GET", "/_admin/ops-snapshot", None),
         ("GET", "/_admin/usage/buckets", None),
         ("GET", "/_admin/cost", None),
