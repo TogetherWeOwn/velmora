@@ -676,8 +676,8 @@ impl FailSql {
     async fn delayed<T>(&self, call: impl std::future::Future<Output = T>) -> T {
         let delays = self.delays.borrow().clone();
         match delays {
-            Some(delays) => delays.spend(delays.catalogue_ms, call).await,
-            None => call.await,
+            Some(delays) => Box::pin(delays.spend(delays.catalogue_ms, call)).await,
+            None => Box::pin(call).await,
         }
     }
 

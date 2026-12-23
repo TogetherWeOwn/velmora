@@ -359,6 +359,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
 pub const MIGRATION_CUSTOMER_QUOTAS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
@@ -576,7 +578,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_CUSTOMER_QUOTAS)
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
+        self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {

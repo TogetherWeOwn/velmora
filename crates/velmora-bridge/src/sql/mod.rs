@@ -162,7 +162,7 @@ const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 pub(crate) struct GuardRefused(());
 
 #[doc(hidden)]
-pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
+pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 7] {
     scrub::range_queries(dialect)
 }
 
@@ -1517,6 +1517,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<crate::types::ScrubCandidate>> {
         scrub::due(self, backbones, now, limit).await
     }
+    async fn scrub_losses_due(
+        &self,
+        backbone: &str,
+        counted: &[String],
+        now: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<crate::types::ScrubCandidate>> {
+        scrub::losses_due(self, backbone, counted, now, limit).await
+    }
     async fn scrub_sample_page(
         &self,
         backbone: &str,
@@ -1550,6 +1559,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
         scrub::advance(self, token, extent, updates, verified).await
+    }
+    async fn scrub_advance_ok(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        verified: Option<(UnixMs, u32)>,
+        counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
+        scrub::advance_ok(self, token, extent, updates, verified, counted).await
     }
     async fn scrub_has_loss(&self, extent: &ExtentId, backbones: &[String]) -> Result<Vec<String>> {
         scrub::has_loss(self, extent, backbones).await
@@ -1882,7 +1901,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 423, "background inventory entry count");
+        assert_eq!(statements.len(), 425, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }

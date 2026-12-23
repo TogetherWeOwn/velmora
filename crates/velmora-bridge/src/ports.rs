@@ -2105,6 +2105,19 @@ pub trait Catalog {
     ) -> Result<Vec<ScrubCandidate>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
+    /// The extents whose copy on `backbone` has a loss on record and a
+    /// check due at `now`, the one due longest first: at most `limit`, read
+    /// from an index of only such copies. Each candidate has all the checks
+    /// of the extent due on the `counted` backbones.
+    async fn scrub_losses_due(
+        &self,
+        _backbone: &str,
+        _counted: &[String],
+        _now: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
     /// The weekly age sample's next page on `backbone`: up to `limit`
     /// enrolled copies after `after` (`(newest post, id)`), oldest first,
     /// with that time. Each candidate has its copy's full
@@ -2150,6 +2163,20 @@ pub trait Catalog {
         _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
         _verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// [`Self::scrub_advance`] for checks that all passed. The same batch
+    /// records the extent `ok` at the given time, unless one of the given
+    /// backbones still has a loss of it on record. `Applied(false)`: the
+    /// checks moved and no result was recorded.
+    async fn scrub_advance_ok(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        _verified: Option<(UnixMs, u32)>,
+        _counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     async fn scrub_has_loss(
