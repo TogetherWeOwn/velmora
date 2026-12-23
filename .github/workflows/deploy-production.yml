@@ -698,7 +698,7 @@ jobs:
           fi
       # Workers from before #538 can put a permit pool over its limit. Going
       # from one to a Worker with the pool rule, or back, needs the guard in
-      # the database that both use. Without it nothing is deployed.
+      # the database that both use. Without it the S3 Worker stays as it is.
       - id: permit-guard
         name: Check the permit pool guard for this deploy and its rollback
         if: steps.fresh.outputs.fresh == 'true' && steps.prev.outputs.version != ''
@@ -814,6 +814,13 @@ jobs:
               echo "::error::rollback refused: without the permit pool guard, version ${PREV_VERSION} can put a provider pool over its limit. Version ${deployed} still serves."
               echo "To recover: ops/pg-migrate.sh CONNECTION_FILE --permit-guard install, then the check and 'wrangler rollback ${PREV_VERSION}' as in 'The permit pool guard' in workers/s3-bridge/pg/README.md."
             } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # That check can take two minutes, enough for a deploy by hand.
+          now=$(./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" \
+            | jq -r '[.versions[].version_id] | join(" ")' || true)
+          if [ -n "$now" ] && [ "$now" != "$deployed" ]; then
+            echo "::error::rollback: version ${now} went live during the check and is not this run's ${deployed}; not rolling back, check manually"
             exit 1
           fi
           # active is this run's version, or could not be read after a

@@ -45,8 +45,8 @@ def serve(version):
 what = " ".join(args[:2])
 origin = cloud["origin"]
 if what.startswith(cloud["moves at"]): cloud.update({"origin": cloud["moved"], "moves at": "-"}); save()
-runs = cloud["runs"].get(f"{what} {open(root + '/calls').read().count(what)}")
-if runs: subprocess.run(runs, check=True)
+nth = f"{what} {open(root + '/calls').read().count(what)}"
+if nth in cloud["runs"]: subprocess.run(cloud["runs"][nth], check=True)
 if what in cloud["fails"]:
     sys.exit("request failed [code: 10000]")
 if what == "deployments status":
@@ -54,7 +54,6 @@ if what == "deployments status":
     print(json.dumps(cloud["deployments"][-1]))
 elif what == "deployments list":
     print(json.dumps(cloud["deployments"][-10:]))
-    if cloud.pop("next", None): serve(cloud["old"])
 elif what == "versions view":
     v = cloud["versions"][args[2]]
     print(json.dumps({"id": args[2], "annotations": {"workers/message": v["message"]} if v["message"] else {},
@@ -73,6 +72,7 @@ elif args[0] == "rollback":
     serve(args[1])
 elif what != "d1 migrations":
     sys.exit("unexpected command: " + " ".join(args))
+if nth in cloud["serves"]: serve(cloud["serves"][nth])
 '''
 # Two servers on one host that differ in the port only: 5433 has its own facts, or those of the other.
 PSQL = '''#!/bin/sh
@@ -139,8 +139,8 @@ class Rehearsal:
         def version(rule, etag, message=True, secs=120):
             return {"message": f"ci 7.1 {self.commits[rule, secs]}" if message else None, "etag": etag, "backend": backend}
 
-        self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:], "old": OLD,
-                      "deploy": "ok", "fails": [], "runs": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
+        self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:],
+                      "deploy": "ok", "fails": [], "runs": {}, "serves": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
                                    SECRET_PUT: version(False, "old", message=False),
@@ -354,6 +354,13 @@ class DeployJobTest(unittest.TestCase):
                 self.assertIn(reason, r.log)
                 self.assertIn("--permit-guard install", (r.root / "summary").read_text())
 
+    def test_a_version_that_another_person_deploys_during_the_last_check_is_not_rolled_back(self):
+        for ending, result in (({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
+            with self.subTest(**ending):
+                r = self.rehearse(OLD, True, cloud={"serves": {"hyperdrive get 2": HAND}}, **ending)
+                self.assertEqual((r.result, r.active), (result, HAND), r.log)
+                self.assertIn("went live during the check", r.log)
+
     def test_d1_and_the_first_deploy_are_left_as_they_were(self):
         r = self.rehearse(OLD, True, backend="d1", d1="true", connection="", facts=None, smoke=False)
         self.assertEqual((r.result, r.active), ("failure", OLD), r.log)
@@ -459,6 +466,7 @@ class RemovalTest(unittest.TestCase):
     def test_the_guard_is_removed_only_when_no_older_worker_can_still_run(self):
         self.assertEqual(self.migrate("--permit-guard", "install").returncode, 0)
         elsewhere, other_port = {**self.origin, "database": "another"}, {**self.origin, "port": self.origin["port"] + 1}
+        older = {"deployments list 1": OLD}
         refusals = (
             ("is from before the pool rule", [(48, OLD)], {}),
             ("is from before the pool rule", [(48, OLD), (3, NEW)], {}),
@@ -469,7 +477,7 @@ class RemovalTest(unittest.TestCase):
             ("lease times", [(48, NEW_180), (3, NEW)], {}),
             ("wrangler deployments list failed", [(48, NEW)], {"fails": ["deployments list"]}),
             # A rollback to an older Worker while the guard is taken out: it is put back.
-            ("the guard was installed again", [(48, NEW)], {"next": True}),
+            ("the guard was installed again", [(48, NEW)], {"serves": older}),
             # The Worker's database changes in the same moment.
             ("the guard was installed again", [(48, NEW)], {"moves at": "hyperdrive get"}),
         )
@@ -481,7 +489,7 @@ class RemovalTest(unittest.TestCase):
                 self.assertEqual(self.migrate("--permit-guard", "check").returncode, 0)
         # As above, and the database takes no new connection when the guard has to be put back.
         close = {"deployments list 2": ["psql", "-Xqc", f"ALTER DATABASE {self.database} CONNECTION LIMIT 0"]}
-        refused = self.remove([(48, NEW)], next=True, runs=close)
+        refused = self.remove([(48, NEW)], serves=older, runs=close)
         self.psql(f"ALTER DATABASE {self.database} CONNECTION LIMIT -1")
         self.assertEqual((refused.returncode, self.migrate("--permit-guard", "check").returncode), (1, 3), refused.stderr)
         for said in ("is from before the pool rule", "Treat it as not installed", "--permit-guard install"):

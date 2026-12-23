@@ -240,15 +240,18 @@ Ship the guard in this order:
    port number, such as one behind Cloudflare Access, is refused.
 3. Deploy the first Worker that has the pool rule.
 
-The deploy job runs `ops/permit_rollout.py` before it changes anything, and
-again just before an automatic rollback, also after a cancellation. It reads
-the serving version from Cloudflare and the source of both versions from their
-commits. When only one of the two has the pool rule, or one is not known, the
-guard must be live in the database behind `CATALOG_PG_W`. Two versions of the
-same kind with the same lease times, D1, and a first deploy do not need it.
+The deploy job runs `ops/permit_rollout.py` before it changes the S3 Worker or
+D1, and again just before an automatic rollback, also after a cancellation. It
+reads the serving version from Cloudflare and the source of both versions from
+their commits. When only one of the two has the pool rule, or one is not known,
+the guard must be live in the database behind `CATALOG_PG_W`. Two versions of
+the same kind with the same lease times, D1, and a first deploy do not need it.
+The lease times of a version that is not known cannot be compared. The log says
+so.
 
-- **The deploy is refused.** Nothing was deployed. Follow the reason in the log,
-  then run the job again.
+- **The deploy is refused.** The S3 Worker and D1 are as they were. The
+  telemetry receiver, which comes first, can be new. Follow the reason in the
+  log, then run the job again.
 - **The rollback is refused.** The new version still serves. Repair the guard
   first, then roll back by hand as below. If the reason is another database, set
   the secret to the one that the Worker uses and install the guard there. If the
