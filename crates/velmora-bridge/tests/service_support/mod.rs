@@ -619,6 +619,7 @@ pub struct FailSql {
     pub trip: Tripwire,
     pub round_trips: Cell<u32>,
     pub no_versioning: Cell<bool>,
+    pub delays: RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -672,6 +673,14 @@ impl FailSql {
         }
     }
 
+    async fn delayed<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let delays = self.delays.borrow().clone();
+        match delays {
+            Some(delays) => delays.spend(delays.catalogue_ms, call).await,
+            None => call.await,
+        }
+    }
+
     fn over_budget(&self) -> Result<()> {
         match self.overloaded.get() {
             0 => Ok(()),
@@ -704,7 +713,7 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query(sql, params), params)
+        self.delayed(self.faulted_query(sql, self.inner.query(sql, params), params))
             .await
     }
     async fn query_locking(
@@ -713,11 +722,12 @@ impl Sql for FailSql {
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query_locking(table, sql, params), params)
+        self.delayed(self.faulted_query(sql, self.inner.query_locking(table, sql, params), params))
             .await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec(sql, params)).await
+        self.delayed(self.faulted_exec(sql, self.inner.exec(sql, params)))
+            .await
     }
     async fn exec_locking(
         &self,
@@ -725,21 +735,21 @@ impl Sql for FailSql {
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_locking(table, sql, params))
+        self.delayed(self.faulted_exec(sql, self.inner.exec_locking(table, sql, params)))
             .await
     }
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_unserialized(sql, params))
+        self.delayed(self.faulted_exec(sql, self.inner.exec_unserialized(sql, params)))
             .await
     }
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, true).await
+        self.delayed(self.faulted_batch(stmts, true)).await
     }
     async fn batch_unserialized(
         &self,
         stmts: Vec<(&'static str, Vec<SqlValue>)>,
     ) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, false).await
+        self.delayed(self.faulted_batch(stmts, false)).await
     }
 }
 
@@ -1091,6 +1101,7 @@ fn rig_on<N: NntpConnector + 'static>(
         overloaded: Cell::new(0),
         round_trips: Cell::new(0),
         no_versioning: Cell::new(false),
+        delays: RefCell::new(None),
     });
     if versioning_puts {
         catalog.enable_bucket_versioning().unwrap();

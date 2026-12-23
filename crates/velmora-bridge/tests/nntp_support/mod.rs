@@ -79,6 +79,7 @@ pub struct TcpConnector {
     dialed: RefCell<Vec<String>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
+    pub delays: Rc<RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>>,
 }
 
 struct Slow {
@@ -173,6 +174,7 @@ pub struct CountedSession {
     live: Rc<Cell<u32>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
+    delays: Rc<RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>>,
 }
 
 impl Drop for CountedSession {
@@ -279,7 +281,12 @@ impl NntpSession for CountedSession {
             begin(&self.slow, if how.is_some() { "size" } else { "stat" });
             end(&self.slow);
         }
-        NntpSession::ask_many(self.client(), message_ids, how).await
+        let delays = self.delays.borrow().clone();
+        let asked = NntpSession::ask_many(self.client(), message_ids, how);
+        match delays {
+            Some(delays) => delays.spend(delays.network_ms, asked).await,
+            None => asked.await,
+        }
     }
     async fn quit(mut self) {
         if let Some(client) = self.inner.take() {
@@ -316,6 +323,7 @@ impl NntpConnector for TcpConnector {
             live: Rc::clone(&self.live),
             slow: Rc::clone(&self.slow),
             park: Rc::clone(&self.park),
+            delays: Rc::clone(&self.delays),
         })
     }
 }

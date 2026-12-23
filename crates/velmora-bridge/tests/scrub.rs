@@ -1,5 +1,6 @@
 mod intent_support;
 mod nntp_support;
+mod scrub_backlog;
 mod scrub_replan;
 mod service_support;
 
