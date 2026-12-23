@@ -96,7 +96,8 @@
 //!   know. The sweep knows the flat layout and the one of the default
 //!   tenant. The article plan of an extent is looked for under the
 //!   name of either layout: a plan can be in the other one than the
-//!   generation record that names it, or than its hint says.
+//!   generation record that names it, or than its hint says. Where both
+//!   are written, the flat one is what a restore reads.
 //! - **Tenant keys (`m/tk/`) never leave**, and neither do their names.
 //! - **What something else wrote over there is counted (`foreign`) and
 //!   passed.** It is never a copy, and it does not stop the pass. (One
@@ -213,6 +214,7 @@ pub const JOB_COPIES: usize = 250;
 pub const JOB_PAGES: u32 = 40;
 pub const JOB_MS: i64 = 20_000;
 pub const CONCURRENCY: usize = 6;
+const PLAN_SENDS: u32 = 3;
 pub const HEAD_SEGMENTS: usize = JOB_COPIES - 2 * CONCURRENCY;
 const _: () = assert!(MAX_SEGMENTS <= HEAD_SEGMENTS);
 pub const PAGE: u32 = 1000;
@@ -817,6 +819,17 @@ struct Chunk {
     outage: bool,
 }
 
+/// The names the plan at `key` can have, in the order a restore reads them
+/// ([`crate::recovery::read_article_plan`]).
+fn plan_names(key: &str) -> Vec<String> {
+    let mut names = vec![key.to_owned()];
+    if let Some(other) = other_plan_key(key) {
+        let flat = record_name(&other).is_some_and(|n| n.layout.is_flat());
+        names.insert(usize::from(!flat), other);
+    }
+    names
+}
+
 fn all_down(asked: usize, down: usize) -> bool {
     asked >= OUTAGE_MIN && down == asked
 }
@@ -1330,10 +1343,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         );
         let mut counts = CopyCounts::default();
         let mut why = paused.then_some(down);
-        // A plan that was replaced is stored again in both layouts, and a
-        // restore reads the one its generation record is in.
-        let names = std::iter::once(key.to_owned()).chain(other_plan_key(key));
-        for name in names.filter(|_| !paused) {
+        // A plan that was replaced is stored again in both layouts.
+        for name in plan_names(key).into_iter().filter(|_| !paused) {
             match self.plan_at(&name).await {
                 Plan::There => counts.same += 1,
                 Plan::Sent => counts.copied += 1,
@@ -2095,17 +2106,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     }
 
     async fn plan(&self, key: &str) -> Plan {
-        let plan = self.plan_at(key).await;
-        if !matches!(plan, Plan::Absent | Plan::Unreadable) {
-            return plan;
+        let mut found = Plan::Absent;
+        for name in plan_names(key) {
+            match self.plan_at(&name).await {
+                Plan::Absent => {}
+                Plan::Unreadable => found = Plan::Unreadable,
+                plan => return plan,
+            }
         }
-        match other_plan_key(key) {
-            Some(other) => match self.plan_at(&other).await {
-                Plan::Absent => plan,
-                found => found,
-            },
-            None => plan,
-        }
+        found
     }
 
     async fn arrived(&self, key: &str) -> Option<bool> {
@@ -2137,7 +2146,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Err(RemoteError::Unavailable) => return Plan::Down,
             Err(_) => return Plan::Failed,
         }
-        match self.send(key, &bytes).await {
+        match self.send_plan(key, bytes).await {
             Copied::Done => Plan::Sent,
             Copied::Refused => Plan::Refused,
             Copied::Down => Plan::Down,
@@ -2159,7 +2168,28 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if equal(copy, bytes.len() as u64, &md5_hex(&bytes)) {
             return Copied::Same;
         }
-        self.send(key, &bytes).await
+        match record_name(key).map(|n| n.kind) {
+            Some(RecordKind::ArticlePlan) => self.send_plan(key, bytes).await,
+            _ => self.send(key, &bytes).await,
+        }
+    }
+
+    /// The plan may be replaced after it was read, and another job may have
+    /// sent the new one before this put arrived. So the record is read again
+    /// after the put, and sent again until it is the one that was sent.
+    async fn send_plan(&self, key: &str, mut bytes: Vec<u8>) -> Copied {
+        for _ in 0..PLAN_SENDS {
+            let sent = self.send(key, &bytes).await;
+            if sent != Copied::Done {
+                return sent;
+            }
+            match self.safety.get(key, None).await {
+                Ok(Some(now)) if now == bytes => return Copied::Done,
+                Ok(Some(now)) if open_manifest(self.kek, key, &now).is_ok() => bytes = now,
+                _ => return Copied::Failed,
+            }
+        }
+        Copied::Failed
     }
 
     async fn send(&self, key: &str, bytes: &[u8]) -> Copied {

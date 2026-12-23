@@ -52,7 +52,7 @@ use crate::ports::{
     NntpSession, Permit, PermitClass, SizeOutcome, LEASE_SECS, MAX_QUEUE_DELAY_SECS,
     NNTP_CALL_SECS, PERMIT_SECS,
 };
-use crate::recovery::{read_plan_record, write_stored_plan, ArticleManifest, Layout};
+use crate::recovery::{read_article_plan, write_stored_plan, ArticleManifest, Layout};
 use crate::scrub::REPIN_MIN_LOSS_AGE_MS;
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, ExtentRow, FailClass, JobExtent,
@@ -882,18 +882,16 @@ where
 
     /// Stores the recovery record of the extent's `plan`. `known` is the
     /// last revision this catalogue has had: past the first one the record
-    /// goes to every layout, because a reader takes the first it finds and
-    /// the first record of an upload may still arrive in either.
+    /// goes to every layout, because the first record of an upload may still
+    /// arrive in either, and in the order [`read_article_plan`] reads them.
     pub(crate) async fn record_plan(
         &self,
         extent: &ExtentRow,
         plan: &StoredPlan,
         known: u32,
     ) -> Result<OnRecord> {
-        let here = &self.cfg.records;
-        let all = Layout::all().into_iter();
-        let others = all.filter(|layout| known > 1 && layout != here);
-        for layout in std::iter::once(here.clone()).chain(others) {
+        let layouts = Layout::all().into_iter();
+        for layout in layouts.filter(|l| known > 1 || *l == self.cfg.records) {
             let stored = self.record_in(&layout, extent, plan, known).await?;
             if !matches!(stored, OnRecord::Stored) {
                 return Ok(stored);
@@ -927,13 +925,10 @@ where
                 if now.parity != plan.parity || !ids.eq(wanted) {
                     return Ok(OnRecord::Changed);
                 }
-                // A job that ended between its two puts left the newer one
-                // in a single layout, which may be the other.
-                for at in Layout::all().map(|at| at.article_key(&extent.id)) {
-                    let there = read_plan_record(&self.safety, &self.kek, &at, &extent.id).await?;
-                    if let Some(newer) = there.filter(|there| there.plan_rev > known.max(1)) {
-                        return Ok(OnRecord::Newer(newer));
-                    }
+                let there = read_article_plan(&self.safety, &self.kek, &extent.id).await?;
+                let newer = |there: &ArticleManifest| there.plan_rev > known.max(1);
+                if let Some(newer) = there.record.filter(newer) {
+                    return Ok(OnRecord::Newer(newer));
                 }
             }
             let (safety, kek, seen) = (&self.safety, &self.kek, seen.as_deref());

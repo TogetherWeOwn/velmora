@@ -419,6 +419,7 @@ async fn a_rebuilt_row_keeps_the_plan_an_undo_put_back_before_it_was_cut_off() {
         assert_eq!(r.w.stage(&o).await, "post");
         assert_eq!(r.step(&o).await, "verify", "{case}");
         assert_eq!(ids(&r.w.plan(&o).await), old, "{case}: posted");
-        r.recovers(&o, &old, &case).await;
+        let restored = r.restored(&r.records(), &o).await;
+        assert_eq!(restored, (old, true), "{case}: rebuilt again");
     }
 }

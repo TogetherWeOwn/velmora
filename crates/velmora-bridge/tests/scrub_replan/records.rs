@@ -3,7 +3,8 @@
 
 use futures_util::FutureExt as _;
 use tokio::sync::oneshot;
-use velmora_bridge::recovery::{read_article_plan, write_stored_plan};
+use velmora_bridge::crypto::open_manifest;
+use velmora_bridge::recovery::{write_stored_plan, ArticleManifest};
 
 use super::*;
 
@@ -35,21 +36,24 @@ pub(super) async fn dead_under(under: &Under, seed: u8) -> (Relayed, Obj) {
 }
 
 impl Relayed {
-    /// The plan in the recovery records, for a reader that looks in the
-    /// layout `first` first.
-    pub(super) async fn recorded(&self, o: &Obj, first: &Layout) -> Vec<String> {
-        let b = self.w.bridge();
-        let read = read_article_plan(&b.safety.inner, &b.kek, &o.extent, first);
-        let read = read.await.unwrap();
-        assert!(read.unreadable.is_empty(), "{:?}", read.unreadable);
-        ids(&read.record.unwrap().rows(ArticleState::Posted).unwrap())
+    /// The plan in the recovery records for a Worker from before `replan`:
+    /// that of the first record it finds, the layout `first` before the other.
+    pub(super) fn recorded(&self, o: &Obj, first: &Layout) -> Vec<String> {
+        let records = self.records();
+        let mut layouts = Layout::all();
+        layouts.sort_by_key(|l| l != first);
+        let mut names = layouts.iter().map(|l| l.article_key(&o.extent));
+        let name = names.find(|name| records.contains_key(name)).unwrap();
+        let plain = open_manifest(&self.w.bridge().kek, &name, &records[&name]).unwrap();
+        let record: ArticleManifest = serde_json::from_slice(&plain).unwrap();
+        ids(&record.rows(ArticleState::Posted).unwrap())
     }
 
     /// The records say `plan`, a catalogue rebuilt from them has it, and
     /// the object reads back through that one from the networks alone.
     pub(super) async fn recovers(&self, o: &Obj, plan: &[String], case: &str) {
         for first in Layout::all() {
-            assert_eq!(self.recorded(o, &first).await, plan, "{case}: {first:?}");
+            assert_eq!(self.recorded(o, &first), plan, "{case}: {first:?}");
         }
         let restored = self.restored(&self.records(), o).await;
         assert_eq!(restored, (plan.to_vec(), true), "{case}");

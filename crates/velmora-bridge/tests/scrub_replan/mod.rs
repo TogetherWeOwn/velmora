@@ -829,7 +829,7 @@ async fn a_repair_cut_off_at_any_call_goes_on_with_the_same_articles() {
             r.carry(1).await;
             let plan = r.w.plan(o).await;
             for first in Layout::all() {
-                let said = r.recorded(o, &first).await;
+                let said = r.recorded(o, &first);
                 let behind = r.w.stage(o).await == "post" && said == ids(&old);
                 assert!(behind || said == ids(&plan), "{trip:?} {cuts}: {first:?}");
             }
@@ -937,7 +937,7 @@ async fn a_plan_is_replaced_only_while_all_it_was_proven_for_holds() {
         }
         assert_eq!(ids(&r.w.plan(o).await), old, "{change}");
         assert_eq!(r.plan_rev(o).await, "1", "{change}");
-        assert_eq!(r.recorded(o, &Layout::flat()).await, old, "{change}");
+        assert_eq!(r.recorded(o, &Layout::flat()), old, "{change}");
         assert!(r.w.has_safety(o));
     }
     assert_eq!(r.finish(o, &[0, 1]).await, "done");

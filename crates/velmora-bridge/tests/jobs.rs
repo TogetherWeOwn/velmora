@@ -616,16 +616,11 @@ async fn no_post_before_the_article_plan_record() {
         JobOutcome::Ack
     );
     assert_eq!(fx.server.posted_count().await, 3);
-    let record = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .expect("the record exists");
+    let record = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .expect("the record exists");
     assert_eq!(fx.extent(&o, "plan_rev").await, "1");
     assert_eq!(record.plan_rev, 1);
     let rows = record.rows(ArticleState::Planned).unwrap();
@@ -649,14 +644,9 @@ async fn no_post_before_the_article_plan_record() {
 
     let name = article_key(&o.extent);
     assert!(fx.bridge.safety.inner.corrupt(&name, |b| b[8] ^= 1));
-    let broken = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap();
+    let broken = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap();
     assert!(broken.record.is_none());
     assert_eq!(broken.unreadable, std::slice::from_ref(&name));
     let (_, extents) = fx
@@ -678,16 +668,11 @@ async fn no_post_before_the_article_plan_record() {
     .await
     .unwrap();
     assert!(written);
-    let again = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .unwrap();
+    let again = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .unwrap();
     assert_eq!(again.rows(ArticleState::Planned).unwrap().len(), 3);
 }
 

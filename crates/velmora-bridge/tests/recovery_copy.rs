@@ -3491,7 +3491,8 @@ async fn a_record_held_back_goes_on_after_the_plans_that_are_over_there() {
     let reads = Reads(&w.safety, RefCell::default());
     let counts = reads.pass(&w).await;
     assert_eq!((counts.pending, counts.copied), (1, 1));
-    assert_eq!(reads.of("m/"), ["m/art/x_0260"]);
+    let sent = ["m/art/x_0260"; 2];
+    assert_eq!(reads.of("m/"), sent, "before its put and after it");
     assert!(w.e2.get("m/art/x_0260").is_some());
 
     w.clock.advance_ms(PASS_INTERVAL_MS);
@@ -4499,8 +4500,7 @@ async fn a_hint_names_one_article_plan_and_nothing_else() {
     assert_eq!(time_at(&w, WANT_KEY).await, ms(NOW));
 }
 
-/// A plan that was replaced is stored again in both layouts. A restore
-/// reads the one its generation record is in.
+/// A plan that was replaced is stored again in both layouts.
 #[tokio::test(flavor = "current_thread")]
 async fn a_hint_makes_an_article_plan_equal_in_both_layouts() {
     let w = World::new();
@@ -5356,6 +5356,33 @@ async fn a_plan_of_the_other_layout_that_cannot_be_sent_holds_the_record_back() 
         w.clock.advance_ms(PASS_INTERVAL_MS);
         w.pass().await;
         assert!(put_at(w.e2, &plan) < put_at(w.e2, &record), "{record}");
+        assert!(w.e2.get(&record).is_some(), "{record}");
+    }
+}
+
+/// A new copy of an old object names an extent whose plan was replaced and
+/// whose hint was lost. A restore reads the flat record of the plan first.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_record_waits_for_the_plan_a_restore_reads() {
+    for record in [
+        generation(600_000, "_r"),
+        in_tenant(&generation(600_000, "_r")),
+    ] {
+        let w = World::new();
+        let names = ["m/art/x_1".to_string(), in_tenant("m/art/x_1")];
+        for name in &names {
+            w.record(name, b"the plan before").await;
+        }
+        assert!(queued_pass(&w, &w.copier(), UnixMs(NOW)).await.is_empty());
+        for name in &names {
+            w.record(name, b"the plan of today").await;
+        }
+        w.generation(&record, &["x_1"]).await;
+        w.clock.advance_ms(PASS_INTERVAL_MS);
+        let pass = UnixMs(NOW + PASS_INTERVAL_MS);
+        assert!(queued_pass(&w, &w.copier(), pass).await.is_empty());
+        let here = w.safety.stored(&names[0]).map(|blob| blob.bytes);
+        assert_eq!(w.e2.get(&names[0]), here, "{record}");
         assert!(w.e2.get(&record).is_some(), "{record}");
     }
 }

@@ -4176,7 +4176,9 @@ async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
         wipe(&rig);
         let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
         assert_eq!(report.article_plans, 1, "{report:?}");
-        assert_eq!(report.unreadable, [broken]);
+        // The flat record is read first, and the other one only after it.
+        let read = plan != Layout::flat();
+        assert_eq!(report.unreadable == [broken], read, "{report:?}");
     }
 }
 

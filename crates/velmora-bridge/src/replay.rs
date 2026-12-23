@@ -630,24 +630,18 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             }
             _ => 0,
         };
-        let wanted = names
+        let wanted = records
             .iter()
-            .zip(&records)
             .enumerate()
-            .flat_map(|(at, (listed, ids))| {
-                let skip = if at == 0 { skip } else { 0 };
-                ids.iter().skip(skip).map(move |id| (id, &listed.layout))
-            })
+            .flat_map(|(at, ids)| ids.iter().skip(if at == 0 { skip } else { 0 }))
             .take(extents);
         // Each answer is kept by `keep` and dropped inside its read, so
         // the ordered queue holds nothing outside the byte budget.
-        stream::iter(
-            wanted.map(|(id, layout)| self.probe_replay_extent(keep, id, layout).map(drop)),
-        )
-        .buffered(STORE_READS)
-        .take_while(|_| std::future::ready(!store.full()))
-        .count()
-        .await
+        stream::iter(wanted.map(|id| self.probe_replay_extent(keep, id).map(drop)))
+            .buffered(STORE_READS)
+            .take_while(|_| std::future::ready(!store.full()))
+            .count()
+            .await
     }
 
     async fn read_segments(
@@ -678,17 +672,16 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         &self,
         store: &S,
         extent: &ExtentId,
-        layout: &Layout,
     ) -> Result<(bool, PlanRead)> {
         let key = extent.safety_key();
         if !self.cfg.replay_read_ahead {
             let pinned = store.head(&key).await?.is_some();
-            let plan = read_article_plan(store, &self.kek, extent, layout).await?;
+            let plan = read_article_plan(store, &self.kek, extent).await?;
             return Ok((pinned, plan));
         }
         let (pinned, plan) = future::try_join(
             store.head(&key),
-            read_article_plan(store, &self.kek, extent, layout),
+            read_article_plan(store, &self.kek, extent),
         )
         .await?;
         Ok((pinned.is_some(), plan))
@@ -822,7 +815,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     StoredGeneration::Single(m) => m.extent(index),
                     StoredGeneration::Segmented(head) => head.extent(&run[index - first]),
                 }?;
-                let found = self.probe_replay_extent(store, &row.id, layout).await?;
+                let found = self.probe_replay_extent(store, &row.id).await?;
                 Ok::<_, BridgeError>((row, found))
             }))
             .buffered(reads_at_once));

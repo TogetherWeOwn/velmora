@@ -1526,30 +1526,17 @@ pub struct PlanRead {
     pub unreadable: Vec<String>,
 }
 
-/// The plan record at `name`; `None` also for one that does not open or is
-/// of another extent.
-pub(crate) async fn read_plan_record<B: BlobStore, K: Kek>(
-    safety: &B,
-    kek: &K,
-    name: &str,
-    extent: &ExtentId,
-) -> Result<Option<ArticleManifest>> {
-    match read::<B, K, ArticleManifest>(safety, kek, name).await {
-        Err(BridgeError::Blob(e)) => Err(BridgeError::Blob(e)),
-        Err(_) => Ok(None),
-        Ok(found) => Ok(found.filter(|r| r.extent_id == extent.as_str())),
-    }
-}
-
+/// The flat plan record, or the tenant one where that is missing or does
+/// not open. They differ when a call that stores a plan again ended between
+/// the two. It stores the flat one first, so that one is right. Revisions
+/// do not tell: an undo puts back the plan with the lower one.
 pub async fn read_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     extent: &ExtentId,
-    first: &Layout,
 ) -> Result<PlanRead> {
     let mut found = PlanRead::default();
-    let others = Layout::all().into_iter().filter(|l| l != first);
-    for layout in std::iter::once(first.clone()).chain(others) {
+    for layout in Layout::all() {
         let name = layout.article_key(extent);
         match read::<B, K, ArticleManifest>(safety, kek, &name).await {
             Ok(Some(a)) if a.extent_id == extent.as_str() => {
