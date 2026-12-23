@@ -7,8 +7,6 @@ import { FakeD1, FakeEmail } from "./d1.js";
 import * as store from "../src/store.js";
 const { DAY, HOUR, unsentEvents } = store;
 
-// Only the runtime-supplied base class is a stub. Invoke the named export from
-// the actual Wrangler main module, with SQLite and the existing email fixture.
 register(new URL("./worker-module-loader.js", import.meta.url));
 const main = /^main = "([^"]+)"$/m.exec(readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8"))[1];
 const { default: worker, MailAlerts } = await import(new URL(`../${main}`, import.meta.url).href);

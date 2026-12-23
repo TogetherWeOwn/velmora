@@ -1,12 +1,3 @@
-//! Runtime-agnostic core of the velmora S3 bridge.
-//!
-//! The service is generic over the ports in [`ports`] (catalogue SQL, blob
-//! stores, NNTP, job queue, clock, KEK), so the same code runs in the
-//! Cloudflare Worker and in native tests (`testkit` feature).
-//!
-//! Contract modules (`types`, `ports`, `config`, `testkit`, the migration)
-//! are frozen; every other module belongs to one build lane.
-
 pub mod articles;
 pub mod audit;
 pub mod config;
@@ -16,6 +7,7 @@ pub mod entry;
 pub mod fanout;
 pub mod fetch;
 pub mod gate;
+pub mod gc_full;
 pub mod hashstate;
 pub mod hosts;
 pub mod hotctl;
@@ -39,6 +31,7 @@ pub mod probe;
 pub mod reassign;
 pub mod recovery;
 pub mod remote;
+pub mod replan;
 pub mod replay;
 pub mod scrub;
 pub mod service;

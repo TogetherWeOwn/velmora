@@ -43,7 +43,6 @@ class TestShred(unittest.TestCase):
             {"inventory": offsite_versions, "delete": [0, 1, 2]},
         ]
 
-        # A previous attempt removed the first store and one old version.
         primary.delete(source)
         offsite.delete(offsite_versions[0])
         apply([primary, offsite], proof)
@@ -99,7 +98,7 @@ class TestShred(unittest.TestCase):
             closed = False
 
             def __enter__(self):
-                return object()  # The SDK context exposes the raw connection body.
+                return object()
 
             def iter_chunks(self, chunk_size):
                 return iter([b"sealed ", b"record"])

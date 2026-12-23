@@ -93,49 +93,25 @@ use crate::ports::{BlobStore, Catalog, Guard, Kek};
 use crate::recovery::{read, valid_key_id, write, OWNER_CHANGE_PREFIX};
 use crate::types::{BridgeError, BucketId, Result, UnixMs};
 
-/// The owner of everything the admin API creates, and the owner a
-/// reassignment may move objects back to.
 pub const ADMIN_OWNER: &str = "admin";
-/// Buckets one call moves at most.
 pub const MAX_ASSIGN_BUCKETS: usize = 32;
-/// Access keys one call moves at most.
 pub const MAX_ASSIGN_KEYS: usize = 32;
-/// `meta` row of the sequence number of the last committed owner change.
 pub const SEQ_KEY: &str = "owner_change_seq";
-/// `meta` rows that log each committed owner change, by the part of its
-/// record name after the prefix.
 const COMMIT_KEY_PREFIX: &str = "owner_change:";
-/// `meta` rows of withdrawals whose record is not stored withdrawn yet,
-/// by the same part of the name. The next call finishes them.
 pub const VOID_KEY_PREFIX: &str = "owner_change_void:";
-/// The first key after every [`VOID_KEY_PREFIX`] key.
 pub const VOID_KEY_END: &str = "owner_change_void;";
 
-/// Format version of the record.
 const RECORD_VERSION: u32 = 1;
-/// Commit attempts one call makes while other owner changes commit
-/// first.
 const ATTEMPTS: u32 = 4;
-/// Pending records one listing reads: those newer than the last commit.
 const PENDING_PAGE: u32 = 100;
-/// Listings of pending records one call makes at most.
 const PENDING_PAGES: u32 = 10;
-/// Hex digits of the request digest in a record name.
 const REQUEST_HEX: usize = 24;
-/// Hex digits of the nonce in a record name.
 const NONCE_HEX: usize = 16;
-/// The largest sequence number a record name holds (16 digits).
 const MAX_SEQ: i64 = 9_999_999_999_999_999;
 
 /// Domain of the request digest. Never changed: names depend on it.
 const REQUEST_DOMAIN: &[u8] = b"velmora owner change v1\n";
 
-// ---------------------------------------------------------------------------
-// Inputs
-// ---------------------------------------------------------------------------
-
-/// An owner a reassignment takes: [`ADMIN_OWNER`], or a tenant id (`t_`
-/// and 16 lowercase hex digits, not all zero).
 pub fn valid_owner(owner: &str) -> bool {
     owner == ADMIN_OWNER
         || owner.strip_prefix("t_").is_some_and(|s| {
@@ -159,28 +135,16 @@ fn valid_bucket_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-// ---------------------------------------------------------------------------
-// Records
-// ---------------------------------------------------------------------------
-
-/// `m/oc/<seq>_<request>_<nonce>`: the buckets and keys named here are
-/// given to `owner`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerChange {
     pub v: u32,
-    /// Order among owner changes; also in the name.
     pub seq: i64,
     pub owner: String,
-    /// Bucket ids, sorted, without repeats.
     pub buckets: Vec<String>,
-    /// Access key ids, sorted, without repeats.
     pub keys: Vec<String>,
     pub drop_other_grants: bool,
-    /// When the record was stored first.
     pub at: i64,
-    /// The transaction was refused and can never commit: a replay
-    /// skips the record.
     pub withdrawn: bool,
 }
 
@@ -203,7 +167,6 @@ impl OwnerChange {
         }
     }
 
-    /// The digest that names the request in record names.
     fn request(&self) -> String {
         request_digest(
             &self.owner,
@@ -252,8 +215,6 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// The parts of a record name: sequence number and request digest.
-/// `None` for a name that is not one.
 pub fn parse_record_name(name: &str) -> Option<(i64, &str)> {
     let rest = name.strip_prefix(OWNER_CHANGE_PREFIX)?;
     let mut parts = rest.split('_');
@@ -269,15 +230,11 @@ pub fn parse_record_name(name: &str) -> Option<(i64, &str)> {
     Some((seq.parse().ok()?, request))
 }
 
-/// The `meta` row that marks an unfinished withdrawal of the record
-/// `name`.
 pub fn void_key(name: &str) -> String {
     let suffix = name.strip_prefix(OWNER_CHANGE_PREFIX).unwrap_or(name);
     format!("{VOID_KEY_PREFIX}{suffix}")
 }
 
-/// The record name a withdrawal mark is of; `None` for a key that is
-/// not one.
 pub fn void_record(key: &str) -> Option<String> {
     let name = format!(
         "{OWNER_CHANGE_PREFIX}{}",
@@ -290,15 +247,10 @@ fn record_name(seq: i64, request: &str, nonce: &str) -> String {
     format!("{OWNER_CHANGE_PREFIX}{seq:016}_{request}_{nonce}")
 }
 
-/// The listing place after every record of sequence number `seq`: the
-/// records listed from it are those of a higher one.
 fn after_seq(seq: i64) -> String {
     format!("{OWNER_CHANGE_PREFIX}{:016}_~", seq.clamp(0, MAX_SEQ))
 }
 
-/// Proof that an owner change record is stored under its name. Only
-/// this module makes one: after storing the record, or after reading
-/// it back. The catalogue applies an owner change only against it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerChangeRecorded {
     name: String,
@@ -306,7 +258,6 @@ pub struct OwnerChangeRecorded {
 }
 
 impl OwnerChangeRecorded {
-    /// The record's blob key.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -328,12 +279,10 @@ impl OwnerChangeRecorded {
     pub fn withdrawn(&self) -> bool {
         self.record.withdrawn
     }
-    /// The `meta` row that marks an unfinished withdrawal of it.
     pub fn void_key(&self) -> String {
         void_key(&self.name)
     }
 
-    /// The `meta` row that logs the commit of this owner change.
     pub fn commit_key(&self) -> String {
         let suffix = self
             .name
@@ -342,8 +291,6 @@ impl OwnerChangeRecorded {
         format!("{COMMIT_KEY_PREFIX}{suffix}")
     }
 
-    /// A proof without a record, for catalogue tests. Never compiled
-    /// into the Worker.
     #[cfg(feature = "testkit")]
     pub fn for_test(
         seq: i64,
@@ -373,8 +320,6 @@ impl OwnerChangeRecorded {
     }
 }
 
-/// The records belong to no one bucket: the descriptive metadata says
-/// "-", as for a revocation.
 fn no_bucket() -> BucketId {
     BucketId::new("-")
 }
@@ -389,9 +334,6 @@ async fn store<B: BlobStore, K: Kek>(
     write(safety, kek, name, &no_bucket(), "-", record).await
 }
 
-/// Reads the record stored under `name`; `None` when there is none. One
-/// that does not open (it is sealed to its own name), does not parse,
-/// or does not match its name is an error.
 pub async fn read_owner_change<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -412,18 +354,11 @@ pub async fn read_owner_change<B: BlobStore, K: Kek>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// The call
-// ---------------------------------------------------------------------------
-
-/// A reassignment as the admin route resolved it.
 #[derive(Clone, Debug)]
 pub struct Plan {
     owner: String,
-    /// `(id, name)` of each bucket, in id order, without repeats.
     buckets: Vec<(BucketId, String)>,
     bucket_ids: Vec<String>,
-    /// Access key ids, sorted, without repeats.
     keys: Vec<String>,
     drop_other_grants: bool,
 }
@@ -463,16 +398,12 @@ impl Plan {
         })
     }
 
-    /// The new owner.
     pub fn owner(&self) -> &str {
         &self.owner
     }
-    /// `(id, name)` of each bucket, in id order, without repeats: the
-    /// list the checks and the record are made from. Fixed once made.
     pub fn buckets(&self) -> &[(BucketId, String)] {
         &self.buckets
     }
-    /// Access key ids, sorted, without repeats.
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
@@ -490,43 +421,25 @@ impl Plan {
     }
 }
 
-/// A grant that would cross owners after the call: the key and the
-/// bucket's name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrossGrant {
     pub access_key_id: String,
     pub bucket: String,
 }
 
-/// How a reassignment ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Assigned {
-    /// The catalogue holds the result (now, or already before the call).
-    /// `committed`: this call's transaction committed it. The route raises
-    /// the rollback stamp before the answer either way (see the module
-    /// docs, Rollback).
-    Done {
-        committed: bool,
-    },
-    /// A bucket of the plan is gone, or holds its name under another id.
+    Done { committed: bool },
     NoSuchBucket,
     NoSuchAccessKey,
-    /// Keys of the plan hold these grants on buckets of other owners,
-    /// and `drop_other_grants` was not set. Nothing was written.
     CrossGrants(Vec<CrossGrant>),
-    /// Other owner changes kept committing first, a replay began, or the
-    /// catalogue refused a write. The outcome is not known: the move may
-    /// be committed already, or a replay may apply its record. Send the
-    /// same call again until it answers.
     Busy,
 }
 
-/// What the catalogue holds of the plan's objects.
 struct Check {
     missing_bucket: bool,
     missing_key: bool,
     crossing: Vec<CrossGrant>,
-    /// Every object has the owner and no grant crosses owners.
     applied: bool,
 }
 
@@ -566,15 +479,6 @@ async fn check<C: Catalog>(catalog: &C, plan: &Plan) -> Result<Check> {
     Ok(out)
 }
 
-/// Moves the plan's buckets and keys to its owner: the record first,
-/// then one catalogue transaction ([`Catalog::assign_owner`]). See the
-/// module docs for the order, the retry and what a record means. An
-/// error leaves the outcome unknown; repeat the call.
-///
-/// `stamp` is the rollback stamp counter the caller found level with
-/// the stamp objects (`Bridge::stamp_checked`): every batch that commits
-/// or withdraws is held to it, so a catalogue restored to an earlier
-/// point since then changes nothing.
 pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -585,14 +489,9 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
 ) -> Result<Assigned> {
     let request = plan.request();
     for _ in 0..ATTEMPTS {
-        // No record and no withdrawal while the catalogue refuses every
-        // write.
         if catalog.is_frozen() {
             return Ok(Assigned::Busy);
         }
-        // One view of the catalogue: the checks read each bucket and key
-        // on their own, so they are made again when an owner change
-        // committed (or was settled) between them.
         let before = catalog.owner_change_seq().await?;
         let found = check(catalog, plan).await?;
         let committed = catalog.owner_change_seq().await?;
@@ -603,22 +502,10 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
         let refused = found.missing_bucket
             || found.missing_key
             || (!found.crossing.is_empty() && !plan.drop_other_grants);
-        // The newest pending record, if it is of this request (a call of
-        // it that failed before the catalogue answered), is committed
-        // instead of storing another one, when this call commits at
-        // all. One below another pending record is not: that one is
-        // withdrawn first, which leaves the older one below the last
-        // commit.
         let newest = live.iter().rev().find(|r| r.seq() > committed);
         let keep = newest
             .filter(|r| !refused && !found.applied && r.record.same_request(plan))
             .map(|r| r.name.clone());
-        // Every other record that a replay would apply is withdrawn
-        // before this call answers or stores its own: the catalogue
-        // never committed them, and this call does not. First those the
-        // catalogue holds a mark of (every record has one from before
-        // its put until its commit or withdrawal, wherever its sequence
-        // number lies), then those the listing found.
         let Some(done) =
             finish_withdrawals(catalog, safety, kek, keep.as_deref(), now, stamp).await?
         else {
@@ -647,9 +534,6 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
         let change = match keep.and_then(|k| live.into_iter().find(|r| r.name == k)) {
             Some(r) => r,
             None => {
-                // Above the last commit, and above every record that was
-                // pending (each withdrawal raised the sequence number to
-                // its own).
                 let floor = catalog.owner_change_seq().await?;
                 let seq = now.0.max(floor.saturating_add(1));
                 if seq > MAX_SEQ {
@@ -682,34 +566,20 @@ pub async fn assign<C: Catalog, B: BlobStore, K: Kek>(
         match catalog.assign_owner(&change, stamp).await? {
             Guard::Applied(()) => return Ok(Assigned::Done { committed: true }),
             Guard::Lost => {
-                // Committed after all: by a repeated call of the same
-                // request, or by a replay that began after the record was
-                // stored. The answer says so.
                 match withdraw(catalog, safety, kek, &change, now, stamp).await? {
                     Withdrawal::Committed => return Ok(Assigned::Done { committed: false }),
-                    // A replay began: the record stays, and the replay
-                    // may apply it; the answer says to send the call
-                    // again, which then finds it done.
                     Withdrawal::Refused => return Ok(Assigned::Busy),
                     Withdrawal::Withdrawn => {}
                 }
                 if catalog.restore_pending().await? {
                     return Ok(Assigned::Busy);
                 }
-                // Checked again at the top: what refused it decides.
             }
         }
     }
     Ok(Assigned::Busy)
 }
 
-/// The records a replay would apply that are at or above the last
-/// commit and whose commit is not logged: calls that failed before the
-/// catalogue answered, since then, and a record at the last commit
-/// whose withdrawal was cut short. A record whose call failed below a
-/// commit that overtook it is not among them; the catalogue's mark of
-/// it is ([`finish_withdrawals`]). One that does not open is left out:
-/// a replay cannot apply it either.
 async fn live_records<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -750,7 +620,6 @@ async fn live_records<C: Catalog, B: BlobStore, K: Kek>(
     ))
 }
 
-/// Marks one call looks at, a page at a time.
 const VOID_PAGE: u32 = 100;
 
 /// How long a mark whose record is not stored is kept: its put may
@@ -758,15 +627,6 @@ const VOID_PAGE: u32 = 100;
 /// call (a Worker request ends long before).
 pub const ORPHAN_MARK_MS: i64 = 60 * 60 * 1000;
 
-/// Withdraws every record the catalogue holds a mark of, except `keep`:
-/// records whose call failed before the catalogue answered, and
-/// withdrawals that were cut short. A mark is written before a record
-/// is put and removed in the batch that commits it, and after its
-/// withdrawal is stored. A mark whose record is not there (yet) stays
-/// until it is older than [`ORPHAN_MARK_MS`]; then the sequence number
-/// is raised past it, so nothing can commit that record, and the mark
-/// goes. Answers the names it withdrew; `None` when the catalogue
-/// refused a withdrawal (a replay began, or it is behind the stamp).
 async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -787,7 +647,6 @@ async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
                 Ok(Some(r)) if !r.record.withdrawn => {
                     match withdraw(catalog, safety, kek, &r, now, stamp).await? {
                         Withdrawal::Withdrawn => {}
-                        // Its commit is logged: the mark is a leftover.
                         Withdrawal::Committed => catalog.owner_change_void_done(name).await?,
                         Withdrawal::Refused => return Ok(None),
                     }
@@ -800,10 +659,6 @@ async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
                 // Its put may still land: the next call looks again.
                 Ok(None) => {}
                 Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                // One that does not open now may open later (its KEK
-                // version is loaded again): the mark stays, and a call
-                // then withdraws it. A replay reports it and applies
-                // nothing of it meanwhile.
                 Err(_) => {}
             }
         }
@@ -815,24 +670,12 @@ async fn finish_withdrawals<C: Catalog, B: BlobStore, K: Kek>(
     Err(BridgeError::Invalid("too many owner change marks"))
 }
 
-/// How a withdrawal ended.
 enum Withdrawal {
-    /// The record is withdrawn: it never committed and never will.
     Withdrawn,
-    /// It committed before it could be withdrawn: by a repeated call of
-    /// the same request, or by a replay. It stands.
     Committed,
-    /// The catalogue refused the settle (a replay is under way, or it is
-    /// behind the stamp): nothing changed, and the call stops with
-    /// `Busy`. The record stays as it was; a replay may apply it.
     Refused,
 }
 
-/// Makes the change impossible to commit and, unless it committed
-/// before, marks its record withdrawn. Idempotent: the catalogue first
-/// raises the sequence number to the record's, so no transaction and no
-/// replay can commit it afterwards, and keeps its mark, from which the
-/// next call finishes if the record cannot be stored now.
 async fn withdraw<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -844,7 +687,6 @@ async fn withdraw<C: Catalog, B: BlobStore, K: Kek>(
     match catalog.owner_change_settle(change, now, stamp).await? {
         Some(true) => return Ok(Withdrawal::Committed),
         Some(false) => {}
-        // Nothing was written; a replay may have committed it already.
         None if catalog.owner_change_logged(change).await? => return Ok(Withdrawal::Committed),
         None => return Ok(Withdrawal::Refused),
     }

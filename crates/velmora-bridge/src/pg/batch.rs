@@ -56,8 +56,6 @@ impl Prepared {
         if self.statement.text == REJECT_BIND_SQL {
             use tokio_postgres::types::{ToSql, Type};
             let invalid = (&RejectBind as &(dyn ToSql + Sync), Type::INT8);
-            // Fail in the real driver's pre-enqueue encoder, not a mock
-            // future. All normally prepared catalogue values are infallible.
             return client
                 .query_typed(&self.statement.text, &[invalid])
                 .await
@@ -82,7 +80,6 @@ impl Prepared {
         let changed = stream
             .rows_affected()
             .map(|count| if self.statement.select { 0 } else { count });
-        // Only the transport comparison reads tags: no copy elsewhere.
         #[cfg(feature = "testkit-pg")]
         let tag = stream.command_tag().map(str::to_owned);
         #[cfg(not(feature = "testkit-pg"))]
@@ -118,7 +115,6 @@ impl tokio_postgres::types::ToSql for RejectBind {
 pub(super) struct Reply {
     rows: Vec<Row>,
     changed: Option<u64>,
-    /// The command tag, for comparing the two transports in tests.
     #[cfg_attr(not(feature = "testkit-pg"), allow(dead_code))]
     tag: Option<String>,
 }
@@ -139,10 +135,22 @@ impl Reply {
     }
 }
 
-/// The prelude statements: BEGIN, four `SET LOCAL`s and, unless the
-/// negative-control test build disabled it, the W1 lock.
-pub(super) fn prelude_statements(lock_key: Option<i64>) -> usize {
-    PRELUDE.len() + usize::from(lock_key.is_some())
+/// What a write transaction locks before its first statement.
+#[derive(Clone, Copy)]
+pub(super) enum Lock {
+    /// The catalogue's writer lock (W1), by its key.
+    Writer(i64),
+    /// One table, against every other write of it. Those under W1 or no lock
+    /// take ROW EXCLUSIVE on it, which this mode conflicts with.
+    Table(&'static str),
+}
+
+fn lock_table(table: &str) -> String {
+    format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+}
+
+pub(super) fn prelude_statements(lock: Option<Lock>) -> usize {
+    PRELUDE.len() + usize::from(lock.is_some())
 }
 
 /// The prelude of the single-Sync transport, one statement each. The app
@@ -159,15 +167,19 @@ const PRELUDE: [&str; 5] = [
 
 const LOCK: &str = "SELECT pg_advisory_xact_lock($1::bigint)";
 
-pub(super) fn prelude(lock_key: Option<i64>) -> String {
+pub(super) fn prelude(lock: Option<Lock>) -> String {
     // The app role defaults to read-only. If a proxy drops this prelude,
     // later extended requests must not autocommit writes on that role.
     let mut start = PRELUDE.join("; ");
-    if let Some(key) = lock_key {
-        // This is the only variable in the prelude and is an i64, not SQL text.
-        use std::fmt::Write;
-        write!(start, "; SELECT pg_advisory_xact_lock({key}::bigint)")
-            .expect("writing to a String does not fail");
+    match lock {
+        Some(Lock::Writer(key)) => {
+            start.push_str(&format!("; SELECT pg_advisory_xact_lock({key}::bigint)"));
+        }
+        Some(Lock::Table(table)) => {
+            start.push_str("; ");
+            start.push_str(&lock_table(table));
+        }
+        None => {}
     }
     start
 }
@@ -181,8 +193,6 @@ async fn control(client: &Client, sql: &str) -> Result<()> {
         .map_err(error::without_guard)
 }
 
-/// Where a write transaction's first error happened, for comparing the two
-/// transports in tests. Not used otherwise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorPosition {
     Prelude,
@@ -196,9 +206,6 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Test builds only. Called right before a transaction returns its error,
-/// after its last await, so no other future on the thread can run between
-/// this and the caller reading it.
 #[cfg(feature = "testkit-pg")]
 fn set_error_position(position: ErrorPosition) {
     ERROR_POSITION.with(|p| p.set(Some(position)));
@@ -207,14 +214,11 @@ fn set_error_position(position: ErrorPosition) {
 #[cfg(not(feature = "testkit-pg"))]
 fn set_error_position(_: ErrorPosition) {}
 
-/// The position of the last write transaction error on this thread, taken.
 #[cfg(feature = "testkit-pg")]
 pub(super) fn take_error_position() -> Option<ErrorPosition> {
     ERROR_POSITION.with(std::cell::Cell::take)
 }
 
-/// The statement that ends a transaction that succeeded. Only the
-/// transport comparison tests end with ROLLBACK.
 pub(super) const COMMIT: &str = "COMMIT";
 
 /// The largest single-Sync request. The driver encodes the whole request
@@ -226,9 +230,7 @@ pub(super) const COMMIT: &str = "COMMIT";
 /// has the same statements and binds.
 pub const MAX_SINGLE_SYNC_BYTES: usize = 16 * 1024 * 1024;
 
-/// The encoded size of the single-Sync request: Parse, Bind, Describe and
-/// Execute per statement (unnamed, binary results), then one Sync.
-pub(super) fn single_sync_bytes(lock_key: Option<i64>, prepared: &[Prepared], end: &str) -> usize {
+pub(super) fn single_sync_bytes(lock: Option<Lock>, prepared: &[Prepared], end: &str) -> usize {
     fn statement(text: usize, params: usize, bytes: usize) -> usize {
         let parse = 1 + 4 + 1 + text + 1 + 2 + 4 * params;
         let bind = 1 + 4 + 1 + 1 + 2 + 2 * params + 2 + 4 * params + bytes + 2 + 2;
@@ -240,9 +242,11 @@ pub(super) fn single_sync_bytes(lock_key: Option<i64>, prepared: &[Prepared], en
         .sum::<usize>()
         + statement(end.len(), 0, 0)
         + 5;
-    if lock_key.is_some() {
-        total += statement(LOCK.len(), 1, 8);
-    }
+    total += match lock {
+        Some(Lock::Writer(_)) => statement(LOCK.len(), 1, 8),
+        Some(Lock::Table(table)) => statement(lock_table(table).len(), 0, 0),
+        None => 0,
+    };
     for p in prepared {
         let (params, bytes) = p.values.wire_size();
         total = total.saturating_add(statement(p.statement.text.len(), params, bytes));
@@ -254,8 +258,6 @@ std::thread_local! {
     static OVERSIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Write transactions on this thread that exceeded
-/// [`MAX_SINGLE_SYNC_BYTES`] and used the one-Sync-per-statement transport.
 pub fn oversize_fallbacks() -> u64 {
     OVERSIZE.with(std::cell::Cell::get)
 }
@@ -263,7 +265,7 @@ pub fn oversize_fallbacks() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn transaction(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     write_tx: WriteTx,
     prepared: &[Prepared],
     collect_rows: bool,
@@ -272,7 +274,7 @@ pub(super) async fn transaction(
     on_oversize: Option<fn(usize)>,
 ) -> Result<Vec<Reply>> {
     let write_tx = if write_tx == WriteTx::SingleSync
-        && single_sync_bytes(lock_key, prepared, end) > MAX_SINGLE_SYNC_BYTES
+        && single_sync_bytes(lock, prepared, end) > MAX_SINGLE_SYNC_BYTES
     {
         OVERSIZE.with(|n| n.set(n.get() + 1));
         if let Some(hook) = on_oversize {
@@ -283,15 +285,12 @@ pub(super) async fn transaction(
         write_tx
     };
     match write_tx {
-        WriteTx::Pipeline => pipelined(client, lock_key, prepared, collect_rows, record, end).await,
+        WriteTx::Pipeline => pipelined(client, lock, prepared, collect_rows, record, end).await,
         WriteTx::SingleSync => {
-            match single_sync(client, lock_key, prepared, collect_rows, record, end).await {
+            match single_sync(client, lock, prepared, collect_rows, record, end).await {
                 Ok(replies) => Ok(replies),
                 Err((sent, position, err)) => {
                     if sent {
-                        // W1 is released when the error aborts the transaction;
-                        // this returns the origin connection clean. Its outcome
-                        // changes nothing: the connection is dropped next.
                         let _ = client.simple_query("ROLLBACK").await;
                     }
                     if let Some(position) = position {
@@ -320,12 +319,9 @@ pub(super) fn message_error(
     status: Option<u8>,
 ) -> BridgeError {
     let Some((code, constraint)) = server else {
-        // EOF, connection loss, or a protocol error: unknown outcome.
         return error::statement_failed();
     };
     if done == 0 {
-        // Before BEGIN completed. Hyperdrive's 58000 is a known refusal
-        // only once it is shown to precede forwarding of a Sync group.
         return if code == "58000" && error::SINGLE_SYNC_58000_BEFORE_FORWARD {
             error::overloaded()
         } else {
@@ -333,37 +329,27 @@ pub(super) fn message_error(
         };
     }
     if done >= prelude + n || !error::server_statement_code(code) {
-        // The COMMIT position is classed exactly as a COMMIT failure on the
-        // typed transport. A code no statement raises is unknown too.
         return error::statement_failed();
     }
     if status != Some(b'E') {
-        // Only the server's own ReadyForQuery in a failed transaction shows
-        // that it skipped the rest, COMMIT included. Without it (the reply
-        // ended, or a pooler said idle) the write may have committed.
         return error::statement_failed();
     }
     let class = error::classify(code, constraint);
     if done < prelude {
-        // A prelude statement is never a guard refusal.
         error::without_guard(class)
     } else {
         class
     }
 }
 
-/// The whole transaction as one request with one Sync. `Err((sent, _, _))`
-/// says whether anything reached the connection (an encode error or a
-/// closed connection sends nothing) and where the first error was.
 async fn single_sync(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     prepared: &[Prepared],
     collect_rows: bool,
     _record: bool,
     end: &'static str,
 ) -> core::result::Result<Vec<Reply>, (bool, Option<ErrorPosition>, BridgeError)> {
-    let key = lock_key.unwrap_or_default();
     let mut stmts: Vec<PipelineStatement<'_>> = PRELUDE
         .iter()
         .map(|query| PipelineStatement {
@@ -371,14 +357,23 @@ async fn single_sync(
             params: Vec::new(),
         })
         .collect();
-    if lock_key.is_some() {
-        stmts.push(PipelineStatement {
+    let table_lock;
+    match &lock {
+        Some(Lock::Writer(key)) => stmts.push(PipelineStatement {
             query: LOCK,
-            params: vec![(&key as &(dyn ToSql + Sync), Type::INT8)],
-        });
+            params: vec![(key as &(dyn ToSql + Sync), Type::INT8)],
+        }),
+        Some(Lock::Table(table)) => {
+            table_lock = lock_table(table);
+            stmts.push(PipelineStatement {
+                query: &table_lock,
+                params: Vec::new(),
+            });
+        }
+        None => {}
     }
     let prelude = stmts.len();
-    debug_assert_eq!(prelude, prelude_statements(lock_key));
+    debug_assert_eq!(prelude, prelude_statements(lock));
     stmts.extend(prepared.iter().map(|p| PipelineStatement {
         query: &p.statement.text,
         params: p.values.typed().collect(),
@@ -395,8 +390,6 @@ async fn single_sync(
     if let Some((done, err)) = outcome.error {
         #[cfg(feature = "pg-test-record")]
         if _record {
-            // As the typed transport records: every statement that ran,
-            // including the one that failed.
             let ran = (done + 1).saturating_sub(prelude).min(n);
             prepared[..ran].iter().for_each(Prepared::record);
         }
@@ -416,8 +409,6 @@ async fn single_sync(
             message_error(server, done, prelude, n, outcome.status),
         ));
     }
-    // Committed only if every statement completed, the last with exactly
-    // the end tag, and the session is out of the transaction.
     let mut replies = outcome.replies;
     if replies.len() != prelude + n + 1
         || replies.last().map(|r| r.tag.as_str()) != Some(end)
@@ -447,13 +438,13 @@ async fn single_sync(
 
 async fn pipelined(
     client: &Client,
-    lock_key: Option<i64>,
+    lock: Option<Lock>,
     prepared: &[Prepared],
     collect_rows: bool,
     record: bool,
     end: &'static str,
 ) -> Result<Vec<Reply>> {
-    let start = prelude(lock_key);
+    let start = prelude(lock);
     let begin = async {
         client
             .simple_query(&start)
@@ -553,9 +544,6 @@ where
 
 #[cfg(all(feature = "testkit-pg", not(target_arch = "wasm32")))]
 impl Reply {
-    /// Check the count and run the real decoder before offering the native
-    /// test session for reuse. The caller still owns the reply; ordinary
-    /// exec/batch replies have no collected rows.
     pub(super) fn can_recycle(&self) -> bool {
         self.changed().is_ok()
             && self

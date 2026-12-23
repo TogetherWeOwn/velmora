@@ -1,6 +1,3 @@
-//! S7 RED: forced-401 fixture must surface the documented
-//! `provider_auth_expired` code, never credential material.
-
 use velmora::error::{Error, PROVIDER_AUTH_EXPIRED_CODE};
 
 #[test]
@@ -36,9 +33,6 @@ fn auth_failed_display_hides_server_detail_and_secrets() {
 
 #[test]
 fn no_permission_redacts_text_and_is_not_an_auth_failure() {
-    // 502 replies are drawn from the same AUTHINFO exchange as 481: the
-    // text must be redacted, but the code must NOT trigger re-auth (502
-    // also means service unavailable).
     let secret_password = "s3cret-provider-password";
     let err = Error::NoPermission(format!("502 denied for {secret_password}"));
     for rendered in [err.to_string(), format!("{err:?}")] {
@@ -61,8 +55,6 @@ fn no_permission_redacts_text_and_is_not_an_auth_failure() {
 
 #[test]
 fn auth_failed_debug_hides_server_detail_and_secrets() {
-    // `{:?}` is what tracing/dbg!/assert messages print: it must redact the
-    // server reply text exactly like Display does.
     let secret_password = "s3cret-provider-password";
     let err = Error::AuthFailed(format!("481 bad login for {secret_password}"));
     let rendered = format!("{err:?}");

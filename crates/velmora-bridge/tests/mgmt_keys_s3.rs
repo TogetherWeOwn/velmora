@@ -1,8 +1,3 @@
-//! A key made by `POST /v1/tenants/{t}/keys` on the S3 path: it works on
-//! its tenant's bucket with the secret of the create answer, and once
-//! revoked by `DELETE …/keys/{k}` its next request fails, a presigned URL
-//! made from it before the revoke too.
-
 mod service_support;
 
 use futures_util::{stream, StreamExt};
@@ -81,9 +76,7 @@ async fn mgmt(
     .answer
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
-    let rig = rig_selected();
+async fn seed_tenant(rig: &Rig) {
     rig.bridge
         .catalog
         .sql
@@ -95,6 +88,12 @@ async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
+    let rig = rig_selected();
+    seed_tenant(&rig).await;
     let bucket = rig.bucket_owned(BUCKET, true, T).await;
     let other = rig.bucket_owned(OTHER_BUCKET, true, T).await;
 
@@ -115,7 +114,6 @@ async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
     let id = made["id"].as_str().unwrap();
     let signer = Signer::new(id, made["secret_access_key"].as_str().unwrap());
 
-    // The key works, with exactly its grants.
     rig.put(&signer, BUCKET, OBJECT, b"tenant photo")
         .await
         .expect(200);
@@ -125,7 +123,6 @@ async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
     let now = rig.now();
     let object = path(BUCKET, OBJECT);
     rig.send(presign(&signer, now, &object)).await.expect(200);
-    // Presigned before the revoke, redeemed after it.
     let presigned = presign(&signer, now, &object);
     let presigned_head = presign_request(&signer, now, Method::Head, &object, &[], HOST);
 
@@ -153,30 +150,15 @@ async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
     rig.send(presigned_head).await.expect(403);
 }
 
-/// A key of the tenant that the management plane never wrote a row for
-/// (moved in by an assignment, or made outside the plane), revoked by
-/// `DELETE /_admin/keys/<id>`: the plane answers it as revoked, and a
-/// repeated revoke as `204`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
     const AKID: &str = "AKVLMOVEDIN000000001";
     let rig = rig_selected();
-    rig.bridge
-        .catalog
-        .sql
-        .inner
-        .fixture_exec(
-            "INSERT INTO tenants(id, external_ref, created_at_ms, updated_at_ms) \
-             VALUES (?1, 'workspace-a', 1, 1)",
-            &[SqlValue::Text(T.into())],
-        )
-        .await
-        .unwrap();
+    seed_tenant(&rig).await;
     let bucket = rig.bucket_owned(BUCKET, true, T).await;
     rig.key_of(AKID, "moved-in-secret-0123456789", KeyStatus::Active, T)
         .await;
     rig.grant(AKID, &bucket, Perm::Ro).await;
-    // An `admin` key: its principal is no tenant, so it gets no row.
     rig.key_of(
         "AKVLADMINKEY00000001",
         "admin-secret-0123456789",
@@ -229,4 +211,109 @@ async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
         .await
         .unwrap();
     assert_eq!(rows, vec![vec![SqlValue::Text(AKID.into())]]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scoped_key_limits_survive_cached_reads_and_presigning() {
+    let rig = rig_selected();
+    seed_tenant(&rig).await;
+    let bucket = rig.bucket_owned(BUCKET, true, T).await;
+    let input = |scope: Value| {
+        json!({
+            "kind": "s3",
+            "grants": [{"bucket_id": bucket.id.as_str(), "access": "rw"}],
+            "scope": scope,
+        })
+    };
+    let endpoint = format!("/v1/tenants/{T}/keys");
+    let expires = rig.now().0 + 60_000;
+    let scope =
+        json!({"prefixes":["2026/"], "operations":"objects_and_list", "expires_at_ms":expires});
+    for invalid in [
+        Value::Null,
+        json!({"prefixes":[""], "operations":"objects", "expires_at_ms":expires}),
+        json!({"prefixes":["2026/"], "operations":"objects", "expires_at_ms":rig.now().0}),
+    ] {
+        let refused = mgmt(
+            &rig,
+            "POST",
+            &endpoint,
+            CONF,
+            "invalid",
+            Some(input(invalid)),
+        )
+        .await;
+        assert_eq!(refused.status, 400);
+    }
+    let made = mgmt(
+        &rig,
+        "POST",
+        &endpoint,
+        CONF,
+        "scoped",
+        Some(input(scope.clone())),
+    )
+    .await;
+    assert_eq!(made.status, 201);
+    let made: Value = serde_json::from_slice(&made.body).unwrap();
+    assert_eq!(made["scope"], scope);
+    let signer = Signer::new(
+        made["id"].as_str().unwrap(),
+        made["secret_access_key"].as_str().unwrap(),
+    );
+    rig.put(&signer, BUCKET, OBJECT, b"photo").await.expect(200);
+    let object = path(BUCKET, OBJECT);
+    let get = || presign(&signer, rig.now(), &object);
+    rig.send(get()).await.expect(200);
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("LEFT JOIN live g ON 1 = 1", 0));
+    rig.send(presign(&signer, rig.now(), &path(BUCKET, "2026-peer/a")))
+        .await
+        .expect_error(403, "AccessDenied");
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
+    let part = [("partNumber", "1"), ("uploadId", &"0".repeat(32))];
+    let peer = path(BUCKET, "2026-peer/a");
+    let before = rig.round_trips();
+    rig.call(&signer, Method::Put, &peer, &part, &[], b"part")
+        .await
+        .expect_error(403, "AccessDenied");
+    assert_eq!(rig.round_trips() - before, 1, "no upload is asked for");
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
+    rig.call(&signer, Method::Post, &object, &[("uploads", "")], &[], b"")
+        .await
+        .expect_error(403, "AccessDenied");
+    rig.call(
+        &signer,
+        Method::Put,
+        &object,
+        &[],
+        &[("x-amz-copy-source", "/tenant-photos/peer/a")],
+        b"",
+    )
+    .await
+    .expect_error(403, "AccessDenied");
+    let root = format!("/{BUCKET}");
+    for (prefix, status) in [
+        ("2026/", 200),
+        ("2026/sub/", 200),
+        ("2026", 403),
+        ("", 403),
+        ("peer/", 403),
+    ] {
+        rig.call(
+            &signer,
+            Method::Get,
+            &root,
+            &[("list-type", "2"), ("prefix", prefix)],
+            &[],
+            b"",
+        )
+        .await
+        .expect(status);
+    }
+    let pending = get();
+    rig.bridge.clock.advance_ms(60_000);
+    rig.send(pending).await.expect_error(403, "AccessDenied");
+    rig.put(&signer, BUCKET, OBJECT, b"late")
+        .await
+        .expect_error(403, "AccessDenied");
 }

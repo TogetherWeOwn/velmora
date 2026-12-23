@@ -1,7 +1,3 @@
-//! An upload of at most one extent is sealed and stored while its body
-//! arrives: what is stored is what was sent, nothing whole is stored of
-//! a body that is refused, and only a window of the body is charged.
-
 mod intent_support;
 mod service_support;
 
@@ -20,7 +16,6 @@ use velmora_bridge::*;
 const CHUNK_64K: usize = PLAIN_CHUNK_SIZE as usize;
 const KEY: &str = "k";
 
-/// Catalogue rows that name bytes of an upload.
 fn rows(rig: &Rig) -> (i64, i64, i64) {
     (
         rig.count("extents"),
@@ -29,7 +24,6 @@ fn rows(rig: &Rig) -> (i64, i64, i64) {
     )
 }
 
-/// The request with its body given in pieces of `piece` bytes.
 fn in_pieces(req: Req, piece: usize) -> S3Request {
     let declared_len = req
         .headers
@@ -79,21 +73,12 @@ async fn complete(rig: &Rig, signer: &Signer, id: &str, etag: &str) -> Resp {
     .await
 }
 
-/// What the only stream put of the rig's safety store saw.
 fn only_stream(rig: &Rig) -> StreamSeen {
     let streams = rig.bridge.safety.streams.borrow();
     assert_eq!(streams.len(), 1, "{streams:?}");
     streams[0].clone()
 }
 
-// ---------------------------------------------------------------------------
-// What is stored is what was sent
-// ---------------------------------------------------------------------------
-
-/// The sizes around the chunk of the sealed stream, in every body mode
-/// and in pieces of every kind: the object reads back, the catalogue
-/// has the digests of the plaintext and of the blob that is stored, and
-/// the store was given one sealed chunk at a time.
 #[tokio::test(flavor = "current_thread")]
 async fn every_mode_and_size_is_stored_as_it_was_sent() {
     let sizes = [
@@ -114,7 +99,6 @@ async fn every_mode_and_size_is_stored_as_it_was_sent() {
                 let what = format!("{mode:?} {len} in {piece}");
 
                 let req = mode_req(&rig, &signer, KEY, &body, mode);
-                // The longest item the body arrives in.
                 let item = req.body.len().min(piece) as u64;
                 let r = send_in_pieces(&rig, req, piece).await;
                 assert_eq!(r.status, 200, "{what}: {}", r.text());
@@ -140,7 +124,6 @@ async fn every_mode_and_size_is_stored_as_it_was_sent() {
                 assert_eq!(blob.bucket, bucket.id, "{what}");
                 assert_eq!(blob.extent, extent.id, "{what}");
 
-                // One sealed chunk per piece, the header with the first.
                 let seen = only_stream(&rig);
                 assert_eq!(seen.len, extent.cipher_size, "{what}");
                 assert_eq!(seen.taken(), extent.cipher_size, "{what}");
@@ -162,7 +145,6 @@ async fn every_mode_and_size_is_stored_as_it_was_sent() {
     }
 }
 
-/// The same for a part, and for a whole extent of 16 MiB.
 #[tokio::test(flavor = "current_thread")]
 async fn a_part_of_a_whole_extent_is_stored_as_it_was_sent() {
     let rig = rig();
@@ -198,12 +180,6 @@ async fn a_part_of_a_whole_extent_is_stored_as_it_was_sent() {
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Nothing whole is stored of a body that is refused
-// ---------------------------------------------------------------------------
-
-/// After a refused upload: the store was not given the whole stream, it
-/// holds no blob of it and no row names one.
 fn assert_nothing_stored(rig: &Rig, before: (i64, i64, i64), blobs_before: &[String], what: &str) {
     let seen = rig.bridge.safety.streams.borrow().last().cloned();
     if let Some(seen) = seen {
@@ -216,10 +192,6 @@ fn assert_nothing_stored(rig: &Rig, before: (i64, i64, i64), blobs_before: &[Str
     assert!(orphans(rig).is_empty() && broken(rig).is_empty(), "{what}");
 }
 
-/// One case per way a body is refused (wrong Content-MD5, payload hash
-/// or checksum, a bad chunk signature, a short or long body), each sent
-/// whole and in small pieces: S3's error, no blob, no row, and the
-/// object that was there is still the one that is read.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_put_stores_no_blob() {
     let body = pattern(2, 3 * CHUNK_64K + 17);
@@ -243,10 +215,6 @@ async fn a_refused_put_stores_no_blob() {
 
             let what = format!("{what} in {piece}");
             let seen = only_stream(&rig);
-            // The stream ended in an error. Sent in small pieces, the
-            // store was given what was sealed before the refusal: every
-            // chunk but the final one, or one less when the last chunk
-            // signature is the bad one.
             assert!(seen.failed, "{what}: {seen:?}");
             let given = seen.pieces.len();
             assert!(piece > 4099 || (2..=3).contains(&given), "{what}: {seen:?}");
@@ -254,15 +222,12 @@ async fn a_refused_put_stores_no_blob() {
             assert_nothing_stored(&rig, before, &held, &what);
             assert!(get(&rig, &signer, KEY).await.body == old, "{what}");
 
-            // The same key takes the body when it is sent as it should be.
             rig.put(&signer, BUCKET, KEY, &body).await.expect(200);
             assert!(get(&rig, &signer, KEY).await.body == body, "{what}");
         }
     }
 }
 
-/// The same cases for a part: no blob, no part, and the upload still
-/// takes the part afterwards.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_part_stores_no_blob() {
     let body = pattern(3, 3 * CHUNK_64K + 17);
@@ -300,9 +265,6 @@ async fn a_refused_part_stores_no_blob() {
     }
 }
 
-/// A refusal in the very first bytes (framing that is not aws-chunked)
-/// and one of a body of a single chunk: the store is given an error and
-/// no piece at all.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_refused_before_its_first_chunk_gives_the_store_nothing() {
     let rig = rig();
@@ -318,8 +280,6 @@ async fn a_body_refused_before_its_first_chunk_gives_the_store_nothing() {
     assert!(seen.failed && seen.pieces.is_empty(), "{seen:?}");
     assert_nothing_stored(&rig, before, &[], "bad framing");
 
-    // One chunk or less is all final chunk: nothing leaves before the
-    // body is judged.
     rig.bridge.safety.streams.borrow_mut().clear();
     let body = pattern(5, CHUNK_64K);
     let (what, req, http, code) = refused_bodies(&rig, &signer, KEY, &body).swap_remove(0);
@@ -329,8 +289,6 @@ async fn a_body_refused_before_its_first_chunk_gives_the_store_nothing() {
     assert_nothing_stored(&rig, before, &[], what);
 }
 
-/// A body whose stream fails (the client went away) is an incomplete
-/// body, at any point of it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_that_fails_on_its_way_stores_no_blob() {
     let body = pattern(6, 3 * CHUNK_64K + 17);
@@ -359,14 +317,6 @@ async fn a_body_that_fails_on_its_way_stores_no_blob() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// A store that fails, or that holds something else
-// ---------------------------------------------------------------------------
-
-/// The store fails while it takes the stream, or when the stream has
-/// ended: `500`, no row, the budget is given back, and the same request
-/// is taken afterwards. The rest of the body is not read for a store
-/// that has failed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_store_that_fails_is_a_500_without_a_row() {
     let body = pattern(7, 3 * CHUNK_64K + 17);
@@ -400,7 +350,6 @@ async fn a_store_that_fails_is_a_500_without_a_row() {
         assert_eq!(rig.bridge.budget.in_use(), 0, "{stop:?}");
         let all = body.len().div_ceil(4099);
         match stop {
-            // Two sealed chunks need under three chunks of the body.
             Some(n) => assert!(pulled.get() <= (n + 1) * CHUNK_64K / 4099 + 2, "{stop:?}"),
             None => assert_eq!(pulled.get(), all),
         }
@@ -412,8 +361,6 @@ async fn a_store_that_fails_is_a_500_without_a_row() {
     }
 }
 
-/// The store answers `Ok` for bytes other than the sealed ones (another
-/// size, another MD5): the catalogue never names that blob.
 #[tokio::test(flavor = "current_thread")]
 async fn a_blob_the_store_reports_differently_is_never_named() {
     let lies: [ReceiptLie; 2] = [
@@ -444,20 +391,11 @@ async fn a_blob_the_store_reports_differently_is_never_named() {
         assert_eq!(rows(&rig), before, "case {case}");
         assert!(rig.live(&bucket, "object").await.is_none(), "case {case}");
         assert_eq!(rig.bridge.budget.in_use(), 0, "case {case}");
-        // The handler deletes nothing from the safety store: both blobs
-        // are orphans no row names, as after a failed catalogue write.
         assert_eq!(orphans(&rig).len(), 2, "case {case}");
         assert!(broken(&rig).is_empty(), "case {case}");
     }
 }
 
-// ---------------------------------------------------------------------------
-// The body is stored while it arrives, through a window
-// ---------------------------------------------------------------------------
-
-/// The store is given sealed chunks while the body is still arriving,
-/// the body is asked for more only as the store takes them, and the
-/// final chunk leaves only when the body has ended.
 #[tokio::test(flavor = "current_thread")]
 async fn the_store_is_fed_while_the_body_arrives() {
     for piece in [1021, 4099, CHUNK_64K, 5 * CHUNK_64K] {
@@ -465,8 +403,6 @@ async fn the_store_is_fed_while_the_body_arrives() {
         let (_, signer) = rig.standard(BUCKET).await;
         let body = pattern(10, 16 * CHUNK_64K + 5);
 
-        // Bytes of the body read so far, and that count at every piece
-        // the store takes.
         let read = Rc::new(Cell::new(0usize));
         let at_piece = Rc::new(RefCell::new(Vec::new()));
         let (count, log) = (Rc::clone(&read), Rc::clone(&at_piece));
@@ -498,10 +434,6 @@ async fn the_store_is_fed_while_the_body_arrives() {
         for (i, read) in at_piece.iter().enumerate() {
             let sealed = (i + 1) * CHUNK_64K;
             if i + 1 < at_piece.len() {
-                // Read ahead of what the store has been given: under one
-                // chunk waiting to be sealed and the body piece being
-                // decoded. So the first chunks are with the store while
-                // most of the body has not been read.
                 assert!(
                     *read < sealed + CHUNK_64K + piece,
                     "piece {i} of {piece}: {read} read, {sealed} given"
@@ -515,10 +447,6 @@ async fn the_store_is_fed_while_the_body_arrives() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The charge
-// ---------------------------------------------------------------------------
-
 #[test]
 fn the_charge_is_a_window_and_never_more_than_a_held_body() {
     assert_eq!(stream_charge(0), 0);
@@ -530,13 +458,8 @@ fn the_charge_is_a_window_and_never_more_than_a_held_body() {
     assert_eq!(STREAM_CHARGE_BYTES, 8 * (64 * 1024 + 16));
 }
 
-/// How each stream ended at the store (`true`: whole) and the bytes
-/// charged then.
 type StreamEnds = Rc<RefCell<Vec<(bool, u64)>>>;
 
-/// A rig whose budget has room for the fixed charge of one upload and
-/// no more, and what was charged each time a stream ended at the store
-/// (whole or with an error), while the store still held it.
 fn one_upload_rig() -> (Rig, StreamEnds) {
     let budget = ByteBudget::new(STREAM_CHARGE_BYTES);
     let rig = rig_with_budget(NoNntp, config(Vec::new()), budget);
@@ -549,11 +472,6 @@ fn one_upload_rig() -> (Rig, StreamEnds) {
     (rig, ends)
 }
 
-/// A body item longer than the fixed charge allows for is charged beside
-/// it while it is held, whether or not the budget has room, and given
-/// back when it is let go: before the store has the last piece, not
-/// only when the request ends. Items of the size a Worker gets them in,
-/// and up to the allowance, cost nothing more.
 #[tokio::test(flavor = "current_thread")]
 async fn a_long_body_item_is_charged_while_it_is_held() {
     let allowance = STREAM_ITEM_ALLOWANCE as usize;
@@ -577,7 +495,6 @@ async fn a_long_body_item_is_charged_while_it_is_held() {
     ] {
         let (rig, ends) = one_upload_rig();
         let (bucket, signer) = rig.standard(BUCKET).await;
-        // What is charged at every piece the store takes.
         let at_piece = Rc::new(RefCell::new(Vec::new()));
         let (log, bridge) = (Rc::clone(&at_piece), Rc::downgrade(&rig.bridge));
         *rig.bridge.safety.on_piece.borrow_mut() = Some(Box::new(move |_| {
@@ -592,13 +509,10 @@ async fn a_long_body_item_is_charged_while_it_is_held() {
             STREAM_CHARGE_BYTES + 2 * longest as u64,
             "pieces of {piece}"
         );
-        // The last item was let go with the end of the body: before
-        // the store was given the final piece.
         let at_piece = at_piece.borrow().clone();
         assert_eq!(at_piece.len(), body.len().div_ceil(CHUNK_64K));
         assert_eq!(at_piece.last(), Some(&STREAM_CHARGE_BYTES), "{piece}");
         if piece > body.len() {
-            // One item, held from the first piece to the last but one.
             let held = STREAM_CHARGE_BYTES + 2 * body.len() as u64;
             assert!(at_piece[..at_piece.len() - 1].iter().all(|n| *n == held));
         }
@@ -613,15 +527,11 @@ async fn a_long_body_item_is_charged_while_it_is_held() {
     }
 }
 
-/// A body that is refused, or whose store fails, while a long item is
-/// held gives the charge of that item back: at the refusal, and at the
-/// latest with the request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_long_body_item_is_given_back_when_the_upload_fails() {
     let body = pattern(13, 2 * MIB);
     let item = 2 * MIB as u64;
 
-    // The body ends one byte short: its last item is nearly 1 MiB.
     let (rig, ends) = one_upload_rig();
     let (_, signer) = rig.standard(BUCKET).await;
     let mut req = mode_req(&rig, &signer, KEY, &body, Mode::Unsigned);
@@ -632,7 +542,6 @@ async fn a_long_body_item_is_given_back_when_the_upload_fails() {
     assert_eq!(*ends.borrow(), [(false, STREAM_CHARGE_BYTES)]);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 
-    // The body fails after an item of 1 MiB, which is still held then.
     let (rig, ends) = one_upload_rig();
     let (_, signer) = rig.standard(BUCKET).await;
     let mut request = in_pieces(mode_req(&rig, &signer, KEY, &body, Mode::Unsigned), MIB);
@@ -656,7 +565,6 @@ async fn a_long_body_item_is_given_back_when_the_upload_fails() {
     assert_eq!(*ends.borrow(), [(false, STREAM_CHARGE_BYTES)]);
     assert_eq!(rig.bridge.budget.in_use(), 0);
 
-    // The store fails after one piece, with an item of 1 MiB held.
     let (rig, ends) = one_upload_rig();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.bridge.safety.stop_stream_after.set(Some(1));
@@ -669,10 +577,7 @@ async fn a_long_body_item_is_given_back_when_the_upload_fails() {
     assert!(blobs(&rig).is_empty());
 }
 
-/// Uploads of a whole extent each are under way at once in a budget
-/// that a single held body of that size would not fit, each charged its
-/// window until its store call returns. The bodies arrive in items of
-/// 4 KiB, as a deployed Worker gets them.
+/// The bodies arrive in items of 4 KiB, as a deployed Worker gets them.
 #[tokio::test(flavor = "current_thread")]
 async fn whole_extents_are_stored_at_once_within_a_small_budget() {
     const AT_ONCE: u64 = 4;
@@ -689,9 +594,6 @@ async fn whole_extents_are_stored_at_once_within_a_small_budget() {
     });
     let all = futures_util::future::join_all(sends);
     let release = async {
-        // Every upload has given its whole stream and waits in the store.
-        // An upload that never gets there fails the test instead of
-        // leaving it waiting.
         let deadline = std::time::Instant::now() + HOLD_TIMEOUT;
         while rig.bridge.safety.streams.borrow().len() < AT_ONCE as usize
             || rig

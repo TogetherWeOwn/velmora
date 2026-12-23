@@ -89,8 +89,6 @@ def die(message):
     raise SystemExit(f'pg-migrate: {message}')
 
 
-# Lock timeouts. VL023 is the index-table lock in the ledger transaction,
-# kept apart so its final message is not a generic lock timeout.
 BUSY = {'55P03', 'VL023'}
 
 
@@ -342,8 +340,6 @@ def lint_migration(sql, no_tx, name, *, additive_objects=None):
             die(f'{name}: CREATE INDEX CONCURRENTLY requires the exact first-line -- velmora: no-transaction header')
         lint_additive(sql, source_statements, sql_tokens_with_spans, name, additive_objects)
     for statement in statements:
-        # Comments are already gone; literals, bodies and (quoted) names remain.
-        # Token boundaries stay spaces, so "velmora.migration_ apply" is not a match.
         text = ' '.join(statement).lower().replace('"', '')
         if re.search(r'\bvelmora\s*\.\s*migration_apply\b', text):
             die(f'{name}: velmora.migration_apply belongs to the migration runner')
@@ -496,8 +492,6 @@ def trigger_condition(tokens):
 
 
 def pg_trigger_bodies(migrations):
-    # The D1 replay identifies which triggers should exist; the PG DDL that
-    # supplies their translated PL/pgSQL also pins their installed bodies.
     functions, triggers = {}, {}
     for _, _, parsed in migrations.values():
         for statement in parsed[0]:
@@ -629,8 +623,6 @@ def test_triggers(run, begin, history, complete, d1):
     db = sqlite3.connect(':memory:')
     for _, body in d1.values():
         db.executescript(body.decode())
-    # The PG fixture sets seq explicitly to avoid consuming identities. It is
-    # unused by any D1 trigger, so give SQLite a fixture-only column for it.
     db.executescript('ALTER TABLE outbox ADD COLUMN seq INTEGER; '
                      'CREATE TABLE wp2_usage_trace(step TEXT,target TEXT,values_ TEXT);')
     db.executescript(fixture)
@@ -786,7 +778,7 @@ SET {scope}client_min_messages = error;
             if concurrent and state == 'VL020':
                 return 'already applied'  # Caller independently confirms the ledger row.
             if state in BUSY and busy:
-                raise Busy(state, result.stdout)  # The caller re-plans before it retries.
+                raise Busy(state, result.stdout)
             if state in BUSY and retry and attempt < 5:
                 print(f'{report}: SQLSTATE {state}, retry {attempt + 1}/5', file=sys.stderr, flush=True)
                 time.sleep(0.25 * (2 ** attempt))
@@ -862,7 +854,6 @@ SET {scope}client_min_messages = error;
                       and index_definition([token for token, _, _ in sql_tokens_with_spans(actual[1])], schema)
                       == definition):
                     commands[i] = None
-                    # Table, index OID, name and the digest of the raw deparse.
                     reused.append((definition[2], actual[0], definition[0], digest(actual[1].encode('utf-8'))))
                 else:
                     return 'true', [], (), ()
@@ -875,7 +866,6 @@ SET {scope}client_min_messages = error;
         expected_snapshot = f"pg_catalog.convert_from(pg_catalog.decode('{raw}', 'hex'), 'UTF8')"
         changed = f'{snapshot}::pg_catalog.text COLLATE pg_catalog."C" IS DISTINCT FROM {expected_snapshot}'
         kept = [i for i, statement in enumerate(commands) if statement is not None]
-        # Built: (position among the returned statements, table, index name).
         return (changed, [commands[i] for i in kept], tuple(reused),
                 tuple((n, *built[i]) for n, i in enumerate(kept) if i in built))
 
@@ -913,13 +903,10 @@ SET {scope}client_min_messages = error;
             return ''
         tables = ', '.join(f'"{schema}"."{table}"'
                            for table in sorted({entry[0] for entry in reused} | {entry[1] for entry in built}))
-        # With app access the 3 s online statement budget applies: wait less,
-        # so a held table is reported as busy, not as a budget overrun.
         lock = (f"IF {usage} THEN SET LOCAL lock_timeout = '2s'; END IF; "
                 f'LOCK TABLE ONLY {tables} IN SHARE UPDATE EXCLUSIVE MODE;')
         if online:
             lock = f'IF {APPLY} THEN {lock} END IF;'
-        # A digest keeps the deparse text out of the size-capped arguments.
         changed = [f'''NOT EXISTS (SELECT FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
             WHERE c.oid = '{oid}'::pg_catalog.oid AND c.relnamespace = {namespace} AND c.relname = '{name}'
@@ -929,7 +916,6 @@ SET {scope}client_min_messages = error;
         changed += [f"""(pg_catalog.current_setting('velmora.built_{k}') = 'missing'
             OR {built_identity(table, name)} IS DISTINCT FROM pg_catalog.current_setting('velmora.built_{k}'))"""
             for k, table, name in built]
-        # A busy table is VL023 (retried, then "busy"), never a mismatch.
         return ("SET LOCAL lock_timeout = '30s';\n"
                 f'DO $velmora_reuse$ BEGIN {lock} EXCEPTION '
                 "WHEN lock_not_available THEN RAISE EXCEPTION USING ERRCODE = 'VL023'; "
@@ -997,8 +983,6 @@ $$;
             applied = f"EXISTS (SELECT FROM {ledger} WHERE version = '{version}')"
             for attempt in range(6):
                 if attempt:
-                    # An index the failed attempt built is now reused, not
-                    # rebuilt: retrying the old plan would only fail its fence.
                     index_condition, source_statements, reused, built = index_plan(
                         version, name, statements, parsed[1])
                 prepare = (prefix + online_migrator_session + concurrent_tx
@@ -1011,7 +995,6 @@ $$;
                 # this version is already applied. Confirm that outcome separately.
                 prepare += check(applied, 'VL020') + check(bad_index, 'VL015') + path_check
                 prepare += index_fence(index_condition, 'VL021') + 'COMMIT;\n'
-                # Check reused indexes first: a reused index made invalid is VL021, not VL015.
                 finish = (concurrent_tx + reuse_guard(reused, 'VL021', built=built) + check(bad_index, 'VL015')
                           + path_check + record + "\nCOMMIT;\nSELECT 'applied';\n")
                 # CREATE INDEX CONCURRENTLY waits out older transactions
@@ -1042,8 +1025,6 @@ $$;
                         messages.append(record_built(*after[n]))
                 messages += ["SET lock_timeout = '3s'", "SELECT 'velmora-built'"]
                 try:
-                    # busy=True on every attempt, the last included, so that the
-                    # phase markers are read on each one.
                     output = run([*messages, finish], busy=True, report=name, concurrent=True)
                     break
                 except Busy as busy:
@@ -1081,7 +1062,6 @@ $$;
                 batch += check(f'NOT ({ledger_exists})', 'VL017')
             batch += history
             batch += check(f'{marker} IS NOT NULL', 'VL016' if args.activate else 'VL014')
-            # Decide apply or skip once, then guard every statement and the ledger on it.
             batch += (f"DO $velmora_decide$ BEGIN IF EXISTS (SELECT FROM {ledger} WHERE version = '{version}') THEN "
                       "PERFORM pg_catalog.set_config('velmora.migration_apply', 'off', true); ELSE\n")
             if version == '0002':

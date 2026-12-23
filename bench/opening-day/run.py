@@ -799,8 +799,6 @@ def execute(args, accounts, prefix, *, fairness_groups=None):
         print(f"Verified empty run prefix in {len(accounts)} fixture buckets")
         return 0
 
-    # Interleave plans throughout the ramp. Seed traffic and the drain are
-    # recorded separately from the two measurement periods.
     founding_accounts = [a for a in accounts if a.plan == "founding"]
     payg_accounts = [a for a in accounts if a.plan == "payg"]
     ranks = {a.index: rank for rank, a in enumerate(founding_accounts[::5])}

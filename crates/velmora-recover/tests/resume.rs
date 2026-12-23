@@ -70,7 +70,6 @@ fn resume_process_child() {
     let mut output = open(&mut session, &checks, expected);
     output.write_verified(0, FIRST).unwrap();
     println!("first extent committed");
-    // Block deterministically after fsync, not on a timing guess.
     std::thread::park();
 }
 
@@ -290,7 +289,6 @@ fn a_part_hard_linked_to_an_edited_file_is_recreated_without_overwriting_it() {
         .unwrap()
         .path();
     let user_file = root.0.join("bucket/prefix/file");
-    // Reproduce a crash after publication linked the part but before removal.
     fs::hard_link(stage, &user_file).unwrap();
     fs::write(&user_file, b"independent user edit").unwrap();
     let mut session = new_session(&root.0);

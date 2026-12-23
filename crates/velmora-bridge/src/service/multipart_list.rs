@@ -20,10 +20,7 @@ use crate::metrics::RequestObservation;
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, UploadTarget};
 use crate::types::{S3Request, S3Response, UploadId, UploadListQuery, UploadState};
 
-/// Rows asked of the catalogue per query.
-const BATCH: u32 = 1000;
-/// Catalogue queries one page may spend. A listing that needs more ends
-/// as a valid truncated page.
+const GROUPED_BATCH: u32 = 1000;
 const QUERY_BUDGET: u32 = 20;
 
 pub(super) async fn list_uploads<
@@ -54,6 +51,7 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
     let mut page = ListUploads::parse(&authed.target).map_err(s3_error)?;
+    let limit = page.scan_limit(GROUPED_BATCH);
 
     let mut exhausted = false;
     let mut queries = 0;
@@ -69,12 +67,12 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                         .after()
                         .map(|(key, id)| (key.to_owned(), id.map(str::to_owned))),
                     skip_prefix: page.skip_prefix().map(str::to_owned),
-                    limit: BATCH,
+                    limit,
                 },
             )
             .await
             .map_err(|_| internal())?;
-        let last_batch = rows.len() < BATCH as usize;
+        let last_batch = rows.len() < limit as usize;
         for row in rows {
             if !page.wants_more() {
                 break;
@@ -87,8 +85,6 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             .map_err(s3_error)?;
         }
         if last_batch {
-            // Rows left unpushed make the page a full one, which is
-            // truncated whatever this says.
             exhausted = true;
             break;
         }
@@ -96,8 +92,6 @@ async fn uploads<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     page.finish(exhausted).map(from_proto).map_err(s3_error)
 }
 
-/// The `uploadId` of the request. One this service never issued (not 32
-/// lowercase hex digits) is an unknown upload.
 fn upload_id(target: &Target) -> Result<UploadId, S3Response> {
     let mut values = target
         .query()
@@ -114,7 +108,6 @@ fn upload_id(target: &Target) -> Result<UploadId, S3Response> {
     {
         return Err(s3_error(ErrorCode::NoSuchUpload));
     }
-    // Hex digits are ASCII.
     Ok(UploadId::new(String::from_utf8_lossy(raw).into_owned()))
 }
 

@@ -185,7 +185,6 @@ fn generation(id: &str, key: &str, extent: &str) -> recovery::GenerationManifest
 #[test]
 fn erases_source_copy_historical_version_and_segment_but_keeps_tombstones() {
     let mut f = Fixture::new();
-    // The usual object listing would hide both source versions.
     f.versions[1].current = false;
     f.versions.push(Version {
         name: format!("m/{SOURCE}"),

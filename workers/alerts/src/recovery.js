@@ -1,11 +1,6 @@
-// Levels, not incident latches. A healthy row doesn't erase a problem row;
-// it ages out of its own window. The walk, not this sample, covers all keys.
 const HOUR = 3_600_000;
-// A 48 h old-sample threshold plus the normal 2 h observation window.
 const SAMPLE_WINDOW = 50 * HOUR;
 const PROBLEM_LIMIT = 200;
-// The migrated detail column is text. Treat malformed details and absent
-// numeric counts as unknown, as in the original checks.
 const count = (field) => `jsonb_path_query_first(
   CASE WHEN pg_input_is_valid(detail, 'jsonb') THEN detail::jsonb END,
   '$.counts.${field} ? (@.type() == "number")')::numeric`;
@@ -32,13 +27,9 @@ export async function recoveryConditions(query, now, firstSeen = now) {
   const problems = await query(SQL.failing, [now, now - 6 * HOUR]);
   const [stale] = await query(SQL.stale, [now, now - 2 * HOUR, now - 48 * HOUR]);
   const [audit] = await query(SQL.audit, [now, now - 2 * HOUR, now - 24 * HOUR, now - HOUR, now - SAMPLE_WINDOW]);
-  // Start absence checks after a full window of live PostgreSQL monitoring.
-  // The log can already contain history copied from the old catalogue.
   const age = now - firstSeen;
   const out = [];
   const passes = new Set(problems.map(({ pass }) => pass)).size;
-  // At the cap we might have hidden another pass, and that much trouble
-  // merits a page on its own. Healthy job rows never enter this read.
   if (passes >= 2 || problems.length >= PROBLEM_LIMIT) {
     out.push({
       key: "recovery-copy-failing",
@@ -59,8 +50,6 @@ export async function recoveryConditions(query, now, firstSeen = now) {
   }
   const notes = [];
   if (audit.problems > 0) notes.push("An audit in the last 24 h found missing, different or refused records.");
-  // A quiet keyspace can leave both sampling windows empty. Only count an
-  // empty run when the audit explicitly reports that its source reads worked.
   if (age >= 2 * HOUR && audit.completed_at == null) notes.push("No audit checked records or completed without source errors in the last 2 h.");
   if (age >= SAMPLE_WINDOW && audit.sampled_at == null) notes.push("No audit checked any records in the last 50 h.");
   if (age >= HOUR && audit.readable_at == null && audit.unavailable_passes >= 2) {

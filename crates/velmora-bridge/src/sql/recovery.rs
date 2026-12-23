@@ -1,16 +1,10 @@
-//! Catalogue statements of the recovery write path (DESIGN §A.8): the
-//! delete that a tombstone can replay, and the extent rows a multipart
-//! Complete records before it publishes.
-
 use super::objects::{
-    extent_cols, extent_row, guard_precondition, retire_live_in, text, Cols, Stmt,
+    extent_cols, extent_row, guard_precondition, retire_deleted_in, text, Cols, Stmt,
 };
 use super::replay::guard_no_replay;
 use super::SqlCatalog;
 use crate::ports::{Dialect, Sql, SqlValue, UploadTarget};
-use crate::types::{
-    BridgeError, BucketId, GenerationId, GenerationState, PartExtent, Precondition, Result, UnixMs,
-};
+use crate::types::{BridgeError, BucketId, GenerationId, PartExtent, Precondition, Result, UnixMs};
 
 /// Retires the live generation of `(bucket, key)` if its id sorts before
 /// `before`. One batch: the guard and the delete see the same pointer.
@@ -89,8 +83,6 @@ pub(super) fn guard_unversioned<S: Sql>(c: &SqlCatalog<S>, bucket: &BucketId) ->
         .then(|| (GUARD_UNVERSIONED, vec![text(bucket.as_str())]))
 }
 
-/// The statements that retire the live generation of `(bucket, key)` if
-/// its id sorts before `before`, without the guard against a replay.
 fn delete_before(
     dialect: Dialect,
     stmts: &mut Vec<Stmt>,
@@ -124,13 +116,7 @@ fn delete_before(
         dialect.pick(RAISE_TOMBSTONE, RAISE_TOMBSTONE_PG),
         vec![text(bucket.as_str()), text(key), text(before.as_str())],
     ));
-    stmts.extend(retire_live_in(
-        dialect,
-        bucket,
-        key,
-        GenerationState::Deleted,
-        now,
-    ));
+    stmts.extend(retire_deleted_in(dialect, bucket, key, now, before));
     stmts.push((DELETE_POINTER, vec![text(bucket.as_str()), text(key)]));
 }
 

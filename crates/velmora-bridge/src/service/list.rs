@@ -19,10 +19,7 @@ use crate::metrics::{FailureStage, Fault, RequestObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
 use crate::types::{ListQuery, S3Request, S3Response};
 
-/// Catalogue queries one page may spend. One is the rule; a listing
-/// that needs more than these ends as a valid truncated page.
 const QUERY_BUDGET: u32 = 200;
-/// Domain label of the token-tag key handed to the protocol crate.
 const TOKEN_LABEL: &[u8] = b"velmora/list-objects-v2/token-key/v1";
 
 pub(super) async fn list_buckets<
@@ -103,8 +100,6 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
-    // `list-type=2` is V2; no `list-type` is V1 (marker paging). Any
-    // other value is not a listing this service knows.
     let token_key = Zeroizing::new(list_token_key(bridge.kek.active().1).mac(TOKEN_LABEL));
     let mut list_type = authed
         .target
@@ -130,9 +125,6 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let mut queries = 0;
     while page.wants_more() && queries < QUERY_BUDGET {
         queries += 1;
-        // Only what the page still takes is asked for: with a delimiter
-        // the catalogue returns one row per group, so this is one query
-        // per page but for the rare row the page ignores.
         let wanted = page.wanted();
         let rows = bridge
             .catalog

@@ -45,7 +45,6 @@ class Body:
 
 
 class FakeS3:
-    """An in-memory S3 with the calls replay.py makes."""
 
     def __init__(self):
         self.objects, self.uploads, self.calls = {}, {}, Counter()
@@ -84,11 +83,15 @@ class FakeS3:
         self._count("delete")
         self.objects.pop(Key, None)
 
+    uploads_per_page = 1000
+
     def list_multipart_uploads(self, Bucket, Prefix):
         uploads = [
             {"Key": v["key"], "UploadId": u} for u, v in self.open_uploads.items()
         ]
-        return {"Uploads": [x for x in uploads if x["Key"].startswith(Prefix)]}
+        uploads = [x for x in uploads if x["Key"].startswith(Prefix)]
+        n = self.uploads_per_page
+        return {"Uploads": uploads[:n], "IsTruncated": len(uploads) > n}
 
     def get_bucket_versioning(self, Bucket):
         return {"Status": self.versioning} if self.versioning else {}
@@ -170,12 +173,12 @@ def args(state, **kw):
 class MixTest(unittest.TestCase):
     def test_build_classifies_requests(self):
         rows = [
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},  # listing
-            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},  # object
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
+            {"m": "GET", "c": "2xx", "bi": 0, "bo": 5000, "w": 10},
             {"m": "GET", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
             {"m": "HEAD", "c": "2xx", "bi": 0, "bo": 9, "w": 10},
             {"m": "HEAD", "c": "4xx", "bi": 0, "bo": 0, "w": 10},
-            {"m": "PUT", "c": "2xx", "bi": 16 * MIB, "bo": 0, "w": 40},  # parts
+            {"m": "PUT", "c": "2xx", "bi": 16 * MIB, "bo": 0, "w": 40},
             {"m": "PUT", "c": "2xx", "bi": 2000, "bo": 0, "w": 10},
             {"m": "POST", "c": "2xx", "bi": 0, "bo": 0, "w": 10},
             {"m": "POST", "c": "2xx", "bi": 300, "bo": 0, "w": 10},
@@ -248,7 +251,6 @@ class ReplayUnitTest(unittest.TestCase):
             self.assertTrue(1 <= s <= 1000)
         self.assertEqual(replay.band_lower(1 << 20), 65536)
         self.assertEqual(replay.band_lower(4096), 0)
-        # Sparse bands keep their fixed lower edges: a 1 MiB band never yields 4 KiB.
         for _ in range(200):
             self.assertGreater(
                 replay.pick_size(rng, {"4096": 1, str(1 << 20): 1e9}), 4096
@@ -273,14 +275,13 @@ class ReplayRunTest(unittest.TestCase):
         r = self.make(s3, hours=0.0005)
         s = r.run(MIX)
         self.assertEqual(s["errors"], 0)
-        self.assertGreater(s["live_objects"], 0)  # the seeded corpus at least
+        self.assertGreater(s["live_objects"], 0)
         self.assertTrue(all(k.startswith(r.prefix) for k in s3.objects))
         v = self.make(s3, action="verify").verify()
         self.assertEqual(v["sha_mismatches"], 0)
         self.assertEqual(v["verified_ok"], v["verified_objects"])
         self.assertGreater(v["verified_ok"], 0)
         self.assertEqual(v["counts"].get("verify:ok"), v["live_objects"])
-        # A restart keeps the totals and does not seed again.
         before = s3.calls["put"] + s3.calls["create"]
         again = self.make(s3, hours=0.0005)
         self.assertEqual(again.c["seed:ok"], s["counts"]["seed:ok"])
@@ -381,7 +382,6 @@ class ReplayRunTest(unittest.TestCase):
         s3 = FakeS3()
         r = self.make(s3, hours=0.0005)
         r.run(MIX)
-        # Pretend the session died just after the schedule ended but before any event ran.
         (Path(self.tmp.name) / "ops.jsonl").write_text("")
         again = self.make(s3, hours=0.0005)
         s = again.run(MIX)
@@ -421,14 +421,36 @@ class ReplayRunTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             r.cleanup()
 
+    def test_cleanup_stops_when_an_abort_fails_on_a_later_page(self):
+        s3 = FakeS3()
+        s3.uploads_per_page = 2
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        s3.open_uploads = {f"u{i}": {"key": f"{r.prefix}o/{i}"} for i in range(5)}
+        failures = {"u3": client_error(500)}
+
+        def abort(Bucket, Key, UploadId):
+            if UploadId in failures:
+                raise failures.pop(UploadId)
+            del s3.open_uploads[UploadId]
+
+        s3.abort_multipart_upload = abort
+        with self.assertRaises(SystemExit):
+            r.cleanup()
+        self.assertEqual(list(s3.open_uploads), ["u3", "u4"])
+        self.assertEqual(list(s3.objects), [f"{r.prefix}o/a"])
+        self.assertEqual(r.cleanup(), 0)
+        self.assertEqual((s3.open_uploads, s3.objects), ({}, {}))
+
     def test_torn_receipt_line_does_not_swallow_the_next_row(self):
         r = self.make(FakeS3())
+        r.record("head", "ok", 0)
         r.out.write('{"kind": "put", "sta')
         r.out.flush()
         again = self.make(FakeS3())
         again.record("get", "err:500", 0)
         again.out.flush()
-        self.assertEqual(again.recount()["get:err:500"], 1)
+        self.assertEqual(again.recount(), Counter({"head:ok": 1, "get:err:500": 1}))
 
     def test_cleanup_stops_when_versioning_is_unknown(self):
         s3 = FakeS3()
@@ -453,6 +475,21 @@ class ReplayRunTest(unittest.TestCase):
         r.put(f"{r.prefix}o/a", 10)
         self.assertEqual(r.cleanup(), 0)
         self.assertEqual(list(s3.objects), ["unrelated"])
+
+    def test_versioned_cleanup_stops_when_a_deleted_version_is_listed_again(self):
+        s3 = FakeS3()
+        s3.versioning = "Enabled"
+        r = self.make(s3)
+        key = f"{r.prefix}o/a"
+        page = {"Versions": [{"Key": key, "VersionId": v} for v in ("v2", "v1")]}
+        s3.list_object_versions = mock.Mock(side_effect=[page] * 3)
+        s3.delete_object = mock.Mock(return_value={})
+        with self.assertRaises(SystemExit):
+            r.cleanup()
+        self.assertEqual(
+            [c.kwargs["VersionId"] for c in s3.delete_object.call_args_list],
+            ["v2", "v1"],
+        )
 
     def test_guard_refuses_other_hosts(self):
         try:
@@ -545,6 +582,7 @@ class ReadbackTest(unittest.TestCase):
         finished="2026-01-03T23:59:00+00:00",
         legacy_receipt=False,
         legacy_schedule=False,
+        min_hours=72,
     ):
         ops = Path(d) / "ops.jsonl"
         identity = {} if legacy_receipt else {"run_id": receipt_run_id}
@@ -609,10 +647,10 @@ class ReadbackTest(unittest.TestCase):
             idle_end=None,
             idle_pg_before=None,
             idle_pg_after=None,
-            out=None,
+            out=str(Path(d) / "report.json"),
             planning_tb_per_day=3.5,
             interim=interim,
-            min_hours=72,
+            min_hours=min_hours,
             prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
         )
         if idle:
@@ -674,6 +712,9 @@ class ReadbackTest(unittest.TestCase):
             )
             self.assertFalse(self.report(d, self.DONE, self.GOOD, ledger=False)["pass"])
             self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
+            self.assertFalse(self.report(d, self.DONE, self.GOOD, min_hours=73)["pass"])
+            saved = json.loads((Path(d) / "report.json").read_text())
+            self.assertEqual(saved["min_hours"], 73)
 
     def test_final_window_binds_to_the_run(self):
         with tempfile.TemporaryDirectory() as d:
@@ -741,7 +782,6 @@ class ReadbackTest(unittest.TestCase):
 
     def test_idle_window_must_be_idle(self):
         with tempfile.TemporaryDirectory() as d:
-            # The idle window holds the seed/replay rows written at T0 + 10 s.
             with self.assertRaises(SystemExit):
                 self.report(
                     d,
@@ -769,7 +809,6 @@ class ReadbackTest(unittest.TestCase):
     def test_logical_bytes_weighs_lifetimes(self):
         with tempfile.TemporaryDirectory() as d:
             led = replay.Ledger(Path(d) / "l.sqlite")
-            # 100 B for the first half of a 2 h window, 50 B created and deleted inside it for 30 min.
             led.db.execute("INSERT INTO objects VALUES ('a', 100, 'x', 0, 3600, 0)")
             led.db.execute("INSERT INTO objects VALUES ('b', 50, 'x', 1000, 2800, 0)")
             led.db.close()

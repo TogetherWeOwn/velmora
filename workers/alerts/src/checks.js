@@ -1,31 +1,15 @@
-// The cron-checked condition list. Pure: it turns a snapshot of cheap
-// readings (see catalog.js) into conditions, and touches no binding.
-//
-// A condition is { key, title, detail, forMs }. It is "active" in the tick
-// that returns it; the store (store.js) remembers since when, and an email
-// goes out only once it has been active for forMs without a break.
-
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
-/** Defaults; every one can be overridden by a var of the same name. */
 export const DEFAULTS = Object.freeze({
-  // A post row that has been due this long, and is still the oldest due
-  // post row after as long again, means no post job is finishing.
   POST_STALL_SECS: 1800,
-  // The oldest due verify row has waited longer than this.
   VERIFY_BACKLOG_ALERT_SECS: 43200,
-  // A provider has been cooling (skipped) for at least this long.
   PROVIDER_COOLDOWN_ALERT_SECS: 900,
-  // Dead-letter messages received in the last hour, at least this many.
   DLQ_ALERT_MIN: 1,
-  // The newest catalogue export manifest is older than this.
   EXPORT_MAX_AGE_SECS: 26 * 3600,
-  // A row with this many attempts in its stage counts as failing.
   FAILING_ATTEMPTS: 3,
 });
 
-/** Which reading each check needs (a failed reading leaves its keys as they were). */
 export function readingOf(key) {
   if (key === "posting-stalled") return "post head";
   if (key === "verify-backlog") return "verify head";
@@ -38,7 +22,6 @@ export function readingOf(key) {
   return null;
 }
 
-/** Reads a positive integer var, falling back to the default. */
 export function setting(env, name) {
   const raw = env?.[name];
   if (raw !== undefined && raw !== null && raw !== "") {
@@ -53,32 +36,10 @@ function ageText(ms) {
   return `${(ms / HOUR).toFixed(1)} h`;
 }
 
-/**
- * snapshot: {
- *   now,
- *   postHead:   { id, nextAt } | null   oldest due post row
- *   prevPostHead: { id, nextAt } | null the same reading from the tick before
- *   verifyHead: { nextAt } | null       oldest due verify row
- *   releaseHead:{ nextAt } | null       (digest only)
- *   deadRows:   number                  outbox rows in stage 'dead' (capped)
- *   providers:  [{ id, coolingUntil, reason }]
- *   dlqLastHour: number                 dead-letter messages received in the last hour
- *   exportNewestAt: number | null | undefined  ms of the newest export manifest;
- *                                       undefined = not checked (no binding)
- *   errors:     [string]                readings that failed
- * }
- */
 export function evaluate(snap, env = {}) {
   const now = snap.now;
   const out = [...(snap.recovery ?? [])];
 
-  // Posting stalled: posts are due, and the oldest due post row has been
-  // due for POST_STALL_SECS and has not changed since the last tick. A
-  // claim does not move next_at, but every way a post job ends (advance,
-  // fail, defer) does, and the dispatcher sends the oldest rows first, so
-  // with posting going the head changes within minutes even while a large
-  // backlog waits. The store's forMs then asks for the same head for
-  // POST_STALL_SECS more.
   const stallMs = setting(env, "POST_STALL_SECS") * 1000;
   const head = snap.postHead;
   if (
@@ -98,9 +59,6 @@ export function evaluate(snap, env = {}) {
     });
   }
 
-  // Failing: the stall and backlog checks above see a head that moves, and
-  // a failed or deferred job moves it too. So also: at least half of the
-  // soonest rows of a stage (3 or more rows) have FAILING_ATTEMPTS or more.
   const failAt = setting(env, "FAILING_ATTEMPTS");
   for (const stage of ["post", "verify"]) {
     const a = snap.attempts?.[stage] ?? [];
@@ -163,8 +121,6 @@ export function evaluate(snap, env = {}) {
           `Provider ${p.id} is skipped (cooling) until ${new Date(p.coolingUntil).toISOString()}` +
           (p.reason ? `; last failure: ${p.reason}` : "") +
           ".",
-        // A cooldown with coolMs or more still to run alerts at once;
-        // a shorter one alerts once it has held coolMs.
         forMs: p.coolingUntil - now >= coolMs ? 0 : coolMs,
       });
     }
@@ -198,7 +154,6 @@ export function evaluate(snap, env = {}) {
   return out;
 }
 
-/** One-line figures for the daily digest. */
 export function figures(snap) {
   const now = snap.now;
   const failed = new Set((snap.errors ?? []).map((e) => e.split(":")[0]));

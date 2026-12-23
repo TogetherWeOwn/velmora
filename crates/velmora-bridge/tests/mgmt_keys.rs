@@ -1,7 +1,3 @@
-//! `/v1/tenants/{t}/keys`: create, list, read, update and revoke, through
-//! the management gate. Runs unchanged against the SQLite and PostgreSQL
-//! catalogue fixtures (`VELMORA_TEST_PG_URL` selects PostgreSQL).
-
 use futures_util::future::join_all;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
@@ -26,7 +22,6 @@ const B2: &str = "b_00aa11bb22cc33de";
 const OTHER_B: &str = "b_0000000000000002";
 const MISSING_B: &str = "b_0000000000000003";
 const ACTING: &str = "usr_01JD2Q9A7M";
-/// A key of the other tenant, minted outside this plane.
 const OTHER_KEY: &str = "AKVLOTHERTENANT00001";
 
 type Cat = SqlCatalog<TestSql>;
@@ -86,8 +81,6 @@ async fn bucket(cat: &Cat, owner: &str, id: &str, name: &str) {
     .await;
 }
 
-/// A key row minted outside this plane (as `/_admin` does): no
-/// `mgmt_keys` row.
 async fn plain_key(cat: &Cat, akid: &str, principal: &str, created: i64) {
     exec(
         cat,
@@ -149,9 +142,6 @@ fn request(
     }
 }
 
-/// What a call answered, and whether it asked for the idempotency sweep
-/// (the Worker runs that under `waitUntil`, after the answer; here it is
-/// only recorded, never run).
 #[derive(Debug)]
 struct Served {
     answer: Answer,
@@ -270,7 +260,6 @@ fn code(a: &Answer) -> (u16, String) {
     (a.status, body(a)["code"].as_str().unwrap_or("").to_string())
 }
 
-/// The id and secret of a create that applied.
 fn created(served: &Served) -> (String, String) {
     assert_eq!(
         served.answer.status,
@@ -289,7 +278,6 @@ async fn count(cat: &Cat, table: &str) -> i64 {
     scalar(cat, &format!("SELECT count(*) FROM {table}"), &[]).await
 }
 
-/// Every table a key create writes, by row count.
 async fn written(cat: &Cat) -> [i64; 4] {
     [
         count(cat, "access_keys").await,
@@ -322,14 +310,12 @@ async fn the_secret_is_in_the_create_answer_only() {
         })
     );
 
-    // The replay of the same request: the stored answer, secret null.
     let replay = create(&cat, STD, "req-1", &[(B1, "ro"), (B2, "ro")]).await;
     assert!(!replay.sweep);
     assert_eq!(replay.answer.status, 201);
     let mut expected = first.clone();
     expected["secret_access_key"] = Value::Null;
     assert_eq!(body(&replay.answer), expected);
-    // The live answer is the stored one with the secret in place.
     assert_eq!(
         String::from_utf8(served.answer.body.clone())
             .unwrap()
@@ -339,11 +325,9 @@ async fn the_secret_is_in_the_create_answer_only() {
             ),
         String::from_utf8(replay.answer.body.clone()).unwrap()
     );
-    // ... byte for byte the same on a second replay.
     let again = create(&cat, STD, "req-1", &[(B1, "ro"), (B2, "ro")]).await;
     assert_eq!(again.answer.body, replay.answer.body);
 
-    // A read and a list carry no secret field at all.
     let read = get(&cat, &key_path(T, &id)).await;
     assert_eq!(read.status, 200);
     let mut shown = expected.clone();
@@ -356,7 +340,6 @@ async fn the_secret_is_in_the_create_answer_only() {
         assert!(!raw.contains(&secret));
     }
 
-    // Nothing in the catalogue holds the secret in the clear.
     for (table, column) in [
         ("access_keys", "secret_wrapped"),
         ("mgmt_idempotency", "answer_body"),
@@ -379,9 +362,7 @@ async fn the_secret_is_in_the_create_answer_only() {
             );
         }
     }
-    // Neither the answer's nor the call's `Debug` shows the secret.
     assert!(!format!("{served:?}").contains(&secret));
-    // The served log line names the route only.
     let line = served.log_line("req-id");
     assert_eq!(line, "mgmt POST /v1/tenants/{t}/keys 201  req-id");
 }
@@ -415,7 +396,6 @@ async fn a_grant_on_another_tenants_bucket_is_not_found_and_writes_nothing() {
         assert!(!served.sweep);
         assert_eq!(written(&cat).await, before, "{grants:?}");
     }
-    // The same answer for a key update.
     let (id, _) = created(&create(&cat, CONF, "req-1", &[(B1, "rw")]).await);
     let before = written(&cat).await;
     for b in [OTHER_B, MISSING_B] {
@@ -427,8 +407,6 @@ async fn a_grant_on_another_tenants_bucket_is_not_found_and_writes_nothing() {
             json!({"grants": [{"bucket_id": b, "access": "ro"}], "if_seq": 1}),
         )
         .await;
-        // A bucket the key lacks is a widening: on the confirmed token
-        // it is then refused as not found.
         assert_eq!(code(&served.answer), (403, "insufficient_scope".into()));
         let served = patch(
             &cat,
@@ -465,8 +443,6 @@ async fn another_tenants_key_is_not_found_on_every_route() {
         code(&revoke_on(&cat, &safety, T, OTHER_KEY, "del-1").await),
         (404, "key_not_found".into())
     );
-    // No record was stored for it, and the key still works for its own
-    // tenant.
     assert!(safety.keys().is_empty());
     assert_eq!(written(&cat).await, before);
     assert_eq!(body(&get(&cat, &keys_path(T)).await)["items"], json!([]));
@@ -488,7 +464,6 @@ async fn a_key_that_can_write_needs_the_confirmed_token() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_key_after_the_cap_is_refused_and_every_unrevoked_key_counts() {
     let cat = fixture().await;
-    // A key moved in by an assignment (no `mgmt_keys` row) counts.
     plain_key(&cat, "AKVLMOVEDIN000000001", T, 5).await;
     let mut ids = Vec::new();
     for i in 1..MAX_ACTIVE_KEYS {
@@ -508,10 +483,8 @@ async fn the_key_after_the_cap_is_refused_and_every_unrevoked_key_counts() {
     assert_eq!(code(&over.answer), (409, "key_limit_reached".into()));
     assert!(!over.sweep);
     assert_eq!(written(&cat).await, before);
-    // The other tenant's keys do not count against this one.
     assert_eq!(get(&cat, &key_path(OTHER_T, OTHER_KEY)).await.status, 200);
 
-    // A revoked key no longer counts.
     let safety = MemBlobStore::new();
     assert_eq!(
         revoke_on(&cat, &safety, T, &ids[0], "del-1").await.status,
@@ -522,10 +495,6 @@ async fn the_key_after_the_cap_is_refused_and_every_unrevoked_key_counts() {
     assert_eq!(code(&over.answer), (409, "key_limit_reached".into()));
 }
 
-/// Concurrent creates of distinct requests: every one passes the read
-/// check before any commits (on PostgreSQL each runs on its own
-/// connection), and the guard in the batch still stops the tenant at
-/// the cap.
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_creates_never_pass_the_cap() {
     let cat = fixture().await;
@@ -575,7 +544,6 @@ async fn updates_follow_the_contract_order_and_classes() {
     let (id, _) = created(&create(&cat, CONF, "req-1", &[(B1, "rw"), (B2, "ro")]).await);
     let rows = || async { written(&cat).await };
 
-    // A rename on the standard token: a closing call, no stored row.
     let before = rows().await;
     let renamed = patch(
         &cat,
@@ -594,7 +562,6 @@ async fn updates_follow_the_contract_order_and_classes() {
     );
     assert_eq!(rows().await, before);
 
-    // The same request again: the key is already as asked.
     let same = patch(
         &cat,
         STD,
@@ -608,7 +575,6 @@ async fn updates_follow_the_contract_order_and_classes() {
         (200, json!(2))
     );
 
-    // A stale revision.
     let stale = patch(
         &cat,
         STD,
@@ -619,7 +585,6 @@ async fn updates_follow_the_contract_order_and_classes() {
     .await;
     assert_eq!(code(&stale.answer), (409, "key_changed".into()));
 
-    // A narrowing (rw to ro, a bucket dropped) on the standard token.
     let narrowed = patch(
         &cat,
         STD,
@@ -641,7 +606,6 @@ async fn updates_follow_the_contract_order_and_classes() {
         "one of the key, one of the other tenant's"
     );
 
-    // A widening needs the confirmed token, and is stored for a replay.
     let widen = json!({"grants": [{"bucket_id": B2, "access": "rw"}, {"bucket_id": B1, "access": "ro"}], "if_seq": 3});
     let refused = patch(&cat, STD, &id, "upd-4", widen.clone()).await;
     assert_eq!(code(&refused.answer), (403, "insufficient_scope".into()));
@@ -659,8 +623,6 @@ async fn updates_follow_the_contract_order_and_classes() {
             {"bucket_id": B2, "bucket_name": "notes", "access": "rw"},
         ])
     );
-    // Its replay (a new if_seq, the list in another order: the same
-    // request) is the stored answer.
     let replay = patch(
         &cat,
         CONF,
@@ -671,11 +633,9 @@ async fn updates_follow_the_contract_order_and_classes() {
     .await;
     assert_eq!(replay.answer.body, widened.answer.body);
     assert!(!replay.sweep);
-    // Another request under the widening's key, unlike the key's state.
     let reused = patch(&cat, CONF, &id, "upd-4", json!({"name": "x", "if_seq": 4})).await;
     assert_eq!(code(&reused.answer), (422, "idempotency_key_reused".into()));
 
-    // The read shows the final state.
     let read = body(&get(&cat, &key_path(T, &id)).await);
     assert_eq!(
         (read["seq"].clone(), read["name"].clone()),
@@ -723,7 +683,6 @@ async fn a_revoke_stores_its_record_first_and_repeats_as_204() {
         .await,
         0
     );
-    // Revoked: shown as revoked on a read, absent from a list, 204 again.
     let read = get(&cat, &key_path(T, &id)).await;
     assert_eq!(read.status, 200);
     assert_eq!(
@@ -739,7 +698,6 @@ async fn a_revoke_stores_its_record_first_and_repeats_as_204() {
     );
     assert_eq!(body(&get(&cat, &keys_path(T)).await)["items"], json!([]));
     assert_eq!(revoke_on(&cat, &safety, T, &id, "del-2").await.status, 204);
-    // Another tenant learns nothing of it.
     assert_eq!(
         code(&revoke_on(&cat, &safety, OTHER_T, &id, "del-3").await),
         (404, "key_not_found".into())
@@ -864,8 +822,6 @@ async fn presign_keeps_its_placeholder() {
     assert!(!served.sweep);
 }
 
-/// An applied create asks for the sweep; the answer is complete before
-/// it runs, and the sweep then removes expired rows by the expiry index.
 #[tokio::test(flavor = "current_thread")]
 async fn an_applied_create_is_followed_by_the_bounded_sweep() {
     let cat = fixture().await;
@@ -885,7 +841,6 @@ async fn an_applied_create_is_followed_by_the_bounded_sweep() {
     let served = create(&cat, STD, "req-1", &[(B1, "ro")]).await;
     assert!(served.sweep);
     created(&served);
-    // The answer was made without sweeping anything.
     assert_eq!(count(&cat, "mgmt_idempotency").await, 21);
     assert_eq!(
         velmora_bridge::Catalog::idem_sweep(&cat, SWEEP_LIMIT)
@@ -906,19 +861,16 @@ async fn an_applied_create_is_followed_by_the_bounded_sweep() {
             .unwrap(),
         0
     );
-    // A refused or read call asks for none.
     let refused = create(&cat, STD, "req-2", &[(OTHER_B, "ro")]).await;
     assert!(!refused.sweep);
     let read = serve(&cat, request("GET", &keys_path(T), STD, None, None)).await;
     assert!(!read.sweep);
 }
 
-/// The gate's checks come before every key route.
 #[tokio::test(flavor = "current_thread")]
 async fn the_gate_checks_come_first() {
     let cat = fixture().await;
     let before = written(&cat).await;
-    // No Idempotency-Key on a write.
     let mut req = request(
         "POST",
         &keys_path(T),
@@ -930,13 +882,11 @@ async fn the_gate_checks_come_first() {
         code(&serve(&cat, req).await.answer),
         (400, "idempotency_key_required".into())
     );
-    // An array body.
     req = request("POST", &keys_path(T), STD, Some("req-1"), Some("[\"s3\"]"));
     assert_eq!(
         code(&serve(&cat, req).await.answer),
         (400, "bad_request".into())
     );
-    // An unknown token.
     req = request(
         "POST",
         &keys_path(T),
@@ -945,7 +895,6 @@ async fn the_gate_checks_come_first() {
         Some(&create_body(&[(B1, "ro")])),
     );
     assert_eq!(code(&serve(&cat, req).await.answer).0, 401);
-    // A tenant that does not exist.
     req = request(
         "POST",
         &keys_path("t_0000000000000009"),
@@ -957,7 +906,6 @@ async fn the_gate_checks_come_first() {
         code(&serve(&cat, req).await.answer),
         (404, "tenant_not_found".into())
     );
-    // No acting reference on a write.
     let mut req = request("DELETE", &key_path(T, OTHER_KEY), STD, Some("d"), None);
     req.headers.retain(|(n, _)| n != "kofra-acting-owner-ref");
     assert_eq!(
@@ -967,8 +915,6 @@ async fn the_gate_checks_come_first() {
     assert_eq!(written(&cat).await, before);
 }
 
-/// The tenant's internal key (its signing key, seeded here): never
-/// listed or counted, and refused on every key route of its own tenant.
 #[tokio::test(flavor = "current_thread")]
 async fn the_internal_key_is_hidden_and_refused() {
     const INTERNAL: &str = "AIVLINTERNALKEY00001";
@@ -1005,7 +951,6 @@ async fn the_internal_key_is_hidden_and_refused() {
     );
     assert!(safety.keys().is_empty(), "no revocation record");
     assert_eq!(written(&cat).await, before);
-    // Another tenant's view: not found, as for any key it does not own.
     assert_eq!(
         code(&get(&cat, &key_path(OTHER_T, INTERNAL)).await),
         (404, "key_not_found".into())
@@ -1014,12 +959,10 @@ async fn the_internal_key_is_hidden_and_refused() {
         code(&revoke_on(&cat, &safety, OTHER_T, INTERNAL, "del-2").await),
         (404, "key_not_found".into())
     );
-    // An internal key id of no tenant: not found either.
     assert_eq!(
         code(&get(&cat, &key_path(T, "AIVLNOSUCHKEY0000001")).await),
         (404, "key_not_found".into())
     );
-    // It does not count against the cap: 20 more keys fit.
     for i in 0..MAX_ACTIVE_KEYS {
         created(&create(&cat, STD, &format!("req-{i}"), &[(B1, "ro")]).await);
     }
@@ -1034,10 +977,6 @@ async fn the_internal_key_is_hidden_and_refused() {
     );
 }
 
-/// A key deleted by another path (`DELETE /_admin/keys/<id>`, or a
-/// restore's replay of `m/rk/`, both through `delete_access_keys`) is
-/// answered as revoked too: a read shows it `revoked`, a repeat revoke
-/// answers `204`, and another tenant still gets `404`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_key_deleted_outside_the_plane_is_answered_as_revoked() {
     let cat = fixture().await;
@@ -1062,7 +1001,6 @@ async fn a_key_deleted_outside_the_plane_is_answered_as_revoked() {
         code(&get(&cat, &key_path(OTHER_T, &id)).await),
         (404, "key_not_found".into())
     );
-    // A second delete leaves the first mark as it was.
     let at = || async {
         scalar(
             &cat,
@@ -1079,12 +1017,6 @@ async fn a_key_deleted_outside_the_plane_is_answered_as_revoked() {
     assert_eq!(at().await, first);
 }
 
-/// Two concurrent narrowings of one key at the same `if_seq`: exactly one
-/// applies and the other answers `409 key_changed`, and the key ends with
-/// the winner's grants. Without the revision guards both would apply and
-/// the later could widen `B1` back to `rw` on the standard token. On
-/// PostgreSQL each runs on its own connection; on SQLite one after the
-/// other.
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_updates_at_one_revision_apply_once() {
     let cat = fixture().await;
@@ -1148,9 +1080,6 @@ async fn concurrent_updates_at_one_revision_apply_once() {
     println!("concurrent updates: first won {first}, second won {second} of {rounds}");
 }
 
-/// PostgreSQL: a transaction that changes the key's revision is open when
-/// the update's batch starts; the batch waits for it, then finds the
-/// revision moved and answers `409 key_changed`, changing nothing.
 #[cfg(feature = "testkit-pg")]
 #[tokio::test(flavor = "current_thread")]
 async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
@@ -1180,10 +1109,7 @@ async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
         .unwrap()
         .get(0);
     let release = async {
-        // Commit only once the update's batch waits on the held row, so
-        // its checks read the old revision and only the batch's guard can
-        // refuse it; well within the batch's 2 s lock timeout. `pg_locks`
-        // is read live on every poll (`pg_stat_activity` would be one
+        // `pg_locks` is read live on every poll (`pg_stat_activity` would be one
         // snapshot for the whole transaction).
         let mut waited = false;
         for _ in 0..150 {
@@ -1218,16 +1144,10 @@ async fn an_update_that_waits_on_a_newer_revision_is_key_changed() {
     );
 }
 
-/// A catalogue that runs one fixture statement just before its next
-/// write batch: a change that lands between a handler's checks and its
-/// batch.
 struct HookSql {
     inner: TestSql,
     hook: std::cell::RefCell<Option<String>>,
-    /// A statement run once, just before the first query whose text
-    /// contains the pattern.
     query_hook: std::cell::RefCell<Option<(&'static str, Vec<String>)>>,
-    /// What the backend says of its `mgmt_keys` table (false: legacy D1).
     mgmt_keys: std::cell::Cell<bool>,
 }
 
@@ -1316,15 +1236,11 @@ async fn hooked_serve(cat: &SqlCatalog<HookSql>, req: S3Request) -> Answer {
     serve_on(cat, &MemBlobStore::new(), req).await.answer
 }
 
-/// A bucket that leaves the tenant, or a key that does, after the
-/// handler's checks and before its batch: the batch's own guards refuse
-/// it, the call answers not found, and nothing is written.
 #[tokio::test(flavor = "current_thread")]
 async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     let move_b2 = format!("UPDATE buckets SET owner = '{OTHER_T}' WHERE id = '{B2}'");
     let back_b2 = format!("UPDATE buckets SET owner = '{T}' WHERE id = '{B2}'");
 
-    // Create, with a granted bucket moving away.
     let cat = hooked().await;
     let before = hooked_written(&cat).await;
     *cat.sql.hook.borrow_mut() = Some(move_b2.clone());
@@ -1342,8 +1258,6 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     assert_eq!(code(&answer), (404, "bucket_not_found".into()));
     assert_eq!(hooked_written(&cat).await, before);
 
-    // An update (a narrowing, on the standard token) with a bucket of its
-    // new list moving away.
     cat.sql.inner.fixture_exec(&back_b2, &[]).await.unwrap();
     let made = hooked_serve(
         &cat,
@@ -1375,7 +1289,6 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     assert_eq!(code(&answer), (404, "bucket_not_found".into()));
     assert_eq!(hooked_written(&cat).await, before);
 
-    // An update with the key itself moving to another tenant.
     cat.sql.inner.fixture_exec(&back_b2, &[]).await.unwrap();
     *cat.sql.hook.borrow_mut() = Some(format!(
         "UPDATE access_keys SET principal = '{OTHER_T}' WHERE access_key_id = '{id}'"
@@ -1396,8 +1309,6 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     let back_key = format!("UPDATE access_keys SET principal = '{T}' WHERE access_key_id = '{id}'");
     cat.sql.inner.fixture_exec(&back_key, &[]).await.unwrap();
 
-    // A rename (no grant list) with the key moving to another tenant: only
-    // the batch's owner guard stops it.
     *cat.sql.hook.borrow_mut() = Some(format!(
         "UPDATE access_keys SET principal = '{OTHER_T}' WHERE access_key_id = '{id}'"
     ));
@@ -1424,8 +1335,6 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     assert_eq!(renamed, vec![vec![SqlValue::Int(0)]]);
     cat.sql.inner.fixture_exec(&back_key, &[]).await.unwrap();
 
-    // A newer revision committed between the checks and the batch (what a
-    // concurrent update does): `409 key_changed`, nothing else written.
     *cat.sql.hook.borrow_mut() = Some(format!(
         "UPDATE mgmt_keys SET seq = 2 WHERE access_key_id = '{id}'"
     ));
@@ -1446,12 +1355,6 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     assert_eq!(hooked_written(&cat).await, seq_moved);
 }
 
-/// Identical creates (one `Idempotency-Key`, one body) at once: every one
-/// is admitted and mints its own key before any commits (on PostgreSQL
-/// each runs on its own connection), and only one applies. That one alone
-/// answers a secret; every other answers the stored answer, with the same
-/// id and `secret_access_key: null`, and its own minted key is never
-/// written.
 #[tokio::test(flavor = "current_thread")]
 async fn identical_concurrent_creates_make_one_key_with_one_secret() {
     let cat = fixture().await;
@@ -1512,8 +1415,6 @@ fn body_of(a: &Answer) -> Value {
     serde_json::from_slice(&a.body).unwrap()
 }
 
-/// Twenty more keys of the tenant, as a fixture statement (none of them
-/// through this plane).
 fn twenty_keys() -> String {
     format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20) \
@@ -1527,15 +1428,10 @@ fn twenty_keys() -> String {
     )
 }
 
-/// The batch's own guards, each forced by a change that lands between
-/// the handler's checks and its batch: the key cap, grants changed by
-/// `/_admin` (which moves no revision), and a replay of the recovery
-/// records. Each answers its refusal and writes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn the_batch_guards_hold_against_changes_after_the_checks() {
     let cat = hooked().await;
 
-    // The cap: twenty keys arrive after the check counted none.
     let before = hooked_written(&cat).await;
     *cat.sql.hook.borrow_mut() = Some(twenty_keys());
     let answer = hooked_serve(
@@ -1577,8 +1473,6 @@ async fn the_batch_guards_hold_against_changes_after_the_checks() {
     let id = body(&made)["id"].as_str().unwrap().to_string();
     let path = key_path(T, &id);
 
-    // `/_admin` adds a grant after the update read the key: a stale list
-    // must not erase it.
     let before = hooked_written(&cat).await;
     *cat.sql.hook.borrow_mut() = Some(format!(
         "INSERT INTO grants(access_key_id, bucket_id, perm) VALUES ('{id}', '{B2}', 'ro')"
@@ -1602,8 +1496,6 @@ async fn the_batch_guards_hold_against_changes_after_the_checks() {
         .await
         .unwrap();
 
-    // A perm changed outside the plane (the count stays): a standard
-    // token must not put `rw` back on a list read before it.
     let before = hooked_written(&cat).await;
     *cat.sql.hook.borrow_mut() = Some(format!(
         "UPDATE grants SET perm = 'ro' WHERE access_key_id = '{id}' AND bucket_id = '{B1}'"
@@ -1628,8 +1520,6 @@ async fn the_batch_guards_hold_against_changes_after_the_checks() {
         .await
         .unwrap();
 
-    // A replay of the recovery records starts after the gate: a closing
-    // update is refused too.
     let before = hooked_written(&cat).await;
     *cat.sql.hook.borrow_mut() = Some(
         "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
@@ -1646,9 +1536,6 @@ async fn the_batch_guards_hold_against_changes_after_the_checks() {
     assert_eq!(hooked_written(&cat).await, before);
 }
 
-/// An identical create applies (and fills the cap) between this call's
-/// admit and its checks: the call answers the stored answer of the one
-/// that applied, not the refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn a_create_refused_after_an_identical_one_applied_answers_its_answer() {
     use velmora_bridge::mgmt::contract::idem::{fingerprint, hex, key_hash, TokenClass};
@@ -1684,8 +1571,6 @@ async fn a_create_refused_after_an_identical_one_applied_answers_its_answer() {
     assert_eq!(String::from_utf8(answer.body).unwrap(), stored);
 }
 
-/// On the legacy D1 backend (no `mgmt_keys` table) a key delete marks
-/// nothing and still deletes, as before the management plane.
 #[tokio::test(flavor = "current_thread")]
 async fn a_key_delete_without_the_key_table_still_deletes() {
     use velmora_bridge::Catalog;
