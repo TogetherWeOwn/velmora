@@ -987,8 +987,13 @@ SET {scope}client_min_messages = error;
             try:
                 permit_rollout.require_removable(args.env_file)
             except Failure as changed:
-                change_guard(True)
-                die(f'{changed}. Production changed during the removal, so the guard was installed again')
+                changed = f'{changed}. Production changed during the removal'
+                try:
+                    change_guard(True)
+                except SystemExit as failed:
+                    die(f'{changed}, and the guard could not be put back ({failed}). Treat it as not installed: '
+                        'run --permit-guard install until it succeeds, and start no deploy or rollback before that')
+                die(f'{changed}, so the guard was installed again')
         print(f'permit pool guard: {"installed" if args.permit_guard == "install" else "removed"}')
         return
 

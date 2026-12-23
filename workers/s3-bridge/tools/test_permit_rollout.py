@@ -34,7 +34,7 @@ CONNECTION = "PGHOST=db.example.invalid\nPGDATABASE=catalogue\nPGUSER=kofra_ro.b
 ORIGIN = {"host": "db.example.invalid", "port": 5432, "database": "catalogue", "user": "kofra_app.branch1"}
 
 WRANGLER = r'''#!/usr/bin/env python3
-import json, os, signal, sys
+import json, os, signal, subprocess, sys
 root = os.environ["FAKE"]
 cloud = json.load(open(root + "/cloud.json"))
 args = sys.argv[1:]
@@ -45,6 +45,8 @@ def serve(version):
 what = " ".join(args[:2])
 origin = cloud["origin"]
 if what.startswith(cloud["moves at"]): cloud.update({"origin": cloud["moved"], "moves at": "-"}); save()
+runs = cloud["runs"].get(f"{what} {open(root + '/calls').read().count(what)}")
+if runs: subprocess.run(runs, check=True)
 if what in cloud["fails"]:
     sys.exit("request failed [code: 10000]")
 if what == "deployments status":
@@ -138,7 +140,7 @@ class Rehearsal:
             return {"message": f"ci 7.1 {self.commits[rule, secs]}" if message else None, "etag": etag, "backend": backend}
 
         self.cloud = {"now": self.ago(hours=0), "origin": ORIGIN, "backend": backend, "new": "9" + OLD[1:], "old": OLD,
-                      "deploy": "ok", "fails": [], "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
+                      "deploy": "ok", "fails": [], "runs": {}, "deployments": [], "moves at": "-", "moved": {**ORIGIN, "port": 5433},
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
                                    SECRET_PUT: version(False, "old", message=False),
@@ -424,7 +426,7 @@ class RemovalTest(unittest.TestCase):
     def setUpClass(cls):
         sys.path.insert(0, str(BRIDGE / "tools"))
         from test_pg_migrate import ROLES, libpq_env, psql
-        cls.database = "guard_" + secrets.token_hex(6)
+        cls.database, cls.psql = "guard_" + secrets.token_hex(6), staticmethod(psql)
         for role in ROLES:
             psql(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') "
                  f"THEN CREATE ROLE {role} LOGIN; END IF; END $$;")
@@ -477,6 +479,14 @@ class RemovalTest(unittest.TestCase):
                 self.assertEqual(refused.returncode, 1, refused.stdout)
                 self.assertIn(reason, refused.stderr)
                 self.assertEqual(self.migrate("--permit-guard", "check").returncode, 0)
+        # As above, and the database takes no new connection when the guard has to be put back.
+        close = {"deployments list 2": ["psql", "-Xqc", f"ALTER DATABASE {self.database} CONNECTION LIMIT 0"]}
+        refused = self.remove([(48, NEW)], next=True, runs=close)
+        self.psql(f"ALTER DATABASE {self.database} CONNECTION LIMIT -1")
+        self.assertEqual((refused.returncode, self.migrate("--permit-guard", "check").returncode), (1, 3), refused.stderr)
+        for said in ("is from before the pool rule", "Treat it as not installed", "--permit-guard install"):
+            self.assertIn(said, refused.stderr)
+        self.assertEqual(self.migrate("--permit-guard", "install").returncode, 0)
         removed = self.remove([(200, OLD), (48, NEW), (3, NEW)])
         self.assertIn("permit pool guard: removed", removed.stdout, removed.stderr)
         self.assertEqual(self.migrate("--permit-guard", "check").returncode, 3)

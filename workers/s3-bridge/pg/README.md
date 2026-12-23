@@ -286,7 +286,8 @@ hours has the pool rule, all with the same lease times, and the serving one
 uses this database (host, port, name and branch). A download on a replaced
 version can run for longer than that, so wait for a quiet day. After the
 removal it looks at production once more, and puts the guard back if an older
-Worker returned or the database changed. Later, a deploy or rollback to an
+Worker returned or the database changed. If it cannot put the guard back, it
+says so: run `install` until it succeeds. Later, a deploy or rollback to an
 older Worker is refused until the guard is installed again.
 
 ## Bucket CORS
