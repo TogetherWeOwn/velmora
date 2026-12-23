@@ -28,7 +28,7 @@ export function mergePage(listing, out, { more, prefix }) {
     keys.add(f.key);
     listing.files.push(f);
   }
-  listing.next = out.truncated && out.next ? out.next : null;
+  listing.next = out.next || null;
   if (listing.next && listing.used.has(listing.next)) listing.next = null;
 }
 
