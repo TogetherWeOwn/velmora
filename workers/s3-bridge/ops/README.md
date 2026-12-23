@@ -2462,7 +2462,7 @@ SELECT k, v FROM scan_cursors WHERE k >= 'scrub-sample:' AND k < 'scrub-sample;'
 
 1. `0020` is applied with `ops/pg-migrate.sh`, and a `--verify` after it passes. It builds two partial indexes concurrently, `scrub_copies_stat_loss_due` and `scrub_copies_full_loss_due`, and `SCRUB` can stay on. If a build fails, drop the INVALID index by its name as described above and run it again. The Worker from before this change does not use them. Without them the new Worker gives the same answers, but every run scans the whole of `scrub_copies` twice for each backbone.
 2. Engineering has cleared the merge.
-3. The merge falls in a gap between repair batches: each extent of the last batch is `released` again or its failure is written down, and the next batch has not been started. Start none until the deploy has passed and an hour of runs looks right under "Watching it". The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are not a batch and go on.
+3. The merge falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
 
 Take the first snapshot under "Watching it" before the merge, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
 
