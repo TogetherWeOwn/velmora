@@ -14,6 +14,7 @@ use velmora_bridge::replay::ReplayCursor;
 
 use super::*;
 
+mod holds;
 mod offsite;
 mod records;
 mod restores;
