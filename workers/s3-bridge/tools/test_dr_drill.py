@@ -641,20 +641,156 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(post_local(lambda c: c.sendall(reply)), (404, b""))
 
 
+class ListingTest(unittest.TestCase):
+    """A drill makes a resource again, or records it as deleted, only when a whole listing lacks it."""
+
+    NAME = "velmora-drill-x"
+    ROLE = "drill-host-x"
+    # What each kind of resource is called in the answers of its API.
+    KINDS = {"hyperdrive": ("hyperdrive/configs", "id", "name"), "queue": ("queues", "queue_id", "queue_name")}
+
+    def setUp(self):
+        for target, name, value in ((dr_drill, "https", self.https), (dr_drill.time, "sleep", lambda seconds: None)):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cf = dr_drill.Cloudflare.__new__(dr_drill.Cloudflare)
+        self.cf.account, self.cf.token = "0" * 32, "token"
+        self.ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+        self.ps.org, self.ps.db, self.ps.auth = "org", "db", "id:token"
+        self.others("a", "b", "c", "d")
+
+    def others(self, *names):
+        """The account holds these resources, two on a page."""
+        self.names, self.creates, self.deletes = list(names), 0, []
+        self.change = lambda page, answer: answer
+
+    def https(self, host, method, url, headers, body=None):
+        path, _, query = url.partition("?")
+        if method == "DELETE":
+            self.deletes.append(path.rsplit("/", 1)[1])
+            self.names = [name for name in self.names if f"id-{name}" not in self.deletes]
+            return 200, b"{}", {}
+        if method == "POST":  # the resource is made, but the answer is lost
+            self.creates += 1
+            self.names.append(self.NAME)
+            return 503, b"", {}
+        if path.rsplit("/", 1)[1] not in ("configs", "queues", "roles"):
+            return (404 if "/id-" in path else 200), b"{}", {}
+        page = int(dict(re.findall(r"(\w+)=(\d+)", query)).get("page", 1))
+        shown = self.names[2 * page - 2:2 * page]
+        rows = [{"id": f"id-{name}", "queue_id": f"id-{name}", "name": name, "queue_name": name} for name in shown]
+        total, pages = len(self.names), (len(self.names) + 1) // 2
+        if host == dr_drill.CF_API:
+            answer = {"result": rows, "result_info": {"page": page, "total_count": total, "total_pages": pages}}
+        else:
+            answer = {"data": rows, "current_page": page, "next_page": page + 1 if page < pages else None}
+        return 200, json.dumps(self.change(page, answer)).encode(), {}
+
+    def lost_create(self, kind):
+        path, key, label = self.KINDS[kind]
+        return self.cf.create(kind, self.NAME, lambda: self.cf.call("POST", path, {label: self.NAME})[key])
+
+    def torn_down(self, kind, **resource):
+        """Whether the teardown recorded the resource as deleted."""
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            entry = state.add(kind, **resource)
+            failures = dr_drill.remote_teardown(state, self.ps, self.cf)
+            self.assertEqual(bool(failures), "deleted" not in entry)
+            return "deleted" in entry
+
+    @staticmethod
+    def no_totals(page, answer):
+        return {"result": answer["result"]}
+
+    def test_what_a_drill_made_is_found_on_a_later_page(self):
+        for kind in self.KINDS:
+            for change in (lambda page, answer: answer, self.no_totals):
+                with self.subTest(kind=kind, totals=change is not self.no_totals):
+                    self.others("a", "b", "c", "d")
+                    self.change = change
+                    self.assertEqual(self.lost_create(kind), f"id-{self.NAME}")
+                    self.assertEqual(self.creates, 1)
+                    self.assertTrue(self.torn_down(kind, name=self.NAME))
+                    self.assertEqual((self.deletes, self.names), ([f"id-{self.NAME}"], ["a", "b", "c", "d"]))
+
+    def test_a_whole_listing_without_the_resource_says_it_is_gone(self):
+        for names in ((), ("a", "b", "c", "d")):
+            for change in (lambda page, answer: answer, self.no_totals):
+                self.others(*names)
+                self.change = change
+                self.assertEqual(self.cf.ids_named("queue", self.NAME), [])
+                self.assertTrue(self.torn_down("hyperdrive", name=self.NAME))
+
+    def test_a_listing_that_may_hide_a_row_causes_no_second_create_and_no_deletion_record(self):
+        first = [{"id": "id-a", "queue_id": "id-a", "name": "a", "queue_name": "a"},
+                 {"id": "id-b", "queue_id": "id-b", "name": "b", "queue_name": "b"}]
+
+        def info(**says):
+            return lambda page, answer: {**answer, "result_info": {**answer["result_info"], **says}}
+        for case, change in {
+            "every page is the first one, no totals": lambda page, answer: {"result": first},
+            "every page is the first one": lambda page, answer: {**answer, "result": first},
+            "an answer for another page": info(page=1),
+            "a total below the rows shown": info(total_count=1),
+            "a total never reached": info(total_count=9),
+            "a total that changes": lambda page, answer: info(total_count=9 - page)(page, answer),
+            "a total reached before the last page": lambda page, answer: info(
+                total_count=2, total_pages=3)(page, answer),
+            "rows after the last page": info(total_pages=1),
+            "an empty page before the last one, no total": lambda page, answer: {
+                "result": first if page == 1 else [], "result_info": {"total_pages": 3}},
+            "no rows and no totals": lambda page, answer: {"success": True, "result": None},
+            "rows without an id": lambda page, answer: {"result": [{"name": "a", "queue_name": "a"}]},
+        }.items():
+            for kind in self.KINDS:
+                with self.subTest(case, kind=kind):
+                    self.others("a", "b", "c", "d")
+                    self.change = change
+                    with self.assertRaises(dr_drill.DrillError):
+                        self.lost_create(kind)
+                    self.assertFalse(self.torn_down(kind, name=self.NAME))
+                    self.assertEqual((self.creates, self.deletes), (1, []))
+
+    def test_a_role_is_dropped_from_a_later_page_and_never_on_a_guess(self):
+        self.others("a", "b", "c", "d", self.ROLE)
+        self.assertTrue(self.torn_down("role", branch="drill-1", name=self.ROLE))
+        self.assertEqual(self.names, ["a", "b", "c", "d"])
+        for case, change in {
+            "no word on a next page": lambda page, answer: {"data": answer["data"]},
+            "a next page that is this one": lambda page, answer: {**answer, "next_page": page},
+            "every page is the first one": lambda page, answer: {
+                "data": [{"id": "id-a", "name": "a"}], "next_page": None if page == 3 else page + 1},
+            "a last page before the total": lambda page, answer: {**answer, "next_page": None, "total_count": 5},
+        }.items():
+            with self.subTest(case):
+                self.others("a", "b", "c", "d", self.ROLE)
+                self.change = change
+                self.assertFalse(self.torn_down("role", branch="drill-1", name=self.ROLE))
+                self.assertEqual(self.deletes, [])
+
+    def test_one_answer_is_not_taken_for_a_listing(self):
+        for read in (lambda: self.cf.call("GET", "queues?page=1"),
+                     lambda: self.ps.call("GET", "branches/main/roles?page=1")):
+            with self.assertRaisesRegex(dr_drill.DrillError, "read it with"):
+                read()
+
+
 class BackupTest(unittest.TestCase):
     def test_only_automatic_backups_are_restore_points(self):
         policy = {"id": "pol", "name": "Production daily"}
         ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
-        ps.call = lambda method, path: {"data": [
+        ps.answer = lambda method, path: {"data": [
             {"id": "manual", "state": "success", "completed_at": "2026-12-03T15:30:00Z",
              "started_at": "2026-12-03T15:29:00Z", "backup_policy": None},
             {"id": "auto", "state": "success", "completed_at": "2026-12-03T13:00:00Z",
              "started_at": "2026-12-03T12:59:00Z", "backup_policy": policy},
             {"id": "older", "state": "success", "completed_at": "2026-12-03T01:00:00Z",
-             "started_at": "2026-12-03T00:59:00Z", "backup_policy": policy}]}
+             "started_at": "2026-12-03T00:59:00Z", "backup_policy": policy}], "next_page": None}
         self.assertEqual(ps.latest_backup("main")["id"], "auto")
-        ps.call = lambda method, path: {"data": [{"id": "manual", "state": "success",
-                                                  "backup_policy": None}]}
+        ps.answer = lambda method, path: {"data": [{"id": "manual", "state": "success",
+                                                    "backup_policy": None}], "next_page": None}
         with self.assertRaises(SystemExit):
             ps.latest_backup("main")
         pages = {"1": {"data": [{"id": "manual", "state": "success", "backup_policy": None}],
@@ -662,7 +798,7 @@ class BackupTest(unittest.TestCase):
                  "2": {"data": [{"id": "auto", "state": "success", "completed_at": "2026-12-03T13:00:00Z",
                                  "started_at": "2026-12-03T12:59:00Z", "backup_policy": policy}],
                        "next_page": None}}
-        ps.call = lambda method, path: pages[path.rsplit("page=", 1)[1]]
+        ps.answer = lambda method, path: pages[path.rsplit("page=", 1)[1]]
         self.assertEqual(ps.latest_backup("main")["id"], "auto")
 
     def test_a_backup_without_an_id_policy_id_or_start_is_never_a_restore_point(self):
@@ -679,7 +815,7 @@ class BackupTest(unittest.TestCase):
                     {**good, "started_at": "2999-01-01T00:00:00Z", "completed_at": "2999-01-01T00:01:00Z"}):
             self.assertFalse(dr_drill.usable_backup(bad))
         ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
-        ps.call = lambda method, path: {"data": [{**good, "id": ""}]}
+        ps.answer = lambda method, path: {"data": [{**good, "id": ""}], "next_page": None}
         with self.assertRaises(SystemExit):
             ps.latest_backup("main")
         for none in (None, ""):
