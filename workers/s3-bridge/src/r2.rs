@@ -405,7 +405,7 @@ impl velmora_bridge::audit::AuditSource for R2Blobs {
                     uploaded: velmora_bridge::UnixMs(o.uploaded().as_millis() as i64),
                 })
                 .collect(),
-            truncated: next_cursor(&page)?.is_some(),
+            truncated: page.truncated(),
         })
     }
 
@@ -679,7 +679,7 @@ impl BlobStore for R2Blobs {
 /// Where the next page of a listing starts, or `None` when `page` ends it.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the one reader of these two fields; clippy refuses any other"
+    reason = "the one reader of the cursor; clippy refuses any other"
 )]
 fn next_cursor(page: &worker::Objects) -> Result<Option<String>> {
     more_after(page.truncated(), page.cursor())
