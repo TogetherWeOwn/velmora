@@ -427,7 +427,7 @@ impl TestPostgres {
     }
 
     pub(super) async fn differential(&self, stmts: &[(&str, Vec<SqlValue>)], collect_rows: bool) {
-        if std::env::var_os(DIFFERENTIAL_VAR).is_none() {
+        if stmts.is_empty() || std::env::var_os(DIFFERENTIAL_VAR).is_none() {
             return;
         }
         let nulls: Vec<(&str, Vec<SqlValue>)> = stmts

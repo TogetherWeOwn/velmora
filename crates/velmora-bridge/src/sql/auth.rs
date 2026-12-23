@@ -7,9 +7,11 @@ use super::objects::{ms, text, Cols};
 use super::replay::{guard_no_replay, replay_active};
 use super::uploads::guarded;
 use super::SqlCatalog;
-use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue};
+use crate::crypto::WRAP_VERSION;
+use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue, StatusRead};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, BridgeError, Bucket, BucketId, KeyStatus, Perm, Result, UnixMs,
+    UploadId, UploadState,
 };
 
 pub(super) fn bucket_row(row: Row) -> Result<Bucket> {
@@ -309,6 +311,63 @@ pub(super) async fn write_authority<S: Sql>(
     Ok((authority_row(row)?, replaying))
 }
 
+/// See [`crate::ports::Catalog::part_authority`]: [`write_authority`] and
+/// the upload's status ([`super::uploads::upload_status`]) in one statement.
+/// When it fails the authority is read alone, so a request that is refused
+/// anyway is refused as if its upload could be read.
+pub(super) async fn part_authority<S: Sql>(
+    c: &SqlCatalog<S>,
+    akid: &str,
+    bucket: &str,
+    key: &str,
+    id: &UploadId,
+) -> Result<(Authority, bool, StatusRead)> {
+    let stmt = if c.sql.supports_multipart_sha256() {
+        PART_AUTHORITY
+    } else {
+        PART_AUTHORITY_D1
+    };
+    let params = [
+        text(akid),
+        text(bucket),
+        text(id.as_str()),
+        text(key),
+        SqlValue::Blob(vec![WRAP_VERSION]),
+    ];
+    let rows = match c.sql.query(stmt, &params).await {
+        Ok(rows) => rows,
+        Err(failed) => {
+            let (authority, replaying) = write_authority(c, akid, bucket).await?;
+            return Ok((authority, replaying, Some(Err(failed))));
+        }
+    };
+    let mut rows = rows.into_iter();
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+        return Err(BridgeError::Sql("part authority: row count".into()));
+    };
+    let (Some(composite), Some(state), Some(replaying)) = (row.pop(), row.pop(), row.pop()) else {
+        return Err(BridgeError::Sql("part authority: width".into()));
+    };
+    let SqlValue::Int(replaying) = replaying else {
+        return Err(BridgeError::Sql("part authority: replay flag".into()));
+    };
+    if row.len() != AUTHORITY_WIDTH {
+        return Err(BridgeError::Sql("part authority: width".into()));
+    }
+    let status = match state {
+        SqlValue::Null => None,
+        SqlValue::Text(state) if state.is_empty() => Some(Ok(None)),
+        state => {
+            let mut r = Cols::new(vec![state, composite]);
+            Some(
+                r.parsed(UploadState::parse)
+                    .and_then(|state| Ok(Some((state, r.num::<i64>()? != 0)))),
+            )
+        }
+    };
+    Ok((authority_row(row)?, replaying != 0, status))
+}
+
 pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if row.len() != AUTHORITY_WIDTH {
         return Err(BridgeError::Sql("authority: width".into()));
@@ -593,6 +652,42 @@ const WRITE_AUTHORITY: &str = concat!(
     authority_from!()
 );
 
+/// `$column` of the upload `?3` of the key `?4` in the bucket found, or
+/// `$absent` without one. NULL, and no upload is searched for, unless the
+/// key's secret is a plain wrap (`?5`): any other form may carry limits.
+macro_rules! named_upload {
+    ($column:literal, $absent:literal) => {
+        concat!(
+            "CASE WHEN substr(k.secret_wrapped, 1, 1) = ?5 THEN COALESCE((SELECT ",
+            $column,
+            " FROM uploads u WHERE u.id = ?3 AND u.bucket_id = b.id AND u.key = ?4), ",
+            $absent,
+            ") END"
+        )
+    };
+}
+
+/// [`WRITE_AUTHORITY`] with the state and SHA-256 negotiation of an
+/// upload, as `UPLOAD_STATE` reads them.
+macro_rules! part_authority_sql {
+    ($negotiated:literal) => {
+        concat!(
+            "SELECT ",
+            authority_cols!(),
+            ", ",
+            replay_active!(),
+            ", ",
+            named_upload!("u.state", "''"),
+            ", ",
+            named_upload!($negotiated, "0"),
+            " FROM ",
+            authority_from!()
+        )
+    };
+}
+const PART_AUTHORITY: &str = part_authority_sql!("u.sha256_composite");
+const PART_AUTHORITY_D1: &str = part_authority_sql!("0");
+
 const KEY_WIDTH: usize = 6;
 pub(super) const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
 
@@ -682,6 +777,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (ACTIVE_GRANT, "TT"),
         (AUTHORITY, "TT"),
         (WRITE_AUTHORITY, "TT"),
+        (PART_AUTHORITY, "TTTTB"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
         (MARK_REVOKED_PG, "TI"),

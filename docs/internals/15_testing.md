@@ -2,11 +2,7 @@
 
 ## What to test
 
-- **Proof is not a permanent test.** Every fix needs proof in the PR: a repro, a temporary test, or a slice run. Zero new tests is a valid outcome for a narrow fix.
-- **Keep bar.** Commit a new test only when it catches a realistic regression that types, clippy and existing tests miss, and either callers would hit it or it guards data loss, fail-closed routing, S3 compatibility, catalogue migrations, recovery kits or crypto.
-- **Leave out:** what types guarantee, trivial logic, mock-call mirrors, exotic edges with harmless outcomes, and dev tooling.
-- **Extend before you add.** Add a row to an existing test before writing a new one; test at the lowest layer that fails on `main`.
-- **No sleeps as synchronization.** Wait for the event itself, not for a fixed time. A sleep that stands in for latency is fine.
+"Assert what the code's users can observe, so that the test fails when that behavior breaks and keeps passing when only the internals change." ([pstack](https://github.com/backnotprop/pstack/blob/main/skills/principle-test-behavior-not-implementation/SKILL.md))
 
 ## Where tests run
 

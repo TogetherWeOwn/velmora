@@ -104,7 +104,9 @@ pub(super) async fn days(
                 day: wire_day(day)?,
                 status,
                 peak_stored_bytes: 0,
+                peak_stored_bytes_measured: Some(false),
                 uploaded_bytes: 0,
+                uploaded_bytes_measured: Some(false),
                 downloaded_bytes: row.downloaded_bytes,
                 requests_approx: row.requests,
             })

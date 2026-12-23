@@ -16,7 +16,7 @@ extern "C" {
 }
 
 pub fn emit(env: &Env, ctx: &Context, answered: &Answered<'_>, status: u16) {
-    if !(100..600).contains(&status) || (answered.sub && status < 500) {
+    if !matches!(status, 100..=599) || (answered.sub && status < 500) {
         return;
     }
     let percent = env

@@ -22,6 +22,13 @@ use crate::types::{
 #[cfg(feature = "testkit-pg")]
 #[path = "testkit_pg.rs"]
 mod postgres;
+
+/// Takes what this isolate's GETs counted for the hot-tier controller and
+/// have not yet sent with their hits.
+pub fn take_hot_counters() -> crate::hotctl::Counters {
+    crate::service::take_hot_counters()
+}
+
 #[cfg(all(
     test,
     feature = "testkit-pg",
@@ -46,6 +53,13 @@ pub enum TestSql {
 impl TestSql {
     pub fn postgres_selected() -> bool {
         std::env::var_os("VELMORA_TEST_PG_URL").is_some()
+    }
+
+    /// Whether each write first runs over both transports and is rolled back.
+    /// Beside another caller that compares two states of a table and changes
+    /// who comes first, so a test with callers at once has to step aside.
+    pub fn compares_transports() -> bool {
+        std::env::var_os("VELMORA_TEST_PG_DIFFERENTIAL").is_some()
     }
 
     pub fn with_schema() -> Result<Self> {
@@ -200,14 +214,65 @@ impl Sql for TestSql {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => {
-                if !stmts.is_empty() {
-                    let probe: Vec<(&str, Vec<SqlValue>)> = stmts
-                        .iter()
-                        .map(|(sql, args)| (*sql, args.clone()))
-                        .collect();
-                    Box::pin(db.differential(&probe, false)).await;
-                }
+                Box::pin(db.differential(&stmts, false)).await;
                 db.sql.batch(stmts).await
+            }
+        }
+    }
+
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        match self {
+            Self::Sqlite(db) => db.batch_unserialized(stmts).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&stmts, false)).await;
+                db.sql.batch_unserialized(stmts).await
+            }
+        }
+    }
+
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_unserialized(sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_unserialized(sql, params).await
+            }
+        }
+    }
+
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_locking(table, sql, params).await
+            }
+        }
+    }
+
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        match self {
+            Self::Sqlite(db) => db.query_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], true)).await;
+                db.sql.query_locking(table, sql, params).await
             }
         }
     }
@@ -708,6 +773,25 @@ impl MemBlobStore {
 impl BlobStore for MemBlobStore {
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         if self.blobs.borrow().contains_key(key) {
+            return Ok(false);
+        }
+        self.put(key, bytes, meta).await?;
+        Ok(true)
+    }
+
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        let md5 = |b: &StoredBlob| format!("{:x}", md5::compute(&b.bytes));
+        Ok(self.blobs.borrow().get(key).map(md5))
+    }
+
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        if self.tag(key).await?.as_deref() != Some(seen) {
             return Ok(false);
         }
         self.put(key, bytes, meta).await?;

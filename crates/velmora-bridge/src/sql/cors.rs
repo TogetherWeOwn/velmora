@@ -34,7 +34,7 @@ struct Entry {
 
 impl Entry {
     fn fresh(&self, now: UnixMs) -> bool {
-        (0..TTL_MS).contains(&now.0.saturating_sub(self.loaded_at.0))
+        now.within(self.loaded_at, TTL_MS)
     }
 }
 

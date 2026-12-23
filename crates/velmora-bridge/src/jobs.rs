@@ -93,6 +93,7 @@ const HOT_SNAPSHOT_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_snap_older",
     "hot_ctl_snap_first",
 ];
+const HOT_SNAPSHOT_UNSURE: &str = "hot_ctl_snap_unsure";
 const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_hit",
     "hot_ctl_rate_1h",
@@ -109,7 +110,7 @@ const HOT_RATE_KEYS: [&str; 1 + hotctl::MISS_BUCKETS] = [
     "hot_ctl_rate_first",
 ];
 // Append new labels; indexes are persisted in meta.
-const HOT_REASONS: [Reason; 12] = [
+const HOT_REASONS: [Reason; 13] = [
     Reason::Fixed,
     Reason::HoldErr,
     Reason::Idle,
@@ -122,6 +123,7 @@ const HOT_REASONS: [Reason; 12] = [
     Reason::MaxLowered,
     Reason::UnlimitedNeedsCounters,
     Reason::NeedsCounters,
+    Reason::Unsure,
 ];
 const HOT_STEPS: [Step; 3] = [Step::Hold, Step::Grow, Step::Shrink];
 // D1 returns numbers through JS. Keep report fixed-point values within
@@ -165,8 +167,14 @@ fn hot_counters(rows: &HotRows, hit: &str, misses: &[&str], new: bool) -> Option
     Some(counters)
 }
 
+/// Absent before the first doubt, and in state an older controller wrote.
+fn hot_unsure(rows: &HotRows, key: &str) -> u64 {
+    hot_unsigned(rows, key).unwrap_or(0)
+}
+
 fn hot_sample(rows: &HotRows, observed_at: UnixMs) -> Option<Sample> {
-    let counters = hot_counters(rows, HOT_SNAPSHOT_KEYS[0], &HOT_SNAPSHOT_KEYS[1..], false)?;
+    let mut counters = hot_counters(rows, HOT_SNAPSHOT_KEYS[0], &HOT_SNAPSHOT_KEYS[1..], false)?;
+    counters.unsure = hot_unsure(rows, HOT_SNAPSHOT_UNSURE);
     let rates = match rows.get("hot_ctl_has_rates").copied()? {
         0 => None,
         1 => {
@@ -232,6 +240,10 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
                 )
                 .map(|(k, v)| (k, v as i64)),
         );
+        // Never lower, and absent reads as 0: no row until the first doubt.
+        if sample.counters.unsure != 0 {
+            rows.push((HOT_SNAPSHOT_UNSURE, sample.counters.unsure as i64));
+        }
         rows.push(("hot_ctl_has_rates", i64::from(sample.rates.is_some())));
         if let Some(rates) = sample.rates {
             rows.extend(
@@ -577,9 +589,9 @@ where
     }
 
     pub(crate) async fn slot_wait(&self, lease: &Lease, providers: usize) -> bool {
-        let age = self.clock.now().0 - lease.claimed_at.0;
+        let now = self.clock.now();
         match self.budget.sleeper() {
-            Some(sleep) if (0..SLOT_WAIT_MS).contains(&age) => {
+            Some(sleep) if now.own_wait_under(lease.claimed_at, SLOT_WAIT_MS) => {
                 crate::trace::job_note(|t| t.slot_waiting(self.clock.now()));
                 sleep(slot_poll_ms(providers)).await;
                 crate::trace::job_note(|t| t.slot_wait_finished(self.clock.now()));
@@ -1196,8 +1208,7 @@ where
             return None;
         }
         let recent = |rows: &HotRows| {
-            hot_time(rows, "hot_ctl_at")
-                .is_some_and(|at| at <= now && now.0.saturating_sub(at.0) < HOT_CTL_EVERY_MS)
+            hot_time(rows, "hot_ctl_at").is_some_and(|at| now.within(at, HOT_CTL_EVERY_MS))
         };
         match self.hot_ctl_rows(&["hot_ctl_at"]).await {
             Ok(rows) if recent(&rows) => return None,
@@ -1214,8 +1225,9 @@ where
             .chain(HOT_REPORT_KEYS)
             .chain(HOT_STATE_KEYS)
             .chain(HOT_SNAPSHOT_KEYS)
+            .chain([HOT_SNAPSHOT_UNSURE])
             .chain(HOT_RATE_KEYS)
-            .chain([hotctl::HIT_KEY])
+            .chain([hotctl::HIT_KEY, hotctl::UNSURE_KEY])
             .chain(hotctl::MISS_KEYS)
             .collect();
         let rows = match self.hot_ctl_rows(&keys).await {
@@ -1250,8 +1262,13 @@ where
             state.sample = hot_sample(&rows, observed_at);
         }
         let signals = if sample_at.is_none() || state.sample.is_some() {
-            hot_counters(&rows, hotctl::HIT_KEY, &hotctl::MISS_KEYS, true)
-                .map(|counters| Signals { shape, counters })
+            hot_counters(&rows, hotctl::HIT_KEY, &hotctl::MISS_KEYS, true).map(|counters| {
+                let unsure = hot_unsure(&rows, hotctl::UNSURE_KEY);
+                Signals {
+                    shape,
+                    counters: Counters { unsure, ..counters },
+                }
+            })
         } else {
             None
         };

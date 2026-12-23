@@ -10,6 +10,7 @@ use crate::config::BridgeConfig;
 use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::R2Copies;
 pub use crate::types::Result;
@@ -78,6 +79,42 @@ pub trait Sql {
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64>;
     /// Atomic. Returns rows changed per statement.
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>>;
+    /// [`Self::batch`] for writes that need no order with other writes: they
+    /// have no guard, and only such batches write their rows, always in the
+    /// same order. PostgreSQL runs it without the catalogue's writer lock, so
+    /// no other write waits for it.
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.batch(stmts).await
+    }
+    /// [`Self::exec`] for a statement that needs no order with other writes:
+    /// it reads and writes one row of its own, or inserts rows in key order.
+    /// PostgreSQL runs it without the catalogue's writer lock.
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.exec(sql, params).await
+    }
+    /// [`Self::exec`] for a write whose order matters to other writes of
+    /// `table`, and to no other table. PostgreSQL orders it with all of them,
+    /// by that table's lock instead of the catalogue's writer lock.
+    async fn exec_locking(
+        &self,
+        _table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.exec(sql, params).await
+    }
+    /// [`Self::exec_locking`] for a write that returns rows.
+    async fn query_locking(
+        &self,
+        _table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.query(sql, params).await
+    }
     /// [`Self::query`] for a read that is asked right after a batch was
     /// refused: the read that finds out which guard refused it.
     ///
@@ -262,6 +299,22 @@ pub trait BlobStore {
     /// never taken for one that did.
     async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
         Err(BridgeError::NotImplemented("create-only put"))
+    }
+    /// The store's name for the blob it has under `key` now, another one
+    /// after every put of other bytes; `None`: no blob is there.
+    async fn tag(&self, _key: &str) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("blob tag"))
+    }
+    /// [`BlobStore::put_new`], but over the blob that has the tag `seen`:
+    /// `false` = another one is there by now, or none, and it stays.
+    async fn put_over(
+        &self,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _meta: &BlobMeta<'_>,
+        _seen: &str,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("compare-and-swap put"))
     }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
@@ -496,6 +549,10 @@ pub struct UploadTarget<'a> {
     pub id: &'a UploadId,
 }
 
+/// An upload's status as read with an authority
+/// ([`Catalog::part_authority`]): `None` when it was not read.
+pub type StatusRead = Option<Result<Option<(UploadState, bool)>>>;
+
 /// How long a claim or a renewal holds an outbox row. Every [`Catalog`]
 /// grants exactly this, so a job can tell from its own clock how long the
 /// lease it last renewed is still safe from a takeover.
@@ -554,7 +611,7 @@ impl Lease {
     /// between any two renewals; every write of the job is fenced by
     /// the token whatever its renewals say.
     pub fn fresh_at(&self, now: UnixMs) -> bool {
-        (0..crate::post::KEEP_EVERY_MS).contains(&(now.0 - self.claimed_at.0))
+        now.own_wait_under(self.claimed_at, crate::post::KEEP_EVERY_MS)
     }
 }
 
@@ -763,7 +820,7 @@ pub async fn pinned_read_by_parts<C: Catalog + ?Sized>(
         return Ok(None);
     };
     let extents = c.extents_to_serve(&generation.id, start, end).await?;
-    Ok(Some((bucket, generation, unstamped(extents))))
+    Ok(Some((bucket, generation, extents)))
 }
 
 async fn live_read_by_parts<C: Catalog + ?Sized>(
@@ -785,7 +842,6 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
         Some((start, end)) => c
             .extents_to_serve(&generation.id, start, end)
             .await
-            .map(unstamped)
             .unwrap_or_default(),
         None => Vec::new(),
     };
@@ -795,17 +851,6 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
         status: head.status,
         extents,
     })
-}
-
-fn unstamped(extents: Vec<(ExtentRow, Option<R2Copies>)>) -> Vec<ReadExtent> {
-    extents
-        .into_iter()
-        .map(|(row, copies)| ReadExtent {
-            row,
-            copies,
-            last_read_at: None,
-        })
-        .collect()
 }
 
 pub trait Catalog {
@@ -1139,6 +1184,20 @@ pub trait Catalog {
         let authority = self.authority(akid, bucket).await?;
         Ok((authority, self.restore_pending().await?))
     }
+    /// [`Self::write_authority`] for an UploadPart of `id`, with its
+    /// [`Self::upload_status`]. The status, or the failure to read it, is
+    /// used only once the request is judged. It is not read for a key that
+    /// may carry limits the caller has yet to check, nor by default.
+    async fn part_authority(
+        &self,
+        akid: &str,
+        bucket: &str,
+        _key: &str,
+        _id: &UploadId,
+    ) -> Result<(Authority, bool, StatusRead)> {
+        let (authority, replaying) = self.write_authority(akid, bucket).await?;
+        Ok((authority, replaying, None))
+    }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents
     /// ([`Self::extents_to_serve`]) of `q.window`, cut at the size of
@@ -1264,9 +1323,16 @@ pub trait Catalog {
         generation: &GenerationId,
         start: u64,
         end: u64,
-    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
+    ) -> Result<Vec<ReadExtent>> {
         let placed = self.extents_in(generation, start, end).await?;
-        Ok(placed.into_iter().map(|extent| (extent, None)).collect())
+        Ok(placed
+            .into_iter()
+            .map(|row| ReadExtent {
+                row,
+                copies: None,
+                last_read_at: None,
+            })
+            .collect())
     }
     /// Single PUT; one batch (DESIGN §A.3 step 6). `Lost` = the key's
     /// live generation carries a newer id or its floor a higher one; nothing
@@ -2149,6 +2215,53 @@ pub trait Catalog {
     async fn scrub_drop_put_intent(&self, _key: &str) -> Result<()> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
+    /// What the catalogue says of an extent that may get a replacement
+    /// plan ([`crate::replan`]); `None`: no such extent or outbox row.
+    async fn replan_facts(&self, _extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Replaces the record of the replacement of plan `rev` under the
+    /// lease. `false`: the lease is gone, or the record is not `texts.0`.
+    async fn replan_save(
+        &self,
+        _l: &Lease,
+        _rev: u32,
+        _texts: (&str, &str),
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// How many of the `counting` backbones have, as their last check of
+    /// `plan`, a read of every article of it that matched.
+    async fn replan_passes(
+        &self,
+        _extent: &ExtentId,
+        _plan: &PlanForm,
+        _counting: &[String],
+    ) -> Result<u32> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Makes the replacement the extent's plan and the row's stage `post`.
+    /// One batch, or nothing: the lease is unexpired, the safety copy held,
+    /// plan, digest and record are the ones given and, with a `proof`, a live
+    /// generation references the extent in a scrub repair and it was passed.
+    async fn replan_cut_over(
+        &self,
+        _l: &Lease,
+        _cut: &ReplanCut<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// An operator's change to a row that no job holds. The same guards.
+    async fn replan_move(
+        &self,
+        _extent: &ExtentId,
+        _row: &ReplanMove<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
     /// Whether the re-pin made at `at` is the one on the extent's row: the
     /// point read after a re-pin batch whose reply was lost.
     async fn scrub_repin_landed(&self, _extent: &ExtentId, _at: UnixMs) -> Result<bool> {
@@ -2183,8 +2296,9 @@ pub trait Catalog {
     /// cache fills. One index scan over the evictable extents.
     async fn evictable_bytes(&self) -> Result<u64>;
     async fn hot_shape(&self) -> Result<crate::types::HotShape>;
-    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()>;
-    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()>;
+    /// Adds R2 hits and cold reads, each read in the bucket of the age of
+    /// the read before it, in one batch.
+    async fn hot_counters_add(&self, counters: &crate::hotctl::Counters) -> Result<()>;
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>>;
     async fn hot_ctl_store(
         &self,

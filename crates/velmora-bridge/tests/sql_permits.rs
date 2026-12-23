@@ -290,6 +290,32 @@ async fn pool_shared_permits_never_exceed_the_pool_limit() {
 }
 
 #[tokio::test]
+async fn acquires_at_once_never_exceed_the_pool_or_the_address_limit() {
+    if TestSql::compares_transports() {
+        return;
+    }
+    let c = catalog();
+    let mut accounts = ["a", "b", "c", "d"].map(|id| pooled(id, 3, "bundle", 4));
+    accounts[3] = capped("d", 6, 2);
+    c.seed_permits(&accounts).await.unwrap();
+    for round in 0..8i64 {
+        let now = T0.plus_ms(round * 2 * READ_TTL_MS);
+        let c = &c;
+        let asks = accounts.iter().flat_map(|p| {
+            (0..4).map(move |n| async move {
+                let holder = format!("{}{n}", p.id);
+                let got = c.acquire_permit(p, PermitClass::Read, &holder, now).await;
+                got.unwrap().map(|permit| permit.provider)
+            })
+        });
+        let got = futures_util::future::join_all(asks).await;
+        let capped = got.iter().flatten().filter(|p| *p == "d").count();
+        let in_pool = got.iter().flatten().count() - capped;
+        assert_eq!((in_pool, capped), (4, 2), "round {round}");
+    }
+}
+
+#[tokio::test]
 async fn pool_limit_counts_live_slots_of_its_own_pool_only() {
     let c = catalog();
     let a = pooled("a", 2, "one", 2);
@@ -1265,4 +1291,125 @@ async fn lowered_drill_conns_is_obeyed() {
         .unwrap();
     assert_eq!(one.slot, 0);
     assert_eq!(acquire(&c, &narrow, PermitClass::Drill, later).await, None);
+}
+
+/// A second caller asks one millisecond after a lease would have ended, while
+/// the renewal that extends it is not committed yet. In a rollout and in a
+/// rollback either side may be a Worker of the version before.
+#[cfg(feature = "testkit-pg")]
+mod renewal_beside_an_acquire {
+    use super::*;
+    use futures_util::future::{select, Either};
+    use std::{pin::pin, time::Duration};
+
+    /// A Worker from before permits left the catalogue's writer lock.
+    struct Older<'a>(&'a TestSql);
+
+    impl Sql for Older<'_> {
+        fn dialect(&self) -> Dialect {
+            self.0.dialect()
+        }
+        async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+            self.0.query(sql, params).await
+        }
+        async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+            self.0.exec(sql, params).await
+        }
+        async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+            self.0.batch(stmts).await
+        }
+    }
+
+    /// Keeps a renewal open until `renewal_gate` has a row. The sequence tells
+    /// which session it is.
+    const HOLD_RENEWAL: &str = "CREATE SEQUENCE renewal_pid; CREATE TABLE renewal_gate (); \
+        CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            PERFORM setval('renewal_pid', pg_backend_pid()); \
+            WHILE NOT EXISTS (SELECT FROM renewal_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+            RETURN NULL; END $$; \
+        CREATE TRIGGER hold_renewal AFTER UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (NEW.token = OLD.token AND NEW.lease_until > OLD.lease_until) \
+            EXECUTE FUNCTION hold_renewal()";
+    const IS_OPEN: &str = "SELECT count(*) FROM renewal_pid WHERE is_called";
+    const BLOCKS: &str = "SELECT count(*) FROM pg_stat_activity, renewal_pid \
+        WHERE last_value = ANY(pg_blocking_pids(pid))";
+
+    async fn until_some(c: &SqlCatalog<TestSql>, sql: &str) {
+        while count(c, sql).await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// What went wrong, if a second permit was granted or the first was lost.
+    async fn race(
+        [p, q]: &[ProviderConfig; 2],
+        class: PermitClass,
+        [old_renewal, old_acquire]: [bool; 2],
+    ) -> Option<String> {
+        let c = catalog();
+        let older = SqlCatalog::new(Older(&c.sql));
+        c.seed_permits(&[p.clone(), q.clone()]).await.unwrap();
+        c.sql.fixture_script(HOLD_RENEWAL).unwrap();
+        let first = c.acquire_permit(p, class, "first", T0).await.unwrap();
+        let first = first.unwrap();
+        let ends = i64::from(class.permit_secs()) * 1000;
+        let (renews, asks) = (T0.plus_ms(ends - 1), T0.plus_ms(ends + 1));
+
+        let renewal = async {
+            match old_renewal {
+                true => older.renew_permit(&first, renews).await,
+                false => c.renew_permit(&first, renews).await,
+            }
+        };
+        let ask = || async {
+            match old_acquire {
+                true => older.acquire_permit(q, class, "second", asks).await,
+                false => c.acquire_permit(q, class, "second", asks).await,
+            }
+        };
+        let asked = async {
+            until_some(&c, IS_OPEN).await;
+            let (mut asked, blocked) = (pin!(ask()), pin!(until_some(&c, BLOCKS)));
+            let early = select(asked.as_mut(), blocked).await;
+            let open = "INSERT INTO renewal_gate DEFAULT VALUES";
+            c.sql.fixture_script(open).unwrap();
+            match early {
+                Either::Left((granted, _)) => granted,
+                Either::Right(_) => asked.await,
+            }
+        };
+        let (renewed, granted) = tokio::join!(renewal, asked);
+        let (renewed, granted) = (renewed.unwrap(), granted.unwrap());
+        let again = ask().await.unwrap();
+        (!renewed || granted.is_some() || again.is_some() || held(&c, asks).await != 1)
+            .then(|| format!("renewed {renewed}, granted {granted:?}, then {again:?}"))
+    }
+
+    #[tokio::test]
+    async fn no_version_grants_a_second_permit_beside_an_open_renewal() {
+        if !TestSql::postgres_selected() || TestSql::compares_transports() {
+            return;
+        }
+        use PermitClass::{Background, Drill, Read};
+        let pool = |limit| ["p", "q"].map(|id| pooled(id, 2, "pool", limit));
+        let twice = |p: ProviderConfig| [p.clone(), p];
+        let limits = [
+            ("pool", pool(1), Read),
+            ("background pool", pool(2), Background),
+            ("address", twice(capped("p", 2, 1)), Read),
+            ("background address", twice(capped("p", 3, 2)), Background),
+            ("connection", twice(provider("p", 1)), Read),
+            ("drill", twice(with_drill(provider("p", 1), 1)), Drill),
+        ];
+        let mut broken = Vec::new();
+        for (limit, providers, class) in &limits {
+            for old in [[true, true], [true, false], [false, true], [false, false]] {
+                let [renewal, acquire] = old.map(|old| if old { "old" } else { "new" });
+                if let Some(how) = race(providers, *class, old).await {
+                    broken.push(format!("{limit}: {renewal} renewal, {acquire} ask: {how}"));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "{broken:#?}");
+    }
 }

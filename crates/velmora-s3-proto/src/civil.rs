@@ -116,7 +116,7 @@ impl Civil {
     }
 
     fn write_year(&self, out: &mut String) {
-        let _ = if (0..10_000).contains(&self.year) {
+        let _ = if matches!(self.year, 0..=9_999) {
             write!(out, "{:04}", self.year)
         } else {
             write!(out, "{:+05}", self.year)

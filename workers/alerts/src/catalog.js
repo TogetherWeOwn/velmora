@@ -23,18 +23,24 @@ async function head(query, stage, now) {
   return r ? { id: String(r.extent_id), nextAt: Number(r.next_at) } : null;
 }
 
+/** Where the next page of an R2 listing starts; undefined after the last one. */
+function nextCursor(page) {
+  if (!page.truncated) return undefined;
+  if (!page.cursor) throw new Error("list: more to come and no cursor");
+  return page.cursor;
+}
+
 export async function newestExport(bucket, now, prefix = EXPORT_PREFIX) {
   const startAfter = `${prefix}${String(now - 3 * 86_400_000).padStart(13, "0")}`;
   let newest = null;
   let cursor;
   do {
     const page = await bucket.list({ prefix, startAfter, cursor, limit: 1000 });
-    if (page.truncated && !page.cursor) throw new Error("list: more to come and no cursor");
     for (const o of page.objects) {
       const m = /^(\d{13})\.(?:manifest\.json|sql)$/.exec(o.key.slice(prefix.length));
       if (m) newest = Math.max(newest ?? 0, Number(m[1]));
     }
-    cursor = page.truncated ? page.cursor : undefined;
+    cursor = nextCursor(page);
   } while (cursor);
   return newest;
 }
