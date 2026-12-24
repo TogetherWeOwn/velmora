@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Stand-in tests for Group 2 ops commands (ops_storage, ops_permits, ops_scrub, ops_observe)."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+
+OPS_DIR = Path(__file__).resolve().parent
+PYTHON = sys.executable
+
+
+def _write_0600(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def _run_cli(script: str, args: list[str]) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [PYTHON, "-I", str(OPS_DIR / script), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return proc.returncode, payload
+
+
+def _uleb(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _build_named_wasm(func_names: dict[int, str]) -> bytes:
+    entries = bytearray(_uleb(len(func_names)))
+    for idx, name in sorted(func_names.items()):
+        nb = name.encode("utf-8")
+        entries.extend(_uleb(idx))
+        entries.extend(_uleb(len(nb)))
+        entries.extend(nb)
+    subsec = bytes([1]) + _uleb(len(entries)) + bytes(entries)
+    sec_name = b"name"
+    payload = _uleb(len(sec_name)) + sec_name + subsec
+    return b"\x00asm\x01\x00\x00\x00" + bytes([0]) + _uleb(len(payload)) + payload
+
+
+class Group2StandIn:
+    def __init__(self) -> None:
+        self.status = {
+            "maintenance": "off",
+            "replay_unfinished": False,
+            "gc_mode": "off",
+            "write_intents": {"waiting_writes": 2, "kept_writes": 0, "oldest_kept_at": None},
+            "providers": [{"id": "p1"}],
+            "dead": 0,
+            "outbox": {},
+            "last_dispatch_at": 1700000100000,
+        }
+        self.seeded = True
+        self.gc_blocked = False
+        self.pack_calls = 0
+        self.recount_calls = 0
+        self.keys: dict[str, dict] = {}
+        self.next_key = 1
+        self.replan_outcome = "ready"
+        self.replan_step = "live"
+        self.drill_mode = "proven"
+        self.drill_calls = 0
+        self.analytics_rows: list[dict] = [{"operation": "HeadObject", "requests": 10, "r2_ops": 0}]
+
+
+def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+        def _send(self, code: int, body: bytes | str | dict, headers: dict[str, str] | None = None) -> None:
+            if isinstance(body, dict):
+                raw = json.dumps(body).encode("utf-8")
+                ctype = "application/json"
+            elif isinstance(body, str):
+                raw = body.encode("utf-8")
+                ctype = "text/plain"
+            else:
+                raw = body
+                ctype = "application/octet-stream"
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/_admin/status":
+                self._send(200, st.status)
+            elif parsed.path == "/_admin/ops-snapshot":
+                self._send(200, {"seeded": st.seeded})
+            elif parsed.path == "/_admin/usage/buckets":
+                self._send(200, {"seeded": st.seeded, "buckets": []})
+            elif parsed.path == "/_admin/keys":
+                self._send(200, {"keys": list(st.keys.values()), "next": None})
+            elif parsed.path == "/_admin/gc-dry-run":
+                if st.gc_blocked:
+                    self._send(409, {"blocked": "versioning_configured", "scanned": 1, "next": None})
+                    return
+                if "after" not in qs:
+                    self._send(200, {"scanned": 5, "candidates": [{"row_id": 1}], "held": [], "next": "100.1"})
+                else:
+                    self._send(200, {"scanned": 3, "candidates": [], "held": [{"row_id": 2}], "next": None})
+            elif parsed.path == "/v1/tenants/t_1111111111111111/usage/buckets":
+                if not set(qs.keys()).issubset({"after", "limit"}):
+                    self._send(400, {"error": "BadRequest", "detail": f"unknown query params: {sorted(qs.keys())}"})
+                    return
+                if qs.get("after") == ["p2"]:
+                    self._send(200, {"items": [{"bucket_id": "id2", "bucket": "b2", "object_count": 1, "stored_bytes": 1024, "as_of_ms": 1700000000000}], "next": None})
+                else:
+                    self._send(200, {"items": [{"bucket_id": "id1", "bucket": "b1", "object_count": 2, "stored_bytes": 4096, "as_of_ms": 1700000000000}], "next": "p2"})
+            else:
+                self._send(404, {"error": "not_found"})
+
+        def do_PUT(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            n = int(self.headers.get("Content-Length", "0"))
+            if n:
+                self.rfile.read(n)
+            auth = self.headers.get("Authorization", "")
+            # S3 object paths require SigV4 (never Bearer); bucket creation takes Bearer.
+            if parsed.path.count("/") >= 2:
+                if not auth.startswith("AWS4-HMAC-SHA256 "):
+                    self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+                    return
+                if parsed.path == "/over-quota/key":
+                    self._send(403, "<Error><Code>StorageQuotaExceeded</Code></Error>")
+                elif self.headers.get("x-kofra-timing") == "1":
+                    self._send(200, b"", {"Server-Timing": "auth;dur=1.2, blob;dur=8.4, commit;dur=3.1, total;dur=12.7"})
+                else:
+                    self._send(200, b"")
+            else:
+                if not auth.startswith("Bearer "):
+                    self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+                    return
+                self._send(200, b"")
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            auth = self.headers.get("Authorization", "")
+            if parsed.path.startswith("/_admin/keys/"):
+                akid = parsed.path.split("/")[3]
+                st.keys.pop(akid, None)
+                self._send(204, b"")
+            elif parsed.path.count("/") >= 2:
+                if not auth.startswith("AWS4-HMAC-SHA256 "):
+                    self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+                    return
+                self._send(204, b"")
+            else:
+                if not auth.startswith("Bearer "):
+                    self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+                    return
+                self._send(204, b"")
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path.endswith("/analytics_engine/sql"):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                self._send(200, {"data": st.analytics_rows})
+                return
+            body = self._read_json()
+            if parsed.path == "/_admin/pack-plans":
+                st.pack_calls += 1
+                self._send(200, {"looked": 10, "packed": 10, "end": st.pack_calls >= 2})
+            elif parsed.path == "/_admin/usage/recount":
+                st.recount_calls += 1
+                if st.recount_calls >= 2:
+                    st.seeded = True
+                self._send(200, {"started": True, "rows": 100, "finished": st.recount_calls >= 2})
+            elif parsed.path == "/_admin/usage/off":
+                st.seeded = False
+                self._send(200, {"counters": "off"})
+            elif parsed.path == "/_admin/keys":
+                akid = f"AKVLprobe{st.next_key:03d}"
+                st.next_key += 1
+                st.keys[akid] = {"access_key_id": akid, "kind": "s3", "grants": [{"bucket": b, "perm": body["perm"]} for b in body["buckets"]]}
+                self._send(201, {"access_key_id": akid, "secret": "s" * 32, "perm": body["perm"]})
+            elif parsed.path == "/_admin/replan":
+                act = body["action"]
+                rows = []
+                for e in body["extents"]:
+                    if act == "inspect":
+                        rows.append({"extent": e["extent"], "outcome": st.replan_outcome, "stage": "release", "plan_rev": e["plan_rev"] + 1, "step": st.replan_step, "live_at": 1700000123456})
+                    elif act == "arm":
+                        rows.append({"extent": e["extent"], "outcome": "armed"})
+                    elif act == "undo":
+                        rows.append({"extent": e["extent"], "outcome": "undone"})
+                self._send(200, {"action": act, "rows": rows})
+            elif parsed.path.startswith("/_admin/drill/"):
+                st.drill_calls += 1
+                r_param = qs.get("range", ["0-99"])[0]
+                first, last = (int(x) for x in r_param.split("-"))
+                base = {
+                    "source": "nntp",
+                    "extents": 1,
+                    "generation": "g_1",
+                    "size": 100,
+                    "range": {"first": first, "last": last},
+                    "plaintext_sha256": "a" * 64,
+                    "running": {"bytes": last + 1},
+                    "state": "tok-1",
+                    "match": True,
+                    "rebuilt": 0,
+                }
+                if st.drill_mode == "rebuilt":
+                    base["rebuilt"] = 2
+                elif st.drill_mode == "mismatch":
+                    base["match"] = False
+                elif st.drill_mode == "overwritten":
+                    base["generation"] = "g_other"
+                    base["match"] = False
+                self._send(200, base)
+            else:
+                self._send(404, {"error": "not_found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    host, port = srv.server_address
+    return srv, f"http://{host}:{port}"
+
+
+class Group2OpsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        self.tok = _write_0600(self.tmp / "admin.tok", "b" * 40)
+        self.pg_env = _write_0600(self.tmp / "pg.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+        self.state = Group2StandIn()
+        self.srv, self.url = _start_server(self.state)
+        self.db_file = self.tmp / "fake_db.json"
+        self.db_file.write_text(
+            json.dumps(
+                {
+                    "open_uploads": ["up_1"],
+                    "gate_holders": [["p1", "do-gate:permits:account.p1:0", "4"]],
+                    "invalid_indexes": ["extents_scrub_watch"],
+                    "marked_intents": ["x_def_1"],
+                    "stat_overdue": 10,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.fake_psql = self._make_fake_psql()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.td.cleanup()
+
+    def _make_fake_psql(self) -> Path:
+        p = self.tmp / "fake_psql.py"
+        p.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"dbf = pathlib.Path({str(self.db_file)!r})\n"
+            "db = json.loads(dbf.read_text())\n"
+            "sql = sys.argv[-1]\n"
+            "if 'json_agg' in sql and 'FROM scrub_state' in sql:\n"
+            "    print(json.dumps([{'runs': 288, 'checked': 1000, 'ok': 999, 'suspect': 0, 'repaired': 0, 'unrecoverable': 0, 'stalled': 0, 'incidents': 0}]))\n"
+            "elif 'json_agg' in sql and 'stat_overdue' in sql:\n"
+            "    print(json.dumps([{'stat_overdue': db['stat_overdue'], 'full_overdue': 0, 'oldest_due_at': 1700000000000, 'stat_next_day': 5, 'full_next_day': 0}]))\n"
+            "elif 'json_agg' in sql and 'losses_due' in sql:\n"
+            "    print(json.dumps([{'losses_due': 0, 'oldest_due_at': None, 'oldest_loss_at': None}]))\n"
+            "elif 'json_agg' in sql and 'FROM generation_extents' in sql:\n"
+            "    print(json.dumps([{'extent': 'x_1', 'bucket': 'b1', 'key': 'k1', 'generation': 'g_1', 'size': 100, 'seq': 0, 'is_current': True, 'first': 0, 'last': 99, 'plain_sha256': 'a'*64}]))\n"
+            "elif 'json_agg' in sql and 'FROM outbox o JOIN extents e' in sql:\n"
+            "    print(json.dumps([{'extent': 'x_1', 'generation': 'g_1', 'stage': 'release', 'next_at': 1700999000000, 'safety_state': 'held', 'scrub_result': 'repairing', 'released_at': None, 'plan_rev': 2, 'plan_sha256': 'p'*64, 'parity_sha256': None, 'cipher_sha256': 'c'*64}]))\n"
+            "elif 'json_agg' in sql and 'FROM outbox WHERE extent_id' in sql:\n"
+            "    print(json.dumps([{'extent_id': 'x_1', 'generation_id': 'g_1', 'stage': 'post', 'next_at': 1700000000000, 'sent_at': None, 'lease_until': None}]))\n"
+            "elif 'FROM bucket_versioning' in sql:\n"
+            "    print('0')\n"
+            "elif 'FROM restore_state' in sql:\n"
+            "    print('complete\\t1600000000000')\n"
+            "elif 'FROM key_floors' in sql:\n"
+            "    pass\n"
+            "elif 'FROM scan_cursors' in sql:\n"
+            "    print('scrub-sample:alpha\\t{\"week\":1}')\n"
+            "elif \"FROM uploads WHERE state = 'open'\" in sql:\n"
+            "    for u in db['open_uploads']: print(u)\n"
+            "elif \"UPDATE uploads SET state = 'aborted'\" in sql:\n"
+            "    db['open_uploads'] = []\n"
+            "    dbf.write_text(json.dumps(db))\n"
+            "elif 'FROM articles' in sql:\n"
+            "    print('0')\n"
+            "elif 'FROM write_intents WHERE generation_id IS NULL' in sql:\n"
+            "    for eid in db['marked_intents']: print(f'{eid}\\tw_1')\n"
+            "elif \"UPDATE write_intents SET state = 'kept'\" in sql:\n"
+            "    db['marked_intents'] = []\n"
+            "    dbf.write_text(json.dumps(db))\n"
+            "elif \"AND state <> 'kept'\" in sql:\n"
+            "    print(str(len(db['marked_intents'])))\n"
+            "elif 'FROM tenants t' in sql:\n"
+            "    if 'ub.kind = 1' not in sql: sys.exit(1)\n"
+            "    print('t_1\\tref1\\t1700000000000\\t5\\t1024')\n"
+            "elif 'FROM provider_permits' in sql:\n"
+            "    for row in db['gate_holders']: print('\\t'.join(row))\n"
+            "elif 'UPDATE provider_permits SET holder = NULL' in sql:\n"
+            "    db['gate_holders'] = []\n"
+            "    dbf.write_text(json.dumps(db))\n"
+            "elif 'FROM pg_index WHERE NOT indisvalid' in sql:\n"
+            "    for idx in db['invalid_indexes']: print(idx)\n"
+            "elif 'DROP INDEX CONCURRENTLY IF EXISTS' in sql:\n"
+            "    db['invalid_indexes'] = []\n"
+            "    dbf.write_text(json.dumps(db))\n"
+            "elif 'min(next_at)' in sql:\n"
+            "    print('1700500000000')\n"
+            "elif \"o.stage = 'post' AND e.plan_rev > 1\" in sql:\n"
+            "    print('0')\n",
+            encoding="utf-8",
+        )
+        os.chmod(p, 0o755)
+        return p
+
+    def test_storage_commands(self) -> None:
+        # gc-preflight happy path + 409 blocked refusal.
+        rc, rep = _run_cli(
+            "ops_storage.py",
+            ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--now-ms", "1700000000000"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["pages"], 2)
+        self.state.gc_blocked = True
+        rc, _ = _run_cli("ops_storage.py", ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok)])
+        self.assertEqual(rc, 2)
+
+        # orphan-check + abort-stale-uploads (refused outside maintenance, works in maintenance).
+        rc, _ = _run_cli("ops_storage.py", ["orphan-check", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--now-ms", "1700000000000"])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        self.assertEqual(rc, 2)
+        self.state.status["maintenance"] = "restore"
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--dry-run"])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        self.assertEqual(rc, 0)
+        self.state.status["maintenance"] = "off"
+
+        # pack-plans + intent-sweep-check + quota-preflight + client & feature checks.
+        rc, rep = _run_cli("ops_storage.py", ["pack-plans", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["calls"], 2)
+
+        recs = self.tmp / "recs.json"
+        recs.write_text(json.dumps(["x_def_1"]), encoding="utf-8")
+        rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--mark-kept-from-records", str(recs)])
+        self.assertEqual(rc, 0)
+
+        rc, rep = _run_cli("ops_storage.py", ["quota-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["recommended_TENANT_QUOTAS"], "on")
+        rc, rep = _run_cli("ops_storage.py", ["quota-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--storage-limit-bytes", "512", "--allow-cutoff"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["recommended_TENANT_QUOTAS"], "from:1700000000001")
+
+        aws_cfg = self.tmp / "aws_config"
+        aws_cfg.write_text("[default]\ns3 =\n  multipart_threshold = 16MB\n  multipart_chunksize = 16MB\n  max_concurrent_requests = 16\n  preferred_transfer_client = classic\n", encoding="utf-8")
+        rc, _ = _run_cli("ops_storage.py", ["check-client-config", "--aws-config", str(aws_cfg), "--inflight-budget-bytes", "50331648", "--get-fanout-bytes", "1073741824"])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_storage.py", ["check-client-config", "--inflight-budget-bytes", "1000"])
+        self.assertEqual(rc, 2)
+
+        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--gc-mode", "full", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
+        self.assertEqual(rc, 2)
+        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--gc-mode", "off", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
+        self.assertEqual(rc, 0)
+
+    def test_permit_gate_commands(self) -> None:
+        rc, rep = _run_cli("ops_permits.py", ["status", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--base-url", self.url, "--token-file", str(self.tok)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(rep["actions"][0]["data"]["gate_holders"]), 1)
+
+        # Sharding change refused while do-gate rows remain.
+        rc, _ = _run_cli("ops_permits.py", ["switch-mode", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--target-mode", "d1", "--changing-sharding"])
+        self.assertEqual(rc, 2)
+
+        # clear-stranded refuses under 125 s, succeeds at >=125 s with confirmation.
+        rc, _ = _run_cli("ops_permits.py", ["clear-stranded", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--confirm-zero-do-workers", "--elapsed-secs", "120"])
+        self.assertEqual(rc, 2)
+        rc, _ = _run_cli("ops_permits.py", ["clear-stranded", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--confirm-zero-do-workers", "--elapsed-secs", "125"])
+        self.assertEqual(rc, 0)
+
+    def test_scrub_hold_fence_vl015_and_replan_proof_rules(self) -> None:
+        # Watch + flow diff.
+        snap1 = self.tmp / "snap1.json"
+        rc, _ = _run_cli("ops_scrub.py", ["watch", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--backbone", "alpha", "--now-ms", "1700000000000", "--out-snapshot", str(snap1)])
+        self.assertEqual(rc, 0)
+        db = json.loads(self.db_file.read_text(encoding="utf-8"))
+        db["stat_overdue"] = 4
+        self.db_file.write_text(json.dumps(db), encoding="utf-8")
+        logf = self.tmp / "scrub.log"
+        # Real Rust Debug format emitted by scrub.rs: {"backbone": [stat, full]}.
+        logf.write_text('scrub: checked=10 ended=done due_answered_by_backbone={"alpha": [12, 0]}\n', encoding="utf-8")
+        rc, rep = _run_cli("ops_scrub.py", ["watch", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--backbone", "alpha", "--now-ms", "1700003600000", "--prev-snapshot", str(snap1), "--log-file", str(logf)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["actions"][0]["data"]["flows"]["alpha:stat"]["shrinking"])
+        self.assertEqual(rep["actions"][0]["data"]["flows"]["alpha:stat"]["came_due"], 6)
+
+        # hold-status verifies hold AND refuses ending hold due to #570!
+        ver_f = self.tmp / "ver.json"
+        ver_f.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused", "SCRUB_REPAIRS_PER_RUN": "0"}}), encoding="utf-8")
+        rc, _ = _run_cli("ops_scrub.py", ["hold-status", "--serving-versions-json", str(ver_f), "--elapsed-since-deploy-secs", "1000", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--now-ms", "1700000000000"])
+        self.assertEqual(rc, 0)
+        rc, rep = _run_cli("ops_scrub.py", ["hold-status", "--serving-versions-json", str(ver_f), "--elapsed-since-deploy-secs", "1000", "--check-end-hold"])
+        self.assertEqual(rc, 2)
+        self.assertIn("#570", rep["error"])
+
+        # Durability fence + VL015 invalid index drop.
+        rc, _ = _run_cli("ops_scrub.py", ["fence-check", "--step", "2", "--serving-version-json", str(ver_f), "--elapsed-secs", "960"])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_scrub.py", ["invalid-indexes", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        self.assertEqual(rc, 0)
+
+        # Replan batch: inspect, arm, prove-uses (proven / rebuilt=STOP no undo / overwritten=STOP no undo / mismatch=2 attempts -> undo authorized), prove-full, undo, rollback-precheck.
+        targets_f = self.tmp / "targets.json"
+        targets_f.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
+        base_args = ["--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(targets_f), "--serving-version-json", str(ver_f), "--retry-delay-s", "0"]
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "arm", *base_args])
+        self.assertEqual(rc, 0)
+
+        self.state.replan_outcome = "replaced"
+        self.state.drill_mode = "proven"
+        rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["actions"][0]["data"]["all_proven"])
+
+        self.state.drill_mode = "rebuilt"
+        rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
+        self.assertEqual(rc, 1)
+        self.assertFalse(rep["actions"][0]["data"]["uses"][0]["undo_authorized"])
+
+        self.state.drill_mode = "overwritten"
+        rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
+        self.assertEqual(rc, 1)
+        self.assertFalse(rep["actions"][0]["data"]["uses"][0]["undo_authorized"])
+
+        self.state.drill_mode = "mismatch"
+        rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
+        self.assertEqual(rc, 1)
+        self.assertTrue(rep["actions"][0]["data"]["uses"][0]["undo_authorized"])
+        self.assertEqual(rep["actions"][0]["data"]["uses"][0]["attempts"], 2)
+
+        self.state.drill_mode = "proven"
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", *base_args])
+        self.assertEqual(rc, 0)
+        # Undo MUST refuse if targets_json omits explicit live_at.
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "undo", *base_args])
+        self.assertEqual(rc, 2)
+        undo_targets = self.tmp / "undo_targets.json"
+        undo_targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, "live_at": 1700000123456}]), encoding="utf-8")
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "undo", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(undo_targets), "--retry-delay-s", "0"])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--elapsed-secs", "900"])
+        self.assertEqual(rc, 0)
+
+    def test_observe_usage_analytics_wasm_cx_and_recovery_site(self) -> None:
+        s3_creds = _write_0600(self.tmp / "s3.env", "ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY=secret0123456789\n")
+        rc, _ = _run_cli("ops_observe.py", ["usage-off", "--base-url", self.url, "--token-file", str(self.tok)])
+        self.assertEqual(rc, 0)
+        rc, _ = _run_cli("ops_observe.py", ["usage-recount", "--base-url", self.url, "--token-file", str(self.tok)])
+        self.assertEqual(rc, 0)
+
+        rc, rep = _run_cli("ops_observe.py", ["analytics", "--query", "r2-per-req", "--cf-api-base", self.url, "--cf-account-id", "acct1", "--cf-token-file", str(self.tok)])
+        self.assertEqual(rc, 0)
+        rc, rep = _run_cli("ops_observe.py", ["analytics", "--query", "r2-per-tb", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("CASE WHEN index1 = 'get.r2.v1'", rep["actions"][0]["data"]["sql"])
+        rc, _ = _run_cli("ops_observe.py", ["analytics", "--query", "5xx", "--dry-run"])
+        self.assertEqual(rc, 0)
+
+        rc, rep = _run_cli("ops_observe.py", ["request-lookup", "--request-id", "8f1234abcd-IAD", "--bucket", "my-bucket"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["requestId"], "8f1234abcd")
+        self.assertFalse(rep["actions"][0]["data"]["wrangler_observability_logs_enabled"])
+
+        rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", "/probe/t1", "--s3-creds-file", str(s3_creds)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["hops"]["commit"], 3.1)
+
+        wasm_path = self.tmp / "unstripped.wasm"
+        wasm_path.write_bytes(_build_named_wasm({42: "velmora_bridge::service::get::serve_cold"}))
+        rc, rep = _run_cli("ops_observe.py", ["symbolicate-wasm", "--wasm", str(wasm_path), "--frame", "wasm-function[42]:0x123"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["symbol"], "velmora_bridge::service::get::serve_cold")
+
+        ro_out = self.tmp / "cx_ro.env"
+        rc, rep = _run_cli("ops_observe.py", ["cx-probe-setup", "--base-url", self.url, "--token-file", str(self.tok), "--out-file", str(ro_out)])
+        self.assertEqual(rc, 0)
+        self.assertIn("VELMORA_CX_PROBE_SECRET=", ro_out.read_text(encoding="utf-8"))
+        self.assertNotIn("s" * 32, json.dumps(rep))
+        ro_id = rep["actions"][-1]["data"]["ro_key_id"]
+        rc, _ = _run_cli("ops_observe.py", ["cx-probe-teardown", "--base-url", self.url, "--token-file", str(self.tok), "--ro-key-id", ro_id])
+        self.assertEqual(rc, 2)
+        rc, _ = _run_cli("ops_observe.py", ["cx-probe-teardown", "--base-url", self.url, "--token-file", str(self.tok), "--ro-key-id", ro_id, "--workflow-disabled"])
+        self.assertEqual(rc, 0)
+
+        ledger_f = self.tmp / "ledger.json"
+        ledger_f.write_text(
+            json.dumps({"b1": {"object_count": 2, "stored_bytes": 4096}, "b2": {"object_count": 1, "stored_bytes": 1024}}),
+            encoding="utf-8",
+        )
+        rc, _ = _run_cli("ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(ledger_f), "--over-quota-put-url", f"{self.url}/over-quota/key", "--s3-creds-file", str(s3_creds)])
+        self.assertEqual(rc, 0)
+
+        rc, _ = _run_cli("ops_observe.py", ["recovery-site-refused-post", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--extent-id", "x_1", "--verify-after"])
+        self.assertEqual(rc, 0)
+
+        rc, _ = _run_cli("ops_observe.py", ["local-ci-omitted", "--psql-bin", str(self.fake_psql), "--cargo-bin", str(self.fake_psql), "--dry-run"])
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""Self-checking storage, GC, orphan, versioning, pack-plans, quota, and client config CLI."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import json
+from pathlib import Path
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ops_lib import (  # noqa: E402
+    ActionRecord,
+    AdminClient,
+    CheckResult,
+    OpsFailure,
+    PsqlRunner,
+    RollbackPlan,
+    emit_report,
+    read_secret_file,
+    run_procedure,
+    sql_literal,
+)
+
+GRACE_31D_MS = 31 * 24 * 60 * 60 * 1000
+MIN_INFLIGHT_16MIB = 43_658_464
+MIN_FANOUT = 1 << 20
+MAX_FANOUT = 2 << 30
+MAX_TENANT_BUCKETS = 100
+
+
+def _client(args: argparse.Namespace) -> AdminClient:
+    token = read_secret_file(args.token_file, label="admin token file")
+    return AdminClient(args.base_url, token, retry_delay_s=getattr(args, "retry_delay_s", 0.5))
+
+
+def cmd_gc_preflight(args: argparse.Namespace) -> int:
+    client = _client(args)
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
+        checks = [
+            CheckResult(
+                "bucket_versioning_off",
+                args.bucket_versioning == "off",
+                f"BUCKET_VERSIONING={args.bucket_versioning}",
+            )
+        ]
+        if args.last_undone_restore_ms is not None:
+            age = now_ms - args.last_undone_restore_ms
+            checks.append(
+                CheckResult("undone_restore_31d_elapsed", age >= GRACE_31D_MS, f"age_ms={age} need>={GRACE_31D_MS}")
+            )
+        if psql is not None:
+            bv = psql.query_tsv("SELECT count(*) FROM bucket_versioning;")
+            bv_count = int(bv[0][0]) if bv and bv[0][0] else 0
+            checks.append(CheckResult("no_bucket_versioning_rows", bv_count == 0, f"rows={bv_count}"))
+            rs = psql.query_tsv("SELECT state, COALESCE(finished_at, 0) FROM restore_state WHERE id = 1;")
+            if rs and len(rs[0]) >= 2:
+                st, fin = rs[0][0], int(rs[0][1])
+                ok_rs = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
+                checks.append(CheckResult("restore_31d_elapsed", ok_rs, f"state={st} finished_at={fin}"))
+        pages = 0
+        scanned = 0
+        candidates = 0
+        held = 0
+        after: str | None = None
+        seen: set[str] = set()
+        while True:
+            path = "/_admin/gc-dry-run" + (f"?after={urllib.parse.quote(after, safe='')}" if after else "")
+            resp = client.request("GET", path)
+            if resp.status == 409:
+                checks.append(CheckResult("gc_dry_run_unblocked", False, f"HTTP 409 blocked: {resp.text()[:240]}"))
+                return checks
+            if resp.status != 200:
+                raise OpsFailure(f"GET {path} returned HTTP {resp.status}: {resp.text()[:240]}")
+            data = resp.json()
+            pages += 1
+            scanned += int(data.get("scanned", 0))
+            candidates += len(data.get("candidates") or [])
+            held += len(data.get("held") or [])
+            nxt = data.get("next")
+            if not nxt:
+                break
+            if nxt in seen:
+                raise OpsFailure("gc-dry-run cursor repeated")
+            seen.add(nxt)
+            after = str(nxt)
+        ctx["summary"] = {"pages": pages, "scanned": scanned, "candidates": candidates, "held": held}
+        checks.append(CheckResult("gc_dry_run_unblocked", True, f"pages={pages} scanned={scanned} candidates={candidates} held={held}", data=ctx["summary"]))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord("GET /_admin/gc-dry-run", False, "read-only GC preflight complete", data=ctx.get("summary"))]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("gc_preflight_complete", "summary" in ctx, "ready for GC_MODE=full deploy")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Set GC_MODE=\"off\" in workers/s3-bridge/wrangler.toml and deploy.",
+            notes="Keep GC_MODE=off across any restore and for 31 days afterward.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py gc-preflight",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_orphan_check(args: argparse.Namespace) -> int:
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
+        marked = psql.query_tsv(
+            "SELECT b.name, f.key, f.floor_id FROM key_floors f "
+            "JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0;"
+        )
+        cursors = psql.query_tsv(
+            "SELECT k, v FROM scan_cursors WHERE k = 'orphans' OR k LIKE 'orphans:bucket:%';"
+        )
+        rs = psql.query_tsv("SELECT state, COALESCE(finished_at, 0) FROM restore_state WHERE id = 1;")
+        restore_ok = True
+        rs_detail = "no restore_state row"
+        if rs and len(rs[0]) >= 2:
+            st, fin = rs[0][0], int(rs[0][1])
+            restore_ok = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
+            rs_detail = f"state={st} finished_at={fin}"
+        ctx["marked"] = [{"bucket": r[0], "key": r[1], "floor_id": r[2]} for r in marked if len(r) >= 3]
+        ctx["cursors"] = {r[0]: r[1] for r in cursors if len(r) >= 2}
+        return [
+            CheckResult("no_unpublished_key_floors", len(ctx["marked"]) == 0, f"marked_keys={len(ctx['marked'])}"),
+            CheckResult("restore_grace_31d_satisfied", restore_ok, rs_detail),
+        ]
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord("inspect orphan GC state", False, "read-only check", data={"marked": ctx.get("marked"), "cursors": ctx.get("cursors")})]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("orphan_state_inspected", True, f"cursors={len(ctx.get('cursors', {}))}")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Set GC_ORPHANS=\"off\" in workers/s3-bridge/wrangler.toml and deploy before any restore.",
+            notes="Keep GC_ORPHANS=off for 31 days after any restore, including undone restores.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py orphan-check",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
+    client = _client(args)
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        status = client.get_status()
+        rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
+        ctx["upload_ids"] = [r[0] for r in rows if r and r[0]]
+        return [
+            CheckResult("maintenance_restore", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}"),
+            CheckResult("gc_mode_off", status.get("gc_mode") == "off", f"gc_mode={status.get('gc_mode')}"),
+            CheckResult("gc_orphans_off", args.gc_orphans == "off", f"GC_ORPHANS={args.gc_orphans}"),
+            CheckResult("open_uploads_listed", True, f"open_uploads={len(ctx['upload_ids'])}"),
+        ]
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
+        shred_ms = now_ms + 86_400_000
+        ids: list[str] = ctx["upload_ids"]
+        if dry_run:
+            return [ActionRecord("abort open uploads", False, f"would abort {len(ids)} open upload(s)", data={"upload_ids": ids})]
+        actions: list[ActionRecord] = []
+        for uid in ids:
+            lit = sql_literal(uid)
+            sql = (
+                "BEGIN; "
+                "INSERT INTO gc(extent_id, action, due_at) "
+                "SELECT p.extent_id, a.action, a.due_at FROM ("
+                f"SELECT extent_id FROM upload_parts WHERE upload_id = {lit} "
+                f"UNION ALL SELECT extent_id FROM upload_part_extents WHERE upload_id = {lit}"
+                ") p JOIN extents e ON e.id = p.extent_id "
+                f"CROSS JOIN (SELECT 'delete_safety' AS action, {now_ms} AS due_at "
+                f"UNION ALL SELECT 'shred_key', {shred_ms}) a "
+                "WHERE e.state = 'staged' "
+                f"AND EXISTS (SELECT 1 FROM uploads WHERE id = {lit} AND state = 'open'); "
+                f"DELETE FROM upload_part_extents WHERE upload_id = {lit} "
+                f"AND EXISTS (SELECT 1 FROM uploads WHERE id = {lit} AND state = 'open'); "
+                f"UPDATE uploads SET state = 'aborted', revision = revision + 1 WHERE id = {lit} AND state = 'open'; "
+                "COMMIT;"
+            )
+            psql.execute(sql)
+            actions.append(ActionRecord(f"abort upload {uid}", True, "committed"))
+        return actions
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
+        remaining = [r[0] for r in rows if r and r[0]]
+        return [CheckResult("zero_open_uploads", len(remaining) == 0, f"remaining={len(remaining)}")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command=f"ops/catalog-replay.sh {args.base_url} <restore_point_ms>",
+            notes="Aborted open uploads cannot be resumed; rerun replay and verify held_missing_total == 0.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py abort-stale-uploads",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_pack_plans(args: argparse.Namespace) -> int:
+    client = _client(args)
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        status = client.get_status()
+        checks = [
+            CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
+            CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
+            CheckResult("limit_valid", 1 <= args.limit <= 500, f"limit={args.limit}"),
+        ]
+        if psql is not None:
+            rows = psql.query_tsv("SELECT COUNT(*) FROM articles;")
+            ctx["articles_before"] = int(rows[0][0]) if rows and rows[0][0] else 0
+            checks.append(CheckResult("articles_backlog_counted", True, f"articles={ctx['articles_before']}"))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        if dry_run:
+            return [ActionRecord(f"POST /_admin/pack-plans?limit={args.limit}", False, "planned pack-plans loop")]
+        total_looked = 0
+        total_packed = 0
+        calls = 0
+        ended = False
+        while calls < args.max_calls:
+            resp = client.request("POST", f"/_admin/pack-plans?limit={args.limit}")
+            if resp.status == 409:
+                raise OpsFailure(f"PACKED_PLANS is off (HTTP 409): {resp.text()[:240]}")
+            if resp.status != 200:
+                raise OpsFailure(f"POST /_admin/pack-plans returned HTTP {resp.status}: {resp.text()[:240]}")
+            body = resp.json()
+            calls += 1
+            total_looked += int(body.get("looked", 0))
+            total_packed += int(body.get("packed", 0))
+            if body.get("end"):
+                ended = True
+                break
+        ctx["pack_summary"] = {"calls": calls, "looked": total_looked, "packed": total_packed, "end": ended}
+        return [ActionRecord("POST /_admin/pack-plans", True, f"calls={calls} packed={total_packed} end={ended}", data=ctx["pack_summary"])]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        summary = ctx.get("pack_summary") or {}
+        checks = [CheckResult("reached_end", bool(summary.get("end")), f"end={summary.get('end')}")]
+        if psql is not None:
+            rows = psql.query_tsv("SELECT COUNT(*) FROM articles;")
+            after = int(rows[0][0]) if rows and rows[0][0] else 0
+            checks.append(CheckResult("articles_after_counted", True, f"articles_remaining={after}"))
+        return checks
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Set PACKED_PLANS=\"off\" to stop packing new extents; never roll back Worker code below packed-plan support.",
+            notes="Corrupt packed plans are repaired by ops/catalog-replay.sh, never by deleting extents.plan.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py pack-plans",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
+    client = _client(args)
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        status = client.get_status()
+        wi = status.get("write_intents") or {}
+        ctx["write_intents"] = wi
+        kept = int(wi.get("kept_writes", 0))
+        ctx["oldest_kept_at"] = wi.get("oldest_kept_at")
+        checks = [
+            CheckResult(
+                "defer_part_stamps_off",
+                args.defer_part_stamps == "off",
+                f"DEFER_PART_STAMPS={args.defer_part_stamps}",
+            ),
+            CheckResult(
+                "no_unreplayed_kept_writes",
+                kept == 0 or args.allow_kept_writes,
+                f"kept_writes={kept} oldest_kept_at={ctx['oldest_kept_at']} waiting_writes={wi.get('waiting_writes', 0)}",
+                data=wi,
+            ),
+        ]
+        if args.mark_kept_from_records:
+            if psql is None:
+                checks.append(CheckResult("pg_env_provided", False, "--pg-env required with --mark-kept-from-records"))
+            else:
+                records = json.loads(Path(args.mark_kept_from_records).read_text(encoding="utf-8"))
+                rec_extents = set(records if isinstance(records, list) else records.get("extents", []))
+                rows = psql.query_tsv(
+                    "SELECT extent_id, write_id FROM write_intents WHERE generation_id IS NULL AND state IN ('open', 'abandoned');"
+                )
+                matched = sorted({r[0] for r in rows if r and r[0] in rec_extents})
+                ctx["mark_extents"] = matched
+                checks.append(CheckResult("deferred_intents_audited", True, f"matching_deferred_intents={len(matched)}"))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        extents = ctx.get("mark_extents") or []
+        if not extents:
+            return [ActionRecord("check write_intents", False, "no deferred intents require state='kept' update")]
+        if dry_run:
+            return [ActionRecord("UPDATE write_intents SET state='kept'", False, f"would mark {len(extents)} row(s)", data={"extents": extents})]
+        for eid in extents:
+            psql.execute(f"UPDATE write_intents SET state = 'kept' WHERE extent_id = {sql_literal(eid)};")
+        return [ActionRecord("UPDATE write_intents SET state='kept'", True, f"marked {len(extents)} row(s)", data={"extents": extents})]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        if ctx.get("mark_extents") and psql is not None:
+            ids_sql = ", ".join(sql_literal(i) for i in ctx["mark_extents"])
+            rows = psql.query_tsv(f"SELECT count(*) FROM write_intents WHERE extent_id IN ({ids_sql}) AND state <> 'kept';")
+            rem = int(rows[0][0]) if rows and rows[0][0] else 0
+            return [CheckResult("deferred_intents_marked_kept", rem == 0, f"unmarked={rem}")]
+        return [CheckResult("write_intents_verified", True, "ready for INTENT_SWEEP=on")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        oldest = ctx.get("oldest_kept_at")
+        if oldest is not None:
+            cmd = f"ops/catalog-replay.sh {args.base_url} {oldest}"
+            note = "Replay from <= oldest_kept_at under MAINTENANCE=restore; set INTENT_SWEEP=off to halt sweeping."
+        else:
+            cmd = "Set INTENT_SWEEP=\"off\" in workers/s3-bridge/wrangler.toml and deploy."
+            note = "Rows and slices remain safely stored until a later sweep."
+        return RollbackPlan(command=cmd, notes=note)
+
+    code, report = run_procedure(
+        "ops_storage.py intent-sweep-check",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_quota_preflight(args: argparse.Namespace) -> int:
+    client = _client(args)
+    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        _, snap = client.get_json("/_admin/ops-snapshot")
+        seeded = bool(isinstance(snap, dict) and snap.get("seeded"))
+        rows = psql.query_tsv(
+            "SELECT t.id, t.external_ref, t.created_at_ms, "
+            "COUNT(b.id) AS buckets, COALESCE(SUM(ub.live_bytes), 0) AS bytes "
+            "FROM tenants t "
+            "LEFT JOIN buckets b ON b.owner = t.id "
+            "LEFT JOIN usage_buckets ub ON ub.bucket_id = b.id AND ub.kind = 1 "
+            "WHERE t.external_ref <> 'ops-canary' "
+            "GROUP BY t.id, t.external_ref, t.created_at_ms;"
+        )
+        over = []
+        max_created = 0
+        for r in rows:
+            if len(r) < 5:
+                continue
+            tid, ref, created, b_cnt, used_b = r[0], r[1], int(r[2]), int(r[3]), int(r[4])
+            max_created = max(max_created, created)
+            if b_cnt > MAX_TENANT_BUCKETS or used_b > args.storage_limit_bytes:
+                over.append({"tenant": tid, "buckets": b_cnt, "bytes": used_b, "created_at_ms": created})
+        ctx["over"] = over
+        ctx["recommended_var"] = "on" if not over else f"from:{max_created + 1}"
+        return [
+            CheckResult("usage_counters_seeded", seeded, f"seeded={seeded}"),
+            CheckResult(
+                "existing_tenants_within_limits",
+                len(over) == 0 or args.allow_cutoff,
+                f"over_limit={len(over)} recommended_TENANT_QUOTAS={ctx['recommended_var']}",
+                data={"over_limit": over, "recommended_TENANT_QUOTAS": ctx["recommended_var"]},
+            ),
+        ]
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [
+            ActionRecord(
+                "audit tenant quotas",
+                False,
+                f"recommended VELMORA_TENANT_QUOTAS={ctx.get('recommended_var')}",
+                data={"recommended_TENANT_QUOTAS": ctx.get("recommended_var")},
+            )
+        ]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("quota_audit_ready", "recommended_var" in ctx, f"value={ctx.get('recommended_var')}")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Set VELMORA_TENANT_QUOTAS=off in production environment and deploy via deploy-production.yml.",
+            notes="Hold customer billing for any interval affected by tenant_usage_flush_failed or metering rollback.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py quota-preflight",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_check_client_config(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        checks: list[CheckResult] = []
+        if args.inflight_budget_bytes is not None:
+            ok_b = args.inflight_budget_bytes >= MIN_INFLIGHT_16MIB
+            checks.append(
+                CheckResult(
+                    "inflight_budget_fits_cold_rebuild",
+                    ok_b,
+                    f"INFLIGHT_BUDGET_BYTES={args.inflight_budget_bytes} min={MIN_INFLIGHT_16MIB}",
+                )
+            )
+        if args.get_fanout_bytes is not None:
+            ok_f = args.get_fanout_bytes == 0 or (MIN_FANOUT <= args.get_fanout_bytes <= MAX_FANOUT)
+            checks.append(
+                CheckResult(
+                    "get_fanout_bytes_valid",
+                    ok_f,
+                    f"GET_FANOUT_BYTES={args.get_fanout_bytes} allowed=0 or {MIN_FANOUT}..={MAX_FANOUT}",
+                )
+            )
+        if args.aws_config:
+            cp = configparser.ConfigParser()
+            cp.read(args.aws_config, encoding="utf-8")
+            sec = args.aws_profile
+            s3_block = cp.get(sec, "s3", fallback="") if cp.has_section(sec) else ""
+            checks.append(CheckResult("aws_profile_present", cp.has_section(sec), f"section={sec}"))
+            for k, expected in (
+                ("multipart_threshold", "16MB"),
+                ("multipart_chunksize", "16MB"),
+                ("max_concurrent_requests", "16"),
+                ("preferred_transfer_client", "classic"),
+            ):
+                present = f"{k} = {expected}" in s3_block or f"{k}={expected}" in s3_block
+                checks.append(CheckResult(f"aws_{k}", present, f"expected {k}={expected}"))
+        if args.rclone_flags:
+            joined = " ".join(args.rclone_flags)
+            for flag in ("--s3-upload-cutoff 16M", "--s3-chunk-size 16M", "--s3-disable-http2"):
+                checks.append(CheckResult(f"rclone_{flag.split()[0]}", flag in joined, f"expected {flag}"))
+        if not checks:
+            checks.append(CheckResult("inputs_provided", False, "pass --aws-config, --rclone-flags, or budget/fanout args"))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord("check client and fanout config", False, "read-only config validation")]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("client_config_valid", True, "all profile invariants satisfied")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Revert ~/.aws/config, rclone flags, or set GET_FANOUT_BYTES=\"0\" and deploy.",
+            notes="Do not restart rclone rcd while active transfers are running.",
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py check-client-config",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_feature_switch_check(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        feat = args.feature
+        checks = [CheckResult("catalog_backend", True, f"CATALOG_BACKEND={args.catalog_backend}")]
+        if feat == "BUCKET_CORS":
+            checks.append(CheckResult("requires_pg", args.catalog_backend == "pg", f"backend={args.catalog_backend}"))
+            checks.append(CheckResult("migration_0004_applied", "0004" in (args.applied_stage or []), "requires PG stage 0004"))
+        elif feat == "BUCKET_VERSIONING":
+            checks.append(CheckResult("requires_pg", args.catalog_backend == "pg", f"backend={args.catalog_backend}"))
+            checks.append(CheckResult("gc_mode_not_full", args.gc_mode != "full", f"GC_MODE={args.gc_mode}"))
+            stages = set(args.applied_stage or [])
+            checks.append(
+                CheckResult("migrations_0014_to_0016", {"0014", "0015", "0016"}.issubset(stages), f"stages={sorted(stages)}")
+            )
+        elif feat == "RELEASE_AT_VERIFY":
+            checks.append(CheckResult("requires_pg_or_0026", args.catalog_backend == "pg" or "0026" in (args.applied_stage or []), "schema ready"))
+        elif feat == "DEFER_PART_STAMPS":
+            checks.append(CheckResult("gc_mode_off", args.gc_mode == "off", f"GC_MODE={args.gc_mode}"))
+            checks.append(CheckResult("intent_sweep_off", args.intent_sweep == "off", f"INTENT_SWEEP={args.intent_sweep}"))
+        elif feat == "LARGE_OBJECTS":
+            checks.append(CheckResult("record_layout_tenant", args.record_layout == "tenant", f"RECORD_LAYOUT={args.record_layout}"))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord(f"preflight {args.feature}", False, "read-only feature switch validation")]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("feature_preflight_ok", True, f"{args.feature} invariants verified")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        notes = {
+            "BUCKET_VERSIONING": "Once any bucket_versioning row exists, NEVER roll back Worker below versioning support while writes are open.",
+            "DEFER_PART_STAMPS": "Remove DEFER_PART_STAMPS and keep INTENT_SWEEP=off until deferred write_intents are audited.",
+            "LARGE_OBJECTS": "Lowering MAX_OBJECT_EXTENTS stops new large writes; never roll back below segmented record reader.",
+        }
+        return RollbackPlan(
+            command=f"Disable {args.feature} in config/environment and redeploy.",
+            notes=notes.get(args.feature, "Reverting this switch has no rollback floor."),
+        )
+
+    code, report = run_procedure(
+        "ops_storage.py feature-switch-check",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Self-checking storage, GC, orphan, quota, and switch CLI.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("gc-preflight", help="Paginate /_admin/gc-dry-run and verify 31-day restore/versioning gates.")
+    sp.add_argument("--base-url", required=True)
+    sp.add_argument("--token-file", required=True)
+    sp.add_argument("--pg-env")
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--bucket-versioning", default="off")
+    sp.add_argument("--last-undone-restore-ms", type=int)
+    sp.add_argument("--now-ms", type=int)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_gc_preflight)
+
+    sp = sub.add_parser("orphan-check", help="Inspect key_floors.unpublished, orphans cursors, and 31-day restore gate.")
+    sp.add_argument("--pg-env", required=True)
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--now-ms", type=int)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_orphan_check)
+
+    sp = sub.add_parser("abort-stale-uploads", help="Abort open uploads under maintenance after a >30-day restore.")
+    sp.add_argument("--base-url", required=True)
+    sp.add_argument("--token-file", required=True)
+    sp.add_argument("--pg-env", required=True)
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--gc-orphans", default="off")
+    sp.add_argument("--now-ms", type=int)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_abort_stale_uploads)
+
+    sp = sub.add_parser("pack-plans", help="Loop POST /_admin/pack-plans until end=true.")
+    sp.add_argument("--base-url", required=True)
+    sp.add_argument("--token-file", required=True)
+    sp.add_argument("--pg-env")
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--limit", type=int, default=500)
+    sp.add_argument("--max-calls", type=int, default=1000)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_pack_plans)
+
+    sp = sub.add_parser("intent-sweep-check", help="Inspect write_intents and audit deferred part intents.")
+    sp.add_argument("--base-url", required=True)
+    sp.add_argument("--token-file", required=True)
+    sp.add_argument("--pg-env")
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--defer-part-stamps", default="off")
+    sp.add_argument("--allow-kept-writes", action="store_true")
+    sp.add_argument("--mark-kept-from-records")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_intent_sweep_check)
+
+    sp = sub.add_parser("quota-preflight", help="Verify seeded counters and audit managed tenants against quota limits.")
+    sp.add_argument("--base-url", required=True)
+    sp.add_argument("--token-file", required=True)
+    sp.add_argument("--pg-env", required=True)
+    sp.add_argument("--psql-bin", default="psql")
+    sp.add_argument("--storage-limit-bytes", type=int, default=1_099_511_627_776)
+    sp.add_argument("--allow-cutoff", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_quota_preflight)
+
+    sp = sub.add_parser("check-client-config", help="Validate aws-cli, rclone, INFLIGHT_BUDGET_BYTES, and GET_FANOUT_BYTES.")
+    sp.add_argument("--aws-config")
+    sp.add_argument("--aws-profile", default="default")
+    sp.add_argument("--rclone-flags", nargs="*")
+    sp.add_argument("--inflight-budget-bytes", type=int)
+    sp.add_argument("--get-fanout-bytes", type=int)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_check_client_config)
+
+    sp = sub.add_parser("feature-switch-check", help="Check preconditions for BUCKET_CORS, BUCKET_VERSIONING, RELEASE_AT_VERIFY, DEFER_PART_STAMPS, LARGE_OBJECTS.")
+    sp.add_argument("--feature", choices=("BUCKET_CORS", "BUCKET_VERSIONING", "RELEASE_AT_VERIFY", "DEFER_PART_STAMPS", "LARGE_OBJECTS"), required=True)
+    sp.add_argument("--catalog-backend", default="pg")
+    sp.add_argument("--gc-mode", default="off")
+    sp.add_argument("--intent-sweep", default="off")
+    sp.add_argument("--record-layout", default="tenant")
+    sp.add_argument("--applied-stage", action="append")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_feature_switch_check)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
