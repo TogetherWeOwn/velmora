@@ -306,7 +306,7 @@ fn a_part_hard_linked_to_an_edited_file_is_recreated_without_overwriting_it() {
 #[test]
 fn unreadable_same_size_existing_file_is_preserved_and_maps_out() {
     use std::os::unix::fs::PermissionsExt;
-    // Root bypasses file read permissions; the native CI user is non-root.
+    // SAFETY: geteuid does not access memory and returns the effective UID.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }

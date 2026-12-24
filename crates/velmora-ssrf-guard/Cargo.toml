@@ -9,3 +9,6 @@ repository = "https://github.com/TogetherWeOwn/velmora"
 [lib]
 name = "velmora_ssrf_guard"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

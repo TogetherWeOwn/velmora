@@ -206,7 +206,7 @@ fn check_stage(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         let m = fs::symlink_metadata(path)?;
-        // geteuid does not access memory, and returns the process's effective UID.
+        // SAFETY: geteuid does not access memory and returns the effective UID.
         let uid = unsafe { libc::geteuid() };
         if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
             return Err(invalid(
