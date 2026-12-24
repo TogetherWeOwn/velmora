@@ -15,7 +15,16 @@
 //! site-local, discard, documentation). Resolve-ALL callers reject when
 //! ANY answer is forbidden; IP literals are checked directly with no DNS.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
 
 use std::net::{IpAddr, Ipv4Addr};
 

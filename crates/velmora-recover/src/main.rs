@@ -1,4 +1,13 @@
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
 
 use std::{
     fs::File,
@@ -310,7 +319,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             for i in 0..n {
-                let j = uniform_below(&mut SystemRng, (items.len() - i) as u64)? as usize;
+                let j = usize::try_from(uniform_below(&mut SystemRng, (items.len() - i) as u64)?)
+                    .map_err(|_| "sample index overflows usize")?;
                 items.swap(i, i + j);
             }
             match network.open()? {

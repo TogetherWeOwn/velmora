@@ -57,9 +57,11 @@ pub struct Cursor {
     pub skip_prefix: Option<String>,
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+fn put_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    let len = u32::try_from(s.len()).map_err(|_| ErrorCode::InternalError)?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -85,11 +87,11 @@ fn mac(key: &[u8]) -> Result<Hmac<Sha256>> {
 
 pub fn issue_token(key: &[u8], scope: &TokenScope, cursor: &Cursor) -> Result<String> {
     let mut body = vec![TOKEN_VERSION];
-    put_str(&mut body, &cursor.after);
+    put_str(&mut body, &cursor.after)?;
     match &cursor.skip_prefix {
         Some(p) => {
             body.push(1);
-            put_str(&mut body, p);
+            put_str(&mut body, p)?;
         }
         None => body.push(0),
     }
@@ -167,7 +169,9 @@ impl ListObjectsV2 {
             .one("max-keys")?
             .map(decimal)
             .transpose()?
-            .map_or(MAX_KEYS, |n| n.min(u64::from(MAX_KEYS)) as u32);
+            .map_or(MAX_KEYS, |n| {
+                u32::try_from(n.min(u64::from(MAX_KEYS))).unwrap_or(MAX_KEYS)
+            });
         let encoding = target.one("encoding-type")?;
         if !matches!(encoding, None | Some("url")) {
             return Err(ErrorCode::InvalidArgument);
@@ -210,7 +214,9 @@ impl ListObjectsV2 {
             .one("max-keys")?
             .map(decimal)
             .transpose()?
-            .map_or(MAX_KEYS, |n| n.min(u64::from(MAX_KEYS)) as u32);
+            .map_or(MAX_KEYS, |n| {
+                u32::try_from(n.min(u64::from(MAX_KEYS))).unwrap_or(MAX_KEYS)
+            });
         let encoding = target.one("encoding-type")?;
         if !matches!(encoding, None | Some("url")) {
             return Err(ErrorCode::InvalidArgument);
@@ -256,7 +262,7 @@ impl ListObjectsV2 {
     }
 
     pub fn wanted(&self) -> u32 {
-        (self.max_keys + 1).saturating_sub(self.entries.len() as u32)
+        (self.max_keys + 1).saturating_sub(u32::try_from(self.entries.len()).unwrap_or(u32::MAX))
     }
     pub fn delimiter(&self) -> Option<&str> {
         (!self.scope.delimiter.is_empty()).then_some(self.scope.delimiter.as_str())

@@ -558,7 +558,8 @@ fn extent_hash(
     let mut left = extent.len;
     let mut buf = Zeroizing::new([0u8; 64 * 1024]);
     while left > 0 {
-        let n = left.min(buf.len() as u64) as usize;
+        let n =
+            usize::try_from(left.min(buf.len() as u64)).expect("clamped read length fits in usize");
         match file.read_exact(&mut buf[..n]) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),

@@ -52,7 +52,9 @@ impl ListObjectVersions {
             .one("max-keys")?
             .map(decimal)
             .transpose()?
-            .map_or(MAX_KEYS, |n| n.min(u64::from(MAX_KEYS)) as u32);
+            .map_or(MAX_KEYS, |n| {
+                u32::try_from(n.min(u64::from(MAX_KEYS))).unwrap_or(MAX_KEYS)
+            });
         let encoding = target.one("encoding-type")?;
         if !matches!(encoding, None | Some("url")) {
             return Err(ErrorCode::InvalidArgument);
@@ -110,7 +112,7 @@ impl ListObjectVersions {
         self.max_keys > 0 && self.entries.len() <= self.max_keys as usize
     }
     pub fn wanted(&self) -> u32 {
-        (self.max_keys + 1).saturating_sub(self.entries.len() as u32)
+        (self.max_keys + 1).saturating_sub(u32::try_from(self.entries.len()).unwrap_or(u32::MAX))
     }
 
     pub fn push(&mut self, row: VersionRow) -> Result<()> {

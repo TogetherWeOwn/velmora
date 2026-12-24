@@ -103,7 +103,8 @@ impl Rule {
                 "MaxAgeSeconds" if rule.max_age_seconds.is_none() => {
                     let seconds = i32::try_from(crate::decimal(value)?)
                         .map_err(|_| ErrorCode::InvalidArgument)?;
-                    rule.max_age_seconds = Some(seconds as u32);
+                    rule.max_age_seconds =
+                        Some(u32::try_from(seconds).map_err(|_| ErrorCode::InvalidArgument)?);
                 }
                 "ID" | "AllowedOrigin" | "AllowedMethod" | "AllowedHeader" | "ExposeHeader"
                 | "MaxAgeSeconds" => {

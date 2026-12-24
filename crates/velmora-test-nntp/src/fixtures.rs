@@ -27,16 +27,22 @@ impl Article {
 }
 
 pub fn generate_wav_bytes(freq_hz: f32, duration_ms: u32, sample_rate: u32) -> Vec<u8> {
-    let n = (sample_rate * duration_ms / 1000) as usize;
+    let n = usize::try_from(sample_rate * duration_ms / 1000).expect("WAV sample count fits usize");
+    let data_bytes = u32::try_from(n).expect("synthetic WAV fits in u32");
     let mut data = Vec::with_capacity(n);
     for i in 0..n {
         let t = i as f32 / sample_rate as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "normalized sine sample lies in 0.0..=255.0"
+        )]
         let s = (0.5 * (1.0 + (2.0 * std::f32::consts::PI * freq_hz * t).sin()) * 255.0) as u8;
         data.push(s);
     }
     let mut wav = Vec::with_capacity(44 + n);
     wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + n as u32).to_le_bytes());
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
     wav.extend_from_slice(&1u16.to_le_bytes());
@@ -46,7 +52,7 @@ pub fn generate_wav_bytes(freq_hz: f32, duration_ms: u32, sample_rate: u32) -> V
     wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&8u16.to_le_bytes());
     wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(n as u32).to_le_bytes());
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
     wav.extend_from_slice(&data);
     wav
 }
@@ -160,7 +166,7 @@ pub fn default_corpus() -> Vec<Article> {
     let chunk = wav3.len().div_ceil(3);
     let mut offset3 = 0u64;
     for (i, part) in wav3.chunks(chunk).enumerate() {
-        let n = (i + 1) as u32;
+        let n = u32::try_from(i + 1).expect("fixture part index fits in u32");
         articles.push(article_part(
             number,
             group,
@@ -184,7 +190,7 @@ pub fn default_corpus() -> Vec<Article> {
     let shared_name = format!("{}.dat", opaque[0]);
     let mut offset_obf = 0u64;
     for (i, part) in wav_obf.chunks(chunk).enumerate() {
-        let n = (i + 1) as u32;
+        let n = u32::try_from(i + 1).expect("fixture part index fits in u32");
         articles.push(article_part(
             number,
             group,
