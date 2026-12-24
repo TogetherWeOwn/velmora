@@ -483,18 +483,28 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
         if args.out_file:
             out_p = Path(args.out_file)
             parent_ok = out_p.parent.is_dir() and os.access(out_p.parent, os.W_OK | os.X_OK)
-            target_ok = (not out_p.exists() and not out_p.is_symlink()) or (
-                out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
-            )
-            checks.append(
-                CheckResult(
-                    "out_file_path_ready",
-                    parent_ok and target_ok,
-                    f"parent_dir={out_p.parent}"
-                    if (parent_ok and target_ok)
-                    else f"output path not writable or parent directory missing: {out_p}",
+            exists_or_link = out_p.exists() or out_p.is_symlink()
+            if exists_or_link and not args.overwrite:
+                checks.append(
+                    CheckResult(
+                        "out_file_path_ready",
+                        False,
+                        f"output file already exists (pass --overwrite to replace): {out_p}",
+                    )
                 )
-            )
+            else:
+                target_ok = (not exists_or_link) or (
+                    out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
+                )
+                checks.append(
+                    CheckResult(
+                        "out_file_path_ready",
+                        parent_ok and target_ok,
+                        f"parent_dir={out_p.parent}"
+                        if (parent_ok and target_ok)
+                        else f"output path not writable or parent directory missing: {out_p}",
+                    )
+                )
         ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
         return checks
 
@@ -603,6 +613,7 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
             write_private_file(
                 args.out_file,
                 f"VELMORA_CX_PROBE_KEY_ID={ro_id}\nVELMORA_CX_PROBE_SECRET={ro_data['secret']}\n",
+                overwrite=args.overwrite,
             )
         except OSError as exc:
             err_desc = exc.strerror or type(exc).__name__
@@ -1017,7 +1028,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("cx-probe-setup", help="Bootstrap velmora-cx-probe bucket, fixture, and ro key.")
     sp.add_argument("--base-url", required=True)
     sp.add_argument("--token-file", required=True)
-    sp.add_argument("--out-file", help="0600 file to store minted VELMORA_CX_PROBE_KEY_ID and SECRET.")
+    sp.add_argument("--out-file", help="New 0600 file to store minted VELMORA_CX_PROBE_KEY_ID and SECRET (refuses existing files unless --overwrite is set).")
+    sp.add_argument("--overwrite", action="store_true", help="Overwrite an existing --out-file instead of refusing.")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_cx_probe_setup)
 

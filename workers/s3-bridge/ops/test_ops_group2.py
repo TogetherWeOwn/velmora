@@ -734,6 +734,17 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(p_miss.returncode, 2)
             self.assertEqual(p_miss.stderr, "")
             self.assertEqual(set(self.state.keys), before_keys)
+            # Existing --out-file is refused before creating keys unless --overwrite is supplied.
+            existing_cx = _write_0600(self.tmp / "existing_cx.env", "VELMORA_CX_PROBE_KEY_ID=old\n")
+            rc_ex, rep_ex = _run_cli("ops_observe.py", ["cx-probe-setup", *base, "--out-file", str(existing_cx)])
+            self.assertEqual(rc_ex, 2)
+            self.assertIn("--overwrite", rep_ex["error"])
+            self.assertEqual(existing_cx.read_text(encoding="utf-8"), "VELMORA_CX_PROBE_KEY_ID=old\n")
+            self.assertEqual(set(self.state.keys), before_keys)
+            rc_ow, rep_ow = _run_cli("ops_observe.py", ["cx-probe-setup", *base, "--out-file", str(existing_cx), "--overwrite"])
+            self.assertEqual(rc_ow, 0)
+            self.assertIn("VELMORA_CX_PROBE_SECRET=", existing_cx.read_text(encoding="utf-8"))
+            self.state.keys.pop(rep_ow["actions"][-1]["data"]["ro_key_id"], None)
             # Second mint failure preserves earlier bucket, temp rw mint, fixture put, and temp rw delete actions.
             self.state.fail_ro_mint = True
             try:
