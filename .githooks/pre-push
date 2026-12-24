@@ -2,8 +2,9 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 refs=$(cat)
-commits=()
-while read -r _ commit _; do
+commits=() on_remote=()
+while read -r _ commit _ old; do
+  [[ $old =~ [1-9a-f] ]] && on_remote+=("^$old")
   [[ $commit =~ [1-9a-f] ]] || continue
   commits+=("$commit")
   if ! base=$(git merge-base origin/main "$commit"); then
@@ -22,14 +23,16 @@ done <<<"$refs"
 if command -v git-lfs >/dev/null; then
   git lfs pre-push "$@" <<<"$refs"
 elif ((${#commits[@]})); then
-  small=$(git rev-list --objects --no-object-names --filter-provided-objects \
-    --filter=combine:object:type=blob+blob:limit=1024 "${commits[@]}" --not --remotes="$1")
+  # Only the old tips that Git passes in come from the push destination. Tracking refs can describe
+  # another URL. A new branch has no old tip, so its whole history is searched.
+  small=$(git rev-list --objects --no-object-names --filter-provided-objects --ignore-missing \
+    --filter=combine:object:type=blob+blob:limit=1024 "${commits[@]}" "${on_remote[@]}")
   [[ -n $small ]] || exit 0
   mapfile -t blobs <<<"$small"
   status=0
   git grep -qE '^oid sha256:[0-9a-f]{64}$' "${blobs[@]}" || status=$?
   if ((status != 1)); then
-    echo "pre-push: cannot rule out Git LFS files in the new commits. Install git-lfs and push again" >&2
+    echo "pre-push: cannot rule out Git LFS files in the pushed history. Install git-lfs and push again" >&2
     exit 1
   fi
 fi
