@@ -16,7 +16,7 @@ const native = {
   nntp_verify_light: 13, jobs: 12, nntp_release_invariant: 12, rs_parity: 11, service_get: 11,
 };
 const postgres = {
-  scrub: 365, pg_transport_diff: 330, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
+  scrub: 365, pg_transport_diff: 75, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
   recovery: 54, delete_objects_batch: 53, jobs: 50, intent_sweep: 42,
   pg_usage_counters: 55, recovery_copy: 36, pg_w1_transport: 34, recovery_segment_boundary: 32,
   recovery_segmented: 31, sql_permits: 27, sql_read: 25, service_list: 25, sliced_parts: 22,
