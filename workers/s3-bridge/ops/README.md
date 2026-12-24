@@ -316,10 +316,12 @@ An export, or a Time Travel point, from before a revocation still holds
 the key's row. The first call of a replay (`since_ms`) deletes every key
 that has a `m/rk/` record before it replays anything. Until then, while
 `MAINTENANCE = "restore"` or the catalogue is closed for a replay
-(Restore, step 2), every request also checks the key against its `m/rk/`
-record (one `SAFETY` lookup per request, only then), so a key revoked
-after the export stays refused although reads are served, also when
-maintenance is switched off too early. A copy that was not closed has no
+(Restore, step 2), a request with a key the catalogue holds also checks
+that key against its `m/rk/` record (one `SAFETY` lookup per request,
+only then). Calls that create, fill, complete or abort a multipart upload
+are refused without that lookup. So a key revoked after the export stays
+refused although reads are served, also when maintenance is switched off
+too early. A copy that was not closed has no
 such protection with maintenance off: never skip the last command of
 step 2, and keep maintenance on until the replay has ended (Restore,
 step 6). A revocation record is never deleted: every later
