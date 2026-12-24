@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+while read -r _ commit _; do
+  [[ $commit =~ ^0+$ ]] && continue
+  if ! base=$(git merge-base origin/main "$commit"); then
+    echo "pre-push: no common commit with origin/main, so comment length is left to CI" >&2
+    continue
+  fi
+  node .github/scripts/check-comment-length.cjs "$base" "$commit"
+done
