@@ -439,6 +439,36 @@ def cmd_symbolicate_wasm(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _observe_unconfirmed_keys(
+    client: AdminClient,
+    seen_before: set[str],
+    expected_perm: str,
+) -> list[dict]:
+    """List keys that appeared since pre-check as unconfirmed candidates (never proven provenance)."""
+    try:
+        after = client.list_all_keys()
+    except OpsFailure:
+        return []
+    expected = {(CX_PROBE_BUCKET, expected_perm)}
+    out: list[dict] = []
+    for k in after:
+        kid = k.get("access_key_id")
+        if not kid or kid in seen_before:
+            continue
+        k_kind = k.get("kind", "s3")
+        k_grants = k.get("grants", [])
+        grants_match = k_kind == "s3" and {(g.get("bucket"), g.get("perm")) for g in k_grants} == expected
+        out.append(
+            {
+                "access_key_id": str(kid),
+                "kind": k_kind,
+                "grants": k_grants,
+                "grants_match_request": grants_match,
+            }
+        )
+    return out
+
+
 def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         client = _client(args)
@@ -468,13 +498,6 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
         ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
         return checks
 
-    def _find_added_keys(client: AdminClient, seen_before: set[str]) -> list[str]:
-        try:
-            after = client.list_all_keys()
-        except OpsFailure:
-            return []
-        return [str(k["access_key_id"]) for k in after if k.get("access_key_id") and k["access_key_id"] not in seen_before]
-
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
             return [ActionRecord("bootstrap velmora-cx-probe", False, "planned bucket, temp rw SigV4 PUT fixture.txt, revoke rw, mint ro key to 0600 out-file")]
@@ -489,17 +512,31 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
 
         try:
             r_rw = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "rw"})
+            if r_rw.status not in (200, 201):
+                raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
+            rw_data = r_rw.json()
+            if not isinstance(rw_data, dict) or not rw_data.get("access_key_id") or not rw_data.get("secret"):
+                raise OpsFailure("mint temp rw key response missing access_key_id or secret")
         except OpsFailure as exc:
-            added = _find_added_keys(client, seen_keys)
-            if added:
-                actions.append(ActionRecord("POST /_admin/keys (temp rw)", False, f"mint answer lost; observed live key(s): {', '.join(added)}", data={"observed_new_keys": added}))
-                raise OpsFailure(f"{exc}; observed live temp key(s) {', '.join(added)}, revoke manually") from exc
+            ctx["mint_ambiguous"] = True
+            candidates = _observe_unconfirmed_keys(client, seen_keys, "rw")
+            cand_ids = [c["access_key_id"] for c in candidates]
+            actions.append(
+                ActionRecord(
+                    "POST /_admin/keys (temp rw)",
+                    False,
+                    f"mint outcome unconfirmed; observed newly listed candidate key(s) (ownership unverified): {', '.join(cand_ids)}"
+                    if cand_ids
+                    else "mint outcome unconfirmed; inspect GET /_admin/keys and check with other operators",
+                    data={"provenance_confirmed": False, "unconfirmed_candidate_keys": candidates},
+                )
+            )
+            if cand_ids:
+                raise OpsFailure(
+                    f"{exc}; temp rw mint outcome unconfirmed; newly listed candidate key(s): {', '.join(cand_ids)}; "
+                    "ownership is ambiguous even when grants match and may belong to another operator; verify provenance before taking any action"
+                ) from exc
             raise
-        if r_rw.status not in (200, 201):
-            raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
-        rw_data = r_rw.json()
-        if not isinstance(rw_data, dict) or not rw_data.get("access_key_id") or not rw_data.get("secret"):
-            raise OpsFailure("mint temp rw key response missing access_key_id or secret")
         rw_id, rw_secret = str(rw_data["access_key_id"]), str(rw_data["secret"])
         seen_keys.add(rw_id)
         actions.append(ActionRecord("POST /_admin/keys (temp rw)", True, f"minted temp rw key {rw_id}", data={"rw_key_id": rw_id}))
@@ -522,19 +559,35 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
 
         try:
             r_ro = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "ro"})
+            if r_ro.status not in (200, 201):
+                raise OpsFailure(f"mint ro key -> HTTP {r_ro.status}")
+            ro_data = r_ro.json()
+            if not isinstance(ro_data, dict) or not ro_data.get("access_key_id"):
+                raise OpsFailure("mint ro key response missing access_key_id")
         except OpsFailure as exc:
-            added = _find_added_keys(client, seen_keys)
-            if added:
-                if len(added) == 1:
-                    ctx["ro_key_id"] = added[0]
-                actions.append(ActionRecord("mint ro probe key", False, f"mint answer lost; observed live key(s): {', '.join(added)}", data={"observed_new_keys": added}))
-                raise OpsFailure(f"{exc}; observed new live ro key(s) {', '.join(added)} with uncaptured secret, revoke using rollback.command") from exc
+            ctx["mint_ambiguous"] = True
+            candidates = _observe_unconfirmed_keys(client, seen_keys, "ro")
+            cand_ids = [c["access_key_id"] for c in candidates]
+            actions.append(
+                ActionRecord(
+                    "mint ro probe key",
+                    False,
+                    f"mint outcome unconfirmed; observed newly listed candidate key(s) (ownership unverified): {', '.join(cand_ids)}"
+                    if cand_ids
+                    else "mint outcome unconfirmed; inspect GET /_admin/keys and check with other operators",
+                    data={
+                        "provenance_confirmed": False,
+                        "unconfirmed_candidate_keys": candidates,
+                        "secret_written_to": "not_written",
+                    },
+                )
+            )
+            if cand_ids:
+                raise OpsFailure(
+                    f"{exc}; ro mint outcome unconfirmed; newly listed candidate key(s): {', '.join(cand_ids)}; "
+                    "ownership is ambiguous even when grants match and may belong to another operator; verify provenance before taking any action"
+                ) from exc
             raise
-        if r_ro.status not in (200, 201):
-            raise OpsFailure(f"mint ro key -> HTTP {r_ro.status}")
-        ro_data = r_ro.json()
-        if not isinstance(ro_data, dict) or not ro_data.get("access_key_id") or not ro_data.get("secret"):
-            raise OpsFailure("mint ro key response missing access_key_id or secret")
         ro_id = str(ro_data["access_key_id"])
         ctx["ro_key_id"] = ro_id
         ro_action = ActionRecord(
@@ -544,6 +597,8 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
             data={"ro_key_id": ro_id, "out_file": args.out_file},
         )
         actions.append(ro_action)
+        if not ro_data.get("secret"):
+            raise OpsFailure(f"mint ro key response for {ro_id} missing secret")
         try:
             write_private_file(
                 args.out_file,
@@ -593,6 +648,19 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
         ]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        if ctx.get("mint_ambiguous"):
+            return RollbackPlan(
+                command=(
+                    "Inspect GET /_admin/keys and confirm key ownership with other operators; "
+                    "do not revoke unconfirmed keys."
+                ),
+                notes=(
+                    "POST /_admin/keys did not confirm a key ID, so provenance of any newly listed key is "
+                    "ambiguous even when kind and grants match. Revocation is permanent (writes m/rk/<id>); "
+                    "verify ownership out of band before taking any teardown or revocation action."
+                ),
+                automated=False,
+            )
         ro = ctx.get("ro_key_id", "<ro_key_id>")
         return RollbackPlan(
             command=(
@@ -616,7 +684,9 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
 
 def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
-        ctx["client"] = _client(args)
+        client = _client(args)
+        ctx["client"] = client
+        ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
         return [
             CheckResult("workflow_disabled_first", args.workflow_disabled, "disable cx-probe.yml before revoking ro key"),
             CheckResult("ro_key_specified", bool(args.ro_key_id), f"ro_key_id={args.ro_key_id}"),
@@ -627,16 +697,39 @@ def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
             return [ActionRecord("teardown velmora-cx-probe", False, f"would revoke {args.ro_key_id}, SigV4 DELETE fixture via temp rw key, and DELETE bucket")]
         client: AdminClient = ctx["client"]
         actions = ctx.setdefault("_actions", [])
+        seen_keys: set[str] = set(ctx.get("keys_before") or set())
         r_rev = client.request("DELETE", f"/_admin/keys/{args.ro_key_id}", retry_statuses=(500,))
         if r_rev.status not in (204, 404):
             raise OpsFailure(f"DELETE ro key -> HTTP {r_rev.status}")
         actions.append(ActionRecord(f"DELETE /_admin/keys/{args.ro_key_id}", True, f"HTTP {r_rev.status}"))
 
-        r_rw = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "rw"})
-        if r_rw.status not in (200, 201):
-            raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
-        rw_data = r_rw.json()
-        rw_id, rw_secret = rw_data["access_key_id"], rw_data["secret"]
+        try:
+            r_rw = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "rw"})
+            if r_rw.status not in (200, 201):
+                raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
+            rw_data = r_rw.json()
+            if not isinstance(rw_data, dict) or not rw_data.get("access_key_id") or not rw_data.get("secret"):
+                raise OpsFailure("mint temp rw key response missing access_key_id or secret")
+        except OpsFailure as exc:
+            candidates = _observe_unconfirmed_keys(client, seen_keys, "rw")
+            cand_ids = [c["access_key_id"] for c in candidates]
+            actions.append(
+                ActionRecord(
+                    "POST /_admin/keys (temp rw)",
+                    False,
+                    f"mint outcome unconfirmed; observed newly listed candidate key(s) (ownership unverified): {', '.join(cand_ids)}"
+                    if cand_ids
+                    else "mint outcome unconfirmed; inspect GET /_admin/keys and check with other operators",
+                    data={"provenance_confirmed": False, "unconfirmed_candidate_keys": candidates},
+                )
+            )
+            if cand_ids:
+                raise OpsFailure(
+                    f"{exc}; temp rw mint outcome unconfirmed; newly listed candidate key(s): {', '.join(cand_ids)}; "
+                    "ownership is ambiguous even when grants match; verify provenance before taking any action"
+                ) from exc
+            raise
+        rw_id, rw_secret = str(rw_data["access_key_id"]), str(rw_data["secret"])
         actions.append(ActionRecord("POST /_admin/keys (temp rw)", True, f"minted temp rw key {rw_id}", data={"rw_key_id": rw_id}))
         try:
             obj_url = f"{args.base_url.rstrip('/')}/{CX_PROBE_BUCKET}/{CX_PROBE_KEY}"

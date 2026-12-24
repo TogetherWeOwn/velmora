@@ -754,6 +754,133 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(rc_cx, 1)
             self.assertNotIn(self.state.minted_secret, buf_cx.getvalue())
             self.assertEqual(set(self.state.keys), before_keys)
+        with self.subTest("cx-probe-setup never recommends revoking concurrent keys on lost or failed mint"):
+            def _start_concurrent_cx(fail_nth: int, fail_status: int | None, concurrent_key: dict):
+                cx_keys: list[dict] = []
+                post_n = {"n": 0}
+                mint_sec = secrets.token_hex(20)
+
+                class ConcurrentH(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def _send(self, code: int, body: dict | bytes):
+                        raw = json.dumps(body).encode() if isinstance(body, dict) else body
+                        self.send_response(code)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_GET(self):
+                        path = self.path.split("?")[0]
+                        if path == "/_admin/keys":
+                            self._send(200, {"keys": cx_keys, "next": None})
+                        else:
+                            self._send(200, {"maintenance": "off", "replay_unfinished": False})
+
+                    def do_PUT(self):
+                        n = int(self.headers.get("Content-Length") or 0)
+                        if n:
+                            self.rfile.read(n)
+                        self._send(200, b"")
+
+                    def do_DELETE(self):
+                        path = self.path.split("?")[0]
+                        if path.startswith("/_admin/keys/"):
+                            kid = path.split("/")[3]
+                            cx_keys[:] = [k for k in cx_keys if k["access_key_id"] != kid]
+                        self._send(204, b"")
+
+                    def do_POST(self):
+                        n = int(self.headers.get("Content-Length") or 0)
+                        raw_body = self.rfile.read(n) if n else b""
+                        path = self.path.split("?")[0]
+                        if path == "/_admin/keys":
+                            post_n["n"] += 1
+                            if post_n["n"] == fail_nth:
+                                cx_keys.append(dict(concurrent_key))
+                                if fail_status is not None:
+                                    self._send(fail_status, {"error": "InternalError"})
+                                    return
+                                self.close_connection = True
+                                return
+                            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                            akid = f"AKVLtmp{post_n['n']:03d}"
+                            cx_keys.append(
+                                {
+                                    "access_key_id": akid,
+                                    "kind": "s3",
+                                    "status": "active",
+                                    "created_at": 1,
+                                    "grants": [{"bucket": b, "perm": body["perm"]} for b in body["buckets"]],
+                                }
+                            )
+                            self._send(201, {"access_key_id": akid, "secret": mint_sec, "perm": body["perm"]})
+                            return
+                        self._send(404, {"error": "not_found"})
+
+                s = ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentH)
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                return s, f"http://127.0.0.1:{s.server_address[1]}"
+
+            for case_name, nth, f_status, ckey, exp_match in (
+                (
+                    "ro_drop_different_grants",
+                    2,
+                    None,
+                    {"access_key_id": "AKVLother01", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "other-bucket", "perm": "rw"}]},
+                    False,
+                ),
+                (
+                    "ro_drop_identical_grants",
+                    2,
+                    None,
+                    {"access_key_id": "AKVLidentro", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "velmora-cx-probe", "perm": "ro"}]},
+                    True,
+                ),
+                (
+                    "rw_drop_identical_grants",
+                    1,
+                    None,
+                    {"access_key_id": "AKVLidentrw", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "velmora-cx-probe", "perm": "rw"}]},
+                    True,
+                ),
+                (
+                    "ro_500_identical_grants",
+                    2,
+                    500,
+                    {"access_key_id": "AKVL500ro", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "velmora-cx-probe", "perm": "ro"}]},
+                    True,
+                ),
+            ):
+                csrv, curl = _start_concurrent_cx(nth, f_status, ckey)
+                self.addCleanup(csrv.server_close)
+                self.addCleanup(csrv.shutdown)
+                p_cx = subprocess.run(
+                    [PYTHON, "-I", str(OPS_DIR / "ops_observe.py"), "cx-probe-setup", "--base-url", curl, "--token-file", str(self.tok), "--out-file", str(self.tmp / f"{case_name}.env")],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_cx.returncode, 1, case_name)
+                self.assertEqual(p_cx.stderr, "", case_name)
+                rep_c = json.loads(p_cx.stdout)
+                cid = ckey["access_key_id"]
+                self.assertFalse(rep_c["rollback"]["automated"], case_name)
+                self.assertNotIn("cx-probe-teardown", rep_c["rollback"]["command"], case_name)
+                self.assertNotIn("revoke-key", rep_c["rollback"]["command"], case_name)
+                self.assertNotIn(cid, rep_c["rollback"]["command"], case_name)
+                self.assertNotIn("revoke using rollback", rep_c["error"].lower(), case_name)
+                self.assertNotIn("revoke manually", rep_c["error"].lower(), case_name)
+                self.assertIn(cid, rep_c["error"], case_name)
+                last_act = rep_c["actions"][-1]["data"]
+                self.assertFalse(last_act["provenance_confirmed"], case_name)
+                self.assertEqual(last_act["unconfirmed_candidate_keys"][0]["access_key_id"], cid, case_name)
+                self.assertEqual(last_act["unconfirmed_candidate_keys"][0]["grants_match_request"], exp_match, case_name)
+                if nth == 2:
+                    names = [a["action"] for a in rep_c["actions"]]
+                    self.assertIn("PUT /velmora-cx-probe", names, case_name)
+                    self.assertIn("PUT /velmora-cx-probe/fixture.txt", names, case_name)
 
 
 if __name__ == "__main__":
