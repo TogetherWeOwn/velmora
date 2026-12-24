@@ -24,8 +24,10 @@ use velmora_inventory::pg::{fetch_raw_buffers, PgConfig};
 
 /// PGCONNECT_TIMEOUT=1 allows a login half a second.
 const TIMEOUT_SECS: u64 = 1;
-/// Past the whole PGCONNECT_TIMEOUT, so a login limit left on a query would cut it.
-const SLOW_QUERY: Duration = Duration::from_millis(1500);
+/// For the cases whose login must get through on a busy machine: it allows 2 s.
+const LOGIN_TIMEOUT_SECS: u64 = 4;
+/// Longer than those 2 s, so a login limit left on a query would cut it.
+const SLOW_QUERY: Duration = Duration::from_millis(2500);
 
 const AUTH_OK: &[u8] = b"R\0\0\0\x08\0\0\0\0";
 const AUTH_MD5: &[u8] = b"R\0\0\0\x0c\0\0\0\x05salt";
@@ -48,7 +50,7 @@ enum Reader {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stop {
-    /// Accepts the connection and says nothing, not even to a TLS request.
+    /// Accepts the connection and never reads or sends a byte, not even for a TLS request.
     Accept,
     /// Agrees to TLS, then never answers the handshake.
     Handshake,
@@ -128,6 +130,9 @@ fn hold() -> ! {
 
 /// One connection. `queries` counts what a client asked after it took itself to be logged in.
 fn serve(mut io: Box<dyn Io>, stop: Stop, queries: &AtomicUsize) {
+    if stop == Stop::Accept {
+        hold();
+    }
     startup(&mut *io);
     match stop {
         Stop::Accept | Stop::Handshake | Stop::Startup => hold(),
@@ -179,7 +184,10 @@ fn read_from(net: Net, reader: Reader, stop: Stop) -> Outcome {
         password: Some("synthetic".into()),
         sslmode: None,
         sslrootcert: None,
-        connect_timeout: TIMEOUT_SECS,
+        connect_timeout: match stop {
+            Stop::Query | Stop::HalfScram => LOGIN_TIMEOUT_SECS,
+            _ => TIMEOUT_SECS,
+        },
         schema: "public".into(),
     };
     let queries = Arc::new(AtomicUsize::new(0));
@@ -218,10 +226,10 @@ fn read_from(net: Net, reader: Reader, stop: Stop) -> Outcome {
                         return answer(n, Box::new(conn));
                     };
                     let first = reader == Reader::Tokio && n == 0;
-                    startup(&mut conn);
                     if stop == Stop::Accept && !first {
                         hold();
                     }
+                    startup(&mut conn);
                     conn.write_all(b"S").unwrap();
                     if stop == Stop::Handshake && !first {
                         hold();
