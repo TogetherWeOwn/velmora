@@ -74,11 +74,11 @@ Do not hand-edit. CI checks freshness (`test_generate_facts.py`) and runtime con
 ## Admin routes (`/_admin/*`)
 
 - Read-only token (`ADMIN_READ_TOKEN`) routes: `/_admin/status`, `/_admin/ops-snapshot`, `/_admin/usage/buckets`, `/_admin/cost`
-- All `/_admin/*` routes: `/_admin/buckets`, `/_admin/cost`, `/_admin/dev/`, `/_admin/drill/`, `/_admin/evict/`, `/_admin/gc-dry-run`, `/_admin/keys`, `/_admin/keys/`, `/_admin/objects/`, `/_admin/ops-snapshot`, `/_admin/ops-tenant`, `/_admin/pack-plans`, `/_admin/replan`, `/_admin/restore`, `/_admin/status`, `/_admin/tenants/`, `/_admin/usage/buckets`, `/_admin/usage/off`, `/_admin/usage/recount`, `/_admin/usage/tenant-downloads`
+- All `/_admin/*` routes: `/_admin/buckets`, `/_admin/cost`, `/_admin/drill/{bucket}/{key}`, `/_admin/evict/{bucket}/{key}`, `/_admin/gc-dry-run`, `/_admin/keys`, `/_admin/keys/{id}`, `/_admin/keys/{id}/grants`, `/_admin/ops-snapshot`, `/_admin/ops-tenant`, `/_admin/pack-plans`, `/_admin/replan`, `/_admin/restore`, `/_admin/status`, `/_admin/tenants/{id}/assign`, `/_admin/usage/buckets`, `/_admin/usage/off`, `/_admin/usage/recount`, `/_admin/usage/tenant-downloads`
 
 ## Management plane routes (`/v1/*`)
 
-- Served: `/v1/readiness`, `/v1/smoke-tenants/erase`, `/v1/tenants`, `/v1/tenants/{t}/buckets`, `/v1/tenants/{t}/buckets/{b}`, `/v1/tenants/{t}/keys`, `/v1/tenants/{t}/keys/{k}`, `/v1/tenants/{t}/objects/list`, `/v1/tenants/{t}/objects/presign`, `/v1/tenants/{t}/usage`, `/v1/tenants/{t}/usage/buckets`, `/v1/tenants/{t}/usage/days`
+- Served: `DELETE /v1/tenants/{t}/buckets/{b}`, `DELETE /v1/tenants/{t}/keys/{k}`, `GET /v1/readiness`, `GET /v1/tenants/{t}`, `GET /v1/tenants/{t}/buckets`, `GET /v1/tenants/{t}/buckets/{b}`, `GET /v1/tenants/{t}/keys`, `GET /v1/tenants/{t}/keys/{k}`, `GET /v1/tenants/{t}/usage`, `GET /v1/tenants/{t}/usage/buckets`, `GET /v1/tenants/{t}/usage/days`, `PATCH /v1/tenants/{t}/keys/{k}`, `POST /v1/smoke-tenants/erase`, `POST /v1/tenants`, `POST /v1/tenants/{t}/buckets`, `POST /v1/tenants/{t}/keys`, `POST /v1/tenants/{t}/objects/list`, `POST /v1/tenants/{t}/objects/presign`
 - `NOT_SERVED` (`404`): `POST /v1/tenants/{t}/principals`, `GET /v1/tenants/{t}/reach`, `DELETE /v1/tenants/{t}`, `POST /v1/tenants/{t}/restore`, `GET /v1/tenants/{t}/events`
 
 ## Analytics Engine `METRICS` schemas

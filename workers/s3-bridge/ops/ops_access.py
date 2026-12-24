@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import sys
@@ -26,6 +27,45 @@ from ops_lib import (  # noqa: E402
 TENANT_RE = re.compile(r"^(?:admin|t_[0-9a-f]{16})$")
 
 
+def _replacement_lines(
+    base_url: str,
+    token_file: str,
+    grants: list[dict],
+    kind: str,
+    principal: str | None = None,
+) -> tuple[list[str], bool]:
+    # Admin mint only accepts admin-owned buckets; tenant-owned keys use the management plane.
+    if principal and principal != "admin":
+        grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
+        return [
+            f"Issue replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] (admin mint-key rejects tenant-owned buckets)."
+        ], True
+    if not grants:
+        return [
+            f"python3 ops/ops_access.py mint-key --base-url {base_url} "
+            f"--token-file {token_file} --bucket <bucket> --perm ro --out-file <0600-creds-file>"
+        ], False
+    b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
+    rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
+    ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
+    if rw_buckets and ro_buckets:
+        lines = [
+            f"python3 ops/ops_access.py mint-key --base-url {base_url} "
+            f"--token-file {token_file} {b_flags} --perm ro --kind {kind} --out-file <0600-creds-file>"
+        ]
+        for b in rw_buckets:
+            lines.append(
+                f"python3 ops/ops_access.py grant-key --base-url {base_url} "
+                f"--token-file {token_file} --key-id <new-key-id> --bucket {b} --perm rw"
+            )
+        return lines, False
+    perm = "rw" if rw_buckets else "ro"
+    return [
+        f"python3 ops/ops_access.py mint-key --base-url {base_url} "
+        f"--token-file {token_file} {b_flags} --perm {perm} --kind {kind} --out-file <0600-creds-file>"
+    ], False
+
+
 def _client(args: argparse.Namespace) -> AdminClient:
     token = read_secret_file(args.token_file, label="admin token file")
     return AdminClient(args.base_url, token, retry_delay_s=args.retry_delay_s)
@@ -43,10 +83,11 @@ def _check_mutable(status: dict) -> list[CheckResult]:
 
 
 def cmd_mint_key(args: argparse.Namespace) -> int:
-    client = _client(args)
     buckets = list(dict.fromkeys(args.bucket))
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         checks = [
             CheckResult("bucket_count", 1 <= len(buckets) <= 32, f"buckets={len(buckets)}"),
             CheckResult("perm_valid", args.perm in ("ro", "rw"), f"perm={args.perm}"),
@@ -62,12 +103,17 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
             )
         if args.out_file:
             out_p = Path(args.out_file)
-            parent_ok = out_p.parent.is_dir() and not out_p.is_dir()
+            parent_ok = out_p.parent.is_dir() and os.access(out_p.parent, os.W_OK | os.X_OK)
+            target_ok = (not out_p.exists() and not out_p.is_symlink()) or (
+                out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
+            )
             checks.append(
                 CheckResult(
                     "out_file_path_ready",
-                    parent_ok,
-                    f"parent_dir={out_p.parent}" if parent_ok else f"parent directory missing or path is a dir: {out_p}",
+                    parent_ok and target_ok,
+                    f"parent_dir={out_p.parent}"
+                    if (parent_ok and target_ok)
+                    else f"output path not writable or parent directory missing: {out_p}",
                 )
             )
         status = client.get_status()
@@ -75,6 +121,7 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        client: AdminClient = ctx["client"]
         body = {"buckets": buckets, "perm": args.perm, "kind": args.kind}
         if dry_run:
             return [ActionRecord("POST /_admin/keys", False, "planned key mint", data=body)]
@@ -84,21 +131,61 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         payload = resp.json()
         if not isinstance(payload, dict) or not payload.get("access_key_id"):
             raise OpsFailure("POST /_admin/keys response missing access_key_id")
-        ctx["minted_id"] = payload["access_key_id"]
-        if args.out_file and payload.get("secret"):
-            write_private_file(
-                args.out_file,
-                f"ACCESS_KEY_ID={payload['access_key_id']}\nSECRET_ACCESS_KEY={payload['secret']}\n",
-            )
+        akid = str(payload["access_key_id"])
+        ctx["minted_id"] = akid
         safe_data = {
-            "access_key_id": payload["access_key_id"],
+            "access_key_id": akid,
             "perm": payload.get("perm", args.perm),
             "kind": payload.get("kind", args.kind),
             "secret_written_to": args.out_file or "omitted_from_stdout",
         }
-        return [ActionRecord("POST /_admin/keys", True, f"minted {payload['access_key_id']}", data=safe_data)]
+        mint_action = ActionRecord("POST /_admin/keys", True, f"minted {akid}", data=safe_data)
+        ctx.setdefault("_actions", []).append(mint_action)
+        if args.out_file:
+            secret_val = payload.get("secret")
+            if not secret_val:
+                raise OpsFailure(f"POST /_admin/keys response for {akid} missing secret")
+            try:
+                write_private_file(
+                    args.out_file,
+                    f"ACCESS_KEY_ID={akid}\nSECRET_ACCESS_KEY={secret_val}\n",
+                )
+            except OSError as exc:
+                err_desc = exc.strerror or type(exc).__name__
+                revoke_path = f"/_admin/keys/{urllib.parse.quote(akid, safe='')}"
+                auto_revoked = False
+                try:
+                    rev = client.request("DELETE", revoke_path, retry_statuses=(500,))
+                    auto_revoked = rev.status in (204, 404)
+                except OpsFailure:
+                    auto_revoked = False
+                if auto_revoked:
+                    ctx["_actions"].append(
+                        ActionRecord(
+                            f"DELETE {revoke_path}",
+                            True,
+                            f"auto-revoked {akid} after out-file write failure",
+                            data={"access_key_id": akid},
+                        )
+                    )
+                    raise OpsFailure(
+                        f"failed to write {args.out_file} ({err_desc}) after minting {akid}; automatically revoked {akid}"
+                    ) from exc
+                ctx["_actions"].append(
+                    ActionRecord(
+                        f"DELETE {revoke_path}",
+                        False,
+                        f"auto-revoke failed; live key {akid} must be revoked manually",
+                        data={"access_key_id": akid},
+                    )
+                )
+                raise OpsFailure(
+                    f"failed to write {args.out_file} ({err_desc}) after minting live key {akid}; auto-revoke failed, revoke {akid} using rollback.command"
+                ) from exc
+        return [mint_action]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         akid = ctx["minted_id"]
         keys = client.list_all_keys()
         found = next((k for k in keys if k.get("access_key_id") == akid), None)
@@ -132,9 +219,9 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
 
 
 def cmd_revoke_key(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         keys = client.list_all_keys()
         found = next((k for k in keys if k.get("access_key_id") == args.key_id), None)
         ctx["key_before"] = found
@@ -158,6 +245,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        client: AdminClient = ctx["client"]
         path = f"/_admin/keys/{urllib.parse.quote(args.key_id, safe='')}"
         if dry_run:
             return [ActionRecord(f"DELETE {path}", False, "planned permanent key revocation")]
@@ -167,6 +255,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         return [ActionRecord(f"DELETE {path}", True, f"HTTP {resp.status}")]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         keys = client.list_all_keys()
         still_present = any(k.get("access_key_id") == args.key_id for k in keys)
         return [
@@ -181,38 +270,14 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         before = ctx.get("key_before") or {}
         grants = before.get("grants") or []
         kind = before.get("kind", "s3")
-        if grants:
-            b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
-            rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
-            ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
-            # Mint mixed grants at ro first so no ro bucket is widened, then grant rw per bucket.
-            if rw_buckets and ro_buckets:
-                lines = [
-                    f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
-                    f"--token-file {args.token_file} {b_flags} --perm ro --kind {kind} --out-file <0600-creds-file>"
-                ]
-                for b in rw_buckets:
-                    lines.append(
-                        f"python3 ops/ops_access.py grant-key --base-url {args.base_url} "
-                        f"--token-file {args.token_file} --key-id <new-key-id> --bucket {b} --perm rw"
-                    )
-                cmd = "\n".join(lines)
-            else:
-                perm = "rw" if rw_buckets else "ro"
-                cmd = (
-                    f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
-                    f"--token-file {args.token_file} {b_flags} --perm {perm} --kind {kind} --out-file <0600-creds-file>"
-                )
-        else:
-            cmd = (
-                f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} --bucket <bucket> --perm ro --out-file <0600-creds-file>"
-            )
-        return RollbackPlan(
-            command=cmd,
-            notes="Revocation is irreversible (m/rk/<id> stays in SAFETY); mint a replacement key to restore access.",
-            automated=False,
+        principal = before.get("principal") or before.get("tenant")
+        lines, is_tenant = _replacement_lines(args.base_url, args.token_file, grants, kind, principal)
+        note = (
+            f"Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to tenant {principal}, so mint the replacement via the management plane."
+            if is_tenant
+            else "Revocation is irreversible (m/rk/<id> stays in SAFETY); mint a replacement key to restore access."
         )
+        return RollbackPlan(command="\n".join(lines), notes=note, automated=False)
 
     code, report = run_procedure(
         "ops_access.py revoke-key",
@@ -226,9 +291,9 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
 
 
 def cmd_grant_key(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         checks = [
             CheckResult("perm_valid", args.perm in ("ro", "rw"), f"perm={args.perm}"),
             CheckResult("not_internal_key", not args.key_id.startswith("AIVL"), f"key_id={args.key_id}"),
@@ -254,6 +319,7 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        client: AdminClient = ctx["client"]
         path = f"/_admin/keys/{urllib.parse.quote(args.key_id, safe='')}/grants"
         body = {"bucket": args.bucket, "perm": args.perm}
         if dry_run:
@@ -263,9 +329,17 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
             raise OpsRefusal(f"server refused grant (HTTP 409): {resp.text()[:240]}")
         if resp.status != 200:
             raise OpsFailure(f"POST {path} returned HTTP {resp.status}: {resp.text()[:240]}")
-        return [ActionRecord(f"POST {path}", True, f"granted {args.perm} on {args.bucket}", data=resp.json())]
+        return [
+            ActionRecord(
+                f"POST {path}",
+                True,
+                f"granted {args.perm} on {args.bucket}",
+                data={"response": resp.json(), "pre_change_grants": (ctx.get("key_before") or {}).get("grants", [])},
+            )
+        ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         keys = client.list_all_keys()
         found = next((k for k in keys if k.get("access_key_id") == args.key_id), None)
         grant = next((g for g in (found or {}).get("grants", []) if g.get("bucket") == args.bucket), None)
@@ -273,12 +347,20 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         return [CheckResult("grant_verified", ok, f"observed={grant}")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        before = ctx.get("key_before") or {}
+        kind = before.get("kind", "s3")
+        principal = before.get("principal") or before.get("tenant")
+        pre_grants = before.get("grants") or []
+        extra = " --confirm-permanent" if kind == "app_password" else ""
+        lines = [
+            f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
+            f"--token-file {args.token_file} --key-id {args.key_id}{extra}"
+        ]
+        repl_lines, _ = _replacement_lines(args.base_url, args.token_file, pre_grants, kind, principal)
+        lines.extend(repl_lines)
         return RollbackPlan(
-            command=(
-                f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} --key-id {args.key_id}"
-            ),
-            notes="Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with prior grants.",
+            command="\n".join(lines),
+            notes="Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with pre-change grants above.",
             automated=False,
         )
 
@@ -294,11 +376,12 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
 
 
 def cmd_assign_tenant(args: argparse.Namespace) -> int:
-    client = _client(args)
     buckets = list(dict.fromkeys(args.bucket or []))
     keys_arg = list(dict.fromkeys(args.key or []))
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         checks = [
             CheckResult("tenant_valid", bool(TENANT_RE.match(args.tenant)), f"tenant={args.tenant}"),
             CheckResult(
@@ -325,18 +408,25 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                 "all keys found" if not missing_keys else f"missing={missing_keys}",
             )
         )
-        # Snapshot every key's grants on moved buckets and moved keys for rollback.
+        # Snapshot grants on moved buckets and keys; separate non-restorable AIVL internal keys.
         bucket_set = set(buckets)
         saved_grants: list[dict] = []
+        saved_internal_grants: list[dict] = []
         for k in all_keys:
             kid = k["access_key_id"]
             for g in k.get("grants", []):
                 if kid in keys_arg or g["bucket"] in bucket_set:
-                    saved_grants.append({"key_id": kid, "bucket": g["bucket"], "perm": g["perm"]})
+                    rec = {"key_id": kid, "bucket": g["bucket"], "perm": g["perm"]}
+                    if kid.startswith("AIVL"):
+                        saved_internal_grants.append(rec)
+                    else:
+                        saved_grants.append(rec)
         ctx["saved_grants"] = saved_grants
+        ctx["saved_internal_grants"] = saved_internal_grants
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        client: AdminClient = ctx["client"]
         path = f"/_admin/tenants/{urllib.parse.quote(args.tenant, safe='')}/assign"
         body = {
             "buckets": buckets,
@@ -349,7 +439,11 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                     f"POST {path}",
                     False,
                     "planned tenant assignment",
-                    data={"request": body, "saved_grants": ctx.get("saved_grants", [])},
+                    data={
+                        "request": body,
+                        "saved_grants": ctx.get("saved_grants", []),
+                        "saved_internal_grants": ctx.get("saved_internal_grants", []),
+                    },
                 )
             ]
         resp = client.request("POST", path, json_body=body, retry_statuses=(500, 503))
@@ -364,11 +458,16 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                 f"POST {path}",
                 True,
                 f"assigned to {args.tenant}",
-                data={"response": payload, "saved_grants": ctx.get("saved_grants", [])},
+                data={
+                    "response": payload,
+                    "saved_grants": ctx.get("saved_grants", []),
+                    "saved_internal_grants": ctx.get("saved_internal_grants", []),
+                },
             )
         ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         status = client.get_status()
         resp = ctx.get("response") or {}
         return [
@@ -391,6 +490,7 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
             ).strip()
         ]
         saved = ctx.get("saved_grants", [])
+        internal = ctx.get("saved_internal_grants", [])
         for g in saved:
             lines.append(
                 f"python3 ops/ops_access.py grant-key --base-url {args.base_url} "
@@ -401,6 +501,9 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
             grant_note = f"Then restore {len(saved)} recorded grant(s) via ops_access.py grant-key: {summary}."
         else:
             grant_note = "Then restore 0 recorded grant(s) via ops_access.py grant-key."
+        if internal:
+            int_sum = ", ".join(f"{g['key_id']}:{g['bucket']}={g['perm']}" for g in internal)
+            grant_note += f" Internal AIVL grant(s) are not restorable via grant-key: {int_sum}."
         return RollbackPlan(command="\n".join(lines), notes=grant_note, automated=False)
 
     code, report = run_procedure(

@@ -41,6 +41,9 @@ class GenerateFactsTest(unittest.TestCase):
         facts_text = (OPS_DIR / "FACTS.generated.md").read_text(encoding="utf-8")
         self.assertIn("COLD_FILL_REREAD_MS", facts_text)
         self.assertIn("JOB_METRICS_SAMPLE", facts_text)
+        self.assertIn("/_admin/keys/{id}/grants", facts_text)
+        self.assertIn("/_admin/tenants/{id}/assign", facts_text)
+        self.assertIn("GET /v1/tenants/{t}", facts_text)
 
     def test_putting_505_mistake_back_fails_check(self) -> None:
         rendered = generate_facts.render_facts()
@@ -84,7 +87,8 @@ class GenerateFactsTest(unittest.TestCase):
         proc_map = json.loads((OPS_DIR / "PROCEDURE_MAP.json").read_text(encoding="utf-8"))
         mapped = [s["heading"] for s in proc_map["sections"]]
         readme = OPS_DIR / "README.md"
-        if readme.exists() and readme.stat().st_size > 100_000:
+        self.assertTrue(readme.exists(), "workers/s3-bridge/ops/README.md must exist")
+        if readme.stat().st_size > 100_000:
             actual = _readme_headings(readme)
             self.assertEqual(mapped, actual)
 

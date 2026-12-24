@@ -22,6 +22,7 @@ from ops_lib import (  # noqa: E402
     OpsRefusal,
     RollbackPlan,
     emit_report,
+    read_json_file,
     read_secret_file,
     run_procedure,
 )
@@ -60,11 +61,17 @@ def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
 
 def _load_json_or_cmd(file_path: str | None, cmd: list[str]) -> object:
     if file_path:
-        return json.loads(Path(file_path).read_text(encoding="utf-8"))
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return read_json_file(file_path, label=f"input file {file_path}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise OpsFailure(f"command {cmd[0]!r} failed: {exc.strerror or exc}") from exc
     if proc.returncode != 0:
         raise OpsFailure(f"command {' '.join(cmd[:3])} exited {proc.returncode}: {proc.stderr.strip()[:240]}")
-    return json.loads(proc.stdout)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise OpsFailure(f"command {' '.join(cmd[:3])} emitted invalid JSON: {exc.msg}") from exc
 
 
 def _extract_version_vars(version_json: dict) -> dict[str, str]:
@@ -93,7 +100,9 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         secret_names = {
             item["name"] for item in (secrets_raw if isinstance(secrets_raw, list) else []) if isinstance(item, dict)
         }
-        desired = json.loads(Path(args.desired_vars_json).read_text(encoding="utf-8"))
+        desired = read_json_file(args.desired_vars_json, label="desired vars JSON")
+        if not isinstance(desired, dict):
+            raise OpsRefusal("desired vars JSON must be an object")
         serving_vars = _extract_version_vars(serving)
         ctx["serving_vars"] = serving_vars
         ctx["desired_vars"] = desired
@@ -103,13 +112,32 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         msg = str(serving.get("annotations", {}).get("workers/message") or serving.get("message") or "")
         m = CI_MSG_RE.match(msg)
         checks.append(CheckResult("ci_message_format", m is not None, f"message={msg!r}"))
+        checks.append(
+            CheckResult(
+                "main_sha_provided",
+                bool(args.main_sha),
+                f"main_sha={args.main_sha}" if args.main_sha else "--main-sha is required to prove serving version matches tip of main",
+            )
+        )
         if m and args.main_sha:
             sha = m.group(3)
             matches = args.main_sha.startswith(sha) or sha.startswith(args.main_sha)
             checks.append(CheckResult("main_tip_matches_serving", matches, f"serving={sha} main={args.main_sha}"))
+        checks.append(
+            CheckResult(
+                "push_run_created_at_provided",
+                bool(args.push_run_created_at),
+                f"push_run_created_at={args.push_run_created_at}"
+                if args.push_run_created_at
+                else "--push-run-created-at is required to prove the push run artifact is younger than 7 days",
+            )
+        )
         if args.push_run_created_at:
-            dt = datetime.fromisoformat(args.push_run_created_at.replace("Z", "+00:00"))
-            now = datetime.fromisoformat(args.now_iso.replace("Z", "+00:00")) if args.now_iso else datetime.now(timezone.utc)
+            try:
+                dt = datetime.fromisoformat(args.push_run_created_at.replace("Z", "+00:00"))
+                now = datetime.fromisoformat(args.now_iso.replace("Z", "+00:00")) if args.now_iso else datetime.now(timezone.utc)
+            except ValueError as exc:
+                raise OpsRefusal(f"invalid ISO timestamp: {exc}") from exc
             age_days = (now - dt).total_seconds() / 86400.0
             checks.append(
                 CheckResult(
@@ -166,15 +194,22 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             )
         if eff.get("MGMT_OBJECTS_PRESIGN") == "true":
             s3_hosts = _parse_s3_hosts(eff.get("S3_HOSTS", ""), eff.get("S3_HOST", "s3.example.test"))
-            has_custom_customer = any(cls == "customer" and not h.endswith(".workers.dev") for h, cls in s3_hosts)
+            # Match deploy-production.yml: first customer host must not be workers.dev or *.workers.dev.
+            first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
+            has_custom_customer = (
+                first_customer is not None
+                and first_customer != "workers.dev"
+                and not first_customer.endswith(".workers.dev")
+            )
             presign_ok = eff.get("MGMT_ENTRY") == "on" and has_custom_customer
             checks.append(
                 CheckResult(
                     "presign_requires_mgmt_and_customer_domain",
                     presign_ok,
-                    f"MGMT_ENTRY={eff.get('MGMT_ENTRY')} custom_customer_host={has_custom_customer}",
+                    f"MGMT_ENTRY={eff.get('MGMT_ENTRY')} first_customer={first_customer!r}",
                 )
             )
+        ctx["expected_vars"] = eff
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -186,13 +221,25 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             return [CheckResult("post_deploy_pending", True, "pass --after-version-json after deploy to verify live switch")]
         after = _load_json_or_cmd(args.after_version_json, [])
         after_vars = _extract_version_vars(after) if isinstance(after, dict) else {}
-        ok = after_vars.get(args.switch_var) == args.target_value
+        expected = ctx.get("expected_vars") or {}
+        ok_target = after_vars.get(args.switch_var) == args.target_value
+        after_drift = {
+            k: {"expected": expected.get(k), "after": after_vars.get(k)}
+            for k in sorted(set(expected) | set(after_vars))
+            if k != args.switch_var and expected.get(k) != after_vars.get(k)
+        }
         return [
             CheckResult(
                 "target_var_live",
-                ok,
+                ok_target,
                 f"serving {args.switch_var}={after_vars.get(args.switch_var)!r} expected={args.target_value!r}",
-            )
+            ),
+            CheckResult(
+                "after_no_unrelated_drift",
+                not after_drift,
+                "zero post-deploy drift" if not after_drift else f"deployed drift on {sorted(after_drift)}",
+                data=after_drift or None,
+            ),
         ]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -219,7 +266,7 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
 
 def _fetch_all_versions(args: argparse.Namespace) -> list[dict]:
     if args.versions_json:
-        data = json.loads(Path(args.versions_json).read_text(encoding="utf-8"))
+        data = read_json_file(args.versions_json, label="versions JSON")
         return data if isinstance(data, list) else data.get("result", {}).get("items", [])
     token = read_secret_file(args.cf_token_file, label="Cloudflare API token file")
     client = AdminClient(args.cf_api_base, token)
@@ -250,13 +297,25 @@ def _is_ancestor(repo_dir: str, floor_sha: str, candidate_sha: str) -> bool:
 def cmd_rollback_floor(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         checks: list[CheckResult] = []
-        if args.base_url and args.token_file:
+        has_admin = bool(args.base_url and args.token_file)
+        checks.append(
+            CheckResult(
+                "admin_status_inputs_provided",
+                has_admin,
+                f"base_url={args.base_url}"
+                if has_admin
+                else "--base-url and --token-file are required to verify replay_unfinished is false before rollback",
+            )
+        )
+        if has_admin:
             client = AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"))
             status = client.get_status()
+            replay_ok = not status.get("replay_unfinished")
+            ctx["replay_checked_clean"] = replay_ok
             checks.append(
                 CheckResult(
                     "replay_finished",
-                    not status.get("replay_unfinished"),
+                    replay_ok,
                     f"replay_unfinished={status.get('replay_unfinished')}",
                 )
             )
@@ -278,6 +337,7 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
                 sha = last_ci_sha
             else:
                 sha = None
+                last_ci_sha = None
             resolved.append({"id": v.get("id"), "sha": sha, "triggered_by": trig, "message": msg})
         floors = list(args.floor_commit)
         safe = []
@@ -305,7 +365,12 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
         return [CheckResult("floor_computed", ctx.get("oldest_safe") is not None, "floor ready")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
-        vid = (ctx.get("oldest_safe") or {}).get("id", "<version-id>")
+        if not ctx.get("replay_checked_clean") or not ctx.get("oldest_safe"):
+            return RollbackPlan(
+                command="Do not roll back until GET /_admin/status confirms replay_unfinished is false and a floor version is verified.",
+                notes="Never roll back while a replay is unfinished or before verifying the floor.",
+            )
+        vid = ctx["oldest_safe"].get("id", "<version-id>")
         return RollbackPlan(
             command=f"npx wrangler rollback {vid}",
             notes="Never roll back past this version; roll forward via CI deploy to restore main.",
@@ -328,21 +393,35 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
         hosts = [(args.primary_host.lower(), "legacy"), *extras]
         ctx["hosts"] = hosts
         checks = [CheckResult("s3_hosts_syntax", True, f"hosts={len(hosts)}")]
+        customer_count = sum(1 for _, cls in hosts if cls == "customer")
+        if args.sandbox_probe_url and not args.sandbox_probe_path and customer_count > 1:
+            checks.append(
+                CheckResult(
+                    "sandbox_probe_per_customer_host",
+                    False,
+                    "use --sandbox-probe-path when probing multiple customer hosts so each host is verified",
+                )
+            )
         client = AdminClient(args.scheme + "://" + hosts[0][0])
         for idx, (host, cls) in enumerate(hosts, 1):
             url = f"{args.scheme}://{host}{args.probe_path}"
             resp = client.request("GET", url)
             ok = resp.status == 403 and "AccessDenied" in resp.text()
             checks.append(CheckResult(f"host_{idx}_{cls}", ok, f"{host} -> HTTP {resp.status}"))
-            if cls == "customer" and args.sandbox_probe_url:
-                sresp = client.request("GET", args.sandbox_probe_url)
+            if cls == "customer" and (args.sandbox_probe_path or args.sandbox_probe_url):
+                sandbox_url = (
+                    f"{args.scheme}://{host}{args.sandbox_probe_path}"
+                    if args.sandbox_probe_path
+                    else args.sandbox_probe_url
+                )
+                sresp = client.request("GET", sandbox_url)
                 nosniff = sresp.headers.get("x-content-type-options", "").lower() == "nosniff"
                 csp = "sandbox" in sresp.headers.get("content-security-policy", "").lower()
                 checks.append(
                     CheckResult(
                         f"customer_sandbox_headers_{idx}",
                         nosniff and csp,
-                        f"nosniff={nosniff} sandbox_csp={csp}",
+                        f"{sandbox_url} nosniff={nosniff} sandbox_csp={csp}",
                     )
                 )
         return checks
@@ -480,6 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--s3-hosts", default="")
     sp.add_argument("--scheme", default="https")
     sp.add_argument("--probe-path", default="/")
+    sp.add_argument("--sandbox-probe-path", help="Path probed on each customer host for nosniff + sandbox CSP.")
     sp.add_argument("--sandbox-probe-url")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_probe_s3_hosts)
