@@ -73,9 +73,11 @@ function targetsOf(metadata, { job, packages, only, doc }) {
   );
   const named = (t) => (t.kind === "test" ? only.includes(t.name) : t.kind === "lib" && only.includes("lib"));
   const own = all.filter((t) => (only ? named(t) : t.kind !== "doc" || doc));
-  for (const name of [...(packages ?? []), ...(only ?? [])]) {
-    if (!own.some((t) => t.package === name || (t.kind === "lib" ? "lib" : t.name) === name)) throw new Error(`${job}: there is no ${name} to test`);
-  }
+  const gone = [
+    ...(packages ?? []).filter((name) => !chosen.some((p) => p.name === name)),
+    ...(only ?? []).filter((name) => !own.some((t) => (t.kind === "lib" ? "lib" : t.name) === name)),
+  ];
+  if (gone.length) throw new Error(`${job}: there is no ${gone.join(" and no ")} to test`);
   return own;
 }
 
