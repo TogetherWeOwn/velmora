@@ -1,0 +1,805 @@
+mod intent_support;
+mod service_support;
+
+use base64::Engine as _;
+use intent_support::*;
+use service_support::*;
+use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
+use velmora_bridge::*;
+
+const OTHER: &str = "attic";
+const FROM: &str = "a/src";
+const TO: &str = "b/dst";
+
+fn small(seed: u8) -> Vec<u8> {
+    pattern(seed, 700)
+}
+
+fn tick(rig: &Rig) {
+    rig.bridge.clock.advance_ms(1000);
+}
+
+async fn put_at(rig: &Rig, signer: &Signer, bucket: &str, key: &str, body: &[u8]) {
+    rig.put(signer, bucket, key, body).await.expect(200);
+    tick(rig);
+}
+
+/// Copies `key` onto itself with other metadata: the bytes and the ETag
+/// stay, the object does not.
+async fn retitle(rig: &Rig, signer: &Signer, bucket: &str, key: &str) {
+    let source = format!("/{bucket}/{}", uri_encode(key, true));
+    let headers = [
+        ("x-amz-copy-source", source.as_str()),
+        ("x-amz-metadata-directive", "REPLACE"),
+        ("x-amz-meta-title", "changed"),
+    ];
+    rig.call(signer, Method::Put, &path(bucket, key), &[], &headers, b"")
+        .await
+        .expect(200);
+    tick(rig);
+}
+
+async fn remove(rig: &Rig, signer: &Signer, bucket: &str, key: &str) {
+    rig.call(signer, Method::Delete, &path(bucket, key), &[], &[], b"")
+        .await
+        .expect(204);
+    tick(rig);
+}
+
+async fn generation(rig: &Rig, signer: &Signer, bucket: &str, key: &str) -> String {
+    let head = rig.head(signer, bucket, key).await;
+    let name = head.expect(200).header("x-velmora-generation");
+    name.expect("a HEAD names its generation").to_owned()
+}
+
+async fn begin(rig: &Rig, signer: &Signer, bucket: &str, key: &str) -> String {
+    let query = [("uploads", "")];
+    let resp = rig
+        .call(signer, Method::Post, &path(bucket, key), &query, &[], b"")
+        .await;
+    resp.expect(200).values("UploadId").remove(0)
+}
+
+async fn finish(rig: &Rig, signer: &Signer, bucket: &str, key: &str, id: &str, body: &[u8]) {
+    let query = [("partNumber", "1"), ("uploadId", id)];
+    let part = rig
+        .call(signer, Method::Put, &path(bucket, key), &query, &[], body)
+        .await;
+    let etag = part.expect(200).header("etag").unwrap().replace('"', "");
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>\
+         </CompleteMultipartUpload>"
+    );
+    let query = [("uploadId", id)];
+    let path = path(bucket, key);
+    rig.call(signer, Method::Post, &path, &query, &[], xml.as_bytes())
+        .await
+        .expect(200);
+    tick(rig);
+}
+
+async fn copied_to(rig: &Rig, signer: &Signer, bucket: &str, key: &str, body: &[u8]) -> String {
+    let id = begin(rig, signer, bucket, key).await;
+    finish(rig, signer, bucket, key, &id, body).await;
+    id
+}
+
+fn held(key: &str, generation: &str) -> String {
+    format!("<Object><Key>{key}</Key><Generation>{generation}</Generation></Object>")
+}
+
+fn moved(key: &str, generation: &str, (bucket, to, upload): (&str, &str, &str)) -> String {
+    format!(
+        "<Object><Key>{key}</Key><Generation>{generation}</Generation><WhileCopied>\
+         <Bucket>{bucket}</Bucket><Key>{to}</Key><UploadId>{upload}</UploadId></WhileCopied></Object>"
+    )
+}
+
+fn delete_req(rig: &Rig, signer: &Signer, bucket: &str, objects: &str) -> Req {
+    let xml = format!("<Delete>{objects}</Delete>");
+    let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(xml.as_bytes()).0);
+    signer.sign(
+        rig.now(),
+        Method::Post,
+        &format!("/{bucket}"),
+        &[("delete", "")],
+        &[("content-md5", &md5)],
+        xml.into_bytes(),
+    )
+}
+
+async fn delete(rig: &Rig, signer: &Signer, objects: &str) -> Resp {
+    rig.send(delete_req(rig, signer, BUCKET, objects)).await
+}
+
+/// `Deleted`, or the code the one key of the request was reported with.
+fn outcome(resp: &Resp) -> String {
+    resp.expect(200);
+    match resp.values("Code").pop() {
+        Some(code) => code,
+        None => {
+            assert!(resp.text().contains("<Deleted>"), "{}", resp.text());
+            "Deleted".into()
+        }
+    }
+}
+
+/// All that a delete could leave behind. A refused one leaves nothing.
+fn footprint(rig: &Rig) -> (Vec<i64>, Vec<String>, Vec<String>) {
+    let tables = ["generations", "objects", "key_floors", "extents", "gc"];
+    let records = keys_under(rig, "m/");
+    (
+        tables.iter().map(|t| rig.count(t)).collect(),
+        records,
+        live(rig),
+    )
+}
+
+fn live(rig: &Rig) -> Vec<String> {
+    column(
+        rig,
+        "SELECT bucket_id || '/' || key || '=' || generation_id FROM objects ORDER BY 1",
+    )
+}
+
+fn is_live(rig: &Rig, generation: &str) -> bool {
+    live(rig)
+        .iter()
+        .any(|o| o.ends_with(&format!("={generation}")))
+}
+
+fn unrecorded(rig: &Rig) -> i64 {
+    number(
+        rig,
+        "SELECT COUNT(*) FROM key_floors WHERE unpublished <> 0",
+    )
+}
+
+/// Loses the catalogue and rebuilds it from the recovery records.
+async fn rebuild(rig: &Rig) {
+    for table in [
+        "generation_extents",
+        "outbox",
+        "key_floors",
+        "verifications",
+        "articles",
+        "upload_parts",
+        "uploads",
+        "gc",
+        "objects",
+        "extents",
+        "generations",
+        "grants",
+        "access_keys",
+        "buckets",
+    ] {
+        sql(rig, &format!("DELETE FROM {table};"));
+    }
+    let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
+    while let Some(at) = cursor {
+        let mut step = rig
+            .bridge
+            .replay_step_within(at, ReplayLimits::default())
+            .await
+            .unwrap();
+        assert!(step.unreadable.is_empty(), "{step:?}");
+        cursor = step.next.take();
+    }
+    rig.key(AKID, secret(), KeyStatus::Active).await;
+    for name in [BUCKET, OTHER] {
+        if let Some(bucket) = rig.bridge.catalog.bucket_by_name(name).await.unwrap() {
+            rig.grant(AKID, &bucket, Perm::Rw).await;
+        }
+    }
+}
+
+struct Scene {
+    rig: Rig,
+    signer: Signer,
+    source: String,
+    upload: String,
+}
+
+/// `FROM` was copied to `TO` of the bucket `to` through a multipart upload.
+async fn copied(to: &str) -> Scene {
+    let rig = small_rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let other = rig.bucket(OTHER, true).await;
+    rig.grant(AKID, &other, Perm::Rw).await;
+    put_at(&rig, &signer, BUCKET, FROM, &small(1)).await;
+    let source = generation(&rig, &signer, BUCKET, FROM).await;
+    let upload = copied_to(&rig, &signer, to, TO, &small(1)).await;
+    Scene {
+        rig,
+        signer,
+        source,
+        upload,
+    }
+}
+
+impl Scene {
+    fn entry(&self, to: &str) -> String {
+        moved(FROM, &self.source, (to, TO, &self.upload))
+    }
+
+    async fn delete(&self, to: &str) -> Resp {
+        delete(&self.rig, &self.signer, &self.entry(to)).await
+    }
+
+    fn kept(&self) -> bool {
+        is_live(&self.rig, &self.source)
+    }
+}
+
+/// What an `ETag` cannot see, and why a console names generations: both
+/// deletes below are answered as they always were, and a file is lost.
+#[tokio::test(flavor = "current_thread")]
+async fn an_etag_tells_neither_a_rewrite_nor_a_lost_copy() {
+    let rig = small_rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let etag = md5_etag(&small(1)).replace('"', "&quot;");
+    let entry = format!("<Object><Key>{FROM}</Key><ETag>{etag}</ETag></Object>");
+    put_at(&rig, &signer, BUCKET, FROM, &small(1)).await;
+    put_at(&rig, &signer, BUCKET, FROM, &small(1)).await;
+    assert_eq!(outcome(&delete(&rig, &signer, &entry).await), "Deleted");
+
+    put_at(&rig, &signer, BUCKET, FROM, &small(1)).await;
+    copied_to(&rig, &signer, BUCKET, TO, &small(1)).await;
+    remove(&rig, &signer, BUCKET, TO).await;
+    assert_eq!(outcome(&delete(&rig, &signer, &entry).await), "Deleted");
+    assert!(live(&rig).is_empty(), "neither the file nor its copy");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_names_the_generation_it_answers_for() {
+    let rig = small_rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let mut seen = Vec::new();
+    for change in 0..3 {
+        match change {
+            0 | 1 => put_at(&rig, &signer, BUCKET, "k", &small(1)).await,
+            _ => retitle(&rig, &signer, BUCKET, "k").await,
+        }
+        let name = generation(&rig, &signer, BUCKET, "k").await;
+        assert!(is_live(&rig, &name), "change {change}");
+        let etag = md5_etag(&small(1));
+        for (headers, status) in [
+            (vec![], 200),
+            (vec![("range", "bytes=0-9")], 206),
+            (vec![("if-none-match", etag.as_str())], 304),
+        ] {
+            let path = path(BUCKET, "k");
+            let read = rig
+                .call(&signer, Method::Get, &path, &[], &headers, b"")
+                .await;
+            let named = read.expect(status).header("x-velmora-generation");
+            assert_eq!(named, Some(name.as_str()), "{status} after {change}");
+            assert_eq!(read.header("etag"), Some(etag.as_str()));
+        }
+        assert!(!seen.contains(&name), "change {change} kept the generation");
+        seen.push(name);
+    }
+    let gone = get(&rig, &signer, "none").await;
+    assert_eq!(gone.expect(404).header("x-velmora-generation"), None);
+
+    // Where no delete can be held to it, no generation is offered.
+    rig.bridge.catalog.sql.no_versioning.set(true);
+    let read = get(&rig, &signer, "k").await;
+    assert_eq!(read.expect(200).header("x-velmora-generation"), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_delete_takes_only_the_generation_it_names() {
+    let rig = small_rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let keys = ["live", "same-bytes", "same-bytes-headers", "recreated"];
+    let mut objects = String::new();
+    for key in keys {
+        put_at(&rig, &signer, BUCKET, key, &small(1)).await;
+        objects.push_str(&held(key, &generation(&rig, &signer, BUCKET, key).await));
+    }
+    objects.push_str(&held("none", "g_00000000000000000000000000000"));
+    put_at(&rig, &signer, BUCKET, "same-bytes", &small(1)).await;
+    retitle(&rig, &signer, BUCKET, "same-bytes-headers").await;
+    remove(&rig, &signer, BUCKET, "recreated").await;
+    put_at(&rig, &signer, BUCKET, "recreated", &small(1)).await;
+
+    let resp = delete(&rig, &signer, &objects).await;
+    assert_eq!(
+        resp.expect(200).text(),
+        "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Deleted><Key>live</Key></Deleted>\
+         <Error><Key>same-bytes</Key><Code>PreconditionFailed</Code>\
+         <Message>At least one of the preconditions you specified did not hold.</Message></Error>\
+         <Error><Key>same-bytes-headers</Key><Code>PreconditionFailed</Code>\
+         <Message>At least one of the preconditions you specified did not hold.</Message></Error>\
+         <Error><Key>recreated</Key><Code>PreconditionFailed</Code>\
+         <Message>At least one of the preconditions you specified did not hold.</Message></Error>\
+         <Error><Key>none</Key><Code>NoSuchKey</Code>\
+         <Message>The specified key does not exist.</Message></Error></DeleteResult>"
+    );
+    let left = column(&rig, "SELECT key FROM objects ORDER BY key");
+    assert_eq!(left, ["recreated", "same-bytes", "same-bytes-headers"]);
+
+    // Sent again, nothing of it applies and nothing is left behind.
+    let before = footprint(&rig);
+    let again = delete(&rig, &signer, &objects).await;
+    assert_eq!(again.values("Code")[0], "NoSuchKey");
+    assert_eq!(again.values("Code").len(), 5);
+    assert_eq!(footprint(&rig), before);
+    rebuild(&rig).await;
+    assert_eq!(live(&rig), before.2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Replaced,
+    ReplacedBySameBytes,
+    Retitled,
+    Deleted,
+    Recopied,
+}
+
+const CHANGES: [Change; 5] = [
+    Change::Replaced,
+    Change::ReplacedBySameBytes,
+    Change::Retitled,
+    Change::Deleted,
+    Change::Recopied,
+];
+
+async fn change(s: &Scene, bucket: &str, key: &str, change: Change) {
+    let (rig, signer) = (&s.rig, &s.signer);
+    match change {
+        Change::Replaced => put_at(rig, signer, bucket, key, &small(9)).await,
+        Change::ReplacedBySameBytes => put_at(rig, signer, bucket, key, &small(1)).await,
+        Change::Retitled => retitle(rig, signer, bucket, key).await,
+        Change::Deleted => remove(rig, signer, bucket, key).await,
+        Change::Recopied => {
+            copied_to(rig, signer, bucket, key, &small(1)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_deletes_its_source_only_while_its_own_copy_is_there() {
+    for to in [BUCKET, OTHER] {
+        let s = copied(to).await;
+        assert_eq!(outcome(&s.delete(to).await), "Deleted");
+        assert!(!s.kept());
+        assert_eq!(unrecorded(&s.rig), 0);
+        let after = live(&s.rig);
+        assert_eq!(after.len(), 1, "the copy is what is left");
+        assert_eq!(outcome(&s.delete(to).await), "NoSuchKey");
+        rebuild(&s.rig).await;
+        assert_eq!(live(&s.rig), after);
+
+        for what in CHANGES {
+            let s = copied(to).await;
+            change(&s, to, TO, what).await;
+            let before = footprint(&s.rig);
+            let answer = s.delete(to).await;
+            assert_eq!(outcome(&answer), "DestinationChanged", "{to} {what:?}");
+            assert_eq!(footprint(&s.rig), before, "{to} {what:?}");
+            // The destination is judged first, whatever became of the source.
+            remove(&s.rig, &s.signer, BUCKET, FROM).await;
+            assert_eq!(outcome(&s.delete(to).await), "DestinationChanged");
+        }
+        for what in CHANGES {
+            let s = copied(to).await;
+            change(&s, BUCKET, FROM, what).await;
+            let before = footprint(&s.rig);
+            let expected = match what {
+                Change::Deleted => "NoSuchKey",
+                _ => "PreconditionFailed",
+            };
+            assert_eq!(outcome(&s.delete(to).await), expected, "{to} {what:?}");
+            assert_eq!(footprint(&s.rig), before, "{to} {what:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_completed_upload_of_that_very_key_counts_as_the_copy() {
+    let s = copied(BUCKET).await;
+    let (rig, signer) = (&s.rig, &s.signer);
+    let open = begin(rig, signer, BUCKET, "open").await;
+    let aborted = begin(rig, signer, BUCKET, TO).await;
+    rig.call(
+        signer,
+        Method::Delete,
+        &path(BUCKET, TO),
+        &[("uploadId", &aborted)],
+        &[],
+        b"",
+    )
+    .await
+    .expect(204);
+    put_at(rig, signer, BUCKET, "open", &small(1)).await;
+    let elsewhere = copied_to(rig, signer, OTHER, TO, &small(1)).await;
+    let before = footprint(rig);
+    let unknown = "0123456789abcdef0123456789abcdef".to_string();
+    for (bucket, key, upload) in [
+        (BUCKET, "open", &open),
+        (BUCKET, TO, &aborted),
+        (BUCKET, TO, &unknown),
+        (BUCKET, TO, &elsewhere),
+        (OTHER, TO, &s.upload),
+        (BUCKET, "open", &s.upload),
+        (BUCKET, "none", &s.upload),
+    ] {
+        let resp = delete(rig, signer, &moved(FROM, &s.source, (bucket, key, upload))).await;
+        let what = format!("{bucket} {key} {upload}");
+        assert_eq!(outcome(&resp), "DestinationChanged", "{what}");
+        assert_eq!(footprint(rig), before, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_destination_out_of_reach_tells_nothing() {
+    let s = copied(OTHER).await;
+    let (rig, signer) = (&s.rig, &s.signer);
+    let foreign = rig.bucket_owned("foreign", true, "someone-else").await;
+    let owner = rig
+        .key_of("AKFOREIGN", secret(), KeyStatus::Active, "someone-else")
+        .await;
+    rig.grant(&owner.akid, &foreign, Perm::Rw).await;
+    let theirs = copied_to(rig, &owner, "foreign", TO, &small(1)).await;
+    let attic = rig.bridge.catalog.bucket_by_name(OTHER).await.unwrap();
+    let revoke = |bucket: &Bucket| {
+        let id = bucket.id.as_str();
+        sql(
+            rig,
+            &format!("DELETE FROM grants WHERE access_key_id = '{AKID}' AND bucket_id = '{id}';"),
+        );
+    };
+    revoke(attic.as_ref().unwrap());
+    let before = footprint(rig);
+    let mut answers = Vec::new();
+    for (bucket, upload) in [
+        (OTHER, &s.upload),
+        ("foreign", &theirs),
+        ("no-such-bucket", &s.upload),
+        ("No Bucket Name", &s.upload),
+    ] {
+        let resp = delete(rig, signer, &moved(FROM, &s.source, (bucket, TO, upload))).await;
+        assert_eq!(outcome(&resp), "AccessDenied", "{bucket}");
+        assert!(!resp.text().contains(bucket), "{}", resp.text());
+        answers.push(resp.text());
+        assert_eq!(footprint(rig), before, "{bucket}");
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    // Nor is another key of the request held up by it.
+    put_at(rig, signer, BUCKET, "k", &small(2)).await;
+    let own = held("k", &generation(rig, signer, BUCKET, "k").await);
+    let resp = delete(rig, signer, &format!("{}{own}", s.entry(OTHER))).await;
+    assert_eq!(resp.values("Code"), ["AccessDenied"]);
+    get(rig, signer, "k").await.expect(404);
+
+    // To read the destination is enough; to read the source is not.
+    rig.grant(AKID, &attic.unwrap(), Perm::Ro).await;
+    let reader = rig.key("AKREADER", secret(), KeyStatus::Active).await;
+    let vault = rig.bridge.catalog.bucket_by_name(BUCKET).await.unwrap();
+    rig.grant(&reader.akid, &vault.unwrap(), Perm::Ro).await;
+    delete(rig, &reader, &s.entry(OTHER))
+        .await
+        .expect_error(403, "AccessDenied");
+    assert!(s.kept());
+    assert_eq!(outcome(&s.delete(OTHER).await), "Deleted");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_condition_that_cannot_be_honoured_deletes_nothing() {
+    let s = copied(BUCKET).await;
+    let (rig, signer) = (&s.rig, &s.signer);
+    put_at(rig, signer, BUCKET, "plain", &small(3)).await;
+    let to = generation(rig, signer, BUCKET, TO).await;
+    let before = footprint(rig);
+    let (g, id) = (&s.source, &s.upload);
+    let copy = |inner: &str| {
+        format!(
+            "<Object><Key>{FROM}</Key><Generation>{g}</Generation>\
+             <WhileCopied>{inner}</WhileCopied></Object>"
+        )
+    };
+    let field = |extra: &str| {
+        format!("<Object><Key>{FROM}</Key><Generation>{g}</Generation>{extra}</Object>")
+    };
+    let in_order = format!("<Bucket>{BUCKET}</Bucket><Key>{TO}</Key><UploadId>{id}</UploadId>");
+    let malformed = [
+        held(FROM, ""),
+        held(FROM, "*"),
+        held(FROM, "g_1"),
+        held(FROM, &g.to_uppercase()),
+        held(FROM, &format!("{g} ")),
+        field(&format!("<Generation>{g}</Generation>")),
+        format!("<Object><Key>{FROM}</Key><WhileCopied>{in_order}</WhileCopied></Object>"),
+        copy(""),
+        copy(&format!("<Bucket>{BUCKET}</Bucket><Key>{TO}</Key>")),
+        copy(&format!(
+            "<Key>{TO}</Key><Bucket>{BUCKET}</Bucket><UploadId>{id}</UploadId>"
+        )),
+        copy(&format!("{in_order}<Size>1</Size>")),
+        copy(&format!(
+            "<Bucket></Bucket><Key>{TO}</Key><UploadId>{id}</UploadId>"
+        )),
+        copy(&format!(
+            "<Bucket>{BUCKET}</Bucket><Key>{TO}</Key><UploadId>{id}0</UploadId>"
+        )),
+        copy(&format!(
+            "<Bucket>{BUCKET}</Bucket><Key>{TO}<a>b</a></Key><UploadId>{id}</UploadId>"
+        )),
+        // The copy a move leaves is never the object it deletes.
+        moved(TO, &to, (BUCKET, TO, id)),
+    ];
+    let unsupported = [
+        field("<ETag>*</ETag>"),
+        field("<VersionId>null</VersionId>"),
+        format!("{}<Object><Key>{FROM}</Key></Object>", s.entry(BUCKET)),
+        format!("{}{}", s.entry(BUCKET), held(FROM, g)),
+        format!("{}{}", held(FROM, g), held(FROM, &to)),
+        format!(
+            "{}<Object><Key>x</Key><VersionId>null</VersionId></Object>",
+            s.entry(BUCKET)
+        ),
+    ];
+    for (entries, status) in [(&malformed[..], 400), (&unsupported[..], 501)] {
+        for entry in entries {
+            let objects = format!("<Object><Key>plain</Key></Object>{entry}");
+            let resp = delete(rig, signer, &objects).await;
+            assert_eq!(resp.status, status, "{entry}: {}", resp.text());
+            assert_eq!(footprint(rig), before, "{entry}");
+        }
+    }
+
+    rig.bridge.catalog.sql.no_versioning.set(true);
+    for entry in [held(FROM, g), s.entry(BUCKET)] {
+        let objects = format!("<Object><Key>plain</Key></Object>{entry}");
+        delete(rig, signer, &objects)
+            .await
+            .expect_error(501, "NotImplemented");
+        assert_eq!(footprint(rig), before, "a catalogue without generations");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn versioning_on_either_side_refuses_the_delete() {
+    for versioned in [BUCKET, OTHER] {
+        for during in [false, true] {
+            let s = copied(OTHER).await;
+            let (rig, signer) = (&s.rig, &s.signer);
+            let bucket = rig.bridge.catalog.bucket_by_name(versioned).await.unwrap();
+            let configure = format!(
+                "INSERT INTO bucket_versioning (bucket_id, status, updated_at_ms) \
+                 VALUES ('{}', 'Enabled', 1);",
+                bucket.unwrap().id
+            );
+            if during {
+                let delete = start(rig, delete_req(rig, signer, BUCKET, &s.entry(OTHER)));
+                rig.bridge.catalog.sql.before_matching.replace(Some((
+                    "DELETE FROM objects",
+                    0,
+                    configure,
+                )));
+                let answer = delete.await;
+                assert_eq!(outcome(&answer), "NotImplemented", "{versioned}");
+            } else {
+                sql(rig, &configure);
+                s.delete(OTHER).await.expect_error(501, "NotImplemented");
+            }
+            assert!(s.kept(), "{versioned}");
+            assert!(keys_under(rig, "m/del/").is_empty(), "{versioned}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_at_any_point_of_a_move_never_loses_the_file() {
+    for (to, key) in [(BUCKET, FROM), (BUCKET, TO), (OTHER, TO)] {
+        let bucket = if key == FROM { BUCKET } else { to };
+        for what in [
+            Change::ReplacedBySameBytes,
+            Change::Retitled,
+            Change::Deleted,
+        ] {
+            let (mut refused, mut stops) = (0, 0);
+            for n in 0.. {
+                let s = copied(to).await;
+                let rig = &s.rig;
+                let request = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(to)));
+                let Ran::Stalled(request) = run_until(rig, request, n, Trip::Stall).await else {
+                    rig.trip().disarm();
+                    break;
+                };
+                stops += 1;
+                change(&s, bucket, key, what).await;
+                rig.trip().disarm();
+                let answer = outcome(&request.await);
+
+                let at = format!("{to}/{key} {what:?} at call {n}: {answer}");
+                let expected = match (key, what) {
+                    (TO, _) => "DestinationChanged",
+                    (_, Change::Deleted) => "NoSuchKey",
+                    _ => "PreconditionFailed",
+                };
+                if answer != "Deleted" {
+                    assert_eq!(answer, expected, "{at}");
+                    refused += 1;
+                }
+                if key == TO {
+                    assert_eq!(s.kept(), answer != "Deleted", "{at}");
+                } else if what != Change::Deleted {
+                    get(rig, &s.signer, FROM).await.expect(200);
+                }
+                assert_eq!(unrecorded(rig), 0, "{at}");
+                let before = live(rig);
+                rebuild(rig).await;
+                assert_eq!(live(rig), before, "{at}: rebuilt");
+            }
+            assert!(refused > 2 && stops > 4, "{refused} of {stops} refused");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crash {
+    Gone,
+    Failed,
+    Unanswered,
+}
+
+/// Runs the delete of `s` until its call `n` breaks. `None`: it made
+/// fewer calls. Otherwise the answer, if one was given.
+async fn crash(s: &Scene, n: u64, crash: Crash) -> Option<Option<String>> {
+    let rig = &s.rig;
+    let request = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(OTHER)));
+    let trip = match crash {
+        Crash::Gone => Trip::Stall,
+        Crash::Failed => Trip::Fail,
+        Crash::Unanswered => Trip::Lost,
+    };
+    let ran = run_until(rig, request, n, trip).await;
+    let tripped = rig.trip().tripped();
+    let answer = match ran {
+        Ran::Stalled(request) => {
+            drop(request);
+            None
+        }
+        Ran::Done(resp) if resp.status == 200 => Some(outcome(&resp)),
+        Ran::Done(resp) => Some(resp.code()),
+    };
+    rig.trip().disarm();
+    tripped.then_some(answer)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuild_after_a_crash_deletes_nothing_the_catalogue_kept() {
+    for how in [Crash::Gone, Crash::Failed, Crash::Unanswered] {
+        for refused in [false, true] {
+            let mut stops = 0;
+            for n in 0.. {
+                let s = copied(OTHER).await;
+                if refused {
+                    change(&s, OTHER, TO, Change::Deleted).await;
+                }
+                let Some(answer) = crash(&s, n, how).await else {
+                    break;
+                };
+                stops += 1;
+                let what = format!("{how:?} at call {n}, refused: {refused}, {answer:?}");
+                let kept = s.kept();
+                assert!(kept || !refused, "{what}");
+                rebuild(&s.rig).await;
+                if kept {
+                    assert!(s.kept(), "{what}: the rebuild deleted the source");
+                }
+                if answer.as_deref() == Some("Deleted") {
+                    assert!(!kept && !s.kept(), "{what}: the delete was undone");
+                }
+            }
+            assert!(stops > 2, "{how:?}: {stops} calls");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_delete_sent_again_after_a_crash_is_on_record() {
+    for how in [Crash::Gone, Crash::Failed, Crash::Unanswered] {
+        let mut unrecorded_seen = 0;
+        for n in 0.. {
+            let s = copied(OTHER).await;
+            let Some(answer) = crash(&s, n, how).await else {
+                break;
+            };
+            unrecorded_seen += unrecorded(&s.rig);
+            tick(&s.rig);
+            let again = outcome(&s.delete(OTHER).await);
+            let what = format!("{how:?} at call {n}: {answer:?}, then {again}");
+            assert!(matches!(again.as_str(), "Deleted" | "NoSuchKey"), "{what}");
+            assert!(!s.kept(), "{what}");
+            assert_eq!(unrecorded(&s.rig), 0, "{what}");
+            let before = live(&s.rig);
+            rebuild(&s.rig).await;
+            assert_eq!(live(&s.rig), before, "{what}: rebuilt");
+        }
+        assert!(unrecorded_seen > 0, "{how:?}: never between the two");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuild_under_a_running_move_is_never_answered_as_deleted() {
+    let mut stops = 0;
+    for n in 0.. {
+        let s = copied(OTHER).await;
+        let rig = &s.rig;
+        let request = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(OTHER)));
+        let Ran::Stalled(request) = run_until(rig, request, n, Trip::Stall).await else {
+            rig.trip().disarm();
+            break;
+        };
+        stops += 1;
+        rebuild(rig).await;
+        let kept = s.kept();
+        rig.trip().disarm();
+        let resp = request.await;
+        let deleted = resp.status == 200 && outcome(&resp) == "Deleted";
+        assert!(!deleted || !kept, "call {n}: {}", resp.text());
+        assert_eq!(s.kept(), kept, "call {n}");
+    }
+    assert!(stops > 4, "{stops} calls");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuilt_catalogue_does_not_vouch_for_a_copy() {
+    let s = copied(OTHER).await;
+    rebuild(&s.rig).await;
+    let before = footprint(&s.rig);
+    assert_eq!(outcome(&s.delete(OTHER).await), "DestinationChanged");
+    assert_eq!(footprint(&s.rig), before);
+    // The source keeps its name, so a delete held to it alone goes on.
+    let resp = delete(&s.rig, &s.signer, &held(FROM, &s.source)).await;
+    assert_eq!(outcome(&resp), "Deleted");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_moves_that_vouch_for_each_other_leave_one_file() {
+    let mut both_orders = [0; 2];
+    for seed in 0..24 {
+        let rig = small_rig_selected();
+        let (_, signer) = rig.standard(BUCKET).await;
+        let a = copied_to(&rig, &signer, BUCKET, "a", &small(1)).await;
+        let b = copied_to(&rig, &signer, BUCKET, "b", &small(1)).await;
+        let of = |key: &'static str| generation(&rig, &signer, BUCKET, key);
+        let (ga, gb) = (of("a").await, of("b").await);
+        let first = delete_req(&rig, &signer, BUCKET, &moved("a", &ga, (BUCKET, "b", &b)));
+        let second = delete_req(&rig, &signer, BUCKET, &moved("b", &gb, (BUCKET, "a", &a)));
+        rig.trip().jitter(seed);
+        let (first, second) = tokio::join!(rig.send(first), rig.send(second));
+        let answers = [outcome(&first), outcome(&second)];
+        let winner = answers.iter().position(|a| a == "Deleted");
+        let winner = winner.unwrap_or_else(|| panic!("seed {seed}: {answers:?}"));
+        assert_eq!(answers[1 - winner], "DestinationChanged", "seed {seed}");
+        both_orders[winner] += 1;
+        assert_eq!(live(&rig).len(), 1, "seed {seed}");
+        let before = live(&rig);
+        rebuild(&rig).await;
+        assert_eq!(live(&rig), before, "seed {seed}");
+    }
+    assert!(both_orders.iter().all(|n| *n > 0), "{both_orders:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_empty_file_moves_through_one_empty_part() {
+    let rig = small_rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    put_at(&rig, &signer, BUCKET, FROM, b"").await;
+    let source = generation(&rig, &signer, BUCKET, FROM).await;
+    let upload = copied_to(&rig, &signer, BUCKET, TO, b"").await;
+    let copy = get(&rig, &signer, TO).await;
+    assert_eq!(copy.expect(200).header("content-length"), Some("0"));
+    let entry = moved(FROM, &source, (BUCKET, TO, &upload));
+    assert_eq!(outcome(&delete(&rig, &signer, &entry).await), "Deleted");
+    let before = live(&rig);
+    rebuild(&rig).await;
+    assert_eq!(live(&rig), before);
+}

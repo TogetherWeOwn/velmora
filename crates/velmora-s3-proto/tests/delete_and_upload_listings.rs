@@ -273,6 +273,99 @@ fn a_delete_entry_may_name_the_etag_of_its_object() {
     }
 }
 
+const COPY: &str = "<Bucket>b</Bucket><Key>to &amp; fro</Key><UploadId>u</UploadId>";
+
+fn parse_one(object: &str) -> Result<mutation::DeleteRequest> {
+    let xml = format!("<Delete><Object>{object}</Object></Delete>");
+    parse_delete(xml.as_bytes(), &policy(), 1000)
+}
+
+#[test]
+fn a_delete_entry_may_name_its_generation_and_the_copy_that_must_stand() {
+    let xml = format!(
+        "<Delete><Object><Key>a</Key><Generation>g</Generation></Object>\
+         <Object><Key>b</Key></Object><Object> <WhileCopied> {COPY} </WhileCopied>\
+         <Generation>h</Generation><Key>c</Key></Object></Delete>"
+    );
+    let request = parse_delete(xml.as_bytes(), &policy(), 1000).unwrap();
+    assert_eq!(request.keys, ["a", "b", "c"]);
+    assert_eq!(
+        request.generations,
+        [Some("g".to_string()), None, Some("h".to_string())]
+    );
+    let copy = mutation::CopiedTo {
+        bucket: "b".into(),
+        key: "to & fro".into(),
+        upload_id: "u".into(),
+    };
+    assert_eq!(request.copies, [None, None, Some(copy)]);
+}
+
+#[test]
+fn a_malformed_generation_or_copy_is_refused() {
+    let while_copied = |inner: &str| {
+        format!("<Key>k</Key><Generation>g</Generation><WhileCopied>{inner}</WhileCopied>")
+    };
+    for object in [
+        "<Key>k</Key><Generation></Generation>".to_string(),
+        "<Key>k</Key><Generation>g</Generation><Generation>g</Generation>".to_string(),
+        "<Key>k</Key><Generation><a>g</a></Generation>".to_string(),
+        "<Generation>g</Generation>".to_string(),
+        format!("<Key>k</Key><WhileCopied>{COPY}</WhileCopied>"),
+        while_copied(""),
+        while_copied("text"),
+        while_copied(&format!("text{COPY}")),
+        while_copied("<Key>k</Key><Bucket>b</Bucket><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><Key></Key><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><Key>k</Key><UploadId><a>u</a></UploadId>"),
+        while_copied(&format!("{COPY}<UploadId>u</UploadId>")),
+        while_copied(&format!("{COPY}<Other>u</Other>")),
+        format!("{}<WhileCopied>{COPY}</WhileCopied>", while_copied(COPY)),
+    ] {
+        let refused = parse_one(&object).unwrap_err();
+        assert_eq!(refused.status(), 400, "{object}: {refused:?}");
+    }
+    for beside in ["<ETag>e</ETag>", "<VersionId>v</VersionId>"] {
+        let object = format!("{}{beside}", while_copied(COPY));
+        assert_eq!(
+            parse_one(&object).unwrap_err(),
+            ErrorCode::NotImplemented,
+            "{beside}"
+        );
+    }
+}
+
+#[test]
+fn a_full_delete_document_of_moves_fits_its_limits() {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let moves = |n: usize, key: usize| {
+        let entry = format!(
+            "<Object><Key>{}</Key><Generation>g_{}</Generation><WhileCopied><Bucket>{}</Bucket>\
+             <Key>{}</Key><UploadId>{}</UploadId></WhileCopied></Object>",
+            "k".repeat(key),
+            "0".repeat(29),
+            "b".repeat(63),
+            "d".repeat(key),
+            "f".repeat(32),
+        );
+        format!("<Delete><Quiet>false</Quiet>{}</Delete>", entry.repeat(n))
+    };
+    let parse = |xml: String| parse_delete(xml.as_bytes(), &policy_with(LIMIT), 1000);
+    assert_eq!(parse(moves(1000, 800)).unwrap().copies.len(), 1000);
+    assert_eq!(parse(moves(800, 1024)).unwrap().copies.len(), 800);
+    // One entry too many, and the longest names a thousand times over:
+    // refused whole, never cut short.
+    assert_eq!(parse(moves(1001, 8)).unwrap_err(), ErrorCode::MalformedXML);
+    let long = moves(1000, 1024);
+    assert!(long.len() > LIMIT);
+    assert_eq!(parse(long).unwrap_err(), ErrorCode::InvalidRequest);
+    // Nothing may nest deeper than a name of the copy.
+    let deep = "<Key>k</Key><Generation>g</Generation><WhileCopied><Bucket><a><b>c</b></a>\
+                </Bucket></WhileCopied>";
+    assert_eq!(parse_one(deep).unwrap_err(), ErrorCode::MalformedXML);
+}
+
 #[test]
 fn a_versioned_delete_result_names_versions_and_markers() {
     let keys = ["a".to_string(), "b".to_string(), "c &".to_string()];
