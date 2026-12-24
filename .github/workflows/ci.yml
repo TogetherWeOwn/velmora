@@ -37,6 +37,7 @@ jobs:
       console: ${{ steps.filter.outputs.console }}
       alerts: ${{ steps.filter.outputs.alerts }}
       bench: ${{ steps.filter.outputs.bench }}
+      tests: ${{ steps.tests.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,6 +200,9 @@ jobs:
             fi
             printf '%s=%s\n' "$area" "$result" >> "$GITHUB_OUTPUT"
           done
+      - id: tests
+        name: Split the test plan into jobs
+        run: node .github/scripts/test-plan.cjs matrix >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
@@ -240,7 +244,7 @@ jobs:
     uses: TogetherWeOwn/.github/.github/workflows/public-pr-security.yml@2de77a333e6dd4501614aa355db9ba12f5e1ccbe # v0.14.2
 
   rust-test:
-    name: rust test (native, ${{ matrix.shard }})
+    name: rust test (native, ${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -248,11 +252,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
-    env:
-      SHARD: ${{ matrix.shard }}
-      SHARDS: ${{ strategy.job-total }}
-      FEATURES: --features velmora-recover/recovery-cli
+        part: ${{ fromJSON(needs.changes.outputs.tests).rust-test }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -270,9 +270,9 @@ jobs:
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
-          # Shard 1 builds the library tests of every crate, so it has every dependency.
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - if: matrix.shard == 1
+          # Part 1 builds the library tests of every crate, so it has every dependency.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      - if: matrix.part == 1
         run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
@@ -292,19 +292,21 @@ jobs:
         with:
           path: ${{ runner.temp }}/velmora-nextest/archive.tar.gz
           key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}-${{ env.NEXTEST_SHA256 }}
-      - &shard-nextest
-        name: Run this shard's tests
-        run: |
-          set -euo pipefail
-          targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
-          echo "$targets"
-          read -ra targets <<< "$targets"
-          read -ra features <<< "${FEATURES:-}"
-          cargo nextest run --locked "${targets[@]}" "${features[@]}" --no-fail-fast --no-tests=fail
-      - if: matrix.shard == 1
-        run: cargo test --locked --workspace --features velmora-recover/recovery-cli --doc
+      - &run-tests
+        name: Run this part of the test plan
+        env:
+          PART: ${{ matrix.part || 1 }}
+        run: node .github/scripts/test-plan.cjs run "$GITHUB_JOB" "$PART" "$RUNNER_TEMP/test-report"
+      - &report-tests
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-report-${{ github.job }}-${{ matrix.part || 1 }}
+          path: ${{ runner.temp }}/test-report
+          # GitHub can rerun failed jobs for 30 days, without the ones that passed.
+          retention-days: 30
       - name: Test benchmark and drill fixtures
-        if: matrix.shard == 1 && needs.changes.outputs.bench == 'true'
+        if: matrix.part == 1 && needs.changes.outputs.bench == 'true'
         run: bash bench/test-ci.sh
 
   rust-test-features:
@@ -327,11 +329,9 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
-      - run: cargo test --locked -p velmora --no-default-features
       - run: cargo clippy --locked -p velmora --no-default-features --features archive-provider --lib -- -D warnings
-      - run: 'cargo test --locked -p velmora --no-default-features --features archive-provider --lib archive::'
-      - run: cargo test --locked -p velmora --no-default-features --features archive-provider --test archive_provider
-      - run: cargo test --locked -p velmora --features worker-pinned-tls --lib
+      - *run-tests
+      - *report-tests
 
   rust-wasm:
     name: rust check (wasm32)
@@ -428,8 +428,8 @@ jobs:
           printf '%s  %s\n' "$WASM_BINDGEN_SHA256" "$archive" | sha256sum --strict -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER_TEMP/${asset}/wasm-bindgen-test-runner" >> "$GITHUB_ENV"
-      - run: cargo test --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-socks5-tls --test pq_kx_wasm
-      - run: cargo test --locked -p velmora --target wasm32-unknown-unknown --no-default-features --features worker-pinned-tls --test pq_kx_wasm
+      - *run-tests
+      - *report-tests
 
   rust-msrv:
     name: rust check (msrv)
@@ -511,7 +511,7 @@ jobs:
         run: python3 -I vendor/check-advisories.py
 
   bridge-native:
-    name: bridge native tests (${{ matrix.shard }})
+    name: bridge native tests (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
@@ -519,10 +519,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
-    env:
-      SHARD: ${{ matrix.shard }}
-      SHARDS: ${{ strategy.job-total }}
+        part: ${{ fromJSON(needs.changes.outputs.tests).bridge-native }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -540,20 +537,17 @@ jobs:
           # full, was never saved again and kept the dependencies as they
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.part == 1 }}
       - *restore-nextest
       - *install-nextest
       - *save-nextest
-      - *shard-nextest
-      - if: matrix.shard == 1
-        run: cargo nextest run --locked -p velmora-bridge --features pg-test-record --lib --no-tests=fail -E 'test(pg_manifest_tests)'
-      - if: matrix.shard == 1
-        run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
-      - if: matrix.shard == 1
+      - *run-tests
+      - *report-tests
+      - if: matrix.part == 1
         run: cargo clippy --locked -p velmora-s3-proto -p velmora-bridge --all-targets --features velmora-bridge/testkit -- -D warnings
 
   bridge-postgres:
-    name: bridge PostgreSQL tests (${{ matrix.shard }})
+    name: bridge PostgreSQL tests (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
@@ -561,10 +555,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        part: ${{ fromJSON(needs.changes.outputs.tests).bridge-postgres }}
     env:
-      SHARD: ${{ matrix.shard }}
-      SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services: &postgres
       postgres:
@@ -593,34 +585,35 @@ jobs:
         with:
           prefix-key: v1-bridge-postgres
           shared-key: bridge-postgres
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - name: Run this shard's tests on PostgreSQL
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      - name: Run this part of the test plan on PostgreSQL
         env:
+          PART: ${{ matrix.part }}
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
         run: |
           set -euo pipefail
           mkdir "$VELMORA_PG_STATEMENTS_DIR"
-          targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
-          echo "$targets"
-          read -ra targets <<< "$targets"
-          cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast -- --test-threads=4
-      - name: List the SQL this shard ran, each statement once
+          node .github/scripts/test-plan.cjs run "$GITHUB_JOB" "$PART" "$RUNNER_TEMP/test-report"
+      - *report-tests
+      - name: List the SQL this part ran, each statement once
         if: ${{ !cancelled() }}
-        run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/shard-$SHARD.jsonl"
+        env:
+          PART: ${{ matrix.part }}
+        run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/part-$PART.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: pg-statements-${{ matrix.shard }}
-          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.jsonl
+          name: pg-statements-${{ matrix.part }}
+          path: ${{ runner.temp }}/part-${{ matrix.part }}.jsonl
           if-no-files-found: error
-          # GitHub can rerun the coverage job alone for 30 days, without these shards.
+          # GitHub can rerun the coverage job alone for 30 days, without these parts.
           retention-days: 30
 
   bridge-postgres-coverage:
     name: bridge PostgreSQL SQL coverage
     needs: [changes, bridge-postgres]
-    # A failed shard does not skip this, so one run reports both results.
+    # A failed part does not skip this, so one run reports both results.
     if: ${{ !cancelled() && needs.changes.outputs.bridge == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -645,11 +638,12 @@ jobs:
           pattern: pg-statements-*
           path: ${{ runner.temp }}/pg-statements
           merge-multiple: true
-      - name: Check that the shards together ran every catalogue statement
+      - name: Check that the parts together ran every catalogue statement
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
-        run: cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --test pg_statements catalog_statement_coverage -- --ignored --exact --nocapture
+        run: node .github/scripts/test-plan.cjs run "$GITHUB_JOB" 1 "$RUNNER_TEMP/test-report"
+      - *report-tests
 
   bridge-postgres-differential:
     name: bridge PostgreSQL differential (${{ matrix.part }})
@@ -660,13 +654,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: permits
-            tests: --test gate_permits
-          - part: catalogue
-            tests: >-
-              --test sql_objects --test sql_outbox --test sql_permits --test sql_uploads --test sql_publish
-              --test sql_hot --test multipart --test conditional_writes --test usage
+        part: ${{ fromJSON(needs.changes.outputs.tests).bridge-postgres-differential }}
     env:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
@@ -698,22 +686,18 @@ jobs:
       - name: Compare PostgreSQL write transports
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
-          TESTS: ${{ matrix.tests }}
+          PART: ${{ matrix.part }}
         run: |
           : "${VELMORA_TEST_PG_URL:?}"
           set -euo pipefail
           VELMORA_PG_STATEMENTS_DIR="$(mktemp -d "${RUNNER_TEMP}/velmora-pg-statements.XXXXXX")"
           export VELMORA_PG_STATEMENTS_DIR
-          read -ra tests <<< "$TESTS"
-          VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record \
-            "${tests[@]}" --no-fail-fast -- --test-threads=4 \
-            --skip a_replay_leaves_the_rows_the_per_extent_statements_left \
-            --skip complete_leaves_the_rows_the_per_extent_statements_left \
-            --skip unread_plans_are_read_in_runs_bounded_by_their_bytes
+          node .github/scripts/test-plan.cjs run "$GITHUB_JOB" "$PART" "$RUNNER_TEMP/test-report"
           if ! compgen -G "$VELMORA_PG_STATEMENTS_DIR/*.jsonl" > /dev/null; then
             echo "PostgreSQL differential tests did not record any statements" >&2
             exit 1
           fi
+      - *report-tests
 
   bridge-postgres-migrations:
     name: bridge PostgreSQL migrations
@@ -1036,3 +1020,18 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           CI_EVENT_NAME: ${{ github.event_name }}
           AREA_FLAGS: ${{ toJSON(needs.changes.outputs) }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
+        with:
+          pattern: test-report-*
+          path: ${{ runner.temp }}/test-reports
+          merge-multiple: true
+      - name: Check that the jobs together ran each planned test once
+        if: ${{ !cancelled() }}
+        env:
+          AREA_FLAGS: ${{ toJSON(needs.changes.outputs) }}
+        run: node .github/scripts/test-plan.cjs check "$AREA_FLAGS" "$RUNNER_TEMP/test-reports"
