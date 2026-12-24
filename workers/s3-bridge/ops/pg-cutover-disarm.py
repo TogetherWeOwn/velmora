@@ -89,7 +89,7 @@ def local_query(args, sql, params):
             cmd.extend(["--persist-to", str(args.persist_to)])
         env = dict(os.environ, WRANGLER_SEND_METRICS="false", WRANGLER_WRITE_LOGS="false")
         env.pop("WRANGLER_LOG", None)
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, check=False)
     require(result.returncode == 0, f"Wrangler D1 operation exited {result.returncode}; outcome unknown, stop")
     data = json.loads(result.stdout)
     require(isinstance(data, list) and len(data) == 1 and data[0].get("success") is True,
@@ -132,7 +132,8 @@ def verify_deploy_history(worker, receipt, cf=cloudflare):
                 if version in checked:
                     continue
                 props = cf(path + f"/versions/{version}").get("result")
-                bindings = props.get("resources", {}).get("bindings") if isinstance(props, dict) else None
+                resources = props.get("resources") if isinstance(props, dict) else None
+                bindings = resources.get("bindings") if isinstance(resources, dict) else None
                 require(isinstance(bindings, list), "Worker version bindings are unreadable")
 
                 def plain(name):

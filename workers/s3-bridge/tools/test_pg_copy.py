@@ -351,7 +351,7 @@ class CopyTests(unittest.TestCase):
 
         socket = Path(os.environ["WP5_TEST_PG_SOCKET"])
         self.assertTrue(socket.is_absolute() and socket.is_dir())
-        port = int(os.environ.get("WP5_TEST_PG_PORT", 5432))
+        port = int(os.environ.get("WP5_TEST_PG_PORT", "5432"))
         options = {"host": str(socket), "port": port, "dbname": "postgres"}
         conn = psycopg.connect(**options, autocommit=True)
         self.addCleanup(conn.close)

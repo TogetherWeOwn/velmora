@@ -58,8 +58,20 @@ def fetch_events(worker, ray, start):
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=20) as response:
-        result = json.load(response)["result"]
-    return result.get("events", {}).get("events", [])
+        payload = json.load(response)
+    if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict):
+        raise SystemExit("Telemetry query returned an invalid response")
+    events_group = payload["result"].get("events")
+    if events_group is None:
+        return []
+    if not isinstance(events_group, dict):
+        raise SystemExit("Telemetry query returned an invalid events payload")
+    events = events_group.get("events")
+    if events is None:
+        return []
+    if not isinstance(events, list):
+        raise SystemExit("Telemetry query returned an invalid events list")
+    return events
 
 
 def check_fixture(url, worker, query, label, marker):
@@ -73,7 +85,8 @@ def check_fixture(url, worker, query, label, marker):
         events = fetch_events(worker, ray, start)
         invocation_log = root_span = False
         for event in events:
-            metadata = event.get("$metadata", {})
+            raw_metadata = event.get("$metadata") if isinstance(event, dict) else None
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
             if metadata.get("rayId") != ray:
                 raise SystemExit("Telemetry query returned an unrelated invocation")
             decoded = urllib.parse.unquote_plus(json.dumps(event))

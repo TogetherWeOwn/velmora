@@ -371,7 +371,7 @@ def read_catalogue(pg_env):
     sql = (f'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL search_path TO "{schema}";\n'
            f"{EXTRACT}COMMIT;\n")
     result = subprocess.run(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], input=sql, env=env,
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, check=False)
     # psql's message can quote catalogue values: report only that it failed.
     require(result.returncode == 0, f"catalogue read failed (psql exit {result.returncode})")
     facts, _ = read_facts((line for line in result.stdout.split("\n") if line), header=False,

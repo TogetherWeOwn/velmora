@@ -1886,7 +1886,7 @@ class CatalogueReplayScript(unittest.TestCase):
                 self.assertTrue(all("cursor" in b for b in bodies[1:]))
 
     def test_a_tenant_conflict_stops_the_replay_and_names_the_ids(self):
-        worker, bodies = self.tenant_state_worker(3, 120, conflict=60)
+        worker, _bodies = self.tenant_state_worker(3, 120, conflict=60)
         result, slept = self.run_replay(worker)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(slept, [])

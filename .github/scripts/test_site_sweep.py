@@ -226,7 +226,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
             if not a.apply:
                 print(f"  would delete {it['kind']} {it['name']}")
                 continue
-            ok, code, body = remove(cf, it)
+            ok, code, _body = remove(cf, it)
             if not ok and it["kind"] == "r2" and code == 409:
                 print(f"  pending r2 {it['name']}: not empty, set to expire in 1 day; next sweep deletes it")
                 continue

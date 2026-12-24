@@ -102,7 +102,7 @@ def wrangler(name, *args):
         [str(WRANGLER), *args, "--config", str(HERE / "wrangler.toml"), "--name", name],
         env={**environment, "WRANGLER_SEND_METRICS": "false"},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=180,
+        timeout=180, check=False,
     )
     if result.returncode:
         raise DeployError(f"Collector {args[0]} failed (Wrangler exit {result.returncode}).")

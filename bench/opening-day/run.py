@@ -807,7 +807,8 @@ def execute(args, accounts, prefix, *, fairness_groups=None):
         for i, founding in enumerate(founding_accounts)
         for account in [*payg_accounts[6 * i : 6 * i + 6], founding]
     ]
-    assert len(ranks) == LARGE_ACCOUNTS
+    if len(ranks) != LARGE_ACCOUNTS:
+        raise ValueError(f"expected {LARGE_ACCOUNTS} large accounts, got {len(ranks)}")
 
     with args.receipt.open("x", buffering=1) as receipt:
         run = Run(receipt, args.max_upload_gb * 10**9)

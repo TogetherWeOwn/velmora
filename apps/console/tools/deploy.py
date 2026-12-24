@@ -105,6 +105,7 @@ def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_to
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
+            check=False,
         )
         # Wrangler output can include live binding values and private hostnames.
         require(result.returncode == 0, f"Wrangler {args[0]} failed (exit {result.returncode}).")

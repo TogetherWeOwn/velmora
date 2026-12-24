@@ -811,7 +811,8 @@ class BackupTest(unittest.TestCase):
                 "started_at": "2026-12-03T12:59:00.123+00:00",
                 "backup_policy": {"id": "pol"}}
         self.assertTrue(dr_drill.usable_backup(good))
-        for bad in ({**good, "id": None}, {**good, "id": ""}, {**good, "backup_policy": {"name": "p"}},
+        for bad in (None, "not-a-dict", 123, [],
+                    {**good, "id": None}, {**good, "id": ""}, {**good, "backup_policy": {"name": "p"}},
                     {**good, "backup_policy": True}, {**good, "started_at": None},
                     {**good, "deleted_at": "x"}, {**good, "state": "running"},
                     {**good, "started_at": "x"}, {**good, "completed_at": None},

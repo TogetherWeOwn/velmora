@@ -17,7 +17,8 @@ import hashlib
 import sys
 from array import array
 
-assert sys.byteorder == "little"
+if sys.byteorder != "little":
+    raise RuntimeError(f"little-endian host required, got {sys.byteorder!r}")
 
 POLY = 0x1100B
 ZERO_LOG = 2 * 65536  # log of 0: lands in the zero tail of EXP
@@ -33,7 +34,8 @@ for l in range(65535):
 
 
 def inv(a):
-    assert a != 0
+    if a == 0:
+        raise ValueError("0 has no multiplicative inverse in GF(2^16)")
     return EXP[(65535 - LOG[a]) % 65535]
 
 
