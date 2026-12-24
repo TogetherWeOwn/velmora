@@ -47,11 +47,11 @@ from json_boundary import (
     decode_json,
     expect_list,
     expect_object,
+    optional_bool,
     optional_int,
-    optional_list,
     optional_object,
     optional_str,
-    optional_value,
+    require_field,
     require_str,
 )
 
@@ -123,11 +123,15 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code}")
             body = expect_object(raw_body, label=f"GET {path} response")
-            raw_res = optional_value(body, "result")
+            if optional_bool(body, "success", label=f"GET {path} response", default=True) is False:
+                raise RuntimeError(f"GET {path}: Cloudflare returned success=false")
+            raw_res = require_field(body, "result", label=f"GET {path} response")
             if raw_res is None:
                 res: list[JsonValue] = []
             elif isinstance(raw_res, JsonObject):
-                res = optional_list(raw_res, key or "buckets", label=f"GET {path} result")
+                nested_key = key or "buckets"
+                nested = require_field(raw_res, nested_key, label=f"GET {path} result")
+                res = [] if nested is None else expect_list(nested, label=f"GET {path} result.{nested_key}")
             else:
                 res = expect_list(raw_res, label=f"GET {path} result")
             rows = [expect_object(item, label=f"GET {path}[{idx}]") for idx, item in enumerate(res)]

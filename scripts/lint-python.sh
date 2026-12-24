@@ -216,9 +216,10 @@ PY
 
 list_py_files() {
   local workdir="$1"
+  local target="${2:-.}"
   (
     cd "$workdir"
-    find . \
+    find "$target" \
       \( -name .git -o -name .venv -o -name .t3 -o -name .wrangler -o -name .idea \
          -o -name node_modules -o -name target -o -name __pycache__ \
          -o -name .pytest_cache -o -name .ruff_cache -o -name build -o -name dist \) -prune \
@@ -291,17 +292,23 @@ run_checks() {
         *) has_root=1 ;;
       esac
     done < <(list_py_files "$workdir")
+    if [[ "$has_root" -eq 1 || "$has_gh" -eq 1 || "$has_telemetry" -eq 1 ]]; then
+      [[ -f "$workdir/ruff.toml" ]] || { echo "lint-python: missing ruff.toml" >&2; return 1; }
+    fi
     (
       cd "$workdir"
       "$ruff_bin" check --no-cache -- .
     )
     if [[ "$has_root" -eq 1 ]]; then
+      [[ -f "$workdir/pyrightconfig.json" ]] || { echo "lint-python: missing pyrightconfig.json" >&2; return 1; }
       run_bp "$workdir" "$bp_entry" "$stdlib_py"
     fi
-    if [[ "$has_gh" -eq 1 && -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+    if [[ "$has_gh" -eq 1 ]]; then
+      [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
       run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py"
     fi
-    if [[ "$has_telemetry" -eq 1 && -f "$workdir/workers/telemetry/pyrightconfig.json" ]]; then
+    if [[ "$has_telemetry" -eq 1 ]]; then
+      [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]] || { echo "lint-python: missing workers/telemetry/pyrightconfig.json" >&2; return 1; }
       run_bp "$workdir/workers/telemetry" "$bp_entry" "$stdlib_py"
     fi
     return 0
@@ -311,18 +318,36 @@ run_checks() {
   local gh_py=()
   local telemetry_py=()
   local norm_paths=()
-  for path in "$@"; do
+  local entry sub_path
+  route_py_path() {
+    local p="$1"
+    case "$p" in
+      .github/scripts) gh_py+=(".") ;;
+      .github/scripts/*) gh_py+=("${p#.github/scripts/}") ;;
+      workers/telemetry) telemetry_py+=(".") ;;
+      workers/telemetry/*) telemetry_py+=("${p#workers/telemetry/}") ;;
+      *) root_py+=("$p") ;;
+    esac
+  }
+  for entry in "$@"; do
+    path="$entry"
     path="${path#"$workdir"/}"
     path="${path#"$root"/}"
     path="${path#./}"
+    path="${path%/}"
+    [[ -n "$path" ]] || path="."
     norm_paths+=("$path")
-    case "$path" in
-      .github/scripts) gh_py+=(".") ;;
-      .github/scripts/*) gh_py+=("${path#.github/scripts/}") ;;
-      workers/telemetry) telemetry_py+=(".") ;;
-      workers/telemetry/*) telemetry_py+=("${path#workers/telemetry/}") ;;
-      *) root_py+=("$path") ;;
-    esac
+    if [[ "$path" == "." ]]; then
+      run_checks "$workdir" .
+      return $?
+    elif [[ -d "$workdir/$path" ]]; then
+      while IFS= read -r sub_path; do
+        [[ -n "$sub_path" ]] || continue
+        route_py_path "$sub_path"
+      done < <(list_py_files "$workdir" "$path")
+    else
+      route_py_path "$path"
+    fi
   done
 
   (
@@ -330,12 +355,15 @@ run_checks() {
     "$ruff_bin" check --no-cache -- "${norm_paths[@]}"
   )
   if [[ "${#root_py[@]}" -gt 0 ]]; then
+    [[ -f "$workdir/pyrightconfig.json" ]] || { echo "lint-python: missing pyrightconfig.json" >&2; return 1; }
     run_bp "$workdir" "$bp_entry" "$stdlib_py" "${root_py[@]}"
   fi
-  if [[ "${#gh_py[@]}" -gt 0 && -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+  if [[ "${#gh_py[@]}" -gt 0 ]]; then
+    [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
     run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py" "${gh_py[@]}"
   fi
-  if [[ "${#telemetry_py[@]}" -gt 0 && -f "$workdir/workers/telemetry/pyrightconfig.json" ]]; then
+  if [[ "${#telemetry_py[@]}" -gt 0 ]]; then
+    [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]] || { echo "lint-python: missing workers/telemetry/pyrightconfig.json" >&2; return 1; }
     run_bp "$workdir/workers/telemetry" "$bp_entry" "$stdlib_py" "${telemetry_py[@]}"
   fi
 }
@@ -380,28 +408,36 @@ fi
 
 changed_py=()
 config_changed=0
-
-collect_changed() {
-  if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    GIT_DIR="$git_dir" git diff-tree -r --no-commit-id --name-only --diff-filter=ACMR -z HEAD "$tree"
-  else
-    GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree"
-  fi
-}
-
 changed_list="$scratch/changed.nul"
-collect_changed > "$changed_list"
 
-while IFS= read -r -d '' path; do
-  case "$path" in
-    ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
-      config_changed=1
-      ;;
-    *.py)
-      changed_py+=("$path")
-      ;;
-  esac
-done < "$changed_list"
+if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  GIT_DIR="$git_dir" git diff-tree -r --no-renames --no-commit-id --name-status -z HEAD "$tree" > "$changed_list"
+  while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+    case "$path" in
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+        config_changed=1
+        ;;
+      *.py)
+        case "$status" in
+          D*) config_changed=1 ;;
+          *) changed_py+=("$path") ;;
+        esac
+        ;;
+    esac
+  done < "$changed_list"
+else
+  GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree" > "$changed_list"
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+        config_changed=1
+        ;;
+      *.py)
+        changed_py+=("$path")
+        ;;
+    esac
+  done < "$changed_list"
+fi
 
 if [[ "$config_changed" -eq 0 && "${#changed_py[@]}" -eq 0 ]]; then
   exit 0

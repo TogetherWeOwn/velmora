@@ -399,6 +399,28 @@ class BoundaryParsingTests(unittest.TestCase):
             deploy.parse_active_deployment({"deployments": []})
         with self.assertRaisesRegex(DeployError, "missing required field 'percentage'"):
             deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": PREVIOUS}]}]})
+        prev_id = str(PREVIOUS)
+        bad_bool_ver: dict[str, object] = {"version_id": prev_id, "percentage": True}
+        bad_nan_ver: dict[str, object] = {"version_id": prev_id, "percentage": float("nan")}
+        ok_float_ver: dict[str, object] = {"version_id": prev_id, "percentage": 100.0}
+        with self.assertRaisesRegex(DeployError, "must be a finite number"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [bad_bool_ver]}]})
+        with self.assertRaisesRegex(DeployError, "must be a finite number"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [bad_nan_ver]}]})
+        parsed_float = deploy.parse_active_deployment({"deployments": [{"versions": [ok_float_ver]}]})
+        self.assertEqual(parsed_float[0].percentage, 100)
+        with mock.patch.object(
+            deploy,
+            "cloudflare",
+            return_value={"deployments": [{"versions": [{"version_id": prev_id, "percentage": 100.0}]}]},
+        ):
+            self.assertEqual(deploy.active_version(deploy.PRODUCTION), prev_id)
+        with mock.patch.object(
+            deploy,
+            "cloudflare",
+            return_value={"deployments": [{"versions": [{"version_id": prev_id, "percentage": 99.5}]}]},
+        ), self.assertRaisesRegex(DeployError, "100%"):
+            deploy.active_version(deploy.PRODUCTION)
         with self.assertRaisesRegex(DeployError, "missing required field 'bindings'"):
             deploy.parse_worker_settings({})
         with self.assertRaisesRegex(DeployError, "missing required field 'previews_enabled'"):

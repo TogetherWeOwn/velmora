@@ -530,6 +530,51 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(d1("SELECT * FROM restore_state"), [])
 
+    def test_r0_zero_changes_distinguishes_restored_row_from_changed_row_without_wrangler(self):
+        fake = self.path / "fake-wrangler"
+        state_file = self.path / "rows.json"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "sql = pathlib.Path(args[args.index('--file') + 1]).read_text(encoding='utf-8')\n"
+            f"rows = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+            "out = rows if sql.lstrip().startswith('SELECT') else []\n"
+            "print(json.dumps([{'success': True, 'results': out}]))\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        config = self.path / "wrangler.toml"
+        config.write_text('name="wp5-local"\n', encoding="utf-8")
+        local = ["--wrangler", str(fake), "--config", str(config), "--database", "wp5-local", "--local"]
+
+        state_file.write_text(json.dumps([BEFORE]), encoding="utf-8")
+        restored = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
+        self.assertNotEqual(restored.returncode, 0)
+        self.assertIn("already matches the pre-arm row", restored.stderr)
+        self.assertIn("did not authorize a version rollback", restored.stderr)
+
+        state_file.write_text(json.dumps([dict(BEFORE, reached_extent=99)]), encoding="utf-8")
+        changed = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("live row differs or F7 started", changed.stderr)
+        self.assertNotIn("already matches the pre-arm row", changed.stderr)
+
+        empty_f1 = self.path / "empty-f1.json"
+        empty_f1.write_text(
+            json.dumps(dict(F1, restore_state_before=None, restore_state_armed=dict(ARMED, started_at=0))),
+            encoding="utf-8",
+        )
+        state_file.write_text(json.dumps([]), encoding="utf-8")
+        empty_restored = run("pg-cutover-disarm.py", "--f1", empty_f1, *local)
+        self.assertNotEqual(empty_restored.returncode, 0)
+        self.assertIn("already matches the pre-arm row", empty_restored.stderr)
+
+        state_file.write_text(json.dumps([BEFORE]), encoding="utf-8")
+        empty_changed = run("pg-cutover-disarm.py", "--f1", empty_f1, *local)
+        self.assertNotEqual(empty_changed.returncode, 0)
+        self.assertIn("live row differs or F7 started", empty_changed.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

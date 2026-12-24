@@ -28,6 +28,7 @@ from json_boundary import (
     require_list,
     require_nullable_int,
     require_nullable_str,
+    require_number,
     require_object,
     require_str,
 )
@@ -93,6 +94,18 @@ class JsonBoundaryTests(unittest.TestCase):
             require_list(expect_object({"items": {}}), "items")
         with self.assertRaisesRegex(ValueError, "must be a JSON array"):
             expect_list({})
+        wrapped_list = expect_list([{"k": 1}])
+        self.assertIsInstance(wrapped_list[0], JsonObject)
+        self.assertEqual(require_number(expect_object({"p": 100}), "p"), 100.0)
+        self.assertEqual(require_number(expect_object({"p": 100.0}), "p"), 100.0)
+        with self.assertRaisesRegex(ValueError, "missing required field 'p'"):
+            require_number(expect_object({}), "p")
+        with self.assertRaisesRegex(ValueError, "must be a finite number"):
+            require_number(expect_object({"p": True}), "p")
+        with self.assertRaisesRegex(ValueError, "must be a finite number"):
+            require_number(expect_object({"p": float("nan")}), "p")
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            require_number(expect_object({"p": -0.5}), "p", low=0)
 
     def test_optional_helpers_accept_missing_or_null_and_reject_wrong_types(self) -> None:
         self.assertIsNone(optional_str(expect_object({}), "k"))

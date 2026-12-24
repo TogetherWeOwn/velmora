@@ -2,6 +2,7 @@
 """F1/F7 fences and R0 disarm on D1, or compute the R1b replay start offline."""
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -31,6 +32,7 @@ from json_boundary import (
     optional_object,
     optional_value,
     require_bool,
+    require_field,
     require_int,
     require_list,
     require_nullable_int,
@@ -329,7 +331,18 @@ def verify_deploy_history(worker, receipt, cf=cloudflare):
     require(False, "Worker deploy history exceeds the F1 safety window")
 
 
-def run_d1(args, receipt):
+def _expected_before_results(receipt: Mapping[str, object]) -> list[JsonValue]:
+    try:
+        receipt_obj = expect_object(receipt, label="F1 receipt")
+        before = require_field(receipt_obj, "restore_state_before", label="F1 receipt")
+        if before is None:
+            return []
+        return [expect_object(before, label="F1 receipt restore_state_before")]
+    except ValueError:
+        raise Failure("invalid F1 receipt restore_state_before; stop") from None
+
+
+def run_d1(args, receipt: Mapping[str, object]) -> None:
     if args.remote:
         require(not args.config and not args.persist_to, "--config and --persist-to are local only")
         require(args.database == receipt["d1_uuid"], "D1 UUID does not match the F1 receipt")
@@ -357,8 +370,8 @@ def run_d1(args, receipt):
     require(type(changes) is int and changes == len(rows), "D1 change count inconsistent; stop")
     if changes == 0 and args.operation == "r0":
         current = query(f"SELECT {idents(RESTORE_COLUMNS)} FROM restore_state WHERE id=1", ())
-        before = receipt["restore_state_before"]
-        if current.results == ([] if before is None else [before]):
+        expected_results = _expected_before_results(receipt)
+        if current.results == expected_results:
             require(False, "R0 changed 0 rows; D1 already matches the pre-arm row, but this did not authorize a version rollback")
         require(False, "D1 disarm changed 0 rows; live row differs or F7 started, stop")
     require(changes == 1, "D1 fence changed 0 rows; do not deploy or continue")
