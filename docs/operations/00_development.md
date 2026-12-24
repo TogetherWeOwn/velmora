@@ -19,6 +19,14 @@ Tools:
 - Python 3 for the deploy and tool tests.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
+### Push hook problems
+
+`.githooks/pre-push` checks comment length and then runs Git LFS if it is installed.
+
+- **The push is refused for a comment in a file you did not change.** Your `origin/main` is out of date. Run `git fetch origin` and push again.
+- **`git pull` says `.githooks/pre-push` would be overwritten.** Git LFS put its own hook there. Run `mv .githooks/pre-push "$(git rev-parse --git-common-dir)/pre-push.old"` and pull again. The tracked hook replaces the Git LFS one. If you had added your own lines, keep them in a hook folder of your own, set `core.hooksPath` to it, and call `.githooks/pre-push` and then `git lfs pre-push` from its `pre-push`. Give both the same arguments and standard input.
+- **`git lfs install` says `Hook already exists: pre-push`.** This is expected. Do not use `--force`, which overwrites the tracked hook.
+
 Run the bridge tests against PostgreSQL 18:
 
 ```sh

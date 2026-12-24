@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+refs=$(cat)
 while read -r _ commit _; do
-  [[ $commit =~ ^0+$ ]] && continue
+  [[ $commit =~ [1-9a-f] ]] || continue
   if ! base=$(git merge-base origin/main "$commit"); then
     echo "pre-push: no common commit with origin/main, so comment length is left to CI" >&2
     continue
   fi
-  node .github/scripts/check-comment-length.cjs "$base" "$commit"
-done
+  if ! node .github/scripts/check-comment-length.cjs "$base" "$commit"; then
+    echo "pre-push: if you did not change that file, run 'git fetch origin' and push again" >&2
+    exit 1
+  fi
+done <<<"$refs"
+
+# A hook that calls this one runs Git LFS itself. When Git calls this one, nothing else does.
+[[ $(git rev-parse --git-path hooks/pre-push) -ef .githooks/pre-push ]] || exit 0
+if command -v git-lfs >/dev/null; then
+  git lfs pre-push "$@" <<<"$refs"
+elif [[ -n $(git ls-files -- ':(attr:filter=lfs)') ]]; then
+  echo "pre-push: this branch has Git LFS files. Install git-lfs, or their content is not uploaded" >&2
+  exit 1
+fi
