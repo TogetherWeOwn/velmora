@@ -115,7 +115,6 @@ fn a_delete_document_that_is_not_one_is_refused() {
         ErrorCode::InvalidArgument
     );
     for condition in [
-        "<ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>",
         "<LastModifiedTime>Fri, 15 Jan 2027 08:00:00 GMT</LastModifiedTime>",
         "<Size>7</Size>",
     ] {
@@ -137,18 +136,20 @@ fn a_delete_document_that_is_not_one_is_refused() {
 
 #[test]
 fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
-    let entries = "<Object><Key>k</Key><VersionId>v</VersionId></Object>".repeat(1000);
+    let entries =
+        "<Object><Key>k</Key><VersionId>v</VersionId><ETag>e</ETag></Object>".repeat(1000);
     let full = format!("<Delete><Quiet>true</Quiet>{entries}</Delete>");
     let request = parse_delete(full.as_bytes(), &policy(), 1000).unwrap();
     assert_eq!((request.keys.len(), request.quiet), (1000, true));
     assert_eq!(request.version_ids.len(), 1000);
+    assert_eq!(request.etags.len(), 1000);
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
 
     let few = format!("<Delete>{}</Delete>", "<a></a>".repeat(5));
     assert_eq!(malformed(&few), ErrorCode::InvalidRequest);
-    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(3002));
+    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(4002));
     assert_eq!(malformed(&unknown), ErrorCode::MalformedXML);
-    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(1501));
+    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(2001));
     assert_eq!(malformed(&nested), ErrorCode::MalformedXML);
     let three = format!(
         "<Delete>{}</Delete>",
@@ -246,6 +247,30 @@ fn a_delete_entry_may_name_one_version_of_its_key() {
         refused("<VersionId>v</VersionId><Key>k</Key><Size>1</Size>"),
         ErrorCode::NotImplemented
     );
+}
+
+#[test]
+fn a_delete_entry_may_name_the_etag_of_its_object() {
+    let xml = "<Delete><Object><Key>a</Key><ETag>&quot;e-2&quot;</ETag></Object>\
+               <Object><Key>b</Key></Object>\
+               <Object><ETag></ETag><Key>c</Key></Object></Delete>";
+    let request = parse_delete(xml.as_bytes(), &policy(), 1000).unwrap();
+    assert_eq!(request.keys, ["a", "b", "c"]);
+    assert_eq!(
+        request.etags,
+        [Some("\"e-2\"".to_string()), None, Some(String::new())]
+    );
+    for object in [
+        "<Key>k</Key><ETag>e</ETag><ETag>e</ETag>",
+        "<Key>k</Key><ETag><a></a></ETag>",
+        "<ETag>e</ETag>",
+    ] {
+        let xml = format!("<Delete><Object>{object}</Object></Delete>");
+        assert!(
+            parse_delete(xml.as_bytes(), &policy(), 1000).is_err(),
+            "{object}"
+        );
+    }
 }
 
 #[test]

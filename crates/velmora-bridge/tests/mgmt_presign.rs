@@ -1,6 +1,8 @@
+mod intent_support;
 mod service_support;
 
 use futures_util::{stream, StreamExt};
+use intent_support::{md5_etag, run_until, Ran};
 use serde_json::{json, Value};
 use service_support::*;
 use std::rc::Rc;
@@ -565,6 +567,70 @@ async fn presigned_writes_run_against_the_s3_front_door() {
     .expect(200);
     read("docs/a b.txt").await.expect_error(404, "NoSuchKey");
     read("big.bin").await.expect_error(404, "NoSuchKey");
+}
+
+#[tokio::test]
+async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
+    use base64::Engine;
+    let mut stops = 0;
+    for n in 0.. {
+        let rig = rig_with_selected(NoNntp, config_with_customer());
+        tenant(&rig, TENANT).await;
+        let bucket = rig.bucket_owned("files", true, TENANT).await;
+        let writer = rig
+            .key_of("AKVLWRITER", secret(), KeyStatus::Active, TENANT)
+            .await;
+        rig.grant(&writer.akid, &bucket, Perm::Rw).await;
+        let put = |key: &'static str, body: &'static [u8]| {
+            let (rig, writer) = (&rig, &writer);
+            async move {
+                rig.put(writer, "files", key, body).await.expect(200);
+            }
+        };
+        put("changed", b"confirmed").await;
+        put("same", b"confirmed").await;
+        rig.bridge.clock.advance_ms(1000);
+
+        let etag = md5_etag(b"confirmed").replace('"', "&quot;");
+        let body: String = ["changed", "gone", "same"]
+            .map(|key| format!("<Object><Key>{key}</Key><ETag>{etag}</ETag></Object>"))
+            .concat();
+        let body = format!("<Delete>{body}</Delete>");
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(&body).0);
+        let fields = json!({"op": "DeleteObjects"});
+        let url = link(&issue_as(&rig, CONFIRMED, &bucket, fields).await);
+        let headers = [("content-md5", md5.as_str())];
+        let delete = send_link(&rig, &url, Method::Post, &headers, body.as_bytes());
+        let Ran::Stalled(delete) = run_until(&rig, delete, n, Trip::Stall).await else {
+            rig.trip().disarm();
+            break;
+        };
+        rig.trip().disarm();
+        // Once the first conditional batch ran, the delete came first.
+        let deleted = get_as(&rig, &writer, "changed").await.status == 404;
+        put("changed", b"replacement").await;
+        let answer = delete.await;
+
+        let what = format!("call {n}: {}", answer.text());
+        answer.expect(200);
+        if deleted {
+            assert_eq!(answer.values("Code"), ["NoSuchKey"], "{what}");
+        } else {
+            stops += 1;
+            assert_eq!(
+                answer.values("Code"),
+                ["PreconditionFailed", "NoSuchKey"],
+                "{what}"
+            );
+        }
+        assert_eq!(answer.values("Key"), ["changed", "gone", "same"], "{what}");
+        let kept = get_as(&rig, &writer, "changed").await;
+        assert_eq!(kept.expect(200).body, b"replacement", "{what}");
+        get_as(&rig, &writer, "same")
+            .await
+            .expect_error(404, "NoSuchKey");
+    }
+    assert!(stops > 5, "the delete made {stops} calls before its batch");
 }
 
 #[tokio::test]

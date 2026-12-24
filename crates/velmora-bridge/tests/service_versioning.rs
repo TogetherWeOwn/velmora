@@ -1286,6 +1286,39 @@ async fn a_refused_conditional_delete_keeps_its_record() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn delete_objects_takes_no_etag_beside_versions() {
+    let rig = rig_selected();
+    let (b, signer) = rig.standard(BUCKET).await;
+    let etag = put(&rig, &signer, "k", b"one")
+        .await
+        .header("etag")
+        .unwrap()
+        .to_owned();
+    let held = format!("<Object><Key>k</Key><ETag>{etag}</ETag></Object>");
+    let objects = [
+        format!("<Object><Key>k</Key><VersionId>null</VersionId><ETag>{etag}</ETag></Object>"),
+        format!("<Object><Key>a</Key><VersionId>null</VersionId></Object>{held}"),
+    ];
+    for objects in &objects {
+        let body = format!("<Delete>{objects}</Delete>");
+        let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+        assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
+    }
+    let body = format!("<Delete>{held}</Delete>");
+
+    enable_before_newest_id(&rig, &b);
+    let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+    resp.expect(200);
+    assert_eq!(resp.values("Code"), ["NotImplemented"], "{}", resp.text());
+    assert_eq!(rig.count("bucket_versioning"), 1);
+    get(&rig, &signer, "k", &[]).await.expect(200);
+
+    let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+    assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
+    assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"one");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_refused_unversioned_delete_objects_keeps_its_records() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
