@@ -25,7 +25,8 @@ Tools:
 
 - **The push is refused for a comment in a file you did not change.** Your `origin/main` is out of date. Run `git fetch origin` and push again.
 - **`git pull` says `.githooks/pre-push` would be overwritten.** Git LFS put its own hook there. Run `mv .githooks/pre-push "$(git rev-parse --git-common-dir)/pre-push.old"` and pull again. The tracked hook replaces the Git LFS one. If you had added your own lines, keep them in a hook folder of your own, set `core.hooksPath` to it, and call `.githooks/pre-push` and then `git lfs pre-push` from its `pre-push`. Give both the same arguments and standard input.
-- **The push is refused because the hook cannot rule out Git LFS files.** `git-lfs` is not installed. For a new branch or tag, or if the remote branch has commits you have not fetched, the hook searches the whole history. It can then refuse a branch whose LFS files are already on the remote. Install `git-lfs` and push again.
+- **The push is refused because the hook cannot rule out Git LFS files.** `git-lfs` is not installed. The hook skips only history that the remote's old versions of the pushed branches contain. A new branch pushed alone is searched in full, so it can be refused for LFS files that the remote already has. Install `git-lfs` and push again.
+- **You want to push to a new repository.** Add it under a new remote name. If you change the URL of an existing remote, Git LFS 3.4.1 can skip the file content, and the push still succeeds.
 - **`git lfs install` says `Hook already exists: pre-push`.** This is expected. Do not use `--force`, which overwrites the tracked hook.
 
 Run the bridge tests against PostgreSQL 18:
