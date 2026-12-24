@@ -6928,33 +6928,69 @@ async fn a_sample_read_does_not_begin_after_its_week() {
     assert_eq!(alpha, 1, "the new week's one: {run1:?} {run2:?}");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_legacy_recheck_ahead_survives_switching_full_reads_off() {
+/// A legacy recheck asked for `retry_secs` ahead, on an extent whose own
+/// first full read comes in four hours. Its id alone sets how long after the
+/// release that is, so the release moves by the difference.
+async fn legacy_recheck_ahead(retry_secs: u32, due_secs: u32) {
     let mut w = sampling_world(1).await;
-    cfg_mut(&mut w).scrub.full_interval_days = Some(90);
+    let scrub = &mut cfg_mut(&mut w).scrub;
+    (scrub.interval_days, scrub.full_interval_days) = (90, Some(90));
+    w.scrub().await;
+    w.advance_secs(90 * DAY_SECS);
     let o = w.released_unenrolled("legacy-ahead", 89).await;
     let now = w.bridge().clock.now();
-    let retry = now.plus_secs(7200);
-    w.bridge().catalog.sql.inner.fixture_exec(
-        "UPDATE extents SET scrub_result='suspect', last_scrubbed_at=?2, scrub_next_at=?3 WHERE id=?1",
-        &[SqlValue::Text(o.extent.as_str().into()), SqlValue::Int(now.0), SqlValue::Int(retry.0)],
-    ).await.unwrap();
+    let c = &w.bridge().catalog;
+    let token = c.scrub_take(now, now.plus_secs(60)).await.unwrap().unwrap();
+    let names = ["alpha".into(), "beta".into()];
+    c.scrub_enroll(token, &names, now, [90 * DAY_MS_I64; 2])
+        .await
+        .unwrap();
+    c.scrub_free(token, now).await.unwrap();
+    let own = w.clocks(&o, "beta").await.1;
+    let extent = || SqlValue::Text(o.extent.as_str().into());
+    let sql = &c.sql.inner;
+    sql.fixture_exec("DELETE FROM scrub_copies WHERE extent_id = ?1", &[extent()])
+        .await
+        .unwrap();
+    sql.fixture_exec(
+        "UPDATE extents SET scrub_enrolled = 0, released_at = released_at + ?2, \
+         scrub_result = 'suspect', last_scrubbed_at = ?3, scrub_next_at = ?4 WHERE id = ?1",
+        &[
+            extent(),
+            SqlValue::Int(now.plus_secs(4 * 3600).0 - own.0),
+            SqlValue::Int(now.0),
+            SqlValue::Int(now.plus_secs(retry_secs).0),
+        ],
+    )
+    .await
+    .unwrap();
     w.servers[1].set_body_gone(true).await;
-    w.scrub().await;
-    assert!(sample_lines().is_empty(), "the recheck is not the sample's");
-    assert_eq!(w.clocks(&o, "beta").await.1, retry);
-    cfg_mut(&mut w).scrub.full_interval_days = None;
-    w.advance_secs(60);
-    w.scrub().await;
-    assert!(sample_lines().is_empty());
-    assert_eq!(
-        w.clocks(&o, "beta").await.1,
-        retry,
-        "kept across the switch"
-    );
-    w.advance_secs(7200);
+    let due = now.plus_secs(due_secs);
+    for full_days in [Some(90), None] {
+        cfg_mut(&mut w).scrub.full_interval_days = full_days;
+        w.scrub().await;
+        assert!(sample_lines().is_empty(), "the recheck is not the sample's");
+        for backbone in ["alpha", "beta"] {
+            let full = w.clocks(&o, backbone).await.1;
+            assert_eq!(full, due, "{backbone}, full reads {full_days:?}");
+        }
+        w.advance_secs(60);
+    }
+    w.bridge().clock.set(UnixMs(due.0 - 1));
+    assert_eq!(w.scrub().await.checked, 0, "not before its deadline");
+    w.bridge().clock.set(due);
     let run = w.scrub().await;
     assert_eq!(run.suspect, 1, "read in full at its deadline");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_recheck_ahead_survives_switching_full_reads_off() {
+    legacy_recheck_ahead(2 * 3600, 2 * 3600).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_enrollment_deadline_before_a_legacy_recheck_survives_switching_full_reads_off() {
+    legacy_recheck_ahead(6 * 3600, 4 * 3600).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
