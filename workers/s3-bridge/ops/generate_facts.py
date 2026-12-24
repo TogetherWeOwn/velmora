@@ -88,6 +88,18 @@ def _extract_metrics_indices() -> tuple[list[str], list[str], list[str]]:
     return indices, stages, tiers
 
 
+def _extract_job_metrics_sample() -> tuple[str, str]:
+    w_metrics = _read("workers/s3-bridge/src/metrics.rs")
+    m_var = re.search(r'JsValue::from_str\("(JOB_METRICS_SAMPLE)"\)', w_metrics)
+    if not m_var:
+        raise RuntimeError("missing JOB_METRICS_SAMPLE binding in workers/s3-bridge/src/metrics.rs")
+    c_metrics = _read("crates/velmora-bridge/src/metrics.rs")
+    m_def = re.search(r"pub fn job_sample\([^)]*\)\s*->\s*u32\s*\{\s*raw\.map_or\((\d+),", c_metrics)
+    if not m_def:
+        raise RuntimeError("missing job_sample default in crates/velmora-bridge/src/metrics.rs")
+    return m_var.group(1), m_def.group(1)
+
+
 def _extract_scrub_alerts() -> list[str]:
     scrub_rs = _read("crates/velmora-bridge/src/scrub.rs")
     return sorted(set(re.findall(r'"(scrub-[a-z-]+)\b', scrub_rs)))
@@ -142,6 +154,7 @@ def render_facts() -> str:
             "ORPHAN_GRACE_MS",
             "FULL_GC_GRACE_MS",
             "DEFAULT_HOT_CAP_BYTES",
+            "COLD_FILL_REREAD_MS",
             "DEFAULT_POST_SOCKETS",
             "DEFAULT_COLD_SOCKETS",
             "MAX_COLD_SOCKETS",
@@ -158,6 +171,7 @@ def render_facts() -> str:
     admin_routes, admin_read_routes = _extract_admin_routes()
     mgmt_served, mgmt_not_served = _extract_mgmt_routes()
     metrics_indices, failure_stages, serve_tiers = _extract_metrics_indices()
+    job_sample_var, job_sample_default = _extract_job_metrics_sample()
     scrub_alerts = _extract_scrub_alerts()
     hotctl_reasons, hotctl_steps, reuse_hours = _extract_hotctl_enums()
     forbidden_vars = _extract_deploy_forbidden_vars()
@@ -239,6 +253,7 @@ def render_facts() -> str:
             "- `index1` values: " + ", ".join(f"`{i}`" for i in metrics_indices),
             "- `FailureStage`: " + ", ".join(f"`{s}`" for s in failure_stages),
             "- `ServeTier`: " + ", ".join(f"`{t}`" for t in serve_tiers),
+            f"- `{job_sample_var}` default: `{job_sample_default}` (`0` disables, `1` records every job).",
             "",
             "## Scrub alerts (`crates/velmora-bridge/src/scrub.rs`)",
             "",

@@ -38,6 +38,9 @@ class GenerateFactsTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        facts_text = (OPS_DIR / "FACTS.generated.md").read_text(encoding="utf-8")
+        self.assertIn("COLD_FILL_REREAD_MS", facts_text)
+        self.assertIn("JOB_METRICS_SAMPLE", facts_text)
 
     def test_putting_505_mistake_back_fails_check(self) -> None:
         rendered = generate_facts.render_facts()

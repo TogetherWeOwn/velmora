@@ -62,6 +62,7 @@ Do not hand-edit. CI checks freshness (`test_generate_facts.py`) and runtime con
 | `ORPHAN_GRACE_MS` | `31 * 24 * 60 * 60 * 1000` |
 | `FULL_GC_GRACE_MS` | `ORPHAN_GRACE_MS` |
 | `DEFAULT_HOT_CAP_BYTES` | `100 * 1024 * 1024 * 1024` |
+| `COLD_FILL_REREAD_MS` | `24 * 3_600_000` |
 | `DEFAULT_POST_SOCKETS` | `4` |
 | `DEFAULT_COLD_SOCKETS` | `4` |
 | `MAX_COLD_SOCKETS` | `8` |
@@ -85,6 +86,7 @@ Do not hand-edit. CI checks freshness (`test_generate_facts.py`) and runtime con
 - `index1` values: `cold`, `get.body.v1`, `get.body_error.v1`, `get.r2.v1`, `job`, `metadata.r2.v1`, `req`, `req.error.v1`
 - `FailureStage`: `Auth`, `Lookup`, `Plan`, `Grant`, `SubrangeTransport`, `SubrangeLength`, `SubrangeStatus`, `R2`, `Nntp`, `SlotWait`, `Budget`, `Decrypt`, `Commit`, `Stamp`, `Other`
 - `ServeTier`: `Cache`, `Safety`, `Cold`, `List`
+- `JOB_METRICS_SAMPLE` default: `8` (`0` disables, `1` records every job).
 
 ## Scrub alerts (`crates/velmora-bridge/src/scrub.rs`)
 
