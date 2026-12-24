@@ -1,9 +1,9 @@
 #![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 
-use velmora_bridge::pg::{is_postgres_read_only, ProbeOutcome};
+use velmora_bridge::pg::{is_postgres_read_only, ErrorPosition, ProbeOutcome};
 use velmora_bridge::sql::{pg_background_statements, pg_datapath_statements};
 use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{SqlValue, MAX_SQL_INT};
+use velmora_bridge::{BridgeError, SqlValue, MAX_SQL_INT};
 
 const WORKERS: usize = 4;
 
@@ -174,4 +174,31 @@ fn both_transports_return_the_same_for_every_manifest_statement() {
         differences.len(),
         differences.join("\n")
     );
+}
+
+#[tokio::test]
+async fn both_transports_report_a_statement_timeout_as_overload() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let pg = db.postgres().unwrap();
+    let slow = [
+        (
+            "SELECT set_config('statement_timeout', '200ms', true)",
+            vec![],
+        ),
+        ("SELECT pg_sleep(5)", vec![]),
+    ];
+    let (pipelined, single_sync) = pg.compare_transports(&slow, false).await;
+    for outcome in [pipelined, single_sync.unwrap()] {
+        assert!(
+            matches!(
+                &outcome,
+                Err((Some(ErrorPosition::Statement(1)), BridgeError::Sql(e))) if e == "pg: overloaded"
+            ),
+            "{}",
+            class(&outcome)
+        );
+    }
 }
