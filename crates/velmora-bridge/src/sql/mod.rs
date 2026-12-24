@@ -70,6 +70,7 @@ mod auth;
 mod cors;
 mod gc;
 mod gc_full;
+mod generation_delete;
 mod health;
 mod hot;
 mod hotctl;
@@ -146,6 +147,7 @@ use crate::types::{
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -803,6 +805,23 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         now: UnixMs,
     ) -> Result<bool> {
         recovery::delete_object_before(self, bucket, key, before, Some(condition), now, true).await
+    }
+    fn generation_deletes_enabled(&self) -> bool {
+        generation_delete::enabled(self)
+    }
+    async fn generation_delete_state(
+        &self,
+        delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        generation_delete::state(self, delete).await
+    }
+    async fn delete_generation(
+        &self,
+        delete: &GenerationDelete,
+        before: &GenerationId,
+        now: UnixMs,
+    ) -> Result<bool> {
+        generation_delete::delete(self, delete, before, now).await
     }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>> {
         objects::key_heads(self, bucket, keys).await
@@ -1858,6 +1877,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         read::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
+        generation_delete::pg_statements(),
         versioning::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         idem::pg_statements(),

@@ -70,6 +70,10 @@ aws --endpoint-url "$S3_ENDPOINT" s3api get-bucket-cors --bucket "$BUCKET"
 aws --endpoint-url "$S3_ENDPOINT" s3api delete-bucket-cors --bucket "$BUCKET"
 ```
 
+A web app that moves or deletes files by their generation also lists
+`x-velmora-generation` in `ExposeHeaders`, see
+[Conditional writes](conditional-writes.md#deleting-one-generation).
+
 A configuration can contain up to 100 rules and 64 KiB of XML. Use the
 browser's exact origin (scheme, host and port if non-default, with no path).
 Custom browser schemes such as `chrome-extension://` and `capacitor://` are

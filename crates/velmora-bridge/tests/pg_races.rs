@@ -1047,3 +1047,138 @@ async fn orphan_claim_recognizes_the_part_of_an_aborted_upload() {
     assert_eq!(claimed, [true]);
     c.gc_orphan_done(due[0].id, now).await.unwrap();
 }
+
+/// Completes, as far as a delete can tell, an upload that left `put`.
+async fn completed_by(c: &SqlCatalog<TestSql>, put: &CommitGeneration, seed: u8) -> CompletedCopy {
+    let upload = UploadId::mint([seed; 16]);
+    let g = &put.generation;
+    c.sql
+        .fixture_exec(
+            "INSERT INTO uploads(id, bucket_id, key, content_json, user_meta_json, state, \
+               initiated_at, completed_generation_id) \
+             VALUES (?1, ?2, ?3, '{}', '{}', 'completed', 1, ?4)",
+            &[upload.as_str(), g.bucket_id.as_str(), &g.key, g.id.as_str()]
+                .map(|v| SqlValue::Text(v.into())),
+        )
+        .await
+        .unwrap();
+    CompletedCopy {
+        bucket: g.bucket_id.clone(),
+        key: g.key.clone(),
+        upload,
+    }
+}
+
+fn move_of(put: &CommitGeneration, copy: &CompletedCopy) -> GenerationDelete {
+    GenerationDelete {
+        bucket: put.generation.bucket_id.clone(),
+        key: put.generation.key.clone(),
+        generation: put.generation.id.clone(),
+        copy: Some(copy.clone()),
+    }
+}
+
+/// Eight files in two buckets, each vouched for by the next one, deleted
+/// at once: judged on a view of its own, every delete would pass.
+#[tokio::test]
+async fn s5_moves_that_vouch_for_each_other_never_delete_the_last_copy() {
+    let Some(c) = catalogue() else { return };
+    let buckets = [bucket(&c, 1).await, bucket(&c, 2).await];
+    for round in 0..8u8 {
+        for ring in [2u8, C] {
+            let base = 1 + round * 20 + if ring == C { 2 } else { 0 };
+            let mut puts = Vec::new();
+            let mut copies = Vec::new();
+            for i in 0..ring {
+                let key = format!("ring-{ring}-{round}-{i}");
+                let put = put(&buckets[usize::from(i % 2)], &key, base + i);
+                assert!(publish(&c, &put, None).await);
+                copies.push(completed_by(&c, &put, base + i).await);
+                puts.push(put);
+            }
+            copies.rotate_left(1);
+            let now = NOW.plus_ms(10_000);
+            let results = join_all(
+                puts.iter()
+                    .zip(&copies)
+                    .enumerate()
+                    .map(|(i, (put, copy))| {
+                        let c = &c;
+                        async move {
+                            let before = GenerationId::mint(now, [i as u8 + 1; 8]);
+                            let delete = move_of(put, copy);
+                            c.delete_generation(&delete, &before, now).await.unwrap()
+                        }
+                    }),
+            )
+            .await;
+            let mut left = 0;
+            for (put, deleted) in puts.iter().zip(&results) {
+                let g = &put.generation;
+                let live = c.live_object(&g.bucket_id, &g.key).await.unwrap();
+                assert_eq!(live.is_none(), *deleted, "{}", g.key);
+                left += usize::from(live.is_some());
+            }
+            assert!(left > 0, "round {round}: every copy of {ring} is gone");
+            assert!(left < puts.len(), "round {round}: no move went through");
+        }
+    }
+}
+
+#[tokio::test]
+async fn s5_a_move_and_the_writes_of_both_its_keys_have_one_order() {
+    let Some(c) = catalogue() else { return };
+    let buckets = [bucket(&c, 1).await, bucket(&c, 2).await];
+    let mut refused = [0; 2];
+    for round in 0..16u8 {
+        let base = 1 + round * 8;
+        let source = put(&buckets[0], &format!("from-{round}"), base);
+        let copied = put(&buckets[1], &format!("to-{round}"), base + 1);
+        assert!(publish(&c, &source, None).await && publish(&c, &copied, None).await);
+        let copy = completed_by(&c, &copied, base).await;
+        // The same bytes again, on the source or on the copy.
+        let side = usize::from(round % 2);
+        let mut rewrite = put(
+            &buckets[side],
+            [&source, &copied][side].generation.key.as_str(),
+            base + 2,
+        );
+        rewrite.generation.etag = [&source, &copied][side].generation.etag.clone();
+        let now = NOW.plus_ms(10_000);
+        let delete = move_of(&source, &copy);
+        let deletes = join_all((0..C - 1).map(|i| {
+            let (c, delete) = (&c, &delete);
+            async move {
+                let before = GenerationId::mint(now, [i + 1; 8]);
+                c.delete_generation(delete, &before, now).await.unwrap()
+            }
+        }));
+        let (deleted, rewritten) = tokio::join!(deletes, publish(&c, &rewrite, None));
+        let deleted = deleted.iter().filter(|d| **d).count();
+        assert!(deleted <= 1, "round {round}: deleted {deleted} times");
+        refused[side] += usize::from(deleted == 0);
+
+        let g = &source.generation;
+        let live = c.live_object(&g.bucket_id, &g.key).await.unwrap();
+        let live = live.map(|(g, _)| g.id);
+        let state = c.generation_delete_state(&delete).await.unwrap();
+        assert_eq!(state.deleted.is_some(), deleted == 1, "round {round}");
+        assert_eq!(state.live, live, "round {round}");
+        match (side, deleted) {
+            // A rewrite of the source outlives the move, or was refused
+            // because it sorts below the delete.
+            (0, 1) => assert!(live.is_none() && !rewritten, "round {round}"),
+            (0, _) => assert_eq!(live.as_ref(), Some(&rewrite.generation.id)),
+            (_, 1) => assert!(live.is_none(), "round {round}"),
+            (_, _) => {
+                assert_eq!(live.as_ref(), Some(&source.generation.id));
+                assert!(rewritten && !state.copied, "round {round}");
+            }
+        }
+        assert_eq!(state.unrecorded, deleted == 1, "round {round}");
+    }
+    println!(
+        "refused by a rewrite of the source {}, of the copy {}",
+        refused[0], refused[1]
+    );
+}

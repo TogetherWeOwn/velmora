@@ -635,6 +635,78 @@ async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
     assert!(refused > 5, "{refused} deletes met the replacement");
 }
 
+/// A console moves a file between two buckets with links alone: the copy
+/// is an upload, and the last link deletes the source while it stands.
+#[tokio::test]
+async fn a_presigned_move_deletes_its_source_only_while_the_copy_stands() {
+    use base64::Engine;
+    for copy_replaced in [true, false] {
+        let rig = rig_with_selected(NoNntp, config_with_customer());
+        tenant(&rig, TENANT).await;
+        let files = rig.bucket_owned("files", true, TENANT).await;
+        let archive = rig.bucket_owned("archive", true, TENANT).await;
+        let unused = rig.bucket_owned("unused", true, TENANT).await;
+        let write = |bucket, fields: Value| {
+            let rig = &rig;
+            async move { link(&issue_as(rig, CONFIRMED, bucket, fields).await) }
+        };
+        let put = write(&files, json!({"op": "PutObject", "key": "a"})).await;
+        send_link(&rig, &put, Method::Put, &[], b"moved")
+            .await
+            .expect(200);
+        let read = redeem(&rig, &link(&issue(&rig, TENANT, &files, "a").await)).await;
+        let generation = read.expect(200).header("x-velmora-generation").unwrap();
+
+        let fields = json!({"op": "CreateMultipart", "key": "b"});
+        let create = write(&archive, fields).await;
+        let created = send_link(&rig, &create, Method::Post, &[], b"").await;
+        let id = created.expect(200).values("UploadId").remove(0);
+        let fields = json!({"op": "UploadPart", "key": "b", "part_number": 1, "upload_id": id});
+        let part = write(&archive, fields).await;
+        let sent = send_link(&rig, &part, Method::Put, &[], b"moved").await;
+        let etag = sent.expect(200).header("etag").unwrap().to_owned();
+        let fields = json!({"op": "CompleteMultipart", "key": "b", "upload_id": id});
+        let complete = write(&archive, fields).await;
+        let xml = complete_xml(&etag);
+        send_link(&rig, &complete, Method::Post, &[], xml.as_bytes())
+            .await
+            .expect(200);
+        rig.bridge.clock.advance_ms(1000);
+        if copy_replaced {
+            let again = write(&archive, json!({"op": "PutObject", "key": "b"})).await;
+            send_link(&rig, &again, Method::Put, &[], b"moved")
+                .await
+                .expect(200);
+        }
+
+        let delete = |bucket: &str| {
+            let body = format!(
+                "<Delete><Object><Key>a</Key><Generation>{generation}</Generation><WhileCopied>\
+                 <Bucket>{bucket}</Bucket><Key>b</Key><UploadId>{id}</UploadId></WhileCopied>\
+                 </Object></Delete>"
+            );
+            let (rig, files) = (&rig, &files);
+            async move {
+                let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(&body).0);
+                let url = issue_as(rig, CONFIRMED, files, json!({"op": "DeleteObjects"})).await;
+                let headers = [("content-md5", md5.as_str())];
+                send_link(rig, &link(&url), Method::Post, &headers, body.as_bytes()).await
+            }
+        };
+        // Owned by the tenant, but no link was ever issued for it.
+        let ungranted = delete(&unused.name).await;
+        assert_eq!(ungranted.expect(200).values("Code"), ["AccessDenied"]);
+        let answer = delete(&archive.name).await;
+        let codes = answer.expect(200).values("Code");
+        let kept = rig.live(&files, "a").await.is_some();
+        if copy_replaced {
+            assert_eq!((codes, kept), (vec!["DestinationChanged".into()], true));
+        } else {
+            assert_eq!((codes, kept), (vec![], false));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_bucket_moved_after_lookup_cannot_receive_an_internal_grant() {
     let rig = rig_with_selected(NoNntp, config_with_customer());

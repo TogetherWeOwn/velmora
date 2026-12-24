@@ -8,7 +8,7 @@
 //! | Blob key | Record | Written |
 //! |---|---|---|
 //! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
-//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch |
+//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch; for a delete of one generation after it, before the answer |
 //! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST; a plan that replaces another, before its release |
 //! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
 //!
@@ -55,7 +55,9 @@
 //!
 //! - **Record before commit.** The catalogue publishes a generation
 //!   only against a [`Recorded`], and only [`write_generation`] makes
-//!   one, after the record is stored.
+//!   one, after the record is stored. A delete of one generation is the
+//!   exception ([`Catalog::delete_generation`]): its record comes after
+//!   the batch, so that a refused one has none.
 //! - **No delete removes a record.** [`BlobStore::delete`] refuses every
 //!   key under `m/`, in the store adapter itself. The one way to remove
 //!   a record is [`discard_generation`], and it takes an

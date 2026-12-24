@@ -147,9 +147,9 @@ fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
 
     let few = format!("<Delete>{}</Delete>", "<a></a>".repeat(5));
     assert_eq!(malformed(&few), ErrorCode::InvalidRequest);
-    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(4002));
+    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(7002));
     assert_eq!(malformed(&unknown), ErrorCode::MalformedXML);
-    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(2001));
+    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(3501));
     assert_eq!(malformed(&nested), ErrorCode::MalformedXML);
     let three = format!(
         "<Delete>{}</Delete>",

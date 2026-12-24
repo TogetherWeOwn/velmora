@@ -14,7 +14,38 @@ pub struct DeleteRequest {
     /// The `ETag` of each entry as sent, parallel to `keys`. The caller
     /// must hold the delete of the key to it or refuse the request.
     pub etags: Vec<Option<String>>,
+    /// The `Generation` of each entry as sent, parallel to `keys`, held as
+    /// `etags` is: the one object, not another with the same bytes.
+    pub generations: Vec<Option<String>>,
+    /// The `WhileCopied` of each entry, parallel to `keys`: only beside a
+    /// `Generation`, and the delete is held to it as well.
+    pub copies: Vec<Option<CopiedTo>>,
     pub quiet: bool,
+}
+
+/// The object a completed multipart upload left at one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiedTo {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: String,
+}
+
+/// `Bucket`, `Key`, `UploadId`: each once, in that order, none empty.
+fn copied_to(node: &Node) -> Result<CopiedTo> {
+    node.container()?;
+    let [bucket, key, upload_id] = node.children.as_slice() else {
+        return Err(ErrorCode::InvalidRequest);
+    };
+    let field = |node: &Node, name: &str| match node.leaf()? {
+        text if node.name == name && !text.is_empty() => Ok(text.to_owned()),
+        _ => Err(ErrorCode::InvalidRequest),
+    };
+    Ok(CopiedTo {
+        bucket: field(bucket, "Bucket")?,
+        key: field(key, "Key")?,
+        upload_id: field(upload_id, "UploadId")?,
+    })
 }
 
 pub(super) struct Node {
@@ -54,18 +85,26 @@ pub(super) fn xml_char(c: char) -> bool {
 /// tiny elements would otherwise build a tree many times its own size
 /// before any count of its entries is taken.
 pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Node> {
-    read_tree(bytes, max_bytes, max_nodes, false)
+    read_tree(bytes, max_bytes, max_nodes, MAX_DEPTH, false)
 }
+
+const MAX_DEPTH: usize = 3;
 
 pub(super) fn tree_expanding_empty(
     bytes: &[u8],
     max_bytes: usize,
     max_nodes: usize,
 ) -> Result<Node> {
-    read_tree(bytes, max_bytes, max_nodes, true)
+    read_tree(bytes, max_bytes, max_nodes, MAX_DEPTH, true)
 }
 
-fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: bool) -> Result<Node> {
+fn read_tree(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    expand_empty: bool,
+) -> Result<Node> {
     if bytes.len() > max_bytes {
         return Err(ErrorCode::InvalidRequest);
     }
@@ -78,7 +117,7 @@ fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: boo
     loop {
         match reader.read_event().map_err(|_| ErrorCode::MalformedXML)? {
             Event::Start(e) => {
-                if stack.len() >= 3 || (stack.is_empty() && root.is_some()) {
+                if stack.len() >= max_depth || (stack.is_empty() && root.is_some()) {
                     return Err(ErrorCode::MalformedXML);
                 }
                 nodes += 1;
@@ -198,10 +237,14 @@ fn read_tree(bytes: &[u8], max_bytes: usize, max_nodes: usize, expand_empty: boo
 }
 
 pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<DeleteRequest> {
-    let root = tree(
+    // The longest entry has seven elements: itself, `Key`, `Generation`,
+    // `WhileCopied` and its three. Those three are at depth four.
+    let root = read_tree(
         bytes,
         policy.limits.control_xml_bytes,
-        4 * maximum.min(1000) + 2,
+        7 * maximum.min(1000) + 2,
+        4,
+        false,
     )?;
     if root.name != "Delete" {
         return Err(ErrorCode::MalformedXML);
@@ -211,6 +254,8 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     let mut keys = Vec::new();
     let mut version_ids = Vec::new();
     let mut etags = Vec::new();
+    let mut generations = Vec::new();
+    let mut copies = Vec::new();
     for node in root.children {
         match node.name.as_str() {
             "Quiet" if quiet.is_none() => {
@@ -232,19 +277,29 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
                 let mut key = None;
                 let mut version_id = None;
                 let mut etag = None;
+                let mut generation = None;
+                let mut copy = None;
                 for field in &node.children {
                     match field.name.as_str() {
                         "Key" if key.is_none() => key = Some(field.leaf()?),
                         "VersionId" if version_id.is_none() => version_id = Some(field.leaf()?),
                         "ETag" if etag.is_none() => etag = Some(field.leaf()?),
+                        "Generation" if generation.is_none() => generation = Some(field.leaf()?),
+                        "WhileCopied" if copy.is_none() => copy = Some(copied_to(field)?),
                         _ => return Err(ErrorCode::InvalidRequest),
                     }
                 }
                 let key = key
                     .filter(|k| !k.is_empty())
                     .ok_or(ErrorCode::InvalidRequest)?;
-                if version_id == Some("") {
+                if version_id == Some("") || generation == Some("") {
                     return Err(ErrorCode::InvalidArgument);
+                }
+                if copy.is_some() && generation.is_none() {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                if generation.is_some() && (etag.is_some() || version_id.is_some()) {
+                    return Err(ErrorCode::NotImplemented);
                 }
                 if keys.len() >= maximum.min(1000) {
                     return Err(ErrorCode::MalformedXML);
@@ -252,6 +307,8 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
                 keys.push(key.to_owned());
                 version_ids.push(version_id.map(str::to_owned));
                 etags.push(etag.map(str::to_owned));
+                generations.push(generation.map(str::to_owned));
+                copies.push(copy);
             }
             _ => return Err(ErrorCode::InvalidRequest),
         }
@@ -263,6 +320,8 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
         keys,
         version_ids,
         etags,
+        generations,
+        copies,
         quiet: quiet.unwrap_or(false),
     })
 }

@@ -265,10 +265,15 @@ async fn full_get_is_served_in_sub_ranges_with_the_same_headers() {
     let one = front(&plain, &plain_signer, "big", &[]).await;
     assert!(matches!(one.body, RespBody::Stream(_)));
     assert_eq!(one.status, 200);
+    // Two objects, so what names the one or its time is not the same.
+    let own = ["last-modified", "x-amz-request-id", "x-velmora-generation"];
+    for headers in [&headers, &one.headers] {
+        assert!(header(headers, "x-velmora-generation").is_some());
+    }
     let strip = |h: Vec<(String, String)>| {
         sorted(
             h.into_iter()
-                .filter(|(n, _)| n != "last-modified" && n != "x-amz-request-id")
+                .filter(|(n, _)| !own.contains(&n.as_str()))
                 .collect(),
         )
     };

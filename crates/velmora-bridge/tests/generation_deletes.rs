@@ -612,7 +612,11 @@ async fn a_change_at_any_point_of_a_move_never_loses_the_file() {
                     break;
                 };
                 stops += 1;
-                change(&s, bucket, key, what).await;
+                let standing = s.kept();
+                // Once the source is gone there is none left to copy.
+                if what != Change::Retitled || key == TO || standing {
+                    change(&s, bucket, key, what).await;
+                }
                 rig.trip().disarm();
                 let answer = outcome(&request.await);
 
@@ -622,14 +626,16 @@ async fn a_change_at_any_point_of_a_move_never_loses_the_file() {
                     (_, Change::Deleted) => "NoSuchKey",
                     _ => "PreconditionFailed",
                 };
-                if answer != "Deleted" {
-                    assert_eq!(answer, expected, "{at}");
-                    refused += 1;
-                }
+                // A change that came before the delete refuses it.
+                let expected = if standing { expected } else { "Deleted" };
+                assert_eq!(answer, expected, "{at}");
+                refused += usize::from(standing);
                 if key == TO {
-                    assert_eq!(s.kept(), answer != "Deleted", "{at}");
-                } else if what != Change::Deleted {
-                    get(rig, &s.signer, FROM).await.expect(200);
+                    assert_eq!(s.kept(), standing, "{at}");
+                } else if what == Change::ReplacedBySameBytes || answer != "Deleted" {
+                    let gone = what == Change::Deleted;
+                    let status = if gone { 404 } else { 200 };
+                    get(rig, &s.signer, FROM).await.expect(status);
                 }
                 assert_eq!(unrecorded(rig), 0, "{at}");
                 let before = live(rig);
@@ -676,7 +682,7 @@ async fn crash(s: &Scene, n: u64, crash: Crash) -> Option<Option<String>> {
 async fn a_rebuild_after_a_crash_deletes_nothing_the_catalogue_kept() {
     for how in [Crash::Gone, Crash::Failed, Crash::Unanswered] {
         for refused in [false, true] {
-            let mut stops = 0;
+            let (mut stops, mut deleted) = (0, 0);
             for n in 0.. {
                 let s = copied(OTHER).await;
                 if refused {
@@ -689,6 +695,7 @@ async fn a_rebuild_after_a_crash_deletes_nothing_the_catalogue_kept() {
                 let what = format!("{how:?} at call {n}, refused: {refused}, {answer:?}");
                 let kept = s.kept();
                 assert!(kept || !refused, "{what}");
+                deleted += usize::from(!kept);
                 rebuild(&s.rig).await;
                 if kept {
                     assert!(s.kept(), "{what}: the rebuild deleted the source");
@@ -698,6 +705,7 @@ async fn a_rebuild_after_a_crash_deletes_nothing_the_catalogue_kept() {
                 }
             }
             assert!(stops > 2, "{how:?}: {stops} calls");
+            assert_eq!(deleted > 0, !refused, "{how:?}: {deleted} of {stops}");
         }
     }
 }
@@ -722,7 +730,8 @@ async fn a_delete_sent_again_after_a_crash_is_on_record() {
             rebuild(&s.rig).await;
             assert_eq!(live(&s.rig), before, "{what}: rebuilt");
         }
-        assert!(unrecorded_seen > 0, "{how:?}: never between the two");
+        // One failure is made good by the request itself.
+        assert_eq!(unrecorded_seen > 0, how == Crash::Gone, "{how:?}");
     }
 }
 

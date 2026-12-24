@@ -223,6 +223,20 @@ impl GenerationId {
     }
 }
 
+/// `len` lowercase hexadecimal digits, as every id is minted with.
+fn hex_digits(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl GenerationId {
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s.strip_prefix("g_")?, 29).then(|| GenerationId(s.to_owned()))
+    }
+}
+
 impl ExtentId {
     pub fn mint(rand: [u8; 13]) -> Self {
         let mut s = String::with_capacity(28);
@@ -254,6 +268,11 @@ impl UploadId {
         let mut s = String::with_capacity(32);
         push_hex(&mut s, &rand);
         UploadId(s)
+    }
+
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s, 32).then(|| UploadId(s.to_owned()))
     }
 }
 
@@ -1123,6 +1142,38 @@ impl Precondition {
             (Precondition::Etag(_), Some(_)) => Err(PreconditionError::Failed),
         }
     }
+}
+
+/// A delete of one generation and no other. With `copy` it is the end of
+/// a move: held as well to the object that upload left at its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDelete {
+    pub bucket: BucketId,
+    pub key: String,
+    pub generation: GenerationId,
+    pub copy: Option<CompletedCopy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedCopy {
+    pub bucket: BucketId,
+    pub key: String,
+    pub upload: UploadId,
+}
+
+/// What one read of the catalogue says about a [`GenerationDelete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDeleteState {
+    /// The upload is completed and its generation is the live object of
+    /// its key. True where the delete names no copy.
+    pub copied: bool,
+    pub live: Option<GenerationId>,
+    /// The live generation or the floor of the key, the later of the two.
+    pub newest: Option<GenerationId>,
+    /// The tombstone the generation was deleted under, and when.
+    pub deleted: Option<(GenerationId, UnixMs)>,
+    /// The key carries the mark of a record that may be missing.
+    pub unrecorded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

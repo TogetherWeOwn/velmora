@@ -1532,6 +1532,11 @@ npx wrangler d1 execute <db> --remote --command \
   "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
 ```
 
+A delete of a `Generation` (DeleteObjects) that ended after its batch and
+before its tombstone was stored leaves the same mark. The object is
+deleted in the catalogue and not in the records. Settling the key as
+below stores a record above it.
+
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
 has no object). The parts of that key's upload go with the pass after
@@ -1788,6 +1793,9 @@ restores the object. While the bucket is `Suspended`, the replay puts
 a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
+A key of DeleteObjects with a `Generation` has no such residual: it is
+answered `NotImplemented`, and its tombstone is stored only after its
+batch deleted the object.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are

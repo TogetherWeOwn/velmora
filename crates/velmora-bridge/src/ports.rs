@@ -28,6 +28,7 @@ use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
     ScrubRun, ScrubState, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -1478,6 +1479,29 @@ pub trait Catalog {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool>;
+    /// Whether the catalogue can hold a delete to one generation. Without
+    /// it such a delete is refused, never weakened to another condition.
+    fn generation_deletes_enabled(&self) -> bool {
+        false
+    }
+    async fn generation_delete_state(
+        &self,
+        _delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// Deletes the generation under the tombstone id `before`, in one batch
+    /// that holds every condition of `delete`. `false` = nothing changed.
+    /// Unlike the deletes above it runs before its tombstone is stored: it
+    /// leaves the mark of [`Self::unpublished_floor`] until the caller has.
+    async fn delete_generation(
+        &self,
+        _delete: &GenerationDelete,
+        _before: &GenerationId,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>>;
     /// [`Self::raise_floor`] for the tombstone of every `(key, id)`, in
     /// one batch: all floors are raised or, on an error, none.

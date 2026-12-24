@@ -16,7 +16,8 @@
 //! A DeleteObject with `If-Match` takes [`delete_key_if`]: it deletes
 //! only the object the condition names, which the batch that deletes
 //! checks itself, and answers `412` or `404` otherwise. So does a key of
-//! a DeleteObjects body with an `ETag`, as the answer of that key. Any
+//! a DeleteObjects body with an `ETag`, as the answer of that key. A key
+//! with a `Generation` goes through [`super::generation_delete`]. Any
 //! other condition on a DeleteObjects is `501` before a key is deleted.
 //!
 //! On a bucket with versioning configured (PostgreSQL catalogue only),
@@ -31,13 +32,16 @@ use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use velmora::rng::{FillRandom, SystemRng};
-use velmora_s3_proto::mutation::{delete_result_versions, parse_delete, DeleteOutcome};
+use velmora_s3_proto::mutation::{
+    delete_result_versions, parse_delete, DeleteOutcome, DeleteRequest,
+};
 use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidator};
 
 use super::common::{
     authenticate_observed, catalog_error, conditional_gate, if_match, internal, mutation_gate,
     policy_with, precondition_error, restore_gate, s3_error, signed_host, writes_refused,
 };
+use super::generation_delete::{delete_generation, destinations, Destinations, Hold};
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::keepalive::Deferred;
 use crate::metrics::RequestObservation;
@@ -59,7 +63,7 @@ const DELETE_CHUNKS: usize = 4;
 const DELETE_CONCURRENCY: usize = 6;
 
 #[derive(Clone, Copy)]
-enum DeleteError {
+pub(super) enum DeleteError {
     Internal,
     Refused,
     Busy,
@@ -67,6 +71,10 @@ enum DeleteError {
     Unmet(PreconditionError),
     /// A condition on a bucket with versioning configured.
     Unsupported,
+    /// The copy a delete was held to is not the object of its key.
+    Uncopied,
+    /// The bucket of that copy is not one the request may read.
+    Denied,
 }
 
 impl From<PreconditionError> for DeleteError {
@@ -93,6 +101,8 @@ impl DeleteError {
             DeleteError::Busy => s3_error(ErrorCode::SlowDown),
             DeleteError::Unmet(e) => precondition_error(*e),
             DeleteError::Unsupported => S3Response::not_implemented(),
+            DeleteError::Uncopied => precondition_error(PreconditionError::Failed),
+            DeleteError::Denied => s3_error(ErrorCode::AccessDenied),
         }
     }
 
@@ -123,6 +133,14 @@ impl DeleteError {
                 code: "NotImplemented",
                 message: "A header or operation you provided implies functionality that is \
                           not implemented.",
+            },
+            DeleteError::Uncopied => DeleteOutcome::Failed {
+                code: "DestinationChanged",
+                message: "The object the upload left at the destination is not there any more.",
+            },
+            DeleteError::Denied => DeleteOutcome::Failed {
+                code: "AccessDenied",
+                message: "Access Denied.",
             },
         }
     }
@@ -734,7 +752,7 @@ fn delete_chunks<'k, 'a>(keys: &'k [&'a str]) -> Vec<&'k [&'a str]> {
 
 const DELETE_ATTEMPTS: usize = 4;
 
-const CONDITIONAL_ATTEMPTS: u32 = 4;
+pub(super) const CONDITIONAL_ATTEMPTS: u32 = 4;
 
 /// Deletes `key` if its live object meets `condition` (`If-Match`), for
 /// a request that is authorized to write the bucket and passed the gate.
@@ -896,7 +914,8 @@ async fn delete_many<
     drop(body);
     let versions = bridge.catalog.bucket_versioning_enabled();
     if !versions && request.version_ids.iter().any(Option::is_some) {
-        return Err(if request.etags.iter().any(Option::is_some) {
+        let held = request.etags.iter().chain(&request.generations);
+        return Err(if held.flatten().next().is_some() {
             S3Response::not_implemented()
         } else {
             s3_error(ErrorCode::InvalidRequest)
@@ -914,7 +933,13 @@ async fn delete_many<
     drop(charge);
 
     let versioned = status.is_some() || request.version_ids.iter().any(Option::is_some);
-    let conditions = conditions(&request.keys, &request.etags, versioned)?;
+    if !bridge.catalog.generation_deletes_enabled()
+        && request.generations.iter().any(Option::is_some)
+    {
+        return Err(S3Response::not_implemented());
+    }
+    let conditions = conditions(&request, &bucket.name, versioned)?;
+    let destinations = destinations(bridge, &authed, bucket, &conditions).await?;
     let keys = Rc::new(request.keys);
     let quiet = request.quiet;
     let version_ids = Rc::new(request.version_ids);
@@ -925,7 +950,7 @@ async fn delete_many<
             let outcomes = if versioned {
                 delete_versions(&bridge, &bucket, &keys, &version_ids, status).await
             } else {
-                delete_keys(&bridge, &bucket, &keys, &conditions).await
+                delete_keys(&bridge, &bucket, &keys, &conditions, &destinations).await
             };
             delete_document(&keys, &version_ids, &outcomes, quiet)
         }
@@ -942,21 +967,29 @@ async fn delete_many<
 }
 
 /// The condition of each entry, or `501` for the whole request when one
-/// cannot be honoured: an ETag `If-Match` does not take either, any ETag
-/// beside versions, or a key that is named under two conditions.
+/// cannot be honoured: an ETag `If-Match` does not take either, any
+/// condition beside versions, or a key that is named under two of them.
+/// A malformed generation or copy is `400`, also for the whole request.
 fn conditions(
-    keys: &[String],
-    etags: &[Option<String>],
+    request: &DeleteRequest,
+    bucket: &str,
     versioned: bool,
-) -> Result<Vec<Option<Precondition>>, S3Response> {
-    let conditions = etags
-        .iter()
-        .map(|etag| etag.as_deref().map(if_match).transpose())
+) -> Result<Vec<Option<Hold>>, S3Response> {
+    let keys = &request.keys;
+    let conditions = (keys.iter().zip(&request.etags))
+        .zip(request.generations.iter().zip(&request.copies))
+        .map(
+            |((key, etag), (generation, copy))| match (etag, generation) {
+                (Some(etag), _) => Ok(Some(Hold::Object(if_match(etag)?))),
+                (None, Some(id)) => Hold::generation((bucket, key), id, copy.as_ref()).map(Some),
+                (None, None) => Ok(None),
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
     if versioned && conditions.iter().any(Option::is_some) {
         return Err(S3Response::not_implemented());
     }
-    let mut first: HashMap<&str, &Option<Precondition>> = HashMap::new();
+    let mut first: HashMap<&str, &Option<Hold>> = HashMap::new();
     for (key, condition) in keys.iter().zip(&conditions) {
         if *first.entry(key).or_insert(condition) != condition {
             return Err(S3Response::not_implemented());
@@ -971,7 +1004,8 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     keys: &[String],
-    conditions: &[Option<Precondition>],
+    conditions: &[Option<Hold>],
+    destinations: &Destinations,
 ) -> Vec<DeleteOutcome> {
     // Every key is deleted as a DeleteObject deletes it, once: a key
     // that is named again gets the answer of its first mention, so the
@@ -979,7 +1013,7 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
     // deletes of this request are at work on one key. The answers come
     // back in request order.
     let mut first: HashMap<&str, usize> = HashMap::new();
-    let mut distinct: Vec<(&str, Option<&Precondition>)> = Vec::new();
+    let mut distinct: Vec<(&str, Option<&Hold>)> = Vec::new();
     let slots: Vec<usize> = keys
         .iter()
         .zip(conditions)
@@ -1015,7 +1049,14 @@ async fn delete_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: 
         .await;
     let deleted_if: Vec<(usize, Result<(), DeleteError>)> = stream::iter(held)
         .map(|(place, key, condition)| async move {
-            (place, delete_key_if(bridge, bucket, key, condition).await)
+            let result = match condition {
+                Hold::Object(condition) => delete_key_if(bridge, bucket, key, condition).await,
+                Hold::Generation(id, copy) => {
+                    let copy = copy.as_ref().map(|copy| (copy, destinations));
+                    delete_generation(bridge, bucket, key, id, copy).await
+                }
+            };
+            (place, result)
         })
         .buffered(DELETE_CONCURRENCY)
         .collect()

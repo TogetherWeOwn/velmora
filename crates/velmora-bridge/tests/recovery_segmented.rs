@@ -61,7 +61,7 @@ fn replay_rows(rig: &Rig, but_the_scrubs: bool) -> String {
                          lease_owner, lease_until, cursor, last_error, updated_at, sent_at"
                 .to_owned(),
             "extents" if but_the_scrubs => columns_but(rig, "extents", &SCRUBS),
-            "generations" if but_the_scrubs => columns_but(rig, "generations", &VERSIONING),
+            "generations" if but_the_scrubs => columns_but(rig, "generations", &LATER),
             _ => "*".to_owned(),
         };
         for row in rig
@@ -85,7 +85,7 @@ const SCRUBS: [&str; 4] = [
     "scrub_next_at",
 ];
 
-const VERSIONING: [&str; 2] = ["versioned", "delete_marker"];
+const LATER: [&str; 3] = ["versioned", "delete_marker", "deleted_by"];
 
 fn columns_but(rig: &Rig, table: &str, but: &[&str]) -> String {
     let db = &rig.bridge.catalog.sql.inner;
@@ -308,7 +308,8 @@ async fn default_replay_preserves_main_reports_and_catalogue_bytes() {
             .sql
             .inner
             .fixture_query_now(
-                "SELECT COUNT(*) FROM generations WHERE versioned <> 0 OR delete_marker <> 0",
+                "SELECT COUNT(*) FROM generations WHERE versioned <> 0 OR delete_marker <> 0 \
+                 OR deleted_by IS NOT NULL",
                 &[],
             )
             .unwrap()[0][0],

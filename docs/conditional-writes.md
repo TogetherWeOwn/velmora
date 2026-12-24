@@ -24,7 +24,9 @@ Everything else is `501 NotImplemented`. A condition is never ignored:
 - any of these headers on CreateMultipartUpload, UploadPart,
   AbortMultipartUpload and DeleteObjects;
 - `LastModifiedTime` or `Size` on a key of a DeleteObjects document. Its
-  `ETag` is understood, see [DeleteObjects](#deleteobjects).
+  `ETag` is understood, see [DeleteObjects](#deleteobjects), and so is
+  its `Generation`, see
+  [Deleting one generation](#deleting-one-generation).
 
 The conditions of a copy on its source (`x-amz-copy-source-if-*`) are
 separate headers and not part of this.
@@ -36,7 +38,8 @@ separate headers and not part of this.
 - A write that is refused leaves no published generation, no object
   row and no recovery record: a replay of the recovery records does not
   bring it back. A refused DeleteObject leaves no tombstone that deletes
-  anything.
+  anything, and a refused delete of a `Generation` leaves no tombstone
+  at all.
 - A write whose condition does not hold when it is first looked at
   leaves nothing at all. One that loses its key during the request
   (a race) can leave the internal marker of the newest id of the key
@@ -128,6 +131,75 @@ work on them makes about 100 catalogue calls and 1,000 store calls (before: abou
 key that keeps meeting newer writes ends as `SlowDown` after four
 tries, as before.
 
+### Deleting one generation
+
+An ETag says what an object holds, not which object it is: the same bytes
+stored again, with other headers, have the same ETag. A client that moves
+a file (copies it, then deletes the source) with an ETag alone can
+delete such a new source, or delete the last copy after the destination
+was replaced or deleted. `Generation` and `WhileCopied` close both.
+They are extensions of Velmora, not of S3.
+
+GET and HEAD of an object answer `x-velmora-generation`: the id of the
+object that was read, new for every write. A browser reads it only when
+the CORS rule of the bucket lists it in `ExposeHeaders`. It goes back in
+DeleteObjects, the elements in this order:
+
+```xml
+<Object>
+  <Key>old/name.txt</Key>
+  <Generation>g_…</Generation>
+  <WhileCopied>
+    <Bucket>photos</Bucket>
+    <Key>new/name.txt</Key>
+    <UploadId>…</UploadId>
+  </WhileCopied>
+</Object>
+```
+
+`WhileCopied` names the multipart upload that made the copy. The key is
+deleted only while that upload's own object is the current one at that
+bucket and key. Both sides are judged in the one database batch that
+deletes the source, so no write can come between. An empty object can
+be moved too: its upload has one empty part.
+
+Answers per key, the first that applies:
+
+| Code | Meaning |
+| --- | --- |
+| `AccessDenied` | the access key may not use the destination bucket, or there is no such bucket; the two are not told apart |
+| `DestinationChanged` | the object of that upload is not the current one at that bucket and key: it was replaced or deleted, or the upload is unknown, open, or of another bucket or key |
+| `NoSuchKey` | the source has no object |
+| `PreconditionFailed` | the source is another object by now |
+| `SlowDown`, `ServiceUnavailable`, `InternalError` | send the request again, see below |
+
+For the whole request, with no key deleted:
+
+- `400` when an id is malformed, an element is empty, missing, unknown or
+  out of order, `WhileCopied` stands without `Generation`, or it names
+  the key itself as the copy. A document over 2 MiB is refused as
+  well: 1,000 keys with a copy fit while each key has up to about 800
+  bytes, and 800 keys do at the longest key length.
+- `501 NotImplemented` when a `Generation` stands beside an `ETag` or a
+  `VersionId`, one key has two different conditions, versioning is
+  configured on the source or the destination bucket, or the catalogue
+  is D1. A catalogue that cannot do this sends no
+  `x-velmora-generation` either, so a client can tell beforehand.
+
+The order of the record and the catalogue differs from every other
+delete: the batch comes first, the tombstone after it, the answer last.
+A delete that is refused, or that ends before its batch, therefore has no
+record that a rebuild could apply. The batch marks the key
+(`key_floors.unpublished`) and keeps the id of the tombstone it owes.
+
+- A request that ends between the two is not answered, or answered
+  `InternalError`. The source is gone and a rebuild from the records
+  brings it back: nothing is lost. The same request sent again stores the
+  owed tombstone and is answered `NoSuchKey`.
+- After a rebuild from the recovery records the uploads are not known
+  any more: a move begun before it is answered `DestinationChanged`,
+  and its source stays.
+
 ### The answer of a long DeleteObjects
 
 The tombstone puts take time: a request of 1,000 keys can take longer
@@ -173,4 +245,5 @@ So DeleteObjects answers the way S3 does for long operations:
   not answered at all, may
   have deleted nothing now and still take effect when the catalogue is
   rebuilt from the recovery records: the outcome of such a delete is not
-  known until it is sent again and answered.
+  known until it is sent again and answered. A delete of a `Generation`
+  is the exception: it cannot take effect later.
