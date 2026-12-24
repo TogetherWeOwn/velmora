@@ -17,7 +17,7 @@ BREAKS = {
     "gates-overcount-a-pool": (
         "src/gate.rs",
         "        let low = total - max.min(total);\n",
-        "        let low = 0;\n",
+        "        let low = 0u32;\n",
     ),
     "single-sync-loses-the-count": (
         "src/pg/batch.rs",
@@ -35,25 +35,77 @@ BREAKS = {
         "    let class = error::classify(code, constraint);\n",
         "    let _ = constraint;\n    let class = error::statement_failed();\n",
     ),
-    "none-time-each-statement": (
-        "tests/pg_transport_diff.rs",
-        """                let (pipelined, single_sync) = pg.compare_transports(&stmts, collect_rows).await;
+    "none-gate-internals": (
+        "src/gate.rs",
+        """        self.record
+            .seized
+            .get(&p.part_name())
+            .is_some_and(|n| *n >= p.count(0..p.max_conns))
 """,
-        """                let started = std::time::Instant::now();
-                let (pipelined, single_sync) = pg.compare_transports(&stmts, collect_rows).await;
-                println!(
-                    "TIMING {:.3} {:?} {variant} | {}",
-                    started.elapsed().as_secs_f64(),
-                    std::thread::current().id(),
-                    sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(150).collect::<String>()
-                );
+        """        let all = p.count(0..p.max_conns);
+        match self.record.seized.get(&p.part_name()) {
+            Some(seized) => all <= *seized,
+            None => false,
+        }
+""",
+        """            for n in q.slots() {
+                let place = at.saturating_add(n);
+                all += u32::from(place >= low);
+                for_jobs += u32::from(place >= low && place < job_end);
+            }
+""",
+        """            let (first, end) = (low.saturating_sub(at), job_end.saturating_sub(at));
+            let mine: Vec<u32> = q.slots().filter(|n| *n >= first).collect();
+            all += mine.len() as u32;
+            for_jobs += mine.iter().filter(|n| **n < end).count() as u32;
+""",
+    ),
+    "none-single-sync-internals": (
+        "src/pg/batch.rs",
+        """    "SET LOCAL lock_timeout = '2s'",
+    "SET LOCAL statement_timeout = '20s'",
+""",
+        """    "SET LOCAL statement_timeout = '20s'",
+    "SET LOCAL lock_timeout = '2s'",
+""",
+        """    replies.truncate(prelude + n);
+    Ok(replies
+        .drain(prelude..)
+        .zip(prepared)
+        .map(|(reply, p)| Reply {
+            rows: reply.rows,
+            changed: Some(if p.statement.select {
+                0
+            } else {
+                reply.rows_affected
+            }),
+            tag: Some(reply.tag),
+        })
+        .collect())
+""",
+        """    replies.pop();
+    let mut own = Vec::with_capacity(n);
+    for (reply, p) in replies.split_off(prelude).into_iter().zip(prepared) {
+        let changed = match p.statement.select {
+            true => 0,
+            false => reply.rows_affected,
+        };
+        own.push(Reply {
+            rows: reply.rows,
+            changed: Some(changed),
+            tag: Some(reply.tag),
+        });
+    }
+    Ok(own)
 """,
     ),
 }
 
-name, old, new = BREAKS[sys.argv[1]]
+name, *edits = BREAKS[sys.argv[1]]
 path = SRC / name
 text = path.read_text()
-if text.count(old) != 1:
-    sys.exit(f"{name}: the text to break is there {text.count(old)} times")
-path.write_text(text.replace(old, new))
+for old, new in zip(edits[::2], edits[1::2], strict=True):
+    if text.count(old) != 1:
+        sys.exit(f"{name}: the text to change is there {text.count(old)} times")
+    text = text.replace(old, new)
+path.write_text(text)

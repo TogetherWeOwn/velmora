@@ -1,5 +1,6 @@
 # Control for #573. Never merged. Each job breaks the product code in its own
-# checkout and expects the old and the new version of a test to fail on it.
+# checkout and expects the old and the new version of a test to fail on it. The
+# none-* jobs change internals only and expect the new version to pass.
 name: CI
 
 on:
@@ -33,7 +34,10 @@ jobs:
           - break: single-sync-hides-the-error-class
             file: pg_transport_diff
             test: both_transports_return_the_same_for_every_manifest_statement
-          - break: none-time-each-statement
+          - break: none-gate-internals
+            file: gate_permits
+            test: slot_rows_and_several_gates_keep_the_limits_together
+          - break: none-single-sync-internals
             file: pg_transport_diff
             test: both_transports_return_the_same_for_every_manifest_statement
     env:
@@ -81,19 +85,18 @@ jobs:
         env:
           PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           if [[ $FILE == pg_transport_diff ]]; then export VELMORA_TEST_PG_URL="$PG_URL"; fi
           versions=("$FILE" "${FILE}_before")
-          expected=FAILED
-          if [[ $BREAK == none-* ]]; then versions=("$FILE"); expected=ok; fi
+          expected="FAILED. 0 passed; 1 failed"
+          if [[ $BREAK == none-* ]]; then versions=("$FILE"); expected="ok. 1 passed; 0 failed"; fi
           wrong=0
           for version in "${versions[@]}"; do
             SECONDS=0
             cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --test "$version" "$TEST" -- --exact --nocapture > "$RUNNER_TEMP/out" 2>&1
             code=$?
-            grep -E '^TIMING' "$RUNNER_TEMP/out" | sort -t' ' -k2 -rn | head -40
-            grep -vE '^TIMING' "$RUNNER_TEMP/out" | cut -c1-400 | grep -E 'panicked|comparisons differ|kinds |a slot twice|test result|\.\.\. |, alone|before an error' | head -8
+            cut -c1-400 "$RUNNER_TEMP/out" | grep -E 'panicked|comparisons differ|kinds |a slot twice|test result|\.\.\. |, alone|before an error' | head -8
             if grep -q "test result: $expected" "$RUNNER_TEMP/out"; then verdict=as-expected; else verdict=UNEXPECTED; wrong=1; tail -40 "$RUNNER_TEMP/out" | cut -c1-400; fi
-            echo "VERDICT break=$BREAK version=$version exit=$code expected=$expected $verdict seconds=$SECONDS"
+            echo "VERDICT break=$BREAK version=$version exit=$code expected=\"$expected\" $verdict seconds=$SECONDS"
           done
           exit "$wrong"
