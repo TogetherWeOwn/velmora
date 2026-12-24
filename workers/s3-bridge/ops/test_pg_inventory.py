@@ -18,10 +18,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 OPS = Path(__file__).resolve().parent
 sys.path.insert(0, str(OPS))
@@ -1298,6 +1301,54 @@ class Catalogue(unittest.TestCase):
         # A row that names nothing: the closing counts differ, so nothing is compared.
         psql(f'SET session_replication_role = replica; DELETE FROM "{self.schema}".access_keys;')
         self.assertEqual(both(), 1)
+
+    def connection(self, name, **changes):
+        """The kofra_ro connection file with other values."""
+        rows = dict(line.split("=", 1) for line in (self.tmp / "kofra_ro.env").read_text().splitlines())
+        path = self.tmp / name
+        path.write_text("".join(f"{k}={v}\n" for k, v in {**rows, **changes}.items()))
+        path.chmod(0o600)
+        return path
+
+    def test_a_silent_server_costs_little_more_than_psql_s_own_wait(self):
+        if native_inventory.find_engine() is None:
+            self.skipTest("velmora-inventory is not built")
+        tcp, unix = socket.create_server(("127.0.0.1", 0)), socket.socket(socket.AF_UNIX)
+        self.addCleanup(tcp.close)
+        self.addCleanup(unix.close)
+        port = str(tcp.getsockname()[1])
+        unix.bind(str(self.tmp / f".s.PGSQL.{port}"))
+        unix.listen()  # The kernel accepts for both listeners; nobody ever answers.
+        for name, changes in {"tcp": {"PGHOST": "127.0.0.1"}, "unix": {"PGHOST": str(self.tmp)},
+                              "tls": {"PGHOST": "127.0.0.1", "PGSSLMODE": "verify-full", "PGSSLROOTCERT": "/none"}}.items():
+            with self.subTest(name):
+                env = self.connection(f"{name}.env", PGPORT=port, PGCONNECT_TIMEOUT="2", **changes)
+                runs, took = [], []
+                for engine in ("python", ""):
+                    with unittest.mock.patch.dict(os.environ, VELMORA_INVENTORY_ENGINE=engine):
+                        start = time.monotonic()
+                        runs.append(self.run_tool(env=env, refused=True))
+                        took.append(time.monotonic() - start)
+                self.assertEqual(runs, [(1, None)] * 2)
+                self.assertLess(took[1] - took[0], 1.8, took)
+
+    def test_a_long_query_is_not_cut_by_the_login_limit(self):
+        engine = native_inventory.find_engine()
+        if engine is None:
+            self.skipTest("velmora-inventory is not built")
+        self.run_tool()  # Writes the inputs.
+        env = self.connection("short.env", PGCONNECT_TIMEOUT="1")
+        holder = subprocess.Popen(["psql", "-X", "-qAt"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                  env=libpq_env(PGUSER="kofra_migrate"))
+        self.addCleanup(holder.communicate)
+        holder.stdin.write(f'BEGIN; LOCK TABLE "{self.schema}".extents; SELECT 1;\nSELECT pg_sleep(2.5); COMMIT;\n')
+        holder.stdin.flush()
+        self.assertEqual(holder.stdout.readline(), "1\n")
+        start = time.monotonic()
+        run = subprocess.run([engine, "--pg-env", str(env), "--ledger", str(self.tmp / "ledger.jsonl"),
+                              "--records", str(self.tmp / "records.jsonl")], capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertGreater(time.monotonic() - start, 2)
 
     def test_without_complete_recovery_evidence_nothing_is_compared(self):
         """No listing, a cut listing, an old one or a head it cannot verify: unknown, never a match."""

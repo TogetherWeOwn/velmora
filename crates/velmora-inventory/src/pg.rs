@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -251,6 +251,22 @@ fn build_tls_connector(
     Ok(MakeTlsConnector::new(tls))
 }
 
+/// The most this reader waits for one login, whatever PGCONNECT_TIMEOUT allows.
+const SETUP_CAP: Duration = Duration::from_secs(2);
+
+/// When a connection opened now must have reached its first ReadyForQuery.
+///
+/// A refusal here sends the comparison to psql, which then waits its own full PGCONNECT_TIMEOUT.
+/// Half of it, and at most `SETUP_CAP`, keeps a silent server from doubling the wait. 0 means no
+/// limit in psql, and values past its integer range are errors there: psql handles both.
+fn setup_deadline(cfg: &PgConfig) -> Result<Instant, Failure> {
+    require(
+        (1..=i32::MAX as u64).contains(&cfg.connect_timeout),
+        "the native reader needs a positive PGCONNECT_TIMEOUT",
+    )?;
+    Ok(Instant::now() + (Duration::from_secs(cfg.connect_timeout) / 2).min(SETUP_CAP))
+}
+
 async fn connect_pg(cfg: &PgConfig) -> Result<Client, Failure> {
     let mut pg = Config::new();
     pg.host(&cfg.host);
@@ -260,7 +276,6 @@ async fn connect_pg(cfg: &PgConfig) -> Result<Client, Failure> {
     if let Some(ref pw) = cfg.password {
         pg.password(pw);
     }
-    pg.connect_timeout(Duration::from_secs(cfg.connect_timeout));
 
     let mode = cfg
         .sslmode
@@ -670,7 +685,7 @@ fn drain_small_wire(conn: &mut PgWireConn) -> Result<SmallRaw, Failure> {
 }
 
 fn attach_wire_snapshot(cfg: &PgConfig, snap_id: &str) -> Result<PgWireConn, Failure> {
-    let mut c = match PgWireConn::connect(cfg) {
+    let mut c = match PgWireConn::connect(cfg, setup_deadline(cfg)?) {
         Ok(c) => c,
         Err(WireError::Fatal(e)) => return Err(e),
         Err(WireError::Fallback) => return Err(fail("catalogue read failed (wire auth mismatch)")),
@@ -749,8 +764,12 @@ fn merge_article_parts(
     Ok(out)
 }
 
-fn fetch_raw_buffers_wire(cfg: &PgConfig, use_parallel: bool) -> Result<PgRawBuffers, WireError> {
-    let mut c1 = PgWireConn::connect(cfg)?;
+fn fetch_raw_buffers_wire(
+    cfg: &PgConfig,
+    use_parallel: bool,
+    deadline: Instant,
+) -> Result<PgRawBuffers, WireError> {
+    let mut c1 = PgWireConn::connect(cfg, deadline)?;
     let begin = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL search_path TO \"{}\";",
         cfg.schema
@@ -988,13 +1007,16 @@ async fn drain_small_tables(client: &Client) -> Result<SmallRaw, Failure> {
     })
 }
 
-fn fetch_raw_buffers_tokio(cfg: &PgConfig) -> Result<PgRawBuffers, Failure> {
+fn fetch_raw_buffers_tokio(cfg: &PgConfig, deadline: Instant) -> Result<PgRawBuffers, Failure> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| fail("catalogue read failed (runtime init)"))?;
-    rt.block_on(async {
-        let client = connect_pg(cfg).await?;
+    let raw = rt.block_on(async {
+        // The limit of tokio-postgres covers only the socket: this one also covers TLS and login.
+        let client = tokio::time::timeout_at(deadline.into(), connect_pg(cfg))
+            .await
+            .map_err(|_| fail("catalogue read failed (login timed out)"))??;
         let begin = format!(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL search_path TO \"{}\";",
             cfg.schema
@@ -1028,13 +1050,18 @@ fn fetch_raw_buffers_tokio(cfg: &PgConfig) -> Result<PgRawBuffers, Failure> {
             open_uploads: s.open_uploads,
             cleanup: s.cleanup,
         })
-    })
+    });
+    // Dropping the runtime would wait for a name lookup that outlived the deadline.
+    rt.shutdown_background();
+    raw
 }
 
 pub fn fetch_raw_buffers(cfg: &PgConfig, use_parallel: bool) -> Result<PgRawBuffers, Failure> {
-    match fetch_raw_buffers_wire(cfg, use_parallel) {
+    // One deadline for both: the second reader continues the first one's login.
+    let deadline = setup_deadline(cfg)?;
+    match fetch_raw_buffers_wire(cfg, use_parallel, deadline) {
         Ok(raw) => Ok(raw),
-        Err(WireError::Fallback) => fetch_raw_buffers_tokio(cfg),
+        Err(WireError::Fallback) => fetch_raw_buffers_tokio(cfg, deadline),
         Err(WireError::Fatal(e)) => Err(e),
     }
 }

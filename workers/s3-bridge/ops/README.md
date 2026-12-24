@@ -4011,14 +4011,38 @@ python3 ops/pg_inventory.py --pg-env <kofra_ro.env> --ledger <ledger.jsonl> \
 A native engine makes this faster and is optional. Build it once per
 checkout with `cargo build --locked --release -p velmora-inventory`;
 `pg_inventory.py` then finds it in `target/release`, or at
-`VELMORA_INVENTORY_BIN`. It uses the engine's report only after the
-engine proves that it was built from this checkout and finished this
-run. Otherwise, and for every refusal, Python does the comparison, and
-a note on stderr names an engine that was present but not used. Set
-`VELMORA_INVENTORY_ENGINE=python` to leave the engine out. A change to
-`pg_inventory.py` or `pg_catalog.py` turns it off until its port is
-checked and `PORTED_RULES` in `crates/velmora-inventory/src/attest.rs`
-is updated. Verified TLS needs `PGSSLROOTCERT` for the native engine.
+`VELMORA_INVENTORY_BIN`. Set `VELMORA_INVENTORY_ENGINE=python` to leave
+it out. Its report counts only after it proves that it was built from
+this checkout and finished this run. Python does the comparison in
+every other case:
+
+- An engine that is present but cannot run, is another program or an old
+  build, or does not finish its report: one note on stderr says so.
+- An engine that runs and refuses (exit 1): nothing says so. Stdout,
+  stderr and exit are what Python alone gives; the run only takes
+  longer. It refuses inputs Python refuses, and also what it leaves to
+  psql: a login it cannot finish, verify-full TLS without
+  `PGSSLROOTCERT` or with `~/.postgresql/root.crl`, and a
+  `PGCONNECT_TIMEOUT` of 0.
+
+The engine gives each login, from name lookup to the server's first
+ready message, half of `PGCONNECT_TIMEOUT` and at most 2 s. psql then
+gets its own full `PGCONNECT_TIMEOUT`. So a server that accepts and never
+answers costs up to 2 s more than without the engine. Large inputs open
+further connections after the first; if only those hang, it is up to 4 s
+and the time already spent. Queries have no limit, as in psql.
+
+Rebuild the engine after a change to any of these, or it is left out
+with a note:
+
+- the root `Cargo.toml` or `Cargo.lock`, so any change of a dependency
+  or a workspace setting, even for another crate;
+- `Cargo.toml`, `build.rs` or `src/` of `crates/velmora-inventory`;
+- `Cargo.toml` or `src/` of `vendor/tokio-postgres-0.7.18`.
+
+After a change to `pg_inventory.py` or `pg_catalog.py` a rebuild is not
+enough: check the port, set `PORTED_RULES` in
+`crates/velmora-inventory/src/attest.rs`, then rebuild.
 
 Inputs, all private to the operator, cut in this order:
 

@@ -3,10 +3,11 @@ use crate::types::{fail, Failure};
 use native_tls::{Certificate, Protocol, TlsConnector, TlsStream};
 use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub enum WireError {
     Fallback,
@@ -19,20 +20,101 @@ impl From<Failure> for WireError {
     }
 }
 
-enum Transport {
+enum Stream {
     #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+}
+
+/// A socket whose every read and write ends at `deadline` while one is set. It sits below TLS, so
+/// the deadline also covers the handshake, however slowly the peer sends.
+struct Socket {
+    stream: Stream,
+    deadline: Option<Instant>,
+}
+
+impl Socket {
+    /// Lets the next call block only until the deadline.
+    fn arm(&self, deadline: Instant) -> io::Result<()> {
+        let left = Some(time_left(deadline)?);
+        match &self.stream {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_read_timeout(left).and(s.set_write_timeout(left)),
+            Stream::Tcp(s) => s.set_read_timeout(left).and(s.set_write_timeout(left)),
+        }
+    }
+
+    /// Setup is over: a query may take as long as it needs, as in psql.
+    fn unbounded(&mut self) -> io::Result<()> {
+        self.deadline = None;
+        match &self.stream {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_read_timeout(None).and(s.set_write_timeout(None)),
+            Stream::Tcp(s) => s.set_read_timeout(None).and(s.set_write_timeout(None)),
+        }
+    }
+}
+
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+impl Read for Socket {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.arm(deadline)?;
+        }
+        match &mut self.stream {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.read(buf),
+            Stream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Socket {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            self.arm(deadline)?;
+        }
+        match &mut self.stream {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.write(buf),
+            Stream::Tcp(s) => s.write(buf),
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Transport {
+    Plain(Socket),
+    Tls(Box<TlsStream<Socket>>),
+}
+
+impl Transport {
+    fn unbounded(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Plain(s) => s.unbounded(),
+            Transport::Tls(s) => s.get_mut().unbounded(),
+        }
+    }
 }
 
 impl Read for Transport {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            #[cfg(unix)]
-            Transport::Unix(s) => s.read(buf),
-            Transport::Tcp(s) => s.read(buf),
+            Transport::Plain(s) => s.read(buf),
             Transport::Tls(s) => s.read(buf),
         }
     }
@@ -42,9 +124,7 @@ impl Write for Transport {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            #[cfg(unix)]
-            Transport::Unix(s) => s.write(buf),
-            Transport::Tcp(s) => s.write(buf),
+            Transport::Plain(s) => s.write(buf),
             Transport::Tls(s) => s.write(buf),
         }
     }
@@ -52,48 +132,71 @@ impl Write for Transport {
     #[inline]
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            #[cfg(unix)]
-            Transport::Unix(s) => s.flush(),
-            Transport::Tcp(s) => s.flush(),
+            Transport::Plain(s) => s.flush(),
             Transport::Tls(s) => s.flush(),
         }
     }
 }
 
-fn open_transport(cfg: &PgConfig) -> Result<Transport, WireError> {
+/// The host's addresses. A lookup has no timeout of its own, so one that outlasts the deadline is
+/// left behind on its thread; the process ends soon after.
+fn resolve(host: &str, port: u16, deadline: Instant) -> Option<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    let (tx, rx) = mpsc::channel();
+    let host = host.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send((host.as_str(), port).to_socket_addrs().map(Vec::from_iter));
+    });
+    rx.recv_timeout(time_left(deadline).ok()?).ok()?.ok()
+}
+
+fn open_transport(cfg: &PgConfig, deadline: Instant) -> Result<Transport, WireError> {
+    let no_connection = || fail("catalogue read failed (connect error)");
     if cfg.host.starts_with('/') {
         #[cfg(unix)]
         {
-            let sock = format!("{}/.s.PGSQL.{}", cfg.host, cfg.port);
-            let s = UnixStream::connect(&sock)
-                .map_err(|_| fail("catalogue read failed (connect error)"))?;
-            return Ok(Transport::Unix(s));
+            let path = format!("{}/.s.PGSQL.{}", cfg.host, cfg.port);
+            // UnixStream::connect blocks without limit while the server's backlog is full.
+            let stream = (|| {
+                let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+                s.connect_timeout(&socket2::SockAddr::unix(path)?, time_left(deadline)?)?;
+                io::Result::Ok(UnixStream::from(s))
+            })()
+            .map_err(|_| no_connection())?;
+            return Ok(Transport::Plain(Socket {
+                stream: Stream::Unix(stream),
+                deadline: Some(deadline),
+            }));
         }
         #[cfg(not(unix))]
         return Err(WireError::Fallback);
     }
 
-    let timeout = Duration::from_secs(cfg.connect_timeout);
-    let addrs: Vec<_> = (cfg.host.as_str(), cfg.port)
-        .to_socket_addrs()
-        .map_err(|_| fail("catalogue read failed (connect error)"))?
-        .collect();
-    let mut tcp = None;
-    for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, timeout) {
-            tcp = Some(s);
+    let mut stream = None;
+    for addr in resolve(&cfg.host, cfg.port, deadline).ok_or_else(no_connection)? {
+        let left = time_left(deadline).map_err(|_| no_connection())?;
+        if let Ok(s) = TcpStream::connect_timeout(&addr, left) {
+            stream = Some(s);
             break;
         }
     }
-    let mut tcp = tcp.ok_or_else(|| fail("catalogue read failed (connect error)"))?;
-    let _ = tcp.set_nodelay(true);
+    let stream = stream.ok_or_else(no_connection)?;
+    let _ = stream.set_nodelay(true);
+    // As psql, so that a server that vanishes during a long query is noticed.
+    let _ = socket2::SockRef::from(&stream).set_keepalive(true);
+    let mut tcp = Socket {
+        stream: Stream::Tcp(stream),
+        deadline: Some(deadline),
+    };
 
     let mode = cfg.sslmode.as_deref().unwrap_or("prefer");
     if !matches!(mode, "disable" | "prefer" | "allow" | "verify-full") {
         return Err(fail("unsupported PGSSLMODE").into());
     }
     if mode != "verify-full" {
-        return Ok(Transport::Tcp(tcp));
+        return Ok(Transport::Plain(tcp));
     }
 
     // PostgreSQL SSLRequest message: length 8, code 80877103.
@@ -152,8 +255,9 @@ pub struct PgWireConn {
 }
 
 impl PgWireConn {
-    pub fn connect(cfg: &PgConfig) -> Result<Self, WireError> {
-        let mut io = open_transport(cfg)?;
+    /// Connects and logs in, up to the server's first ReadyForQuery, before `deadline`.
+    pub fn connect(cfg: &PgConfig, deadline: Instant) -> Result<Self, WireError> {
+        let mut io = open_transport(cfg, deadline)?;
         let mut body = Vec::with_capacity(128);
         body.extend_from_slice(&196608u32.to_be_bytes());
         body.extend_from_slice(b"user\0");
@@ -175,6 +279,9 @@ impl PgWireConn {
             end: 0,
         };
         conn.authenticate(cfg)?;
+        conn.io
+            .unbounded()
+            .map_err(|_| fail("catalogue read failed (socket setup)"))?;
         Ok(conn)
     }
 

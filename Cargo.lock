@@ -2642,6 +2642,7 @@ dependencies = [
  "log",
  "memchr",
  "native-tls",
+ "openssl",
  "postgres-native-tls",
  "postgres-protocol",
  "rayon",
@@ -2649,6 +2650,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-postgres",
 ]
