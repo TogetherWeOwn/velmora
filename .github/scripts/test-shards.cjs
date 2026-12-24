@@ -2,7 +2,7 @@
 // Prints the cargo flags that select the test targets of one shard of a CI job.
 const { execFileSync } = require("node:child_process");
 
-// Seconds a test file adds to its job, compile and run, from the CI runs of 2026-12-23.
+// Seconds a test file adds to its job, compile and run, from CI runs of 2026-12-23 and 24.
 // They only balance the shards: a file with no entry, or a wrong one, still runs in one shard.
 const native = {
   scrub: 150, recovery: 90, hot_tier: 64, sliced_parts: 45, recovery_copy: 45,
@@ -11,9 +11,9 @@ const native = {
   nntp_verify_light: 13, jobs: 12, nntp_release_invariant: 12, rs_parity: 11, service_get: 11,
 };
 const postgres = {
-  scrub: 330, hot_tier: 156, pg_transport_diff: 120, sql_objects: 72, conditional_writes: 71,
-  gate_permits: 60, recovery: 54, delete_objects_batch: 53, jobs: 50, intent_sweep: 42,
-  pg_usage_counters: 40, recovery_copy: 36, pg_w1_transport: 34, recovery_segment_boundary: 32,
+  scrub: 365, pg_transport_diff: 330, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
+  recovery: 54, delete_objects_batch: 53, jobs: 50, intent_sweep: 42,
+  pg_usage_counters: 55, recovery_copy: 36, pg_w1_transport: 34, recovery_segment_boundary: 32,
   recovery_segmented: 31, sql_permits: 27, sql_read: 25, service_list: 25, sliced_parts: 22,
   gc_orphans: 20, sliced_put: 19, slice: 16, sql_publish: 16, pg_single_sync: 14, usage: 14,
   service_get: 13, sql_outbox: 10, nntp_verify_light: 10,
