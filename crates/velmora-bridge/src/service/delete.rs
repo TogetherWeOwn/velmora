@@ -896,7 +896,11 @@ async fn delete_many<
     drop(body);
     let versions = bridge.catalog.bucket_versioning_enabled();
     if !versions && request.version_ids.iter().any(Option::is_some) {
-        return Err(s3_error(ErrorCode::InvalidRequest));
+        return Err(if request.etags.iter().any(Option::is_some) {
+            S3Response::not_implemented()
+        } else {
+            s3_error(ErrorCode::InvalidRequest)
+        });
     }
     let status = if versions {
         bridge

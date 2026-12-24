@@ -634,6 +634,10 @@ async fn a_catalogue_without_versioning_does_not_serve_it() {
     let body = delete_body(&[("k", Some("null"))]);
     let resp = delete_objects(&rig, &signer, &body).await;
     assert_eq!(resp.status, 400, "{}", resp.text());
+    let held =
+        b"<Delete><Object><Key>k</Key><VersionId>null</VersionId><ETag>*</ETag></Object></Delete>";
+    let resp = delete_objects(&rig, &signer, held).await;
+    assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"x");
     delete(&rig, &signer, "k", &[]).await.expect(204);
     let gone = get(&rig, &signer, "k", &[]).await;
