@@ -3,10 +3,14 @@ use velmora::par2::creator::{
     slice_size_for_article_payload, CreatedSet, Par2Creator,
 };
 use velmora::par2::gf16;
-use velmora::par2::RecoverySet;
+use velmora::par2::{BlockSize, RecoverySet};
 
 const FILENAME: &[u8] = b"par2-create-test.bin";
-const SLICE: u64 = 1024;
+const SLICE_BYTES: u64 = 1024;
+
+fn block_size(bytes: u64) -> BlockSize {
+    BlockSize::new(bytes).unwrap()
+}
 
 fn pseudorandom(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed;
@@ -54,10 +58,22 @@ fn reassemble(recovered: &[(u32, Vec<u8>)], present: &[(u32, Vec<u8>)], len: usi
 
 #[test]
 fn slice_size_rounds_article_payload_down_to_128() {
-    assert_eq!(slice_size_for_article_payload(721_072).unwrap(), 721_024);
-    assert_eq!(slice_size_for_article_payload(128).unwrap(), 128);
-    assert_eq!(slice_size_for_article_payload(129).unwrap(), 128);
-    assert_eq!(slice_size_for_article_payload(256).unwrap(), 256);
+    assert_eq!(
+        slice_size_for_article_payload(721_072).unwrap(),
+        block_size(721_024)
+    );
+    assert_eq!(
+        slice_size_for_article_payload(128).unwrap(),
+        block_size(128)
+    );
+    assert_eq!(
+        slice_size_for_article_payload(129).unwrap(),
+        block_size(128)
+    );
+    assert_eq!(
+        slice_size_for_article_payload(256).unwrap(),
+        block_size(256)
+    );
     assert!(slice_size_for_article_payload(127).is_err());
     assert!(slice_size_for_article_payload(0).is_err());
 }
@@ -72,16 +88,17 @@ fn redundancy_is_ten_percent_rounded_up_minimum_one() {
     assert_eq!(recovery_slice_count(46).unwrap(), 5);
     assert_eq!(recovery_slice_count(140).unwrap(), 14);
     assert!(recovery_slice_count(0).is_err());
-    assert_eq!(data_slice_count(10_000, 1024), 10);
-    assert_eq!(data_slice_count(1024, 1024), 1);
-    assert_eq!(data_slice_count(1025, 1024), 2);
+    assert_eq!(data_slice_count(10_000, block_size(1024)), 10);
+    assert_eq!(data_slice_count(1024, block_size(1024)), 1);
+    assert_eq!(data_slice_count(1025, block_size(1024)), 2);
 }
 
 #[test]
 fn created_set_parses_verifies_and_pins_layout() {
+    let slice = block_size(SLICE_BYTES);
     let data = pseudorandom(10_000, 0x51ab_3c7d_29e1_04f5);
-    let set = create_single_file(FILENAME, &data, SLICE).unwrap();
-    assert_eq!(set.block_size, SLICE);
+    let set = create_single_file(FILENAME, &data, slice).unwrap();
+    assert_eq!(set.block_size, slice);
     assert_eq!(set.data_slices, 10);
     assert_eq!(set.recovery_slices, 1);
     assert_eq!(set.packets.len(), 4);
@@ -89,11 +106,11 @@ fn created_set_parses_verifies_and_pins_layout() {
     let pairs = set.recovery_pairs();
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0].0, 0);
-    assert_eq!(pairs[0].1.len(), SLICE as usize);
+    assert_eq!(pairs[0].1.len(), slice.as_usize());
 
     let parsed = RecoverySet::parse(&set.bytes()).expect("created set parses");
     assert_eq!(parsed.set_id, set.set_id);
-    assert_eq!(parsed.block_size, SLICE);
+    assert_eq!(parsed.block_size, slice);
     assert_eq!(parsed.recovery_blocks, 1);
     let name = std::str::from_utf8(FILENAME).unwrap();
     parsed.verify(name, &data).expect("created bytes verify");
@@ -113,10 +130,11 @@ fn exponent_zero_slice_is_xor_parity() {
     // Interop-critical property: exponent 0 uses factor 1 for every input,
     // so the slice must equal the XOR of all (padded) data slices whatever
     // the field tables do.
+    let slice = block_size(SLICE_BYTES);
     let data = pseudorandom(5_000, 0x1234_5678_9abc_def1);
-    let set = create_single_file(FILENAME, &data, SLICE).unwrap();
-    let slices = data_slices_padded(&data, SLICE as usize);
-    let mut parity = vec![0u8; SLICE as usize];
+    let set = create_single_file(FILENAME, &data, slice).unwrap();
+    let slices = data_slices_padded(&data, slice.as_usize());
+    let mut parity = vec![0u8; slice.as_usize()];
     for s in &slices {
         for (p, b) in parity.iter_mut().zip(s.iter()) {
             *p ^= *b;
@@ -128,10 +146,11 @@ fn exponent_zero_slice_is_xor_parity() {
 #[test]
 fn chunked_push_matches_one_shot() {
     let data = pseudorandom(100_000, 0xdead_beef_cafe_1234);
-    let reference = create_single_file(FILENAME, &data, 4096).unwrap();
+    let slice = block_size(4096);
+    let reference = create_single_file(FILENAME, &data, slice).unwrap();
     for chunk_size in [1usize, 7, 1000, 4096, 65536] {
         let total = data.len() as u64;
-        let mut creator = Par2Creator::new(FILENAME, total, 4096).unwrap();
+        let mut creator = Par2Creator::new(FILENAME, total, slice).unwrap();
         for chunk in data.chunks(chunk_size) {
             creator.push(chunk).unwrap();
         }
@@ -146,24 +165,25 @@ fn chunked_push_matches_one_shot() {
 
 #[test]
 fn creator_rejects_bad_inputs() {
+    let slice = block_size(SLICE_BYTES);
     let data = pseudorandom(3000, 99);
-    assert!(create_single_file(FILENAME, &[], SLICE).is_err());
-    assert!(Par2Creator::new(FILENAME, 3000, 0).is_err());
-    assert!(Par2Creator::new(FILENAME, 3000, 1002).is_err());
-    assert!(Par2Creator::new(FILENAME, 3000, 1000).is_ok());
-    assert!(Par2Creator::new(FILENAME, 3000, 1 << 29).is_err());
-    assert!(Par2Creator::new(FILENAME, 321 * (1 << 20), 1 << 20).is_err());
-    assert!(Par2Creator::new(FILENAME, 300 * (1 << 20), 1 << 20).is_ok());
-    assert!(Par2Creator::new(b"", 3000, SLICE).is_err());
-    assert!(Par2Creator::new(b"\0\0\0\0", 3000, SLICE).is_err());
-    assert!(Par2Creator::new(b"\0lead.bin", 3000, SLICE).is_err());
-    assert!(Par2Creator::new(b"trail.bin\0\0", 3000, SLICE).is_err());
-    let mut c = Par2Creator::new(FILENAME, 100, SLICE).unwrap();
+    assert!(create_single_file(FILENAME, &[], slice).is_err());
+    assert!(BlockSize::new(0).is_err());
+    assert!(BlockSize::new(1002).is_err());
+    assert!(Par2Creator::new(FILENAME, 3000, block_size(1000)).is_ok());
+    assert!(BlockSize::new(1 << 29).is_err());
+    assert!(Par2Creator::new(FILENAME, 321 * (1 << 20), block_size(1 << 20)).is_err());
+    assert!(Par2Creator::new(FILENAME, 300 * (1 << 20), block_size(1 << 20)).is_ok());
+    assert!(Par2Creator::new(b"", 3000, slice).is_err());
+    assert!(Par2Creator::new(b"\0\0\0\0", 3000, slice).is_err());
+    assert!(Par2Creator::new(b"\0lead.bin", 3000, slice).is_err());
+    assert!(Par2Creator::new(b"trail.bin\0\0", 3000, slice).is_err());
+    let mut c = Par2Creator::new(FILENAME, 100, slice).unwrap();
     assert!(c.push(&data[..101]).is_err());
-    let mut c = Par2Creator::new(FILENAME, 3000, SLICE).unwrap();
+    let mut c = Par2Creator::new(FILENAME, 3000, slice).unwrap();
     c.push(&data[..1000]).unwrap();
     assert!(c.finish().is_err());
-    let mut c = Par2Creator::new(FILENAME, 3000, SLICE).unwrap();
+    let mut c = Par2Creator::new(FILENAME, 3000, slice).unwrap();
     c.push(&data[..2999]).unwrap();
     c.push(&data[2999..3000]).unwrap();
     assert!(c.finish().is_ok());
@@ -263,11 +283,12 @@ fn input_bases_rejects_impossible_counts() {
 }
 
 fn roundtrip(data_len: usize, slice: u64, erase: &[u32], seed: u64) {
+    let slice_size = block_size(slice);
     let data = pseudorandom(data_len, seed);
-    let set: CreatedSet = create_single_file(FILENAME, &data, slice).unwrap();
-    let (present, _) = erase_slices(&data, slice as usize, erase);
+    let set: CreatedSet = create_single_file(FILENAME, &data, slice_size).unwrap();
+    let (present, _) = erase_slices(&data, slice_size.as_usize(), erase);
     let recovered = recover_slices(
-        slice as usize,
+        slice_size,
         set.data_slices as usize,
         &present,
         &set.recovery_pairs(),
@@ -303,10 +324,10 @@ fn roundtrip_multi_slice_loss_up_to_redundancy() {
 
 #[test]
 fn multi_slice_recovery_reuses_rhs_with_nonzero_exponents_and_reordered_present() {
-    let slice = 128;
-    let data = pseudorandom(40 * slice - 7, 0x1234_5678_9abc_def1);
-    let set = create_single_file(FILENAME, &data, slice as u64).unwrap();
-    let (mut present, original) = erase_slices(&data, slice, &[0, 12, 39]);
+    let slice = block_size(128);
+    let data = pseudorandom(40 * slice.as_usize() - 7, 0x1234_5678_9abc_def1);
+    let set = create_single_file(FILENAME, &data, slice).unwrap();
+    let (mut present, original) = erase_slices(&data, slice.as_usize(), &[0, 12, 39]);
     present.reverse();
     let recovery = set.recovery_pairs();
     let recovered = recover_slices(slice, 40, &present, &recovery[1..]).unwrap();
@@ -323,7 +344,7 @@ fn multi_slice_recovery_reuses_rhs_with_nonzero_exponents_and_reordered_present(
 #[test]
 fn roundtrip_corrupt_then_erase_mirrors_production_flow() {
     let data = pseudorandom(20_000, 0x00fe_e1de_adbe_ef42);
-    let slice = 2048u64;
+    let slice = block_size(2048);
     let set = create_single_file(FILENAME, &data, slice).unwrap();
     let name = std::str::from_utf8(FILENAME).unwrap();
     let parsed = RecoverySet::parse(&set.bytes()).unwrap();
@@ -333,10 +354,10 @@ fn roundtrip_corrupt_then_erase_mirrors_production_flow() {
     damaged[5001] ^= 0x01;
     assert!(parsed.verify(name, &damaged).is_err());
 
-    let corrupt_slice = 5000 / slice as usize;
-    let (present, _) = erase_slices(&data, slice as usize, &[corrupt_slice as u32]);
+    let corrupt_slice = 5000 / slice.as_usize();
+    let (present, _) = erase_slices(&data, slice.as_usize(), &[corrupt_slice as u32]);
     let recovered = recover_slices(
-        slice as usize,
+        slice,
         set.data_slices as usize,
         &present,
         &set.recovery_pairs(),
@@ -349,12 +370,13 @@ fn roundtrip_corrupt_then_erase_mirrors_production_flow() {
 
 #[test]
 fn loss_beyond_redundancy_fails() {
+    let slice = block_size(4096);
     let data = pseudorandom(100_000, 0x1111_2222_3333_4444);
-    let set = create_single_file(FILENAME, &data, 4096).unwrap();
+    let set = create_single_file(FILENAME, &data, slice).unwrap();
     assert_eq!(set.recovery_slices, 3);
-    let (present, _) = erase_slices(&data, 4096, &[0, 1, 2, 3]);
+    let (present, _) = erase_slices(&data, slice.as_usize(), &[0, 1, 2, 3]);
     assert!(recover_slices(
-        4096,
+        slice,
         set.data_slices as usize,
         &present,
         &set.recovery_pairs(),
@@ -364,8 +386,8 @@ fn loss_beyond_redundancy_fails() {
 
 #[test]
 fn recover_slices_rejects_absurd_matrix_geometry() {
-    let recovery: Vec<(u16, Vec<u8>)> = (0..20_000).map(|i| (i as u16, vec![0u8; 2])).collect();
-    assert!(recover_slices(2, 20_000, &[], &recovery).is_err());
+    let recovery: Vec<(u16, Vec<u8>)> = (0..20_000).map(|i| (i as u16, vec![0u8; 4])).collect();
+    assert!(recover_slices(block_size(4), 20_000, &[], &recovery).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -407,7 +429,7 @@ fn interop_repair_with_reference_binary_when_available() {
     };
 
     let data = pseudorandom(100_000, 0x5555_6666_7777_8888);
-    let slice = 4096u64;
+    let slice = block_size(4096);
     let set = create_single_file(FILENAME, &data, slice).unwrap();
     let name = std::str::from_utf8(FILENAME).unwrap();
 
@@ -430,8 +452,8 @@ fn interop_repair_with_reference_binary_when_available() {
     fs::write(scratch.join("set.par2"), set.bytes()).unwrap();
     let mut staged = data.clone();
     for i in [4usize, 17, 20] {
-        let start = i * slice as usize;
-        let end = (start + slice as usize).min(staged.len());
+        let start = i * slice.as_usize();
+        let end = (start + slice.as_usize()).min(staged.len());
         staged[start..end].fill(0);
     }
     fs::write(scratch.join("par2-create-test.bin"), &staged).unwrap();

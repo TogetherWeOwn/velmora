@@ -1,5 +1,5 @@
 use velmora::error::Error;
-use velmora::par2::{RecoverySet, RecoverySetBuilder};
+use velmora::par2::{BlockSize, RecoverySet, RecoverySetBuilder};
 
 const NAME: &str = "track.flac";
 const DATA: &[u8] = b"0123456789abcdef0123456789";
@@ -100,11 +100,6 @@ fn assert_malformed<T: std::fmt::Debug>(result: Result<T, Error>, context: &str)
 fn invalid_metadata(case: &str) -> (RecoverySet, &str) {
     match case {
         "unknown" => (Fixture::healthy().parse(), "unknown.flac"),
-        "zero" => {
-            let mut set = Fixture::healthy().parse();
-            set.block_size = 0;
-            (set, NAME)
-        }
         "empty" => (
             Fixture::new(NAME.as_bytes(), NAME.as_bytes(), 0).parse(),
             NAME,
@@ -148,11 +143,17 @@ taxonomy_case!(
     unknown_file_precheck_is_malformed,
     "unknown"
 );
-taxonomy_case!(
-    zero_block_verify_is_malformed,
-    zero_block_precheck_is_malformed,
-    "zero"
-);
+#[test]
+fn zero_block_size_is_unrepresentable_and_rejected_as_malformed() {
+    assert_malformed(BlockSize::new(0), "zero BlockSize::new");
+    let id = file_id(NAME.as_bytes());
+    let mut main = 0u64.to_le_bytes().to_vec();
+    main.extend_from_slice(&1u32.to_le_bytes());
+    main.extend_from_slice(&id);
+    let set_id = md5::compute(&main).0;
+    let bytes = packet(set_id, b"Main", &main);
+    assert_malformed(RecoverySet::parse(&bytes), "zero Main block_size");
+}
 taxonomy_case!(
     empty_checksums_verify_is_malformed,
     empty_checksums_precheck_is_malformed,

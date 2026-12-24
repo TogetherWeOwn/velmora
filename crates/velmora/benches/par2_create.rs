@@ -2,9 +2,10 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::hint::black_box;
 use std::time::Duration;
 use velmora::par2::creator::{create_single_file, Par2Creator};
+use velmora::par2::BlockSize;
 
 const ARTICLE_PUSH: usize = 721_072;
-const SLICE: u64 = 721_024;
+const SLICE_BYTES: u64 = 721_024;
 const FILENAME: &[u8] = b"par2-create-bench.bin";
 
 fn pseudorandom(len: usize) -> Vec<u8> {
@@ -22,14 +23,15 @@ fn pseudorandom(len: usize) -> Vec<u8> {
 }
 
 fn bench_create_group(c: &mut Criterion, label: &str, len: usize) {
+    let slice = BlockSize::new(SLICE_BYTES).unwrap();
     let data = pseudorandom(len);
-    let mut streamed = Par2Creator::new(FILENAME, data.len() as u64, SLICE).unwrap();
+    let mut streamed = Par2Creator::new(FILENAME, data.len() as u64, slice).unwrap();
     for chunk in data.chunks(ARTICLE_PUSH) {
         streamed.push(chunk).unwrap();
     }
     let expected = streamed.finish().unwrap().bytes();
     assert_eq!(
-        create_single_file(FILENAME, &data, SLICE).unwrap().bytes(),
+        create_single_file(FILENAME, &data, slice).unwrap().bytes(),
         expected
     );
 
@@ -40,7 +42,7 @@ fn bench_create_group(c: &mut Criterion, label: &str, len: usize) {
     group.bench_function("stream-article-pushes", |b| {
         b.iter(|| {
             let mut creator =
-                Par2Creator::new(black_box(FILENAME), data.len() as u64, black_box(SLICE)).unwrap();
+                Par2Creator::new(black_box(FILENAME), data.len() as u64, black_box(slice)).unwrap();
             for chunk in black_box(&data).chunks(ARTICLE_PUSH) {
                 creator.push(chunk).unwrap();
             }
