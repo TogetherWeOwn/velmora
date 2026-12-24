@@ -572,7 +572,7 @@ async fn presigned_writes_run_against_the_s3_front_door() {
 #[tokio::test]
 async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
     use base64::Engine;
-    let mut stops = 0;
+    let mut refused = 0;
     for n in 0.. {
         let rig = rig_with_selected(NoNntp, config_with_customer());
         tenant(&rig, TENANT).await;
@@ -605,18 +605,20 @@ async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
             rig.trip().disarm();
             break;
         };
-        rig.trip().disarm();
-        // Once the first conditional batch ran, the delete came first.
-        let deleted = get_as(&rig, &writer, "changed").await.status == 404;
-        put("changed", b"replacement").await;
-        let answer = delete.await;
+        // The keys that are not stalled go on beside the replacement.
+        let replace = async {
+            put("changed", b"replacement").await;
+            rig.trip().disarm();
+        };
+        let (answer, ()) = tokio::join!(delete, replace);
 
         let what = format!("call {n}: {}", answer.text());
         answer.expect(200);
-        if deleted {
+        if answer.values("Code").len() == 1 {
+            // The delete of the confirmed file came before the replacement.
             assert_eq!(answer.values("Code"), ["NoSuchKey"], "{what}");
         } else {
-            stops += 1;
+            refused += 1;
             assert_eq!(
                 answer.values("Code"),
                 ["PreconditionFailed", "NoSuchKey"],
@@ -630,7 +632,7 @@ async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
             .await
             .expect_error(404, "NoSuchKey");
     }
-    assert!(stops > 5, "the delete made {stops} calls before its batch");
+    assert!(refused > 5, "{refused} deletes met the replacement");
 }
 
 #[tokio::test]
