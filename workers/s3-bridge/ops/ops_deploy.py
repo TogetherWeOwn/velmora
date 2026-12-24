@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Self-checking deploy switch guard, rollback floor, S3 host, and mgmt probe CLI."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.parse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ops_lib import (  # noqa: E402
+    HOST_RE,
+    ActionRecord,
+    AdminClient,
+    CheckResult,
+    OpsFailure,
+    OpsRefusal,
+    RollbackPlan,
+    emit_report,
+    read_secret_file,
+    run_procedure,
+)
+
+CI_MSG_RE = re.compile(r"^ci\s+(\d+)\.(\d+)\s+([0-9a-f]{7,40})\b")
+MAX_PUSH_AGE_DAYS = 7
+MAX_EXTRA_S3_HOSTS = 8
+
+
+def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
+    if not raw.strip():
+        return []
+    entries: list[tuple[str, str]] = []
+    seen = {primary_host.lower()}
+    for item in raw.split(","):
+        if "=" not in item:
+            raise OpsRefusal(f"invalid S3_HOSTS entry (missing '='): {item!r}")
+        host, cls = item.split("=", 1)
+        if host != host.strip() or host != host.lower() or not HOST_RE.match(host):
+            raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
+        if cls not in ("legacy", "customer"):
+            raise OpsRefusal(f"invalid host class {cls!r} for {host}")
+        if host in seen:
+            raise OpsRefusal(f"duplicate host in S3_HOSTS: {host}")
+        seen.add(host)
+        entries.append((host, cls))
+    if len(entries) > MAX_EXTRA_S3_HOSTS:
+        raise OpsRefusal(f"S3_HOSTS exceeds {MAX_EXTRA_S3_HOSTS} entries")
+    all_hosts = [primary_host.lower()] + [h for h, _ in entries]
+    for a in all_hosts:
+        for b in all_hosts:
+            if a != b and a.endswith("." + b):
+                raise OpsRefusal(f"host {a} is a subdomain of configured host {b}")
+    return entries
+
+
+def _load_json_or_cmd(file_path: str | None, cmd: list[str]) -> object:
+    if file_path:
+        return json.loads(Path(file_path).read_text(encoding="utf-8"))
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise OpsFailure(f"command {' '.join(cmd[:3])} exited {proc.returncode}: {proc.stderr.strip()[:240]}")
+    return json.loads(proc.stdout)
+
+
+def _extract_version_vars(version_json: dict) -> dict[str, str]:
+    if isinstance(version_json.get("vars"), dict):
+        return {str(k): str(v) for k, v in version_json["vars"].items()}
+    bindings = version_json.get("resources", {}).get("bindings") or []
+    out: dict[str, str] = {}
+    for b in bindings:
+        if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
+            out[str(b["name"])] = str(b.get("text", ""))
+    return out
+
+
+def cmd_switch_check(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        serving = _load_json_or_cmd(
+            args.serving_version_json,
+            [args.wrangler_bin, "versions", "view", args.version_id or "", "--json"],
+        )
+        if not isinstance(serving, dict):
+            raise OpsFailure("serving version payload must be a JSON object")
+        secrets_raw = _load_json_or_cmd(
+            args.secrets_json,
+            [args.wrangler_bin, "secret", "list", "--format", "json"],
+        )
+        secret_names = {
+            item["name"] for item in (secrets_raw if isinstance(secrets_raw, list) else []) if isinstance(item, dict)
+        }
+        desired = json.loads(Path(args.desired_vars_json).read_text(encoding="utf-8"))
+        serving_vars = _extract_version_vars(serving)
+        ctx["serving_vars"] = serving_vars
+        ctx["desired_vars"] = desired
+        ctx["prior_value"] = serving_vars.get(args.switch_var)
+
+        checks: list[CheckResult] = []
+        msg = str(serving.get("annotations", {}).get("workers/message") or serving.get("message") or "")
+        m = CI_MSG_RE.match(msg)
+        checks.append(CheckResult("ci_message_format", m is not None, f"message={msg!r}"))
+        if m and args.main_sha:
+            sha = m.group(3)
+            matches = args.main_sha.startswith(sha) or sha.startswith(args.main_sha)
+            checks.append(CheckResult("main_tip_matches_serving", matches, f"serving={sha} main={args.main_sha}"))
+        if args.push_run_created_at:
+            dt = datetime.fromisoformat(args.push_run_created_at.replace("Z", "+00:00"))
+            now = datetime.fromisoformat(args.now_iso.replace("Z", "+00:00")) if args.now_iso else datetime.now(timezone.utc)
+            age_days = (now - dt).total_seconds() / 86400.0
+            checks.append(
+                CheckResult(
+                    "push_run_under_7d",
+                    0.0 <= age_days < MAX_PUSH_AGE_DAYS,
+                    f"age_days={age_days:.2f} limit={MAX_PUSH_AGE_DAYS}",
+                )
+            )
+        checks.append(
+            CheckResult(
+                "no_shadowing_secret",
+                args.switch_var not in secret_names,
+                f"secret {args.switch_var} absent"
+                if args.switch_var not in secret_names
+                else f"Worker secret {args.switch_var} shadows vars",
+            )
+        )
+        # Refuse unintended drift on every var other than the target switch.
+        drift: dict[str, dict] = {}
+        all_keys = set(serving_vars) | set(desired)
+        for k in sorted(all_keys):
+            if k == args.switch_var:
+                continue
+            if serving_vars.get(k) != desired.get(k):
+                drift[k] = {"serving": serving_vars.get(k), "desired": desired.get(k)}
+        checks.append(
+            CheckResult(
+                "no_unrelated_var_drift",
+                not drift,
+                "zero unrelated drift" if not drift else f"unintended drift on {sorted(drift)}",
+                data=drift or None,
+            )
+        )
+        # Cross-variable safety invariants from config.rs and deploy-production.yml.
+        eff = dict(desired)
+        eff[args.switch_var] = args.target_value
+        max_extents = int(eff.get("MAX_OBJECT_EXTENTS", "10000"))
+        layout = eff.get("RECORD_LAYOUT", "flat")
+        checks.append(
+            CheckResult(
+                "segmented_requires_tenant_layout",
+                not (max_extents > 10000 and layout != "tenant"),
+                f"MAX_OBJECT_EXTENTS={max_extents} RECORD_LAYOUT={layout}",
+            )
+        )
+        if eff.get("SCRUB") == "on":
+            backend_ok = eff.get("CATALOG_BACKEND") in ("pg", "pg-frozen") and eff.get("D1_ROLLBACK_RETIRED") == "1"
+            checks.append(
+                CheckResult(
+                    "scrub_requires_pg_and_d1_retired",
+                    backend_ok,
+                    f"CATALOG_BACKEND={eff.get('CATALOG_BACKEND')} D1_ROLLBACK_RETIRED={eff.get('D1_ROLLBACK_RETIRED')}",
+                )
+            )
+        if eff.get("MGMT_OBJECTS_PRESIGN") == "true":
+            s3_hosts = _parse_s3_hosts(eff.get("S3_HOSTS", ""), eff.get("S3_HOST", "s3.example.test"))
+            has_custom_customer = any(cls == "customer" and not h.endswith(".workers.dev") for h, cls in s3_hosts)
+            presign_ok = eff.get("MGMT_ENTRY") == "on" and has_custom_customer
+            checks.append(
+                CheckResult(
+                    "presign_requires_mgmt_and_customer_domain",
+                    presign_ok,
+                    f"MGMT_ENTRY={eff.get('MGMT_ENTRY')} custom_customer_host={has_custom_customer}",
+                )
+            )
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        detail = f"{args.switch_var}: {ctx.get('prior_value')!r} -> {args.target_value!r}"
+        return [ActionRecord("switch-only deploy preflight", False, detail)]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        if not args.after_version_json:
+            return [CheckResult("post_deploy_pending", True, "pass --after-version-json after deploy to verify live switch")]
+        after = _load_json_or_cmd(args.after_version_json, [])
+        after_vars = _extract_version_vars(after) if isinstance(after, dict) else {}
+        ok = after_vars.get(args.switch_var) == args.target_value
+        return [
+            CheckResult(
+                "target_var_live",
+                ok,
+                f"serving {args.switch_var}={after_vars.get(args.switch_var)!r} expected={args.target_value!r}",
+            )
+        ]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        prior = ctx.get("prior_value")
+        prior_str = prior if prior is not None else "<unset>"
+        note = "Rerun the switch-only deploy with the previous value."
+        if args.switch_var == "RECORD_LAYOUT":
+            note += " Reverting to flat does not lower the rollback floor and requires MAX_OBJECT_EXTENTS <= 10000."
+        return RollbackPlan(
+            command=f"Set {args.switch_var}={prior_str} in production environment and rerun deploy (production).",
+            notes=note,
+        )
+
+    code, report = run_procedure(
+        "ops_deploy.py switch-check",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def _fetch_all_versions(args: argparse.Namespace) -> list[dict]:
+    if args.versions_json:
+        data = json.loads(Path(args.versions_json).read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else data.get("result", {}).get("items", [])
+    token = read_secret_file(args.cf_token_file, label="Cloudflare API token file")
+    client = AdminClient(args.cf_api_base, token)
+    items: list[dict] = []
+    page = 1
+    while True:
+        path = f"/accounts/{args.account_id}/workers/scripts/{args.script_name}/versions?page={page}&per_page=50"
+        _, payload = client.get_json(path)
+        batch = payload.get("result", {}).get("items", []) if isinstance(payload, dict) else []
+        if not batch:
+            break
+        items.extend(batch)
+        if len(batch) < 50:
+            break
+        page += 1
+    return items
+
+
+def _is_ancestor(repo_dir: str, floor_sha: str, candidate_sha: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "merge-base", "--is-ancestor", floor_sha, candidate_sha],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def cmd_rollback_floor(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        checks: list[CheckResult] = []
+        if args.base_url and args.token_file:
+            client = AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"))
+            status = client.get_status()
+            checks.append(
+                CheckResult(
+                    "replay_finished",
+                    not status.get("replay_unfinished"),
+                    f"replay_unfinished={status.get('replay_unfinished')}",
+                )
+            )
+        versions = _fetch_all_versions(args)
+        checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
+        # Versions arrive newest-first; secret triggers inherit the preceding version's commit.
+        ordered = list(reversed(versions))
+        resolved: list[dict] = []
+        last_ci_sha: str | None = None
+        for v in ordered:
+            ann = v.get("annotations") or {}
+            msg = str(ann.get("workers/message") or v.get("message") or "")
+            trig = str(ann.get("workers/triggered_by") or v.get("triggered_by") or "")
+            m = CI_MSG_RE.match(msg)
+            if m:
+                sha = m.group(3)
+                last_ci_sha = sha
+            elif trig == "secret" and last_ci_sha:
+                sha = last_ci_sha
+            else:
+                sha = None
+            resolved.append({"id": v.get("id"), "sha": sha, "triggered_by": trig, "message": msg})
+        floors = list(args.floor_commit)
+        safe = []
+        for entry in resolved:
+            if not entry["sha"]:
+                continue
+            if all(_is_ancestor(args.repo, fl, entry["sha"]) for fl in floors):
+                safe.append(entry)
+        ctx["safe_versions"] = safe
+        ctx["oldest_safe"] = safe[0] if safe else None
+        checks.append(
+            CheckResult(
+                "floor_version_found",
+                bool(safe),
+                f"oldest_safe={safe[0]['id']} ({safe[0]['sha']})" if safe else "no version satisfies all floor commits",
+                data={"oldest_safe": ctx["oldest_safe"], "safe_count": len(safe), "floors": floors},
+            )
+        )
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord("compute rollback floor", False, "read-only floor calculation", data=ctx.get("oldest_safe"))]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("floor_computed", ctx.get("oldest_safe") is not None, "floor ready")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        vid = (ctx.get("oldest_safe") or {}).get("id", "<version-id>")
+        return RollbackPlan(
+            command=f"npx wrangler rollback {vid}",
+            notes="Never roll back past this version; roll forward via CI deploy to restore main.",
+        )
+
+    code, report = run_procedure(
+        "ops_deploy.py rollback-floor",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        extras = _parse_s3_hosts(args.s3_hosts or "", args.primary_host)
+        hosts = [(args.primary_host.lower(), "legacy"), *extras]
+        ctx["hosts"] = hosts
+        checks = [CheckResult("s3_hosts_syntax", True, f"hosts={len(hosts)}")]
+        client = AdminClient(args.scheme + "://" + hosts[0][0])
+        for idx, (host, cls) in enumerate(hosts, 1):
+            url = f"{args.scheme}://{host}{args.probe_path}"
+            resp = client.request("GET", url)
+            ok = resp.status == 403 and "AccessDenied" in resp.text()
+            checks.append(CheckResult(f"host_{idx}_{cls}", ok, f"{host} -> HTTP {resp.status}"))
+            if cls == "customer" and args.sandbox_probe_url:
+                sresp = client.request("GET", args.sandbox_probe_url)
+                nosniff = sresp.headers.get("x-content-type-options", "").lower() == "nosniff"
+                csp = "sandbox" in sresp.headers.get("content-security-policy", "").lower()
+                checks.append(
+                    CheckResult(
+                        f"customer_sandbox_headers_{idx}",
+                        nosniff and csp,
+                        f"nosniff={nosniff} sandbox_csp={csp}",
+                    )
+                )
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        return [ActionRecord("probe S3 hosts", False, "read-only host probe", data={"hosts": ctx.get("hosts")})]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        return [CheckResult("all_hosts_probed", True, f"probed {len(ctx.get('hosts', []))} host(s)")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Remove the host from VELMORA_S3_HOSTS, let deploy pass, then detach the Custom Domain.",
+            notes="Detach a Custom Domain only after the removal deploy passes.",
+        )
+
+    code, report = run_procedure(
+        "ops_deploy.py probe-s3-hosts",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def cmd_probe_mgmt(args: argparse.Namespace) -> int:
+    def pre_check(ctx: dict) -> list[CheckResult]:
+        checks: list[CheckResult] = []
+        unauth = AdminClient(args.mgmt_base_url)
+        r_unauth = unauth.request("GET", "/v1/readiness")
+        checks.append(
+            CheckResult(
+                "readiness_unauthenticated_401",
+                r_unauth.status == 401,
+                f"GET /v1/readiness (no auth) -> HTTP {r_unauth.status}",
+            )
+        )
+        if args.standard_token_file:
+            std = AdminClient(args.mgmt_base_url, read_secret_file(args.standard_token_file, label="standard mgmt token"))
+            r_std = std.request("GET", "/v1/readiness")
+            ok_std = r_std.status == 200 and isinstance(r_std.json(), dict) and r_std.json().get("status") == "ready"
+            checks.append(CheckResult("readiness_standard_200", ok_std, f"HTTP {r_std.status}"))
+        if args.confirmed_token_file:
+            cnf = AdminClient(args.mgmt_base_url, read_secret_file(args.confirmed_token_file, label="confirmed mgmt token"))
+            r_cnf = cnf.request("GET", "/v1/readiness")
+            ok_cnf = r_cnf.status == 200 and isinstance(r_cnf.json(), dict) and r_cnf.json().get("status") == "ready"
+            checks.append(CheckResult("readiness_confirmed_200", ok_cnf, f"HTTP {r_cnf.status}"))
+        if args.presign_url:
+            r_pre = unauth.request("GET", args.presign_url)
+            checks.append(CheckResult("presign_download_200", r_pre.status == 200, f"HTTP {r_pre.status}"))
+        if args.retire_presign_key:
+            checks.append(
+                CheckResult(
+                    "retire_key_is_aivl",
+                    args.retire_presign_key.startswith("AIVL"),
+                    f"key={args.retire_presign_key}",
+                )
+            )
+            if not args.admin_base_url or not args.admin_token_file:
+                checks.append(CheckResult("admin_creds_for_retire", False, "need --admin-base-url and --admin-token-file"))
+        return checks
+
+    def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        if not args.retire_presign_key:
+            return [ActionRecord("probe management plane", False, "read-only probe")]
+        path = f"/_admin/keys/{urllib.parse.quote(args.retire_presign_key, safe='')}"
+        if dry_run:
+            return [ActionRecord(f"DELETE {path}", False, "planned immediate presign AIVL key retirement")]
+        admin = AdminClient(args.admin_base_url, read_secret_file(args.admin_token_file, label="admin token file"))
+        resp = admin.request("DELETE", path, retry_statuses=(500,))
+        if resp.status not in (204, 404):
+            raise OpsFailure(f"DELETE {path} returned HTTP {resp.status}")
+        return [ActionRecord(f"DELETE {path}", True, f"retired {args.retire_presign_key} (HTTP {resp.status})")]
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        if not args.retire_presign_key:
+            return [CheckResult("mgmt_probe_passed", True, "readiness verified")]
+        admin = AdminClient(args.admin_base_url, read_secret_file(args.admin_token_file, label="admin token file"))
+        present = any(k.get("access_key_id") == args.retire_presign_key for k in admin.list_all_keys())
+        return [CheckResult("aivl_key_absent", not present, f"present={present}")]
+
+    def rollback_builder(ctx: dict) -> RollbackPlan:
+        return RollbackPlan(
+            command="Set VELMORA_MGMT_OBJECTS_PRESIGN=false or VELMORA_MGMT_ENTRY=off and run switch-only deploy.",
+            notes="Existing presigned URLs expire within 900 s; pass --retire-presign-key AIVL... for immediate cutoff.",
+        )
+
+    code, report = run_procedure(
+        "ops_deploy.py probe-mgmt",
+        dry_run=args.dry_run,
+        pre_check=pre_check,
+        apply_fn=apply_fn,
+        post_check=post_check,
+        rollback_builder=rollback_builder,
+    )
+    return emit_report(code, report)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Self-checking deploy guard, rollback floor, and host/mgmt probe CLI.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("switch-check", help="Verify zero unrelated var drift and cross-var rules before/after a switch deploy.")
+    sp.add_argument("--switch-var", required=True)
+    sp.add_argument("--target-value", required=True)
+    sp.add_argument("--desired-vars-json", required=True)
+    sp.add_argument("--serving-version-json")
+    sp.add_argument("--after-version-json")
+    sp.add_argument("--secrets-json")
+    sp.add_argument("--version-id")
+    sp.add_argument("--wrangler-bin", default="wrangler")
+    sp.add_argument("--main-sha")
+    sp.add_argument("--push-run-created-at")
+    sp.add_argument("--now-iso")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_switch_check)
+
+    sp = sub.add_parser("rollback-floor", help="Compute oldest Worker version satisfying all active floor commits.")
+    sp.add_argument("--repo", default=".")
+    sp.add_argument("--floor-commit", action="append", required=True)
+    sp.add_argument("--versions-json")
+    sp.add_argument("--cf-api-base", default="https://api.cloudflare.com/client/v4")
+    sp.add_argument("--cf-token-file")
+    sp.add_argument("--account-id")
+    sp.add_argument("--script-name", default="velmora-s3")
+    sp.add_argument("--base-url")
+    sp.add_argument("--token-file")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_rollback_floor)
+
+    sp = sub.add_parser("probe-s3-hosts", help="Validate S3_HOSTS and probe unsigned 403 and customer sandbox headers.")
+    sp.add_argument("--primary-host", required=True)
+    sp.add_argument("--s3-hosts", default="")
+    sp.add_argument("--scheme", default="https")
+    sp.add_argument("--probe-path", default="/")
+    sp.add_argument("--sandbox-probe-url")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_probe_s3_hosts)
+
+    sp = sub.add_parser("probe-mgmt", help="Probe MgmtEntry readiness, presign download, or retire an AIVL key.")
+    sp.add_argument("--mgmt-base-url", required=True)
+    sp.add_argument("--standard-token-file")
+    sp.add_argument("--confirmed-token-file")
+    sp.add_argument("--presign-url")
+    sp.add_argument("--retire-presign-key")
+    sp.add_argument("--admin-base-url")
+    sp.add_argument("--admin-token-file")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_probe_mgmt)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
