@@ -227,9 +227,14 @@ def require_number(
     error: type[BaseException] = ValueError,
 ) -> float:
     value = require_field(obj, key, label=label, error=error)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise error(f"{label}.{key} must be a finite number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise error(f"{label}.{key} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise error(f"{label}.{key} must be a finite number")
     if (low is not None and number < low) or (high is not None and number > high):
         raise error(f"{label}.{key} is out of bounds")
     return number

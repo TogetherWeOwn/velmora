@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ UNRELATED = {
 }
 # Stands in for Wrangler: records the environment it received.
 FAKE_WRANGLER = """#!{python}
+import io
 import json, os, sys
 open({dump!r}, "w").write(json.dumps(dict(os.environ)))
 sys.exit({status})
@@ -122,21 +124,63 @@ class SettingsTests(unittest.TestCase):
 
     def test_active_deployment_accepts_float_100_and_rejects_partial_or_invalid_percentage(self):
         version_id = "00000000-0000-0000-0000-000000000000"
-        with patch.object(
-            deploy,
-            "api",
-            return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": 100.0}]}]},
-        ):
-            self.assertEqual(deploy.active_version(deploy.PRODUCTION), version_id)
+        for ok_pct in (100, 100.0):
+            with patch.object(
+                deploy,
+                "api",
+                return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": ok_pct}]}]},
+            ):
+                self.assertEqual(deploy.active_version(deploy.PRODUCTION), version_id)
         with patch.object(
             deploy,
             "api",
             return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": 99.5}]}]},
         ), self.assertRaisesRegex(deploy.DeployError, "100%"):
             deploy.active_version(deploy.PRODUCTION)
-        for bad in (True, float("nan"), "100"):
-            with self.subTest(bad=bad), self.assertRaisesRegex(deploy.DeployError, "must be a finite number"):
+        for bad in (True, float("nan"), "100", 10**309, -(10**309)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+            ):
                 deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id, "percentage": bad}]}]})
+        huge_decoded = deploy.load_json_stream(
+            io.StringIO(
+                '{"deployments": [{"versions": [{"version_id": "'
+                + version_id
+                + '", "percentage": 1'
+                + "0" * 309
+                + "}]}]}"
+            ),
+            error=deploy.DeployError,
+        )
+        with self.assertRaisesRegex(
+            deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+        ):
+            deploy.parse_active_deployment(huge_decoded)
+        huge_api_body = (
+            '{"success": true, "result": {"deployments": [{"versions": [{"version_id": "'
+            + version_id
+            + '", "percentage": 1'
+            + "0" * 309
+            + "}]}]}}"
+        ).encode("utf-8")
+        class _FakeResponse:
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return huge_api_body
+
+        def _fake_urlopen(*_args: object, **_kwargs: object) -> _FakeResponse:
+            return _FakeResponse()
+
+        with patch.dict(os.environ, CREDENTIALS, clear=True), patch.object(deploy, "urlopen", side_effect=_fake_urlopen):
+            with self.assertRaisesRegex(
+                deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+            ):
+                deploy.active_version(deploy.PRODUCTION)
         with self.assertRaisesRegex(deploy.DeployError, "missing required field 'percentage'"):
             deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id}]}]})
 

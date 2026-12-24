@@ -98,12 +98,20 @@ class JsonBoundaryTests(unittest.TestCase):
         self.assertIsInstance(wrapped_list[0], JsonObject)
         self.assertEqual(require_number(expect_object({"p": 100}), "p"), 100.0)
         self.assertEqual(require_number(expect_object({"p": 100.0}), "p"), 100.0)
+        self.assertEqual(require_number(expect_object({"p": 100}), "p"), 100)
+        self.assertEqual(require_number(expect_object({"p": 100.0}), "p"), 100)
         with self.assertRaisesRegex(ValueError, "missing required field 'p'"):
             require_number(expect_object({}), "p")
         with self.assertRaisesRegex(ValueError, "must be a finite number"):
             require_number(expect_object({"p": True}), "p")
         with self.assertRaisesRegex(ValueError, "must be a finite number"):
             require_number(expect_object({"p": float("nan")}), "p")
+        with self.assertRaisesRegex(ValueError, "must be a finite number"):
+            require_number(expect_object({"p": float("inf")}), "p")
+        for huge_raw in ('{"p": 1' + "0" * 309 + "}", '{"p": -1' + "0" * 309 + "}"):
+            huge_obj = expect_object(decode_json(huge_raw, error=CustomBoundaryError), error=CustomBoundaryError)
+            with self.assertRaisesRegex(CustomBoundaryError, r"deployment\.versions\[0\]\.p must be a finite number"):
+                require_number(huge_obj, "p", label="deployment.versions[0]", error=CustomBoundaryError)
         with self.assertRaisesRegex(ValueError, "out of bounds"):
             require_number(expect_object({"p": -0.5}), "p", low=0)
 

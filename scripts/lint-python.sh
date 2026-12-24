@@ -214,7 +214,7 @@ p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 }
 
-list_py_files() {
+list_py_files0() {
   local workdir="$1"
   local target="${2:-.}"
   (
@@ -223,8 +223,8 @@ list_py_files() {
       \( -name .git -o -name .venv -o -name .t3 -o -name .wrangler -o -name .idea \
          -o -name node_modules -o -name target -o -name __pycache__ \
          -o -name .pytest_cache -o -name .ruff_cache -o -name build -o -name dist \) -prune \
-      -o -type f -name '*.py' -print
-  ) | sed 's|^\./||' | LC_ALL=C sort
+      -o -type f -name '*.py' -print0
+  )
 }
 
 run_bp() {
@@ -284,14 +284,15 @@ run_checks() {
   local path
 
   if [[ "$full_mode" -eq 1 ]]; then
-    while IFS= read -r path; do
+    while IFS= read -r -d '' path; do
+      path="${path#./}"
       [[ -n "$path" ]] || continue
       case "$path" in
         .github/scripts/*) has_gh=1 ;;
         workers/telemetry/*) has_telemetry=1 ;;
         *) has_root=1 ;;
       esac
-    done < <(list_py_files "$workdir")
+    done < <(list_py_files0 "$workdir")
     if [[ "$has_root" -eq 1 || "$has_gh" -eq 1 || "$has_telemetry" -eq 1 ]]; then
       [[ -f "$workdir/ruff.toml" ]] || { echo "lint-python: missing ruff.toml" >&2; return 1; }
     fi
@@ -341,10 +342,11 @@ run_checks() {
       run_checks "$workdir" .
       return $?
     elif [[ -d "$workdir/$path" ]]; then
-      while IFS= read -r sub_path; do
+      while IFS= read -r -d '' sub_path; do
+        sub_path="${sub_path#./}"
         [[ -n "$sub_path" ]] || continue
         route_py_path "$sub_path"
-      done < <(list_py_files "$workdir" "$path")
+      done < <(list_py_files0 "$workdir" "$path")
     else
       route_py_path "$path"
     fi

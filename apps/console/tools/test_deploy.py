@@ -402,19 +402,32 @@ class BoundaryParsingTests(unittest.TestCase):
         prev_id = str(PREVIOUS)
         bad_bool_ver: dict[str, object] = {"version_id": prev_id, "percentage": True}
         bad_nan_ver: dict[str, object] = {"version_id": prev_id, "percentage": float("nan")}
+        bad_huge_ver: dict[str, object] = {"version_id": prev_id, "percentage": 10**309}
+        ok_int_ver: dict[str, object] = {"version_id": prev_id, "percentage": 100}
         ok_float_ver: dict[str, object] = {"version_id": prev_id, "percentage": 100.0}
         with self.assertRaisesRegex(DeployError, "must be a finite number"):
             deploy.parse_active_deployment({"deployments": [{"versions": [bad_bool_ver]}]})
         with self.assertRaisesRegex(DeployError, "must be a finite number"):
             deploy.parse_active_deployment({"deployments": [{"versions": [bad_nan_ver]}]})
+        with self.assertRaisesRegex(DeployError, r"Worker deployments\[0\]\.versions\[0\]\.percentage must be a finite number"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [bad_huge_ver]}]})
+        huge_decoded = deploy.decode_json(
+            '{"deployments": [{"versions": [{"version_id": "' + prev_id + '", "percentage": 1' + "0" * 309 + "}]}]}",
+            error=DeployError,
+        )
+        with self.assertRaisesRegex(DeployError, r"Worker deployments\[0\]\.versions\[0\]\.percentage must be a finite number"):
+            deploy.parse_active_deployment(huge_decoded)
+        parsed_int = deploy.parse_active_deployment({"deployments": [{"versions": [ok_int_ver]}]})
+        self.assertEqual(parsed_int[0].percentage, 100)
         parsed_float = deploy.parse_active_deployment({"deployments": [{"versions": [ok_float_ver]}]})
         self.assertEqual(parsed_float[0].percentage, 100)
-        with mock.patch.object(
-            deploy,
-            "cloudflare",
-            return_value={"deployments": [{"versions": [{"version_id": prev_id, "percentage": 100.0}]}]},
-        ):
-            self.assertEqual(deploy.active_version(deploy.PRODUCTION), prev_id)
+        for ok_pct in (100, 100.0):
+            with mock.patch.object(
+                deploy,
+                "cloudflare",
+                return_value={"deployments": [{"versions": [{"version_id": prev_id, "percentage": ok_pct}]}]},
+            ):
+                self.assertEqual(deploy.active_version(deploy.PRODUCTION), prev_id)
         with mock.patch.object(
             deploy,
             "cloudflare",

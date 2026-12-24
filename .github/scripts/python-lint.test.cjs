@@ -1319,3 +1319,130 @@ test("fixture helpers strip an inherited GIT_INDEX_FILE so external staged state
     rmSync(probe, { recursive: true, force: true });
   }
 });
+
+test("check-changed.sh handles café.py, newline filenames, collection failures, and jq Rust dispatch", () => {
+  const dir = makeSyntheticRepo({ ".github/scripts/probe.py": VALID_PROBE });
+  const aux = mkdtempSync(join(tmpdir(), "velmora-check-changed-"));
+  const binDir = join(aux, "bin");
+  const cargoLog = join(aux, "cargo.log");
+  mkdirSync(binDir, { recursive: true });
+
+  try {
+    copyFileSync(join(ROOT, "scripts", "check-changed.sh"), join(dir, "scripts", "check-changed.sh"));
+    chmodSync(join(dir, "scripts", "check-changed.sh"), 0o755);
+    copyFileSync(
+      join(ROOT, ".github", "scripts", "check-comment-length.cjs"),
+      join(dir, ".github", "scripts", "check-comment-length.cjs"),
+    );
+    mkdirSync(join(dir, "crates", "demo", "src"), { recursive: true });
+    writeFileSync(join(dir, "crates", "demo", "src", "lib.rs"), "pub fn ok() -> i32 { 1 }\n", "utf8");
+    git(dir, ["add", "."]);
+    const initRes = gitCommit(dir, "add check-changed and dummy rust crate");
+    assert.equal(initRes.status, 0, `${initRes.stdout}\n${initRes.stderr}`);
+
+    const cargoStub = join(binDir, "cargo");
+    writeFileSync(
+      cargoStub,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+  printf '{"packages":[{"name":"demo","manifest_path":"%s/crates/demo/Cargo.toml"}]}\\n' "$PWD"
+  exit 0
+fi
+printf '%s\\n' "$*" >> "${cargoLog}"
+exit 0
+`,
+      "utf8",
+    );
+    chmodSync(cargoStub, 0o755);
+
+    const runCheckChanged = (args = ["HEAD"]) =>
+      spawnSync("bash", ["scripts/check-changed.sh", ...args], {
+        cwd: dir,
+        env: fixtureGitEnv({ PATH: `${binDir}:${process.env.PATH}` }),
+        encoding: "utf8",
+      });
+
+    // 1. Untracked broken café.py must be dispatched and refused.
+    const cafePath = join(dir, "café.py");
+    writeFileSync(cafePath, UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    const untrackedCafeBad = runCheckChanged(["HEAD"]);
+    assert.notEqual(untrackedCafeBad.status, 0, "untracked broken café.py must fail check-changed.sh");
+    assert.match(untrackedCafeBad.stdout + untrackedCafeBad.stderr, /reportArgumentType|reportUnknownVariableType/);
+
+    // 2. Untracked valid café.py passes and preserves no-Rust-package jq path.
+    writeFileSync(cafePath, VALID_PROBE, "utf8");
+    const untrackedCafeOk = runCheckChanged(["HEAD"]);
+    assert.equal(untrackedCafeOk.status, 0, `${untrackedCafeOk.stdout}\n${untrackedCafeOk.stderr}`);
+    assert.match(untrackedCafeOk.stdout, /check-changed: no Rust package changed/);
+
+    // 3. Tracked modified broken café.py must be dispatched and refused.
+    git(dir, ["add", "café.py"]);
+    const addCafe = gitCommit(dir, "track valid café.py");
+    assert.equal(addCafe.status, 0, `${addCafe.stdout}\n${addCafe.stderr}`);
+    writeFileSync(cafePath, UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    const trackedCafeBad = runCheckChanged(["HEAD"]);
+    assert.notEqual(trackedCafeBad.status, 0, "tracked broken café.py must fail check-changed.sh");
+    assert.match(trackedCafeBad.stdout + trackedCafeBad.stderr, /reportArgumentType|reportUnknownVariableType/);
+    writeFileSync(cafePath, VALID_PROBE, "utf8");
+
+    // 4. Untracked and tracked broken filenames containing a literal newline must fail.
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    const nlRel = "sub/line1\nline2.py";
+    const nlPath = join(dir, nlRel);
+    writeFileSync(nlPath, UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    const untrackedNlBad = runCheckChanged(["HEAD"]);
+    assert.notEqual(untrackedNlBad.status, 0, "untracked newline filename must fail check-changed.sh");
+    assert.match(untrackedNlBad.stdout + untrackedNlBad.stderr, /reportArgumentType|reportUnknownVariableType/);
+
+    const dirNlBad = runLint(dir, ["--", "sub"]);
+    assert.notEqual(dirNlBad.status, 0, "directory expansion must fail on newline filename");
+    assert.match(dirNlBad.stdout + dirNlBad.stderr, /reportArgumentType|reportUnknownVariableType/);
+
+    writeFileSync(nlPath, VALID_PROBE, "utf8");
+    const untrackedNlOk = runCheckChanged(["HEAD"]);
+    assert.equal(untrackedNlOk.status, 0, `${untrackedNlOk.stdout}\n${untrackedNlOk.stderr}`);
+
+    git(dir, ["add", nlRel]);
+    const addNl = gitCommit(dir, "track valid newline filename");
+    assert.equal(addNl.status, 0, `${addNl.stdout}\n${addNl.stderr}`);
+    writeFileSync(nlPath, UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    const trackedNlBad = runCheckChanged(["HEAD"]);
+    assert.notEqual(trackedNlBad.status, 0, "tracked broken newline filename must fail check-changed.sh");
+    assert.match(trackedNlBad.stdout + trackedNlBad.stderr, /reportArgumentType|reportUnknownVariableType/);
+    writeFileSync(nlPath, VALID_PROBE, "utf8");
+
+    // 5. Deleted tracked café.py triggers full lint without passing nonexistent path.
+    rmSync(cafePath);
+    const delCafeRes = runCheckChanged(["HEAD"]);
+    assert.equal(delCafeRes.status, 0, `${delCafeRes.stdout}\n${delCafeRes.stderr}`);
+    assert.doesNotMatch(delCafeRes.stdout + delCafeRes.stderr, /No such file or directory/i);
+    git(dir, ["checkout", "--", "café.py"]);
+
+    // 6. Collection failure on invalid base ref must fail non-zero.
+    const badBase = runCheckChanged(["nonexistent-base-ref-xyz"]);
+    assert.notEqual(badBase.status, 0, "invalid base ref must fail check-changed.sh");
+
+    // 7. jq Rust package selection still dispatches changed Rust packages alongside café.py.
+    writeFileSync(cafePath, `${VALID_PROBE}\n# comment\n`, "utf8");
+    writeFileSync(join(dir, "crates", "demo", "src", "lib.rs"), "pub fn ok() -> i32 { 2 }\n", "utf8");
+    const rustAndPy = runCheckChanged(["HEAD"]);
+    assert.equal(rustAndPy.status, 0, `${rustAndPy.stdout}\n${rustAndPy.stderr}`);
+    const cargoCalls = readFileSync(cargoLog, "utf8").trim().split("\n");
+    assert.ok(cargoCalls.some((line) => line.startsWith("fmt --all --check")), cargoCalls.join("\n"));
+    assert.ok(cargoCalls.some((line) => line.includes("clippy --locked -p demo")), cargoCalls.join("\n"));
+    assert.ok(cargoCalls.some((line) => line.includes("test --locked -p demo")), cargoCalls.join("\n"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(aux, { recursive: true, force: true });
+  }
+});
+
+test("root .gitignore ignores .wrangler cache files", () => {
+  const res = spawnSync("git", ["check-ignore", "-q", ".wrangler/cache/cf.json"], {
+    cwd: ROOT,
+    env: fixtureGitEnv(),
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, ".wrangler/cache/cf.json must be ignored by root .gitignore");
+});
