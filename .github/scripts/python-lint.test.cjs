@@ -1,14 +1,18 @@
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } = require("node:fs");
-const { tmpdir } = require("node:os");
+const { homedir, tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { test } = require("node:test");
 
@@ -90,22 +94,194 @@ const SYNTHETIC_TELEMETRY_PYRIGHT = JSON.stringify(
   2,
 );
 
-function runLint(cwd, args = []) {
+function runLint(cwd, args = [], env = null) {
   return spawnSync("bash", ["scripts/lint-python.sh", ...args], {
     cwd,
+    env: env || process.env,
     encoding: "utf8",
   });
 }
 
-function git(cwd, args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-}
-
-function gitCommit(cwd, message) {
-  return spawnSync("git", ["commit", "-m", message], {
+function git(cwd, args, env = null) {
+  return execFileSync("git", args, {
     cwd,
+    env: env || process.env,
+    encoding: "utf8",
+  }).trim();
+}
+
+function gitCommit(cwd, message, env = null, extraArgs = []) {
+  return spawnSync("git", ["commit", "-m", message, ...extraArgs], {
+    cwd,
+    env: env || process.env,
     encoding: "utf8",
   });
+}
+
+function spawnCollect(command, args, { cwd, env, detached = false }) {
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    detached,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const done = new Promise((resolveDone, rejectDone) => {
+    child.on("error", rejectDone);
+    child.on("close", (code, signal) => {
+      resolveDone({ status: code, signal, stdout, stderr });
+    });
+  });
+  return { child, done };
+}
+
+async function waitForFile(filePath, timeoutMs = 15000, proc = null) {
+  let earlyExit = null;
+  if (proc) {
+    proc.done.then((res) => {
+      earlyExit = res;
+    });
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) {
+      return;
+    }
+    if (earlyExit) {
+      throw new Error(
+        `Process exited (status=${earlyExit.status}, signal=${earlyExit.signal}) before creating ${filePath}:\n${earlyExit.stdout}\n${earlyExit.stderr}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for sync file: ${filePath}`);
+}
+
+function makeSyncGitWrapper(binDir) {
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const wrapper = join(binDir, "git");
+  writeFileSync(
+    wrapper,
+    `#!/usr/bin/env bash
+set -euo pipefail
+real_git="${realGit}"
+
+has_arg() {
+  local needle="$1"
+  shift
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ "\${1:-}" == "write-tree" ]]; then
+  if [[ -n "\${TEST_WRITE_TREE_LOG:-}" ]]; then
+    printf '%s\\n' "\${GIT_INDEX_FILE:-<unset>}" >> "$TEST_WRITE_TREE_LOG"
+  fi
+  if [[ "\${TEST_SYNC_PHASE:-}" == "before_write_tree" ]]; then
+    if [[ -n "\${TEST_ARRIVED_FILE:-}" ]]; then
+      : > "$TEST_ARRIVED_FILE"
+    fi
+    if [[ -n "\${TEST_RELEASE_FILE:-}" ]]; then
+      while [[ ! -f "$TEST_RELEASE_FILE" ]]; do
+        sleep 0.01
+      done
+    fi
+  fi
+fi
+
+"$real_git" "$@"
+rc=$?
+
+if [[ "\${TEST_SYNC_PHASE:-}" == "after_read_tree" ]] && has_arg "read-tree" "$@"; then
+  if [[ -n "\${TEST_ARRIVED_FILE:-}" ]]; then
+    : > "$TEST_ARRIVED_FILE"
+  fi
+  if [[ -n "\${TEST_RELEASE_FILE:-}" ]]; then
+    while [[ ! -f "$TEST_RELEASE_FILE" ]]; do
+      sleep 0.01
+    done
+  fi
+fi
+
+exit "$rc"
+`,
+    "utf8",
+  );
+  chmodSync(wrapper, 0o755);
+  return wrapper;
+}
+
+function assertCleanScratchAndGitDir(scratchTmpDir, gitDirs) {
+  const leftoverScratch = readdirSync(scratchTmpDir).filter((name) =>
+    name.startsWith("python-lint-staged"),
+  );
+  assert.deepEqual(
+    leftoverScratch,
+    [],
+    `expected no leftover scratch dirs in ${scratchTmpDir}, found: ${leftoverScratch.join(", ")}`,
+  );
+  for (const gitDir of gitDirs) {
+    const badEntries = readdirSync(gitDir).filter(
+      (name) => name.includes("python-lint") || name.endsWith(".lock"),
+    );
+    assert.deepEqual(
+      badEntries,
+      [],
+      `expected no python-lint artifacts or stale locks in ${gitDir}, found: ${badEntries.join(", ")}`,
+    );
+  }
+}
+
+function createGoodAndBadIndexes(repoDir, outDir) {
+  const baseIndex = join(repoDir, ".git", "index");
+  const badIndex = join(outDir, "bad.index");
+  const goodIndex = join(outDir, "good.index");
+  copyFileSync(baseIndex, badIndex);
+  copyFileSync(baseIndex, goodIndex);
+
+  const probePath = join(repoDir, ".github", "scripts", "probe.py");
+  const orig = readFileSync(probePath, "utf8");
+  writeFileSync(probePath, UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+  git(repoDir, ["add", ".github/scripts/probe.py"], { ...process.env, GIT_INDEX_FILE: badIndex });
+
+  writeFileSync(probePath, `${VALID_PROBE}\n# good staged change\n`, "utf8");
+  git(repoDir, ["add", ".github/scripts/probe.py"], { ...process.env, GIT_INDEX_FILE: goodIndex });
+
+  writeFileSync(probePath, orig, "utf8");
+  return { badIndex, goodIndex };
+}
+
+function defaultLintCacheRoot() {
+  if (process.env.PYTHON_LINT_CACHE) {
+    return process.env.PYTHON_LINT_CACHE;
+  }
+  const base = process.env.RUNNER_TEMP || process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+  return join(base, "python-lint");
+}
+
+function seedColdStdlibCache(coldCacheDir) {
+  const srcCache = defaultLintCacheRoot();
+  mkdirSync(coldCacheDir, { recursive: true });
+  for (const entry of ["ruff-0.17.8", "basedpyright-1.40.3"]) {
+    const src = join(srcCache, entry);
+    if (existsSync(src)) {
+      symlinkSync(src, join(coldCacheDir, entry));
+    }
+  }
 }
 
 function makeSyntheticRepo(files) {
@@ -135,7 +311,7 @@ function makeSyntheticRepo(files) {
   const hook = join(dir, ".githooks", "pre-commit");
   writeFileSync(
     hook,
-    "#!/usr/bin/env bash\nset -euo pipefail\nexec bash scripts/lint-python.sh --staged\n",
+    '#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n "${TEST_PREPEND_PATH:-}" ]]; then\n  export PATH="${TEST_PREPEND_PATH}:$PATH"\nfi\nexec bash scripts/lint-python.sh --staged\n',
     "utf8",
   );
   chmodSync(hook, 0o755);
@@ -380,7 +556,411 @@ test("real git commit and full lint refuse unsafe JSON lookups and ruff bugs whi
     const telemetryFull = runLint(dir);
     assert.notEqual(telemetryFull.status, 0, "expected full lint to refuse unsafe lookup in workers/telemetry/deploy.py");
     assert.match(telemetryFull.stdout + telemetryFull.stderr, /reportIndexIssue/);
+
+    // Explicit paths mode used by scripts/check-changed.sh continues to work.
+    const explicitBad = runLint(dir, ["--", "workers/telemetry/deploy.py"]);
+    assert.notEqual(explicitBad.status, 0);
+    assert.match(explicitBad.stdout + explicitBad.stderr, /reportIndexIssue/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("overlapping good and bad indexes before lint and at snapshot cannot falsely approve bad commits", async () => {
+  const dir = makeSyntheticRepo({ ".github/scripts/probe.py": VALID_PROBE });
+  const aux = mkdtempSync(join(tmpdir(), "velmora-py-lint-race-"));
+  const testTmp = join(aux, "tmp");
+  const binDir = join(aux, "bin");
+  mkdirSync(testTmp, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  makeSyncGitWrapper(binDir);
+  const gitDir = git(dir, ["rev-parse", "--absolute-git-dir"]);
+
+  try {
+    const { badIndex, goodIndex } = createGoodAndBadIndexes(dir, aux);
+    const wrappedPath = `${binDir}:${process.env.PATH}`;
+
+    // Overlap after read-tree and before ruff and basedpyright.
+    const arrived1 = join(aux, "arrived-before-lint");
+    const release1 = join(aux, "release-before-lint");
+    const procA1 = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        PATH: wrappedPath,
+        GIT_INDEX_FILE: badIndex,
+        TEST_SYNC_PHASE: "after_read_tree",
+        TEST_ARRIVED_FILE: arrived1,
+        TEST_RELEASE_FILE: release1,
+      },
+    });
+    await waitForFile(arrived1, 15000, procA1);
+
+    const resB1 = runLint(dir, ["--staged"], {
+      ...process.env,
+      TMPDIR: testTmp,
+      GIT_INDEX_FILE: goodIndex,
+    });
+    assert.equal(resB1.status, 0, `good index failed while bad overlapped: ${resB1.stdout}\n${resB1.stderr}`);
+
+    writeFileSync(release1, "go\n", "utf8");
+    const resA1 = await procA1.done;
+    assert.notEqual(resA1.status, 0, "bad index must still fail when good index overlaps before lint");
+    assert.match(resA1.stdout + resA1.stderr, /reportUnknownVariableType/);
+    assertCleanScratchAndGitDir(testTmp, [gitDir]);
+
+    // Overlap at snapshot while holding bad.index.lock.
+    const arrived2 = join(aux, "arrived-at-snapshot");
+    const release2 = join(aux, "release-at-snapshot");
+    const writeTreeLog = join(aux, "write-tree.log");
+    const badLock = `${badIndex}.lock`;
+    const procA2 = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        PATH: wrappedPath,
+        GIT_INDEX_FILE: badIndex,
+        TEST_SYNC_PHASE: "before_write_tree",
+        TEST_ARRIVED_FILE: arrived2,
+        TEST_RELEASE_FILE: release2,
+        TEST_WRITE_TREE_LOG: writeTreeLog,
+      },
+    });
+    await waitForFile(arrived2, 15000, procA2);
+
+    writeFileSync(badLock, "held\n", "utf8");
+    let resA2;
+    try {
+      const resB2 = runLint(dir, ["--staged"], {
+        ...process.env,
+        TMPDIR: testTmp,
+        PATH: wrappedPath,
+        GIT_INDEX_FILE: goodIndex,
+        TEST_WRITE_TREE_LOG: writeTreeLog,
+      });
+      assert.equal(resB2.status, 0, `good index failed at snapshot overlap: ${resB2.stdout}\n${resB2.stderr}`);
+
+      writeFileSync(release2, "go\n", "utf8");
+      resA2 = await procA2.done;
+    } finally {
+      rmSync(badLock, { force: true });
+    }
+    assert.notEqual(resA2.status, 0, "bad index must still fail when good index overlaps at snapshot");
+    assert.match(resA2.stdout + resA2.stderr, /reportUnknownVariableType/);
+    assert.doesNotMatch(resA2.stdout + resA2.stderr, /Unable to create.*\.lock/);
+
+    const loggedIndexes = readFileSync(writeTreeLog, "utf8").trim().split("\n");
+    assert.equal(loggedIndexes.length, 2);
+    assert.notEqual(loggedIndexes[0], loggedIndexes[1]);
+    for (const idxPath of loggedIndexes) {
+      assert.ok(idxPath.startsWith(testTmp), `expected snapshot index in TMPDIR, got: ${idxPath}`);
+      assert.notEqual(idxPath, badIndex);
+      assert.notEqual(idxPath, goodIndex);
+      assert.ok(!idxPath.includes("python-lint-tree.index"), `must never use fixed python-lint-tree.index: ${idxPath}`);
+    }
+    assertCleanScratchAndGitDir(testTmp, [gitDir]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(aux, { recursive: true, force: true });
+  }
+});
+
+test("same bad index overlapping twice and concurrent cold cache stdlib venv stay isolated", async () => {
+  const dir = makeSyntheticRepo({ ".github/scripts/probe.py": VALID_PROBE });
+  const aux = mkdtempSync(join(tmpdir(), "velmora-py-lint-same-bad-"));
+  const testTmp = join(aux, "tmp");
+  const binDir = join(aux, "bin");
+  const coldCache = join(aux, "cold-cache");
+  mkdirSync(testTmp, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  makeSyncGitWrapper(binDir);
+  seedColdStdlibCache(coldCache);
+  const gitDir = git(dir, ["rev-parse", "--absolute-git-dir"]);
+
+  try {
+    const { badIndex, goodIndex } = createGoodAndBadIndexes(dir, aux);
+    const wrappedPath = `${binDir}:${process.env.PATH}`;
+
+    for (const phase of ["before_write_tree", "after_read_tree"]) {
+      const arrivedA = join(aux, `arrived-a-${phase}`);
+      const arrivedB = join(aux, `arrived-b-${phase}`);
+      const release = join(aux, `release-${phase}`);
+      const writeTreeLog = join(aux, `log-${phase}`);
+
+      const procA = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          TMPDIR: testTmp,
+          PATH: wrappedPath,
+          GIT_INDEX_FILE: badIndex,
+          TEST_SYNC_PHASE: phase,
+          TEST_ARRIVED_FILE: arrivedA,
+          TEST_RELEASE_FILE: release,
+          TEST_WRITE_TREE_LOG: writeTreeLog,
+        },
+      });
+      const procB = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          TMPDIR: testTmp,
+          PATH: wrappedPath,
+          GIT_INDEX_FILE: badIndex,
+          TEST_SYNC_PHASE: phase,
+          TEST_ARRIVED_FILE: arrivedB,
+          TEST_RELEASE_FILE: release,
+          TEST_WRITE_TREE_LOG: writeTreeLog,
+        },
+      });
+
+      await Promise.all([
+        waitForFile(arrivedA, 15000, procA),
+        waitForFile(arrivedB, 15000, procB),
+      ]);
+      writeFileSync(release, "go\n", "utf8");
+      const [resA, resB] = await Promise.all([procA.done, procB.done]);
+
+      for (const [name, res] of [
+        ["A", resA],
+        ["B", resB],
+      ]) {
+        assert.notEqual(res.status, 0, `${phase} proc ${name} must refuse bad index`);
+        const combined = res.stdout + res.stderr;
+        assert.match(combined, /reportUnknownVariableType/);
+        assert.doesNotMatch(combined, /Unable to create.*\.lock/);
+      }
+
+      const logged = readFileSync(writeTreeLog, "utf8").trim().split("\n");
+      assert.equal(logged.length, 2);
+      assert.notEqual(logged[0], logged[1]);
+      assertCleanScratchAndGitDir(testTmp, [gitDir]);
+    }
+
+    // Concurrent cold-cache stdlib venv creation across good and bad indexes.
+    const coldArrivedA = join(aux, "cold-a");
+    const coldArrivedB = join(aux, "cold-b");
+    const coldRelease = join(aux, "cold-release");
+    const coldBad = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        PYTHON_LINT_CACHE: coldCache,
+        PATH: wrappedPath,
+        GIT_INDEX_FILE: badIndex,
+        TEST_SYNC_PHASE: "after_read_tree",
+        TEST_ARRIVED_FILE: coldArrivedA,
+        TEST_RELEASE_FILE: coldRelease,
+      },
+    });
+    const coldGood = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        PYTHON_LINT_CACHE: coldCache,
+        PATH: wrappedPath,
+        GIT_INDEX_FILE: goodIndex,
+        TEST_SYNC_PHASE: "after_read_tree",
+        TEST_ARRIVED_FILE: coldArrivedB,
+        TEST_RELEASE_FILE: coldRelease,
+      },
+    });
+    await Promise.all([
+      waitForFile(coldArrivedA, 15000, coldBad),
+      waitForFile(coldArrivedB, 15000, coldGood),
+    ]);
+    writeFileSync(coldRelease, "go\n", "utf8");
+    const [coldBadRes, coldGoodRes] = await Promise.all([coldBad.done, coldGood.done]);
+    assert.equal(coldGoodRes.status, 0, `cold cache good failed: ${coldGoodRes.stdout}\n${coldGoodRes.stderr}`);
+    assert.notEqual(coldBadRes.status, 0, "cold cache bad must fail");
+    assert.match(coldBadRes.stdout + coldBadRes.stderr, /reportUnknownVariableType/);
+    assert.ok(existsSync(join(coldCache, "stdlib-venv-3.11-bp", "bin", "python")));
+    assert.ok(existsSync(join(coldCache, "stdlib-venv-3.11-bp", "pyvenv.cfg")));
+    const coldLocks = readdirSync(coldCache).filter((name) => name.endsWith(".lock"));
+    assert.deepEqual(coldLocks, [], `unexpected cache lock leftovers: ${coldLocks.join(", ")}`);
+    assertCleanScratchAndGitDir(testTmp, [gitDir]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(aux, { recursive: true, force: true });
+  }
+});
+
+test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only behavior, and SIGTERM cleanup", async () => {
+  const dir = makeSyntheticRepo({ ".github/scripts/probe.py": VALID_PROBE });
+  const aux = mkdtempSync(join(tmpdir(), "velmora-py-lint-modes-"));
+  const testTmp = join(aux, "tmp");
+  const binDir = join(aux, "bin");
+  const wtDir = join(aux, "linked-wt");
+  mkdirSync(testTmp, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  makeSyncGitWrapper(binDir);
+  const mainGitDir = git(dir, ["rev-parse", "--absolute-git-dir"]);
+
+  try {
+    // Relative alternate GIT_INDEX_FILE from repo root and subdirectory.
+    const relBad = "alt-bad.index";
+    const relGood = "alt-good.index";
+    copyFileSync(join(dir, ".git", "index"), join(dir, relBad));
+    copyFileSync(join(dir, ".git", "index"), join(dir, relGood));
+
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    git(dir, ["add", ".github/scripts/probe.py"], { ...process.env, GIT_INDEX_FILE: relBad });
+    const badTree = git(dir, ["write-tree"], { ...process.env, GIT_INDEX_FILE: relBad });
+
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), `${VALID_PROBE}\n# rel good\n`, "utf8");
+    git(dir, ["add", ".github/scripts/probe.py"], { ...process.env, GIT_INDEX_FILE: relGood });
+    const goodTree = git(dir, ["write-tree"], { ...process.env, GIT_INDEX_FILE: relGood });
+
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), VALID_PROBE, "utf8");
+
+    const relBadRoot = runLint(dir, ["--staged"], {
+      ...process.env,
+      TMPDIR: testTmp,
+      GIT_INDEX_FILE: relBad,
+    });
+    assert.notEqual(relBadRoot.status, 0);
+    assert.match(relBadRoot.stdout + relBadRoot.stderr, /reportUnknownVariableType/);
+
+    const relBadSub = spawnSync("bash", ["../scripts/lint-python.sh", "--staged"], {
+      cwd: join(dir, "scripts"),
+      env: { ...process.env, TMPDIR: testTmp, GIT_INDEX_FILE: relBad },
+      encoding: "utf8",
+    });
+    assert.notEqual(relBadSub.status, 0);
+    assert.match(relBadSub.stdout + relBadSub.stderr, /reportUnknownVariableType/);
+
+    const relGoodRoot = runLint(dir, ["--staged"], {
+      ...process.env,
+      TMPDIR: testTmp,
+      GIT_INDEX_FILE: relGood,
+    });
+    assert.equal(relGoodRoot.status, 0, `${relGoodRoot.stdout}\n${relGoodRoot.stderr}`);
+
+    // Tree mode works with --staged or standalone even when .git/index.lock exists.
+    const indexLock = join(mainGitDir, "index.lock");
+    writeFileSync(indexLock, "locked\n", "utf8");
+    try {
+      const stagedBadTree = runLint(dir, ["--staged", "--tree", badTree], {
+        ...process.env,
+        TMPDIR: testTmp,
+      });
+      assert.notEqual(stagedBadTree.status, 0);
+      assert.match(stagedBadTree.stdout + stagedBadTree.stderr, /reportUnknownVariableType/);
+
+      const bareBadTree = runLint(dir, ["--tree", badTree], {
+        ...process.env,
+        TMPDIR: testTmp,
+      });
+      assert.notEqual(bareBadTree.status, 0);
+      assert.match(bareBadTree.stdout + bareBadTree.stderr, /reportUnknownVariableType/);
+
+      const stagedGoodTree = runLint(dir, ["--staged", "--tree", goodTree], {
+        ...process.env,
+        TMPDIR: testTmp,
+      });
+      assert.equal(stagedGoodTree.status, 0, `${stagedGoodTree.stdout}\n${stagedGoodTree.stderr}`);
+
+      const invalidTree = runLint(
+        dir,
+        ["--staged", "--tree", "0000000000000000000000000000000000000000"],
+        { ...process.env, TMPDIR: testTmp },
+      );
+      assert.notEqual(invalidTree.status, 0);
+    } finally {
+      rmSync(indexLock, { force: true });
+    }
+    rmSync(join(dir, relBad), { force: true });
+    rmSync(join(dir, relGood), { force: true });
+
+    // Staged-only skips lint when only non-Python file is staged despite broken worktree.
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    writeFileSync(join(dir, "README.md"), "docs change\n", "utf8");
+    git(dir, ["add", "README.md"]);
+    const nonPyCommit = gitCommit(dir, "docs only commit with broken worktree", {
+      ...process.env,
+      TMPDIR: testTmp,
+    });
+    assert.equal(nonPyCommit.status, 0, `${nonPyCommit.stdout}\n${nonPyCommit.stderr}`);
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), VALID_PROBE, "utf8");
+
+    // Linked worktree overlapping real commits including git commit --only.
+    git(dir, ["worktree", "add", "-q", "-b", "wt-branch", wtDir]);
+    const wtGitDir = git(wtDir, ["rev-parse", "--absolute-git-dir"]);
+
+    writeFileSync(join(dir, ".github", "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    git(dir, ["add", ".github/scripts/probe.py"]);
+
+    writeFileSync(join(wtDir, ".github", "scripts", "probe.py"), `${VALID_PROBE}\n# linked wt\n`, "utf8");
+
+    const wtArrived = join(aux, "wt-arrived");
+    const wtRelease = join(aux, "wt-release");
+    const mainBadCommit = spawnCollect("git", ["commit", "-m", "main bad commit"], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        TEST_PREPEND_PATH: binDir,
+        TEST_SYNC_PHASE: "after_read_tree",
+        TEST_ARRIVED_FILE: wtArrived,
+        TEST_RELEASE_FILE: wtRelease,
+      },
+    });
+    await waitForFile(wtArrived, 15000, mainBadCommit);
+
+    const wtOnlyGood = gitCommit(
+      wtDir,
+      "linked wt path-only valid commit",
+      { ...process.env, TMPDIR: testTmp },
+      ["--only", "--", ".github/scripts/probe.py"],
+    );
+    assert.equal(wtOnlyGood.status, 0, `${wtOnlyGood.stdout}\n${wtOnlyGood.stderr}`);
+
+    writeFileSync(wtRelease, "go\n", "utf8");
+    const mainBadRes = await mainBadCommit.done;
+    assert.notEqual(mainBadRes.status, 0);
+    assert.match(mainBadRes.stdout + mainBadRes.stderr, /reportUnknownVariableType/);
+
+    writeFileSync(join(wtDir, ".github", "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
+    const wtOnlyBad = gitCommit(
+      wtDir,
+      "linked wt path-only bad commit",
+      { ...process.env, TMPDIR: testTmp },
+      ["--only", "--", ".github/scripts/probe.py"],
+    );
+    assert.notEqual(wtOnlyBad.status, 0);
+    assert.match(wtOnlyBad.stdout + wtOnlyBad.stderr, /reportUnknownVariableType/);
+
+    // SIGTERM cleans up per-invocation scratch directory with no stale locks.
+    const termArrived = join(aux, "term-arrived");
+    const termRelease = join(aux, "term-never-released");
+    const termProc = spawnCollect("bash", ["scripts/lint-python.sh", "--staged"], {
+      cwd: dir,
+      detached: true,
+      env: {
+        ...process.env,
+        TMPDIR: testTmp,
+        PATH: `${binDir}:${process.env.PATH}`,
+        TEST_SYNC_PHASE: "after_read_tree",
+        TEST_ARRIVED_FILE: termArrived,
+        TEST_RELEASE_FILE: termRelease,
+      },
+    });
+    await waitForFile(termArrived, 15000, termProc);
+    const activeScratch = readdirSync(testTmp).filter((name) =>
+      name.startsWith("python-lint-staged"),
+    );
+    assert.equal(activeScratch.length, 1);
+    process.kill(-termProc.child.pid, "SIGTERM");
+    const termRes = await termProc.done;
+    assert.notEqual(termRes.status, 0);
+
+    assertCleanScratchAndGitDir(testTmp, [mainGitDir, wtGitDir]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(aux, { recursive: true, force: true });
   }
 });
