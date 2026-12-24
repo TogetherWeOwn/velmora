@@ -911,19 +911,29 @@ fn content_faults_for_gen(
     actual_content: &[PieceContent<'_>],
     out: &mut BTreeMap<&'static str, usize>,
 ) -> bool {
+    let listed: Vec<&[_]> = match extents {
+        GenExtents::Inline { extents, .. } => vec![extents],
+        GenExtents::Segments { seg_indices, .. } => seg_indices
+            .iter()
+            .map(|&s| records.segments[s].extents.as_slice())
+            .collect(),
+    };
     let mut any = false;
-    match extents {
-        GenExtents::Inline { extents, .. } => {
-            for e in extents {
-                any |= check_extent_content(e, records, piece_idx, actual_content, out);
-            }
-        }
-        GenExtents::Segments { seg_indices, .. } => {
-            for &sidx in seg_indices {
-                for e in &records.segments[sidx].extents {
-                    any |= check_extent_content(e, records, piece_idx, actual_content, out);
-                }
-            }
+    for e in listed.iter().copied().flatten() {
+        any |= check_extent_content(e, records, piece_idx, actual_content, out);
+    }
+    if any {
+        // pg_inventory.py keeps one entry per piece: the last, when a record names a piece twice.
+        out.clear();
+        any = false;
+        let last: FxHashMap<&str, _> = listed
+            .iter()
+            .copied()
+            .flatten()
+            .map(|e| (e.id.as_ref(), e))
+            .collect();
+        for e in last.into_values() {
+            any |= check_extent_content(e, records, piece_idx, actual_content, out);
         }
     }
     any

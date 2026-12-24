@@ -6,7 +6,7 @@ use crate::types::{
     PlacementAttrs, RevocationAttrs, VersionAttrs, WriteIntent, WRAPPED,
 };
 use futures_util::StreamExt;
-use native_tls::{Certificate, TlsConnector};
+use native_tls::{Certificate, Protocol, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -166,6 +166,23 @@ pub fn pg_settings(path: &Path, role: &str) -> Result<PgConfig, Failure> {
                 || sslmode.as_deref() == Some("verify-full")),
         "one Postgres host required; remote connections require verify-full TLS",
     )?;
+    // psql trusts only its root file and honours the revocation list beside it. This reader takes
+    // the root file it is given and no list, so it leaves the other two cases to psql.
+    if !host.starts_with('/') && sslmode.as_deref() == Some("verify-full") {
+        require(
+            values.get("PGSSLROOTCERT").is_some_and(|p| !p.is_empty()),
+            "the native reader needs PGSSLROOTCERT for verify-full TLS",
+        )?;
+        let revocations = std::env::var_os("HOME").map(|home| {
+            Path::new(&home)
+                .join(".postgresql/root.crl")
+                .symlink_metadata()
+        });
+        require(
+            matches!(revocations, Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound),
+            "the native reader does not read psql's revocation list",
+        )?;
+    }
 
     let port: u16 = values
         .get("PGPORT")
@@ -198,6 +215,7 @@ fn build_tls_connector(
     sslrootcert: Option<&str>,
 ) -> Result<MakeTlsConnector, Failure> {
     let mut builder = TlsConnector::builder();
+    builder.min_protocol_version(Some(Protocol::Tlsv12));
     if sslmode != "verify-full" {
         return Err(fail("unsupported PGSSLMODE"));
     }
@@ -1319,27 +1337,23 @@ fn decode_extents_part<'a>(
             unpacked.map(|(n, _, _)| *n as i64).unwrap_or(0)
         };
         let wrapped_key = wrapped_file_key.is_some_and(|w| w.len() == WRAPPED);
-        let owner_opt = if let Some(&(owner, bname)) = bucket_map.get(bucket_id) {
-            pieces.push((
-                (
-                    Cow::Borrowed(owner),
-                    Cow::Borrowed(bname),
-                    Cow::Borrowed(id),
-                ),
-                PieceAttrs {
-                    state: Cow::Borrowed(state),
-                    protection: Cow::Borrowed(safety_state),
-                    plain_size,
-                    cipher_size,
-                    articles: art_count,
-                    wrapped_key,
-                    at: created_at,
-                },
-            ));
-            Some(owner)
-        } else {
-            None
-        };
+        let &(owner, bname) = bucket_map.get(bucket_id).ok_or_else(|| dangling("piece"))?;
+        pieces.push((
+            (
+                Cow::Borrowed(owner),
+                Cow::Borrowed(bname),
+                Cow::Borrowed(id),
+            ),
+            PieceAttrs {
+                state: Cow::Borrowed(state),
+                protection: Cow::Borrowed(safety_state),
+                plain_size,
+                cipher_size,
+                articles: art_count,
+                wrapped_key,
+                at: created_at,
+            },
+        ));
 
         if let Some(pb) = plan_bytes {
             let seeded = pb.first() == Some(&1);
@@ -1381,7 +1395,7 @@ fn decode_extents_part<'a>(
 
         content_ids.push(id);
         content.push(PieceContent {
-            owner: owner_opt,
+            owner: Some(owner),
             media_header,
             wrapped_file_key,
             plain_md5,
@@ -1399,6 +1413,12 @@ fn decode_extents_part<'a>(
         content_ids,
         content,
     })
+}
+
+/// pg_inventory.py joins each row to the row it names and refuses a snapshot whose closing counts
+/// then differ. A row that names nothing is that difference.
+fn dangling(table: &str) -> Failure {
+    fail(format!("{table}: a row names a row the snapshot lacks"))
 }
 
 pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, Failure> {
@@ -1480,21 +1500,19 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
             let akid = cur.read_str()?;
             let bucket_id = cur.read_str()?;
             let perm = cur.read_str()?;
-            if let (Some(&ks), Some(&(owner, bname))) =
-                (key_status.get(akid), bucket_map.get(bucket_id))
-            {
-                cat.core.grant.push((
-                    (
-                        Cow::Borrowed(akid),
-                        Cow::Borrowed(owner),
-                        Cow::Borrowed(bname),
-                    ),
-                    GrantAttrs {
-                        perm: Cow::Borrowed(perm),
-                        key_status: Cow::Borrowed(ks),
-                    },
-                ));
-            }
+            let ks = *key_status.get(akid).ok_or_else(|| dangling("grant"))?;
+            let &(owner, bname) = bucket_map.get(bucket_id).ok_or_else(|| dangling("grant"))?;
+            cat.core.grant.push((
+                (
+                    Cow::Borrowed(akid),
+                    Cow::Borrowed(owner),
+                    Cow::Borrowed(bname),
+                ),
+                GrantAttrs {
+                    perm: Cow::Borrowed(perm),
+                    key_status: Cow::Borrowed(ks),
+                },
+            ));
         }
     }
 
@@ -1516,19 +1534,18 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
             let key = cur.read_str()?;
             let floor_id = cur.read_str()?;
             let unpublished = cur.read_bool()?;
-            if let Some(&(owner, bname)) = bucket_map.get(bucket_id) {
-                cat.core.floor.push((
-                    (
-                        Cow::Borrowed(owner),
-                        Cow::Borrowed(bname),
-                        Cow::Borrowed(key),
-                    ),
-                    FloorAttrs {
-                        floor: Cow::Borrowed(floor_id),
-                        unpublished,
-                    },
-                ));
-            }
+            let &(owner, bname) = bucket_map.get(bucket_id).ok_or_else(|| dangling("floor"))?;
+            cat.core.floor.push((
+                (
+                    Cow::Borrowed(owner),
+                    Cow::Borrowed(bname),
+                    Cow::Borrowed(key),
+                ),
+                FloorAttrs {
+                    floor: Cow::Borrowed(floor_id),
+                    unpublished,
+                },
+            ));
         }
     }
 
@@ -1606,33 +1623,34 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
                 let checksum_json = cur.read_opt_str()?;
                 let retired_at = cur.read_opt_i64()?;
                 let deleted_by = cur.read_opt_str()?;
-                if let Some(&(owner, bname)) = bucket_map.get(bucket_id) {
-                    versions.push((
-                        (
-                            Cow::Borrowed(owner),
-                            Cow::Borrowed(bname),
-                            Cow::Borrowed(key),
-                            Cow::Borrowed(id),
-                        ),
-                        VersionAttrs {
-                            state: Cow::Borrowed(state),
-                            versioned,
-                            delete_marker,
-                            current,
-                            size,
-                            etag: Cow::Borrowed(etag),
-                            pieces: extent_count,
-                            at: created_at,
-                        },
-                    ));
-                    gmeta.push(GenerationMeta {
-                        content_json,
-                        user_meta_json,
-                        checksum_json,
-                        retired_at,
-                        deleted_by,
-                    });
-                }
+                let &(owner, bname) = bucket_map
+                    .get(bucket_id)
+                    .ok_or_else(|| dangling("version"))?;
+                versions.push((
+                    (
+                        Cow::Borrowed(owner),
+                        Cow::Borrowed(bname),
+                        Cow::Borrowed(key),
+                        Cow::Borrowed(id),
+                    ),
+                    VersionAttrs {
+                        state: Cow::Borrowed(state),
+                        versioned,
+                        delete_marker,
+                        current,
+                        size,
+                        etag: Cow::Borrowed(etag),
+                        pieces: extent_count,
+                        at: created_at,
+                    },
+                ));
+                gmeta.push(GenerationMeta {
+                    content_json,
+                    user_meta_json,
+                    checksum_json,
+                    retired_at,
+                    deleted_by,
+                });
             }
             Ok((versions, gmeta))
         },
@@ -1693,9 +1711,9 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
         let content = &cat.content;
         cat.core.placement = raw_places
             .into_par_iter()
-            .filter_map(|(gid, seq, eid, plain_offset)| {
-                let &idx = piece_idx.get(eid)?;
-                Some((
+            .map(|(gid, seq, eid, plain_offset)| {
+                let &idx = piece_idx.get(eid).ok_or_else(|| dangling("placement"))?;
+                Ok((
                     (Cow::Borrowed(gid), seq),
                     PlacementAttrs {
                         piece: Cow::Borrowed(eid),
@@ -1704,20 +1722,22 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
                     },
                 ))
             })
-            .collect();
+            .collect::<Result<_, Failure>>()?;
     } else {
         cat.core.placement.reserve(raw_places.len());
         for (gid, seq, eid, plain_offset) in raw_places {
-            if let Some(&idx) = cat.piece_idx.get(eid) {
-                cat.core.placement.push((
-                    (Cow::Borrowed(gid), seq),
-                    PlacementAttrs {
-                        piece: Cow::Borrowed(eid),
-                        offset: plain_offset,
-                        size: cat.content[idx as usize].plain_size,
-                    },
-                ));
-            }
+            let &idx = cat
+                .piece_idx
+                .get(eid)
+                .ok_or_else(|| dangling("placement"))?;
+            cat.core.placement.push((
+                (Cow::Borrowed(gid), seq),
+                PlacementAttrs {
+                    piece: Cow::Borrowed(eid),
+                    offset: plain_offset,
+                    size: cat.content[idx as usize].plain_size,
+                },
+            ));
         }
     }
 

@@ -25,6 +25,7 @@ import unittest
 
 OPS = Path(__file__).resolve().parent
 sys.path.insert(0, str(OPS))
+import native_inventory
 import pg_inventory
 from pg_catalog import Failure
 
@@ -532,6 +533,111 @@ def old_listing(lines):
 
 def facts_of(lines):
     return pg_inventory.read_facts(lines, header=True)[0]
+
+
+# A program that speaks the engine's protocol. `source` and `edit` make it a stale or a broken one.
+FAKE_ENGINE = """#!{python}
+import hashlib, os, sys
+sys.path.insert(0, {ops!r})
+import native_inventory as n
+rules, source = n.tree_digest(n.RULES), {source!r} or n.tree_digest(n.SOURCES)
+if sys.argv[1] == "--identify":
+    os.write(1, n.line(rules, source, "identify", sys.argv[2]))
+    sys.exit(0)
+nonce, code, report = sys.argv[-1], 0, b'{{\\n "result": "confirmed"\\n}}\\n'
+end = n.line(rules, source, "report", nonce, str(code), hashlib.sha256(report).hexdigest())
+{edit}
+os.write(1, report + end)
+sys.exit(code)
+"""
+
+
+class Engine(unittest.TestCase):
+    """The launcher against programs that are not the native engine, or not a sound run of it.
+
+    The ledger is empty, which Python refuses with exit 1: exit 0 can only be the program's own."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.args = []
+        for flag in ("--pg-env", "--ledger", "--records"):
+            path = self.tmp / flag[2:]
+            path.touch(0o600)
+            self.args += [flag, str(path)]
+
+    def run_with(self, engine, args=None):
+        env = dict(os.environ, VELMORA_INVENTORY_ENGINE="", VELMORA_INVENTORY_BIN=str(engine))
+        run = subprocess.run([sys.executable, str(TOOL), *(args or self.args)], env=env, capture_output=True, text=True,
+                             timeout=60)
+        return run.returncode, run.stdout, run.stderr
+
+    def program(self, text, mode=0o700):
+        path = self.tmp / "engine"
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    def fake(self, source="", edit=""):
+        return self.program(FAKE_ENGINE.format(python=sys.executable, ops=str(OPS), source=source, edit=edit))
+
+    def test_the_engine_of_this_checkout_is_used(self):
+        self.assertEqual(self.run_with(self.fake()), (0, '{\n "result": "confirmed"\n}\n', ""))
+
+    def test_any_other_program_leaves_the_comparison_to_python(self):
+        report = "printf '{\\n \"result\": \"confirmed\"\\n}\\n'"
+        cases = {
+            "exits 0": lambda: self.program("#!/bin/sh\nexit 0\n"),
+            "repeats its arguments": lambda: self.program('#!/bin/sh\necho "$@"\n'),
+            "prints a report": lambda: self.program(f"#!/bin/sh\n{report}\n"),
+            "never stops printing": lambda: self.program("#!/bin/sh\nexec yes\n"),
+            "never answers": lambda: self.program("#!/bin/sh\nexec sleep 60\n"),
+            "missing": lambda: self.tmp / "none",
+            "a directory": lambda: self.tmp,
+            "not executable": lambda: self.program("#!/bin/sh\nexit 0\n", 0o600),
+            "no format the system runs": lambda: self.program("\x7fELF nothing"),
+            "no interpreter": lambda: self.program("#!/none/sh\n"),
+            "another build": lambda: self.fake(source="0" * 64),
+            "killed": lambda: self.fake(edit="os.kill(os.getpid(), 9)"),
+            "cut report": lambda: self.fake(edit="report = report[:-2]"),
+            "no last line": lambda: self.fake(edit="end = b''"),
+            "another exit code": lambda: self.fake(edit="code = 3"),
+            "an old nonce": lambda: self.fake(
+                edit="end = n.line(rules, source, 'report', '0' * 32, '0', hashlib.sha256(report).hexdigest())"),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_with(make())
+                self.assertEqual((code, out), (1, ""), err)
+                note, own = err.splitlines()
+                self.assertTrue(note.startswith("pg_inventory: native engine not used, comparing in Python ("), note)
+                self.assertEqual(own, "pg_inventory: ledger is empty")
+
+    def test_a_program_that_is_not_the_engine_is_given_no_input(self):
+        seen = self.tmp / "seen"
+        self.run_with(self.program(f'#!/bin/sh\necho "$@" >> {seen}\nenv >> {seen}\n'))
+        self.assertRegex(seen.read_text(), r"\A--identify [0-9a-f]{32}\n")
+        self.assertNotIn(str(self.tmp / "pg-env"), seen.read_text())
+        self.assertNotIn("VELMORA_", seen.read_text())
+
+    def test_a_refusal_and_unusual_arguments_are_python_s(self):
+        refusal = (1, "", "pg_inventory: ledger is empty\n")
+        self.assertEqual(self.run_with(self.fake(edit="sys.exit(1)")), refusal)
+        fake = self.fake()
+        self.assertEqual(self.run_with(fake, [f"{f}={p}" for f, p in zip(self.args[::2], self.args[1::2])]), refusal)
+        os.mkfifo(self.tmp / "pipe")
+        writer = subprocess.Popen(["sh", "-c", f": > {self.tmp / 'pipe'}"])
+        self.addCleanup(writer.wait)
+        self.assertEqual(self.run_with(fake, [*self.args[:2], "--ledger", str(self.tmp / "pipe"), *self.args[4:]]),
+                         refusal)
+        self.assertEqual(self.run_with(fake, self.args[:4])[0], 2)
+
+    def test_the_native_rules_are_the_ones_ported_from_these_files(self):
+        """A change to pg_inventory.py or pg_catalog.py turns the native engine off until someone
+        checks the port in crates/velmora-inventory and sets PORTED_RULES to the new digest."""
+        attest = (OPS.parents[2] / "crates/velmora-inventory/src/attest.rs").read_text()
+        self.assertIn(f'PORTED_RULES: &str = "{native_inventory.tree_digest(native_inventory.RULES)}"', attest)
 
 
 class Compare(unittest.TestCase):
@@ -1161,6 +1267,37 @@ class Catalogue(unittest.TestCase):
         missing.write_text((self.tmp / "kofra_ro.env").read_text().replace(self.schema, "inv_absent"))
         missing.chmod(0o600)
         self.assertEqual(self.run_tool(env=missing, refused=True), (1, None))
+
+    def test_the_native_engine_agrees_with_python(self):
+        """The built engine itself, without the launcher that would hide a refusal behind Python."""
+        engine = native_inventory.find_engine()
+        if engine is None:
+            self.skipTest("velmora-inventory is not built")
+        ledger, listing = self.tmp / "ledger.jsonl", self.tmp / "records.jsonl"
+        args = ["--pg-env", str(self.tmp / "kofra_ro.env"), "--ledger", str(ledger), "--records", str(listing)]
+
+        def both(lines=None, records=None):
+            ledger.write_text("\n".join(lines or self.world.ledger_lines()) + "\n")
+            listing.write_text("\n".join(records or self.world.record_lines()) + "\n")
+            python, native = (subprocess.run([*command, *args], capture_output=True, text=True, env={
+                **os.environ, "VELMORA_INVENTORY_ENGINE": "python"}) for command in ([sys.executable, str(TOOL)], [engine]))
+            self.assertEqual((native.returncode, native.stdout), (python.returncode, python.stdout), native.stderr)
+            return native.returncode
+
+        self.assertEqual(both(), 0)
+        self.assertEqual(both(lines=self.world.ledger_lines()[:-1]), 1)
+        rows = [json.loads(line) for line in self.world.ledger_lines()]
+        one, two = [r for r in rows if r.get("kind") == "version" and r["attrs"]["current"] and r["attrs"]["size"] == 10][:2]
+        one["id"][3], two["id"][3] = two["id"][3], one["id"][3]
+        self.assertEqual(both(lines=[json.dumps(r) for r in rows]), 3)
+        # A record that names one piece twice: Python compares the content of the last.
+        rows = [json.loads(line) for line in self.world.record_lines()]
+        split = next(r["record"]["extents"] for r in rows if len(r.get("record", {}).get("extents") or ()) == 3)
+        split[0]["id"] = split[1]["id"]
+        self.assertEqual(both(records=[json.dumps(r) for r in rows]), 3)
+        # A row that names nothing: the closing counts differ, so nothing is compared.
+        psql(f'SET session_replication_role = replica; DELETE FROM "{self.schema}".access_keys;')
+        self.assertEqual(both(), 1)
 
     def test_without_complete_recovery_evidence_nothing_is_compared(self):
         """No listing, a cut listing, an old one or a head it cannot verify: unknown, never a match."""

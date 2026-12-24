@@ -4008,6 +4008,18 @@ python3 ops/pg_inventory.py --pg-env <kofra_ro.env> --ledger <ledger.jsonl> \
   --records <records.jsonl> [--offsite <offsite.jsonl>]
 ```
 
+A native engine makes this faster and is optional. Build it once per
+checkout with `cargo build --locked --release -p velmora-inventory`;
+`pg_inventory.py` then finds it in `target/release`, or at
+`VELMORA_INVENTORY_BIN`. It uses the engine's report only after the
+engine proves that it was built from this checkout and finished this
+run. Otherwise, and for every refusal, Python does the comparison, and
+a note on stderr names an engine that was present but not used. Set
+`VELMORA_INVENTORY_ENGINE=python` to leave the engine out. A change to
+`pg_inventory.py` or `pg_catalog.py` turns it off until its port is
+checked and `PORTED_RULES` in `crates/velmora-inventory/src/attest.rs`
+is updated. Verified TLS needs `PGSSLROOTCERT` for the native engine.
+
 Inputs, all private to the operator, cut in this order:
 
 1. `--ledger`: what confirmed the writes recorded, up to the moment T.

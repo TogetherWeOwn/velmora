@@ -1,3 +1,4 @@
+pub mod attest;
 pub mod compare;
 pub mod json;
 pub mod parse;
@@ -26,6 +27,8 @@ pub struct CliArgs {
     pub ledger: PathBuf,
     pub records: PathBuf,
     pub offsite: Option<PathBuf>,
+    /// The launcher's nonce: the report then ends with its attestation line.
+    pub attest: Option<String>,
 }
 
 pub enum ParseCli {
@@ -39,6 +42,7 @@ pub fn parse_cli(args: &[String]) -> ParseCli {
     let mut ledger: Option<PathBuf> = None;
     let mut records: Option<PathBuf> = None;
     let mut offsite: Option<PathBuf> = None;
+    let mut attest: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -76,6 +80,10 @@ pub fn parse_cli(args: &[String]) -> ParseCli {
                 Ok(v) => offsite = Some(PathBuf::from(v)),
                 Err(e) => return ParseCli::Error(e),
             },
+            "--attest" => match next_val(&mut i) {
+                Ok(v) => attest = Some(v),
+                Err(e) => return ParseCli::Error(e),
+            },
             _ => return ParseCli::Error(format!("unrecognized arguments: {flag}")),
         }
         i += 1;
@@ -101,6 +109,7 @@ pub fn parse_cli(args: &[String]) -> ParseCli {
         ledger: ledger.unwrap_or_default(),
         records: records.unwrap_or_default(),
         offsite,
+        attest,
     })
 }
 
@@ -312,6 +321,14 @@ pub fn run_cli() -> i32 {
         .and_then(|s| Path::new(s).file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("velmora-inventory");
+    if let [_, flag, nonce] = args.as_slice() {
+        if flag == "--identify" {
+            let mut stdout = io::stdout().lock();
+            let line = attest::identity(nonce);
+            let written = stdout.write_all(line.as_bytes());
+            return i32::from(written.and_then(|()| stdout.flush()).is_err());
+        }
+    }
     let parsed = match parse_cli(&args) {
         ParseCli::Run(a) => a,
         ParseCli::Help => {
@@ -324,7 +341,10 @@ pub fn run_cli() -> i32 {
         }
     };
     match run_verify_inner(&parsed, true) {
-        Ok((code, text)) => {
+        Ok((code, mut text)) => {
+            if let Some(nonce) = &parsed.attest {
+                text += &attest::attestation(nonce, code, &text);
+            }
             let mut stdout = io::stdout().lock();
             if stdout.write_all(text.as_bytes()).is_err() || stdout.flush().is_err() {
                 return 1;

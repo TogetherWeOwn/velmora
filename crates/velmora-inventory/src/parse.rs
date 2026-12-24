@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+/// The most rows to reserve for on a closing row's word: its counts are checked only afterwards.
+const ROWS_HINT: usize = 1 << 20;
+
 #[inline]
 fn trim_ws(line: &[u8]) -> &[u8] {
     let mut s = line;
@@ -820,14 +823,14 @@ pub fn read_ledger<'a>(data: &'a [u8]) -> Result<(CoreFacts<'a>, i64), Failure> 
         partials.pop().unwrap_or_default()
     } else {
         let mut merged = CoreFacts::default();
-        merged.bucket.reserve(end["bucket"]);
-        merged.key.reserve(end["key"]);
-        merged.grant.reserve(end["grant"]);
-        merged.revocation.reserve(end["revocation"]);
-        merged.version.reserve(end["version"]);
-        merged.placement.reserve(end["placement"]);
-        merged.piece.reserve(end["piece"]);
-        merged.floor.reserve(end["floor"]);
+        merged.bucket.reserve(end["bucket"].min(ROWS_HINT));
+        merged.key.reserve(end["key"].min(ROWS_HINT));
+        merged.grant.reserve(end["grant"].min(ROWS_HINT));
+        merged.revocation.reserve(end["revocation"].min(ROWS_HINT));
+        merged.version.reserve(end["version"].min(ROWS_HINT));
+        merged.placement.reserve(end["placement"].min(ROWS_HINT));
+        merged.piece.reserve(end["piece"].min(ROWS_HINT));
+        merged.floor.reserve(end["floor"].min(ROWS_HINT));
         for mut p in partials {
             merged.bucket.append(&mut p.bucket);
             merged.key.append(&mut p.key);
@@ -2386,21 +2389,22 @@ pub fn read_records<'a>(data: &'a [u8]) -> Result<(RecordsData<'a>, i64), Failur
         }
     }
 
-    let mut gens: Vec<(Str<'a>, GenerationRecord<'a>)> = Vec::with_capacity(end["generation"]);
+    let mut gens: Vec<(Str<'a>, GenerationRecord<'a>)> =
+        Vec::with_capacity(end["generation"].min(ROWS_HINT));
     let mut gen_idx: FxHashMap<Str<'a>, u32> = FxHashMap::default();
-    gen_idx.reserve(end["generation"]);
+    gen_idx.reserve(end["generation"].min(ROWS_HINT));
     let mut raw_heads: Vec<(Str<'a>, RawGenerationRecord<'a>)> = Vec::new();
     let mut tombstones: FxHashMap<Str<'a>, TombstoneRecord<'a>> = FxHashMap::default();
-    tombstones.reserve(end["tombstone"]);
-    let mut segments: Vec<SegmentRecord<'a>> = Vec::with_capacity(end["segment"]);
-    let mut segment_names: Vec<Str<'a>> = Vec::with_capacity(end["segment"]);
+    tombstones.reserve(end["tombstone"].min(ROWS_HINT));
+    let mut segments: Vec<SegmentRecord<'a>> = Vec::with_capacity(end["segment"].min(ROWS_HINT));
+    let mut segment_names: Vec<Str<'a>> = Vec::with_capacity(end["segment"].min(ROWS_HINT));
     let mut plans: Option<Vec<PlanRecord<'a>>> = if is_v2 {
-        Some(Vec::with_capacity(end["plan"]))
+        Some(Vec::with_capacity(end["plan"].min(ROWS_HINT)))
     } else {
         None
     };
     let mut revocations: Option<Vec<RevocationRecord<'a>>> = if is_v2 {
-        Some(Vec::with_capacity(end["revocation"]))
+        Some(Vec::with_capacity(end["revocation"].min(ROWS_HINT)))
     } else {
         None
     };
@@ -2528,7 +2532,7 @@ pub fn read_offsite<'a>(data: &'a [u8]) -> Result<(FxHashSet<Str<'a>>, i64), Fai
     let end = parse_end_counts(last, &["name"], "off-site")?;
 
     let mut names: FxHashSet<Str<'a>> = FxHashSet::default();
-    names.reserve(end["name"]);
+    names.reserve(end["name"].min(ROWS_HINT));
     let mut last_seen: Option<Str<'a>> = None;
     let mut start = 0;
     while start < body.len() {

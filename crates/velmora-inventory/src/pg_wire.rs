@@ -1,6 +1,6 @@
 use crate::pg::PgConfig;
 use crate::types::{fail, Failure};
-use native_tls::{Certificate, TlsConnector, TlsStream};
+use native_tls::{Certificate, Protocol, TlsConnector, TlsStream};
 use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -110,6 +110,7 @@ fn open_transport(cfg: &PgConfig) -> Result<Transport, WireError> {
     }
 
     let mut builder = TlsConnector::builder();
+    builder.min_protocol_version(Some(Protocol::Tlsv12));
     if let Some(ref root) = cfg.sslrootcert {
         let pem = std::fs::read(root)
             .map_err(|_| fail("catalogue read failed (sslrootcert cannot be read)"))?;
@@ -251,6 +252,10 @@ impl PgWireConn {
                         self.rx[start + 3],
                     ]);
                     match code {
+                        // As libpq: a server that skips its half of SCRAM has not proved itself.
+                        0 if scram_state.is_some() => {
+                            return Err(fail("catalogue read failed (scram incomplete)").into());
+                        }
                         0 => {}
                         3 => {
                             let Some(pw) = cfg.password.as_deref() else {
