@@ -359,6 +359,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
 pub const MIGRATION_CUSTOMER_QUOTAS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
@@ -576,7 +578,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_CUSTOMER_QUOTAS)
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
+        self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {
@@ -934,6 +937,58 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> UnixMs {
         self.now.get()
+    }
+}
+
+/// Virtual waiting time of outside calls, on a [`FixedClock`]. Calls that
+/// overlap wait together: the clock moves only once every open call waits.
+pub struct Delays {
+    clock: FixedClock,
+    pub catalogue_ms: i64,
+    pub network_ms: i64,
+    open: Cell<usize>,
+    waiting: RefCell<Vec<UnixMs>>,
+}
+
+impl Delays {
+    pub fn new(clock: &FixedClock, catalogue_ms: i64, network_ms: i64) -> Rc<Self> {
+        Rc::new(Delays {
+            clock: clock.clone(),
+            catalogue_ms,
+            network_ms,
+            open: Cell::new(0),
+            waiting: RefCell::default(),
+        })
+    }
+
+    pub async fn spend<T>(&self, ms: i64, call: impl core::future::Future<Output = T>) -> T {
+        let wake = self.clock.now().plus_ms(ms);
+        self.open.set(self.open.get() + 1);
+        let out = call.await;
+        self.waiting.borrow_mut().push(wake);
+        loop {
+            let mut yielded = false;
+            core::future::poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return core::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            })
+            .await;
+            if self.clock.now() >= wake {
+                break;
+            }
+            let waiting = self.waiting.borrow();
+            if waiting.len() == self.open.get() && waiting.iter().min() == Some(&wake) {
+                self.clock.set(wake);
+            }
+        }
+        let mut waiting = self.waiting.borrow_mut();
+        let at = waiting.iter().position(|at| *at == wake);
+        waiting.swap_remove(at.expect("this call waits"));
+        self.open.set(self.open.get() - 1);
+        out
     }
 }
 
