@@ -651,6 +651,7 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
 def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
     admin = _client(args)
     psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+    now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
 
     def pre_check(ctx: dict) -> list[CheckResult]:
         st = admin.get_status()
@@ -664,13 +665,16 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
             ok_row = row is not None and row.get("stage") == "done" and not row.get("lease_until")
             row_check = CheckResult("post_row_done", ok_row, f"row={row}")
         else:
+            next_at = row.get("next_at") if row is not None else None
+            due_now = next_at is not None and int(next_at) <= now_ms
             ok_row = (
                 row is not None
                 and row.get("stage") == "post"
                 and row.get("sent_at") is None
                 and not row.get("lease_until")
+                and due_now
             )
-            row_check = CheckResult("stalled_post_row_matched", ok_row, f"row={row}")
+            row_check = CheckResult("stalled_post_row_matched", ok_row, f"row={row} now_ms={now_ms}")
         return [
             CheckResult("maintenance_off", st.get("maintenance") == "off", f"maintenance={st.get('maintenance')}"),
             CheckResult("replay_finished", not st.get("replay_unfinished"), f"replay_unfinished={st.get('replay_unfinished')}"),
@@ -851,6 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pg-env", required=True)
     sp.add_argument("--psql-bin", default="psql")
     sp.add_argument("--extent-id", required=True)
+    sp.add_argument("--now-ms", type=int, help="Override current timestamp ms for due next_at check.")
     sp.add_argument("--verify-after", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_recovery_site_refused_post)

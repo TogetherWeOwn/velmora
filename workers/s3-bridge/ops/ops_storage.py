@@ -122,9 +122,9 @@ def cmd_orphan_check(args: argparse.Namespace) -> int:
 
     def pre_check(ctx: dict) -> list[CheckResult]:
         now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
-        marked = psql.query_tsv(
-            "SELECT b.name, f.key, f.floor_id FROM key_floors f "
-            "JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0;"
+        marked = psql.query_json_rows(
+            "SELECT b.name AS bucket, f.key, f.floor_id FROM key_floors f "
+            "JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
         )
         cursors = psql.query_tsv(
             "SELECT k, v FROM scan_cursors WHERE k = 'orphans' OR k LIKE 'orphans:bucket:%';"
@@ -136,7 +136,12 @@ def cmd_orphan_check(args: argparse.Namespace) -> int:
             st, fin = rs[0][0], int(rs[0][1])
             restore_ok = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
             rs_detail = f"state={st} finished_at={fin}"
-        ctx["marked"] = [{"bucket": r[0], "key": r[1], "floor_id": r[2]} for r in marked if len(r) >= 3]
+        marked_list: list[dict[str, str]] = []
+        for r in marked:
+            if not isinstance(r, dict) or any(r.get(k) is None for k in ("bucket", "key", "floor_id")):
+                raise OpsFailure(f"malformed key_floors row returned by PostgreSQL: {r!r}")
+            marked_list.append({"bucket": str(r["bucket"]), "key": str(r["key"]), "floor_id": str(r["floor_id"])})
+        ctx["marked"] = marked_list
         ctx["cursors"] = {r[0]: r[1] for r in cursors if len(r) >= 2}
         return [
             CheckResult("no_unpublished_key_floors", len(ctx["marked"]) == 0, f"marked_keys={len(ctx['marked'])}"),
@@ -187,7 +192,7 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
         ids: list[str] = ctx["upload_ids"]
         if dry_run:
             return [ActionRecord("abort open uploads", False, f"would abort {len(ids)} open upload(s)", data={"upload_ids": ids})]
-        actions: list[ActionRecord] = []
+        actions: list[ActionRecord] = ctx.setdefault("_actions", [])
         for uid in ids:
             lit = sql_literal(uid)
             sql = (
@@ -208,7 +213,7 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
             )
             psql.execute(sql)
             actions.append(ActionRecord(f"abort upload {uid}", True, "committed"))
-        return actions
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
         rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
@@ -256,6 +261,7 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
         total_packed = 0
         calls = 0
         ended = False
+        partial = ctx.setdefault("_actions", [])
         while calls < args.max_calls:
             resp = client.request("POST", f"/_admin/pack-plans?limit={args.limit}")
             if resp.status == 409:
@@ -264,9 +270,20 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
                 raise OpsFailure(f"POST /_admin/pack-plans returned HTTP {resp.status}: {resp.text()[:240]}")
             body = resp.json()
             calls += 1
-            total_looked += int(body.get("looked", 0))
-            total_packed += int(body.get("packed", 0))
-            if body.get("end"):
+            looked = int(body.get("looked", 0))
+            packed = int(body.get("packed", 0))
+            total_looked += looked
+            total_packed += packed
+            step_end = bool(body.get("end"))
+            partial.append(
+                ActionRecord(
+                    f"POST /_admin/pack-plans (call {calls})",
+                    True,
+                    f"looked={looked} packed={packed} end={step_end}",
+                    data={"call": calls, "looked": looked, "packed": packed, "end": step_end},
+                )
+            )
+            if step_end:
                 ended = True
                 break
         ctx["pack_summary"] = {"calls": calls, "looked": total_looked, "packed": total_packed, "end": ended}
@@ -321,18 +338,41 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
                 data=wi,
             ),
         ]
-        if args.mark_kept_from_records:
-            if psql is None:
-                checks.append(CheckResult("pg_env_provided", False, "--pg-env required with --mark-kept-from-records"))
-            else:
+        if psql is None:
+            checks.append(
+                CheckResult(
+                    "pg_env_provided",
+                    False,
+                    "--pg-env is required to verify no deferred write_intents lack generation_id",
+                )
+            )
+        else:
+            rows = psql.query_tsv(
+                "SELECT extent_id, write_id FROM write_intents WHERE generation_id IS NULL AND state IN ('open', 'abandoned');"
+            )
+            deferred_extents = sorted({r[0] for r in rows if r and r[0]})
+            if args.mark_kept_from_records:
                 records = json.loads(Path(args.mark_kept_from_records).read_text(encoding="utf-8"))
                 rec_extents = set(records if isinstance(records, list) else records.get("extents", []))
-                rows = psql.query_tsv(
-                    "SELECT extent_id, write_id FROM write_intents WHERE generation_id IS NULL AND state IN ('open', 'abandoned');"
-                )
-                matched = sorted({r[0] for r in rows if r and r[0] in rec_extents})
+                matched = sorted(e for e in deferred_extents if e in rec_extents)
                 ctx["mark_extents"] = matched
-                checks.append(CheckResult("deferred_intents_audited", True, f"matching_deferred_intents={len(matched)}"))
+                checks.append(
+                    CheckResult(
+                        "deferred_intents_audited",
+                        True,
+                        f"deferred={len(deferred_extents)} matching_records={len(matched)}",
+                    )
+                )
+            else:
+                checks.append(
+                    CheckResult(
+                        "no_unchecked_deferred_intents",
+                        len(deferred_extents) == 0,
+                        "zero deferred write_intents"
+                        if not deferred_extents
+                        else f"found {len(deferred_extents)} deferred write_intents with generation_id IS NULL; pass --mark-kept-from-records before enabling INTENT_SWEEP=on",
+                    )
+                )
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -341,9 +381,11 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
             return [ActionRecord("check write_intents", False, "no deferred intents require state='kept' update")]
         if dry_run:
             return [ActionRecord("UPDATE write_intents SET state='kept'", False, f"would mark {len(extents)} row(s)", data={"extents": extents})]
+        actions = ctx.setdefault("_actions", [])
         for eid in extents:
             psql.execute(f"UPDATE write_intents SET state = 'kept' WHERE extent_id = {sql_literal(eid)};")
-        return [ActionRecord("UPDATE write_intents SET state='kept'", True, f"marked {len(extents)} row(s)", data={"extents": extents})]
+            actions.append(ActionRecord(f"UPDATE write_intents SET state='kept' ({eid})", True, "marked kept", data={"extent_id": eid}))
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
         if ctx.get("mark_extents") and psql is not None:

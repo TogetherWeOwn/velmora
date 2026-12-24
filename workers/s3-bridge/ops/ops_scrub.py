@@ -317,11 +317,11 @@ def cmd_invalid_indexes(args: argparse.Namespace) -> int:
         invalid = ctx["invalid"]
         if dry_run:
             return [ActionRecord("DROP INDEX CONCURRENTLY", False, f"would drop {invalid}", data={"indexes": invalid})]
-        actions = []
+        actions = ctx.setdefault("_actions", [])
         for idx in invalid:
             psql.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {idx};")
             actions.append(ActionRecord(f"DROP INDEX CONCURRENTLY IF EXISTS {idx}", True, "dropped"))
-        return actions
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
         rows = psql.query_tsv("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid;")

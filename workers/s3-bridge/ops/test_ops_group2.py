@@ -76,6 +76,7 @@ class Group2StandIn:
         self.seeded = True
         self.gc_blocked = False
         self.pack_calls = 0
+        self.pack_fail_second = False
         self.recount_calls = 0
         self.keys: dict[str, dict] = {}
         self.next_key = 1
@@ -198,6 +199,9 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
             body = self._read_json()
             if parsed.path == "/_admin/pack-plans":
                 st.pack_calls += 1
+                if st.pack_fail_second and st.pack_calls == 2:
+                    self._send(500, {"error": "transient_pack_failure"})
+                    return
                 self._send(200, {"looked": 10, "packed": 10, "end": st.pack_calls >= 2})
             elif parsed.path == "/_admin/usage/recount":
                 st.recount_calls += 1
@@ -308,25 +312,27 @@ class Group2OpsTest(unittest.TestCase):
             "    print(json.dumps([{'extent': 'x_1', 'generation': 'g_1', 'stage': 'release', 'next_at': 1700999000000, 'safety_state': 'held', 'scrub_result': 'repairing', 'released_at': None, 'plan_rev': 2, 'plan_sha256': 'p'*64, 'parity_sha256': None, 'cipher_sha256': 'c'*64}]))\n"
             "elif 'json_agg' in sql and 'FROM outbox WHERE extent_id' in sql:\n"
             "    print(json.dumps([{'extent_id': 'x_1', 'generation_id': 'g_1', 'stage': 'post', 'next_at': 1700000000000, 'sent_at': None, 'lease_until': None}]))\n"
+            "elif 'json_agg' in sql and 'FROM key_floors' in sql:\n"
+            "    print(json.dumps(db.get('marked_keys', [])))\n"
             "elif 'FROM bucket_versioning' in sql:\n"
             "    print('0')\n"
             "elif 'FROM restore_state' in sql:\n"
             "    print('complete\\t1600000000000')\n"
-            "elif 'FROM key_floors' in sql:\n"
-            "    pass\n"
             "elif 'FROM scan_cursors' in sql:\n"
             "    print('scrub-sample:alpha\\t{\"week\":1}')\n"
             "elif \"FROM uploads WHERE state = 'open'\" in sql:\n"
             "    for u in db['open_uploads']: print(u)\n"
             "elif \"UPDATE uploads SET state = 'aborted'\" in sql:\n"
-            "    db['open_uploads'] = []\n"
+            "    if db.get('fail_upload') and db['fail_upload'] in sql: sys.exit(1)\n"
+            "    db['open_uploads'] = [u for u in db['open_uploads'] if f\"'{u}'\" not in sql]\n"
             "    dbf.write_text(json.dumps(db))\n"
             "elif 'FROM articles' in sql:\n"
             "    print('0')\n"
             "elif 'FROM write_intents WHERE generation_id IS NULL' in sql:\n"
             "    for eid in db['marked_intents']: print(f'{eid}\\tw_1')\n"
             "elif \"UPDATE write_intents SET state = 'kept'\" in sql:\n"
-            "    db['marked_intents'] = []\n"
+            "    if db.get('fail_intent') and db['fail_intent'] in sql: sys.exit(1)\n"
+            "    db['marked_intents'] = [e for e in db['marked_intents'] if f\"'{e}'\" not in sql]\n"
             "    dbf.write_text(json.dumps(db))\n"
             "elif \"AND state <> 'kept'\" in sql:\n"
             "    print(str(len(db['marked_intents'])))\n"
@@ -341,7 +347,8 @@ class Group2OpsTest(unittest.TestCase):
             "elif 'FROM pg_index WHERE NOT indisvalid' in sql:\n"
             "    for idx in db['invalid_indexes']: print(idx)\n"
             "elif 'DROP INDEX CONCURRENTLY IF EXISTS' in sql:\n"
-            "    db['invalid_indexes'] = []\n"
+            "    if db.get('fail_index') and db['fail_index'] in sql: sys.exit(1)\n"
+            "    db['invalid_indexes'] = [i for i in db['invalid_indexes'] if i not in sql]\n"
             "    dbf.write_text(json.dumps(db))\n"
             "elif 'min(next_at)' in sql:\n"
             "    print('1700500000000')\n"
@@ -576,6 +583,12 @@ class Group2OpsTest(unittest.TestCase):
             self.assertTrue(verdict["uses"][0]["transient_mismatch"])
             self.assertEqual(verdict["uses"][0]["mismatches"], 1)
             self.assertIn("warning", verdict["uses"][0])
+        with self.subTest("recovery-site-refused-post enforces next_at boundary on both sides"):
+            rc_future, rep_future = _run_cli("ops_observe.py", ["recovery-site-refused-post", *base, *pg, "--extent-id", "x_1", "--now-ms", "1699999999999"])
+            self.assertEqual(rc_future, 2)
+            self.assertIn("stalled_post_row_matched", rep_future["error"])
+            rc_due, _ = _run_cli("ops_observe.py", ["recovery-site-refused-post", *base, *pg, "--extent-id", "x_1", "--now-ms", "1700000000000"])
+            self.assertEqual(rc_due, 0)
         with self.subTest("--verify-after passes once the extent is done"):
             p = self.fake_psql
             p.write_text(
@@ -587,6 +600,56 @@ class Group2OpsTest(unittest.TestCase):
             )
             rc, rep = _run_cli("ops_observe.py", ["recovery-site-refused-post", *base, *pg, "--extent-id", "x_1", "--verify-after"])
             self.assertEqual(rc, 0, rep.get("error"))
+        with self.subTest("orphan-check detects marked keys with U+0085 and U+2028 and fails on malformed rows"):
+            db = json.loads(self.db_file.read_text(encoding="utf-8"))
+            db["marked_keys"] = [{"bucket": "b1", "key": "a\u0085b", "floor_id": "f1"}, {"bucket": "b1", "key": "c\u2028d", "floor_id": "f2"}]
+            self.db_file.write_text(json.dumps(db), encoding="utf-8")
+            rc, rep = _run_cli("ops_storage.py", ["orphan-check", *pg, "--now-ms", "1700000000000"])
+            self.assertEqual(rc, 2)
+            self.assertIn("marked_keys=2", rep["error"])
+            db["marked_keys"] = [{"bucket": "b1"}]
+            self.db_file.write_text(json.dumps(db), encoding="utf-8")
+            rc_bad, rep_bad = _run_cli("ops_storage.py", ["orphan-check", *pg, "--now-ms", "1700000000000"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("malformed key_floors row", rep_bad["error"])
+        with self.subTest("intent-sweep-check refuses unchecked deferred intents without --mark-kept-from-records"):
+            rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg])
+            self.assertEqual(rc, 2)
+        with self.subTest("partial failures preserve already-committed actions"):
+            # abort-stale-uploads partial failure
+            db = json.loads(self.db_file.read_text(encoding="utf-8"))
+            db["open_uploads"] = ["up_1", "up_2"]
+            db["fail_upload"] = "up_2"
+            db["marked_intents"] = ["x_def_1", "x_def_2"]
+            db["fail_intent"] = "x_def_2"
+            db["invalid_indexes"] = ["extents_scrub_watch", "extents_scrub_pending"]
+            db["fail_index"] = "extents_scrub_pending"
+            self.db_file.write_text(json.dumps(db), encoding="utf-8")
+            self.state.status["maintenance"] = "restore"
+            rc_u, rep_u = _run_cli("ops_storage.py", ["abort-stale-uploads", *base, *pg])
+            self.assertEqual(rc_u, 1)
+            self.assertEqual(len(rep_u["actions"]), 1)
+            self.assertIn("up_1", rep_u["actions"][0]["action"])
+            self.state.status["maintenance"] = "off"
+            # intent-sweep-check partial failure
+            recs = self.tmp / "recs2.json"
+            recs.write_text(json.dumps(["x_def_1", "x_def_2"]), encoding="utf-8")
+            rc_i, rep_i = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            self.assertEqual(rc_i, 1)
+            self.assertEqual(len(rep_i["actions"]), 1)
+            self.assertIn("x_def_1", rep_i["actions"][0]["action"])
+            # pack-plans partial failure
+            self.state.pack_calls = 0
+            self.state.pack_fail_second = True
+            rc_p, rep_p = _run_cli("ops_storage.py", ["pack-plans", *base, *pg])
+            self.state.pack_fail_second = False
+            self.assertEqual(rc_p, 1)
+            self.assertEqual(len(rep_p["actions"]), 1)
+            # invalid-indexes partial failure
+            rc_x, rep_x = _run_cli("ops_scrub.py", ["invalid-indexes", *pg])
+            self.assertEqual(rc_x, 1)
+            self.assertEqual(len(rep_x["actions"]), 1)
+            self.assertIn("extents_scrub_watch", rep_x["actions"][0]["action"])
 
 
 if __name__ == "__main__":
