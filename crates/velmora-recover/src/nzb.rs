@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     io::{self, Write},
 };
+use velmora::nzb::EncodedBytes;
 use velmora_bridge::articles::article_spans;
 
 pub fn write_nzb(
@@ -46,11 +47,12 @@ pub fn write_nzb(
             let spans = article_spans(extent.cipher_size);
             let mut legacy = Vec::new();
             for (span, article) in spans.iter().zip(&extent.articles) {
+                let bytes = EncodedBytes::upper_bound_for_payload(span.len);
                 if article.yenc_name.is_some() {
                     let name = opaque_name(&article.message_id);
-                    file(&mut xml, &name, &[(article, span.len)])?;
+                    file(&mut xml, &name, &[(article, bytes)])?;
                 } else {
-                    legacy.push((article, span.len));
+                    legacy.push((article, bytes));
                 }
             }
             if !legacy.is_empty() {
@@ -58,9 +60,12 @@ pub fn write_nzb(
                 file(&mut xml, &name, &legacy)?;
             }
             if let Some(parity) = &extent.parity {
+                let shard_bytes = EncodedBytes::upper_bound_for_payload(
+                    u64::try_from(parity.shard_len).unwrap_or(u64::MAX),
+                );
                 for (_, article) in &parity.rows {
                     let name = opaque_name(&article.message_id);
-                    file(&mut xml, &name, &[(article, parity.shard_len as u64)])?;
+                    file(&mut xml, &name, &[(article, shard_bytes)])?;
                 }
             }
         }
@@ -76,7 +81,7 @@ fn opaque_name(id: &str) -> String {
 fn file(
     xml: &mut Writer<impl Write>,
     filename: &str,
-    segments: &[(&Article, u64)],
+    segments: &[(&Article, EncodedBytes)],
 ) -> io::Result<()> {
     let mut start = BytesStart::new("file");
     let subject = format!("\"{filename}\" yEnc (1/{})", segments.len());
@@ -97,11 +102,9 @@ fn file(
     }
     xml.write_event(Event::End(BytesEnd::new("groups")))?;
     xml.write_event(Event::Start(BytesStart::new("segments")))?;
-    for (index, (article, payload_len)) in segments.iter().enumerate() {
+    for (index, (article, encoded_bytes)) in segments.iter().enumerate() {
         let mut start = BytesStart::new("segment");
-        // NZB sizes are advisory wire sizes. Sealed plans have exact decoded
-        // sizes only; use a conservative bound including escaped bytes and CRLF.
-        let size = (payload_len * 2 + (payload_len * 2).div_ceil(128) * 2 + 2048).to_string();
+        let size = encoded_bytes.to_string();
         let number = (index + 1).to_string();
         start.push_attribute(("bytes", &*size));
         start.push_attribute(("number", &*number));

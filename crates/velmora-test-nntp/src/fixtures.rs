@@ -6,6 +6,7 @@
 //! decrypt/par2 paths have something to parse — not real archives.
 
 use std::collections::HashMap;
+use velmora::nzb::EncodedBytes;
 
 #[derive(Clone, Debug)]
 pub struct Article {
@@ -17,6 +18,12 @@ pub struct Article {
     pub date: String,
     pub raw: Vec<u8>,
     pub payload: Vec<u8>,
+}
+
+impl Article {
+    pub fn encoded_bytes(&self) -> EncodedBytes {
+        EncodedBytes::of_article(&self.raw)
+    }
 }
 
 pub fn generate_wav_bytes(freq_hz: f32, duration_ms: u32, sample_rate: u32) -> Vec<u8> {
@@ -233,16 +240,23 @@ pub fn default_corpus() -> Vec<Article> {
     articles
 }
 
+fn push_segment(out: &mut String, bytes: EncodedBytes, number: usize, message_id: &str) {
+    out.push_str(&format!(
+        "      <segment bytes=\"{bytes}\" number=\"{number}\">{}</segment>\n",
+        xml_escape(message_id.trim_matches(|c| c == '<' || c == '>')),
+    ));
+}
+
 pub fn nzb_for(articles: &[&Article], group: &str) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/nzb/nzb-1.1\">\n");
     for a in articles {
         out.push_str(&format!(
-            "  <file poster=\"fixture@nntune.test\" date=\"1760313600\" subject=\"{}\">\n    <groups><group>{}</group></groups>\n    <segments>\n      <segment bytes=\"{}\" number=\"1\">{}</segment>\n    </segments>\n  </file>\n",
+            "  <file poster=\"fixture@nntune.test\" date=\"1760313600\" subject=\"{}\">\n    <groups><group>{}</group></groups>\n    <segments>\n",
             xml_escape(&a.subject),
             xml_escape(group),
-            a.raw.len(),
-            xml_escape(a.message_id.trim_matches(|c| c == '<' || c == '>')),
         ));
+        push_segment(&mut out, a.encoded_bytes(), 1, &a.message_id);
+        out.push_str("    </segments>\n  </file>\n");
     }
     out.push_str("</nzb>\n");
     out
@@ -260,12 +274,7 @@ pub fn nzb_for_multipart(articles: &[&Article], group: &str) -> String {
         xml_escape(group),
     ));
     for (index, a) in articles.iter().enumerate() {
-        out.push_str(&format!(
-            "      <segment bytes=\"{}\" number=\"{}\">{}</segment>\n",
-            a.raw.len(),
-            index + 1,
-            xml_escape(a.message_id.trim_matches(|c| c == '<' || c == '>')),
-        ));
+        push_segment(&mut out, a.encoded_bytes(), index + 1, &a.message_id);
     }
     out.push_str("    </segments>\n  </file>\n</nzb>\n");
     out

@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
+velmora = { version = "0.1.0", path = "../velmora", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

@@ -1,4 +1,4 @@
-use velmora::nzb::{parse, Document, Limits, Parser};
+use velmora::nzb::{parse, Document, EncodedBytes, Limits, Parser};
 
 fn document(subject: &str) -> String {
     let escaped = subject
@@ -288,7 +288,7 @@ fn subject_metadata_does_not_change_ids_accounting_or_fingerprint() {
         assert_eq!(file.posted_at_unix, 1_700_000_000);
         assert_eq!(doc.posted_at_unix, 1_700_000_000);
         assert!(!doc.has_password);
-        assert_eq!(doc.encoded_bytes, 600);
+        assert_eq!(doc.encoded_bytes, EncodedBytes::from_declared(600));
         assert_eq!(file.segments.len(), 3);
         for (segment, (ordinal, number, id, bytes)) in file.segments.iter().zip([
             (0, 1, "seg2@example.com", 100),
@@ -298,7 +298,7 @@ fn subject_metadata_does_not_change_ids_accounting_or_fingerprint() {
             assert_eq!(segment.ordinal, ordinal);
             assert_eq!(segment.number, number);
             assert_eq!(segment.message_id, id);
-            assert_eq!(segment.encoded_bytes, bytes);
+            assert_eq!(segment.encoded_bytes, EncodedBytes::from_declared(bytes));
         }
         let hex: String = doc
             .segment_digest
@@ -321,7 +321,7 @@ fn metadata_candidates_do_not_bypass_resource_limits() {
             ..Limits::default()
         },
         Limits {
-            encoded_bytes: 599,
+            encoded_bytes: EncodedBytes::from_declared(599),
             ..Limits::default()
         },
         Limits {
