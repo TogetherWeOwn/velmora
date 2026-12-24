@@ -210,6 +210,39 @@ class HttpResponse:
             raise OpsFailure(f"HTTP {self.status} response is not valid JSON: {exc.msg}") from exc
 
 
+def json_object(value: object, *, label: str) -> dict:
+    if not isinstance(value, dict):
+        raise OpsFailure(f"{label} returned non-object JSON")
+    return value
+
+
+def require_nonneg_int(obj: dict, key: str, *, label: str) -> int:
+    if key not in obj:
+        raise OpsFailure(f"{label} missing integer field {key!r}")
+    val = obj[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise OpsFailure(f"{label} field {key!r} must be a non-negative integer")
+    return val
+
+
+def require_bool(obj: dict, key: str, *, label: str) -> bool:
+    if key not in obj:
+        raise OpsFailure(f"{label} missing boolean field {key!r}")
+    val = obj[key]
+    if not isinstance(val, bool):
+        raise OpsFailure(f"{label} field {key!r} must be a boolean")
+    return val
+
+
+def require_list(obj: dict, key: str, *, label: str) -> list:
+    if key not in obj:
+        raise OpsFailure(f"{label} missing array field {key!r}")
+    val = obj[key]
+    if not isinstance(val, list):
+        raise OpsFailure(f"{label} field {key!r} must be a JSON array")
+    return val
+
+
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 

@@ -13,11 +13,19 @@ import signal
 import subprocess
 import sys
 import time
+from typing import TypedDict
 import urllib.parse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OPS_DIR = REPO_ROOT / "workers/s3-bridge/ops"
+
+
+class StandInDb(TypedDict):
+    status: dict[str, object]
+    keys: dict[str, dict]
+    seeded: bool
+    next_key: int
 
 
 def _write_0600(path: Path, text: str) -> None:
@@ -28,7 +36,7 @@ def _write_0600(path: Path, text: str) -> None:
 def _serve(run_dir: Path) -> int:
     state_file = run_dir / "state.json"
     db_file = run_dir / "db.json"
-    db = {
+    db: StandInDb = {
         "status": {
             "maintenance": "off",
             "replay_unfinished": False,
@@ -54,7 +62,7 @@ def _serve(run_dir: Path) -> int:
     db_file.write_text(json.dumps(db), encoding="utf-8")
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
         def _send(self, code: int, body: dict | str | bytes) -> None:
@@ -142,9 +150,8 @@ def _serve(run_dir: Path) -> int:
                 self._send(404, {"error": "not_found"})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    host, port = srv.server_address
     state = json.loads(state_file.read_text(encoding="utf-8"))
-    state.update({"pid": os.getpid(), "base_url": f"http://{host}:{port}", "ready": True})
+    state.update({"pid": os.getpid(), "base_url": f"http://127.0.0.1:{srv.server_port}", "ready": True})
     state_file.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
 
     def _stop(_sig, _frame) -> None:

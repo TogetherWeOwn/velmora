@@ -97,7 +97,7 @@ class Group2StandIn:
 
 def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
         def _send(self, code: int, body: bytes | str | dict, headers: dict[str, str] | None = None) -> None:
@@ -269,8 +269,7 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    host, port = srv.server_address
-    return srv, f"http://{host}:{port}"
+    return srv, f"http://127.0.0.1:{srv.server_port}"
 
 
 class Group2OpsTest(unittest.TestCase):
@@ -688,7 +687,7 @@ class Group2OpsTest(unittest.TestCase):
             hits: dict[str, int] = {}
 
             class LossyPack(BaseHTTPRequestHandler):
-                def log_message(self, *a):
+                def log_message(self, format: str, *args: object) -> None:
                     pass
 
                 def _go(self):
@@ -761,7 +760,7 @@ class Group2OpsTest(unittest.TestCase):
             with mock.patch.object(ops_observe, "write_private_file", side_effect=OSError(errno.ENOSPC, "No space left on device")):
                 with mock.patch.object(sys, "stdout", buf_cx):
                     rc_cx = ops_observe.main(["cx-probe-setup", *base, "--out-file", str(self.tmp / "cx_enospc.env")])
-            rep_cx = json.loads(buf_cx.getvalue())
+            json.loads(buf_cx.getvalue())
             self.assertEqual(rc_cx, 1)
             self.assertNotIn(self.state.minted_secret, buf_cx.getvalue())
             self.assertEqual(set(self.state.keys), before_keys)
@@ -772,7 +771,7 @@ class Group2OpsTest(unittest.TestCase):
                 mint_sec = secrets.token_hex(20)
 
                 class ConcurrentH(BaseHTTPRequestHandler):
-                    def log_message(self, *a):
+                    def log_message(self, format: str, *args: object) -> None:
                         pass
 
                     def _send(self, code: int, body: dict | bytes):
@@ -892,6 +891,316 @@ class Group2OpsTest(unittest.TestCase):
                     names = [a["action"] for a in rep_c["actions"]]
                     self.assertIn("PUT /velmora-cx-probe", names, case_name)
                     self.assertIn("PUT /velmora-cx-probe/fixture.txt", names, case_name)
+
+    def test_malformed_and_non_object_replies_return_structured_reports(self) -> None:
+        def _start_custom(handler_fn):
+            class CustomH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def _dispatch(self) -> None:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    raw_in = self.rfile.read(n) if n else b""
+                    parsed = urllib.parse.urlsplit(self.path)
+                    status, payload = handler_fn(self.command, parsed.path, parsed.query, raw_in)
+                    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                do_GET = do_POST = _dispatch
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), CustomH)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return f"http://127.0.0.1:{srv.server_port}"
+
+        def _run_raw(script: str, args: list[str]) -> tuple[subprocess.CompletedProcess[str], dict]:
+            proc = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / script), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.stderr, "", f"{script} {args}")
+            return proc, json.loads(proc.stdout)
+
+        # 1. pack-plans: after 2 good calls, 3rd malformed/bool/non-object response fails cleanly and preserves calls 1..2.
+        for label, bad_third in (
+            ("looked_null", {"looked": None, "packed": 0, "end": False}),
+            ("looked_bool", {"looked": True, "packed": 0, "end": False}),
+            ("packed_bool", {"looked": 1, "packed": False, "end": False}),
+            ("end_str", {"looked": 1, "packed": 1, "end": "true"}),
+            ("missing_end", {"looked": 1, "packed": 1}),
+            ("non_object", [1]),
+        ):
+            pack_n = {"n": 0}
+
+            def _pack_h(method: str, path: str, _qs: str, _body: bytes, *, bad=bad_third, counter=pack_n):
+                if path == "/_admin/status":
+                    return 200, {"maintenance": "off", "replay_unfinished": False}
+                if method == "POST" and path == "/_admin/pack-plans":
+                    counter["n"] += 1
+                    if counter["n"] <= 2:
+                        return 200, {"looked": 10, "packed": 4, "end": False}
+                    return 200, bad
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_pack_h)
+            proc, rep = _run_raw("ops_storage.py", ["pack-plans", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertFalse(rep["ok"], label)
+            self.assertEqual(len(rep["actions"]), 2, label)
+            self.assertIn("(call 1)", rep["actions"][0]["action"], label)
+            self.assertIn("(call 2)", rep["actions"][1]["action"], label)
+
+        # 2. gc-preflight: non-object, bool counts, null arrays, and non-string cursor fail cleanly.
+        for label, bad_gc in (
+            ("gc_non_object", [1]),
+            ("gc_scanned_bool", {"scanned": True, "candidates": [], "held": [], "next": None}),
+            ("gc_scanned_null", {"scanned": None, "candidates": [], "held": [], "next": None}),
+            ("gc_candidates_null", {"scanned": 1, "candidates": None, "held": [], "next": None}),
+            ("gc_held_dict", {"scanned": 1, "candidates": [], "held": {}, "next": None}),
+            ("gc_next_int", {"scanned": 1, "candidates": [], "held": [], "next": 99}),
+        ):
+            def _gc_h(_m: str, path: str, _qs: str, _body: bytes, *, bad=bad_gc):
+                if path == "/_admin/status":
+                    return 200, {"maintenance": "off", "replay_unfinished": False, "gc_mode": "off"}
+                if path == "/_admin/gc-dry-run":
+                    return 200, bad
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_gc_h)
+            proc, rep = _run_raw("ops_storage.py", ["gc-preflight", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertFalse(rep["ok"], label)
+
+        # 3. usage-recount: accepts real Rust finished object; rejects non-object, invalid finished, and bool rows while keeping call 1.
+        rust_recount_n = {"n": 0}
+
+        def _recount_ok(method: str, path: str, _qs: str, _body: bytes):
+            if path == "/_admin/status":
+                return 200, {"maintenance": "off", "replay_unfinished": False}
+            if path == "/_admin/ops-snapshot":
+                return 200, {"seeded": True}
+            if method == "POST" and path == "/_admin/usage/recount":
+                rust_recount_n["n"] += 1
+                if rust_recount_n["n"] == 1:
+                    return 200, {"started": True, "rows": 50, "finished": None}
+                return 200, {"started": False, "rows": 25, "finished": {"completed_at": 1700000123456}}
+            return 404, {"error": "not_found"}
+
+        u_rc_ok = _start_custom(_recount_ok)
+        proc_ok, rep_ok = _run_raw("ops_observe.py", ["usage-recount", "--base-url", u_rc_ok, "--token-file", str(self.tok)])
+        self.assertEqual(proc_ok.returncode, 0)
+        self.assertTrue(rep_ok["ok"])
+
+        for label, bad_rc in (
+            ("recount_non_object", [1]),
+            ("recount_missing_finished", {"started": True, "rows": 1}),
+            ("recount_str_finished", {"started": True, "rows": 1, "finished": "false"}),
+            ("recount_bool_rows", {"started": True, "rows": True, "finished": None}),
+        ):
+            rc_n = {"n": 0}
+
+            def _recount_bad(method: str, path: str, _qs: str, _body: bytes, *, bad=bad_rc, counter=rc_n):
+                if path == "/_admin/status":
+                    return 200, {"maintenance": "off", "replay_unfinished": False}
+                if method == "POST" and path == "/_admin/usage/recount":
+                    counter["n"] += 1
+                    if counter["n"] == 1:
+                        return 200, {"started": True, "rows": 10, "finished": None}
+                    return 200, bad
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_recount_bad)
+            proc, rep = _run_raw("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertFalse(rep["ok"], label)
+            self.assertEqual(len(rep["actions"]), 1, label)
+            self.assertIn("(call 1)", rep["actions"][0]["action"], label)
+
+        # usage-off rejects non-object /_admin/usage/buckets rather than reporting counters_disabled=True.
+        def _uoff_bad(method: str, path: str, _qs: str, _body: bytes):
+            if path == "/_admin/status":
+                return 200, {"maintenance": "off", "replay_unfinished": False}
+            if method == "POST" and path == "/_admin/usage/off":
+                return 200, {"counters": "off"}
+            if path == "/_admin/usage/buckets":
+                return 200, [1]
+            return 404, {"error": "not_found"}
+
+        u_off = _start_custom(_uoff_bad)
+        proc_off, rep_off = _run_raw("ops_observe.py", ["usage-off", "--base-url", u_off, "--token-file", str(self.tok)])
+        self.assertEqual(proc_off.returncode, 1)
+        self.assertFalse(rep_off["ok"])
+
+        # 4. recovery-site-storage: rejects non-object ops-snapshot, non-object usage/buckets page, and bool counts.
+        ledger_f = self.tmp / "ledger_bad_test.json"
+        ledger_f.write_text(json.dumps({"b1": {"object_count": 1, "stored_bytes": 10}}), encoding="utf-8")
+        for label, snap_body, page_body in (
+            ("snap_non_object", [1], {"items": [], "next": None}),
+            ("snap_seeded_str", {"seeded": "true"}, {"items": [], "next": None}),
+            ("page_non_object", {"seeded": True}, [1]),
+            ("page_items_null", {"seeded": True}, {"items": None, "next": None}),
+            ("page_item_non_object", {"seeded": True}, {"items": [1], "next": None}),
+            ("page_item_bool_count", {"seeded": True}, {"items": [{"bucket": "b1", "object_count": True, "stored_bytes": 10}], "next": None}),
+            ("page_next_int", {"seeded": True}, {"items": [], "next": 7}),
+        ):
+            def _rec_h(_m: str, path: str, _qs: str, _body: bytes, *, sb=snap_body, pb=page_body):
+                if path == "/_admin/ops-snapshot":
+                    return 200, sb
+                if path == "/v1/tenants/t_1111111111111111/usage/buckets":
+                    return 200, pb
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_rec_h)
+            proc, rep = _run_raw(
+                "ops_observe.py",
+                [
+                    "recovery-site-storage",
+                    "--mgmt-base-url",
+                    u,
+                    "--mgmt-token-file",
+                    str(self.tok),
+                    "--admin-base-url",
+                    u,
+                    "--admin-token-file",
+                    str(self.tok),
+                    "--tenant",
+                    "t_1111111111111111",
+                    "--ledger-json",
+                    str(ledger_f),
+                ],
+            )
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertFalse(rep["ok"], label)
+
+        # 5. ops_scrub replan-batch: inspect non-object, arm/undo HTTP 200 malformed partial report without claiming effects, prove-uses/prove-full non-object drill.
+        ver_f = self.tmp / "ver_scrub_bad.json"
+        ver_f.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "86400", "EVICTION": "paused"}}), encoding="utf-8")
+        arm_targets = self.tmp / "arm_targets.json"
+        arm_targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
+        undo_targets = self.tmp / "undo_targets_bad.json"
+        undo_targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, "live_at": 1700000123456}]), encoding="utf-8")
+
+        for label, bad_inspect in (("inspect_non_object", [1]), ("inspect_rows_null", {"action": "inspect", "rows": None})):
+            def _insp_h(_m: str, path: str, _qs: str, _body: bytes, *, bi=bad_inspect):
+                if path == "/_admin/replan":
+                    return 200, bi
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_insp_h)
+            proc, rep = _run_raw(
+                "ops_scrub.py",
+                ["replan-batch", "--action", "inspect", "--base-url", u, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(arm_targets)],
+            )
+            self.assertEqual(proc.returncode, 1, label)
+            self.assertFalse(rep["ok"], label)
+
+        for act, tfile in (("arm", arm_targets), ("undo", undo_targets)):
+            for label, bad_body in (
+                ("non_object", [1]),
+                ("empty_obj", {}),
+                ("empty_rows", {"action": act, "rows": []}),
+                ("rows_null", {"action": act, "rows": None}),
+                ("row_int", {"action": act, "rows": [1]}),
+                ("invalid_json", b"not-json"),
+            ):
+                def _mut_h(_m: str, path: str, _qs: str, raw_in: bytes, *, bb=bad_body, expected_act=act):
+                    if path == "/_admin/replan":
+                        req = json.loads(raw_in.decode("utf-8"))
+                        if req.get("action") == "inspect":
+                            return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "ready", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 1700000123456}]}
+                        if req.get("action") == expected_act:
+                            return 200, bb
+                    return 404, {"error": "not_found"}
+
+                u = _start_custom(_mut_h)
+                cmd_args = [
+                    "replan-batch",
+                    "--action",
+                    act,
+                    "--base-url",
+                    u,
+                    "--token-file",
+                    str(self.tok),
+                    "--pg-env",
+                    str(self.pg_env),
+                    "--psql-bin",
+                    str(self.fake_psql),
+                    "--targets-json",
+                    str(tfile),
+                    "--retry-delay-s",
+                    "0",
+                ]
+                if act == "arm":
+                    cmd_args.extend(["--serving-version-json", str(ver_f)])
+                proc, rep = _run_raw("ops_scrub.py", cmd_args)
+                case = f"{act}_{label}"
+                self.assertEqual(proc.returncode, 1, case)
+                self.assertFalse(rep["ok"], case)
+                self.assertEqual(len(rep["actions"]), 1, case)
+                partial_act = rep["actions"][0]
+                self.assertEqual(partial_act["action"], f"POST /_admin/replan ({act})", case)
+                self.assertFalse(partial_act["applied"], case)
+                self.assertEqual(partial_act["data"]["http_status"], 200, case)
+                self.assertFalse(partial_act["data"]["outcome_verified"], case)
+                self.assertEqual(partial_act["data"]["extents"], ["x_1"], case)
+                self.assertNotIn("armed 1", partial_act["detail"], case)
+                self.assertNotIn("undo sent", partial_act["detail"], case)
+
+        # prove-uses and prove-full reject non-object drill replies cleanly.
+        for prove_act in ("prove-uses", "prove-full"):
+            def _drill_bad(_m: str, path: str, _qs: str, raw_in: bytes):
+                if path == "/_admin/replan":
+                    return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 1700000123456}]}
+                if path.startswith("/_admin/drill/"):
+                    return 200, [1]
+                return 404, {"error": "not_found"}
+
+            u = _start_custom(_drill_bad)
+            proc, rep = _run_raw(
+                "ops_scrub.py",
+                [
+                    "replan-batch",
+                    "--action",
+                    prove_act,
+                    "--base-url",
+                    u,
+                    "--token-file",
+                    str(self.tok),
+                    "--pg-env",
+                    str(self.pg_env),
+                    "--psql-bin",
+                    str(self.fake_psql),
+                    "--targets-json",
+                    str(arm_targets),
+                    "--retry-delay-s",
+                    "0",
+                ],
+            )
+            self.assertEqual(proc.returncode, 1, prove_act)
+            self.assertFalse(rep["ok"], prove_act)
+
+        # 6. quota-preflight and analytics reject non-object replies cleanly.
+        u_q = _start_custom(lambda _m, _p, _qs, _b: (200, [1]))
+        proc_q, rep_q = _run_raw(
+            "ops_storage.py",
+            ["quota-preflight", "--base-url", u_q, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)],
+        )
+        self.assertEqual(proc_q.returncode, 1)
+        self.assertFalse(rep_q["ok"])
+
+        proc_a, rep_a = _run_raw(
+            "ops_observe.py",
+            ["analytics", "--query", "r2-per-req", "--cf-api-base", u_q, "--cf-account-id", "acct1", "--cf-token-file", str(self.tok)],
+        )
+        self.assertEqual(proc_a.returncode, 1)
+        self.assertFalse(rep_a["ok"])
 
 
 if __name__ == "__main__":

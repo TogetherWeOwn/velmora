@@ -29,8 +29,12 @@ from ops_lib import (  # noqa: E402
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    json_object,
     read_s3_creds,
     read_secret_file,
+    require_bool,
+    require_list,
+    require_nonneg_int,
     run_procedure,
     sign_s3_headers,
     sql_literal,
@@ -78,9 +82,18 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
             resp = client.request("POST", f"/_admin/usage/recount?{call_qs}")
             if resp.status != 200:
                 raise OpsFailure(f"POST /_admin/usage/recount returned HTTP {resp.status}: {resp.text()[:240]}")
-            body = resp.json()
+            body = json_object(resp.json(), label="POST /_admin/usage/recount")
+            if "finished" not in body:
+                raise OpsFailure("POST /_admin/usage/recount missing field 'finished'")
+            fin_raw = body["finished"]
+            if fin_raw is not None and not isinstance(fin_raw, (bool, dict)):
+                raise OpsFailure("POST /_admin/usage/recount field 'finished' must be null, object, or boolean")
+            if "rows" in body:
+                require_nonneg_int(body, "rows", label="POST /_admin/usage/recount")
+            if "started" in body and not isinstance(body["started"], bool):
+                raise OpsFailure("POST /_admin/usage/recount field 'started' must be a boolean")
             calls += 1
-            step_fin = bool(body.get("finished"))
+            step_fin = fin_raw is True or isinstance(fin_raw, dict)
             partial.append(ActionRecord(f"POST /_admin/usage/recount (call {calls})", True, f"finished={step_fin}"))
             if step_fin:
                 finished = True
@@ -91,8 +104,9 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
 
     def post_check(ctx: dict) -> list[CheckResult]:
         client: AdminClient = ctx["client"]
-        _, snap = client.get_json("/_admin/ops-snapshot")
-        seeded = bool(isinstance(snap, dict) and snap.get("seeded"))
+        _, raw_snap = client.get_json("/_admin/ops-snapshot")
+        snap = json_object(raw_snap, label="GET /_admin/ops-snapshot")
+        seeded = require_bool(snap, "seeded", label="GET /_admin/ops-snapshot")
         return [
             CheckResult("recount_finished", bool(ctx.get("finished")), f"finished={ctx.get('finished')}"),
             CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
@@ -135,8 +149,9 @@ def cmd_usage_off(args: argparse.Namespace) -> int:
         return [ActionRecord("POST /_admin/usage/off", True, "counters off")]
 
     def post_check(ctx: dict) -> list[CheckResult]:
-        _, buckets = client.get_json("/_admin/usage/buckets")
-        seeded = bool(isinstance(buckets, dict) and buckets.get("seeded"))
+        _, raw_buckets = client.get_json("/_admin/usage/buckets")
+        buckets = json_object(raw_buckets, label="GET /_admin/usage/buckets")
+        seeded = require_bool(buckets, "seeded", label="GET /_admin/usage/buckets")
         return [CheckResult("counters_disabled", not seeded, f"seeded={seeded}")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -225,8 +240,9 @@ def cmd_analytics(args: argparse.Namespace) -> int:
         )
         if resp.status != 200:
             raise OpsFailure(f"Analytics Engine SQL returned HTTP {resp.status}: {resp.text()[:240]}")
-        data = resp.json()
-        ctx["rows"] = data.get("data", []) if isinstance(data, dict) else []
+        data = json_object(resp.json(), label="Analytics Engine SQL")
+        rows = require_list(data, "data", label="Analytics Engine SQL")
+        ctx["rows"] = [json_object(r, label=f"Analytics Engine SQL row[{i}]") for i, r in enumerate(rows)]
         extra_data["rows"] = ctx["rows"]
         return [ActionRecord("Analytics Engine SQL", True, f"rows={len(ctx['rows'])}", data=extra_data)]
 
@@ -794,7 +810,9 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         mgmt = AdminClient(args.mgmt_base_url, read_secret_file(args.mgmt_token_file, label="mgmt token"))
         admin = AdminClient(args.admin_base_url, read_secret_file(args.admin_token_file, label="admin token"))
-        _, snap = admin.get_json("/_admin/ops-snapshot")
+        _, raw_snap = admin.get_json("/_admin/ops-snapshot")
+        snap = json_object(raw_snap, label="GET /_admin/ops-snapshot")
+        seeded = require_bool(snap, "seeded", label="GET /_admin/ops-snapshot")
         # Paginate wire::Page<wire::BucketUsage>: {"items": [{"bucket": ...}], "next": ...}.
         observed: dict[str, tuple[int, int]] = {}
         cursor: str | None = None
@@ -803,20 +821,36 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
             path = f"/v1/tenants/{args.tenant}/usage/buckets"
             if cursor:
                 path += "?" + urllib.parse.urlencode({"after": cursor})
-            _, page = mgmt.get_json(path)
-            for item in (page.get("items") or []):
-                observed[str(item["bucket"])] = (int(item["object_count"]), int(item["stored_bytes"]))
+            _, raw_page = mgmt.get_json(path)
+            page = json_object(raw_page, label=f"GET {path}")
+            page_items = require_list(page, "items", label=f"GET {path}")
+            for idx, item in enumerate(page_items):
+                item_obj = json_object(item, label=f"GET {path} item[{idx}]")
+                bkt = item_obj.get("bucket")
+                if not isinstance(bkt, str) or not bkt:
+                    raise OpsFailure(f"GET {path} item[{idx}] missing non-empty string 'bucket'")
+                obj_cnt = require_nonneg_int(item_obj, "object_count", label=f"GET {path} item[{idx}]")
+                stored_b = require_nonneg_int(item_obj, "stored_bytes", label=f"GET {path} item[{idx}]")
+                observed[bkt] = (obj_cnt, stored_b)
             nxt = page.get("next")
+            if nxt is not None and not isinstance(nxt, str):
+                raise OpsFailure(f"GET {path} field 'next' must be a string or null")
             if not nxt:
                 break
             if nxt in seen:
                 raise OpsFailure("usage/buckets pagination cursor repeated")
             seen.add(nxt)
-            cursor = str(nxt)
+            cursor = nxt
         ledger = json.loads(Path(args.ledger_json).read_text(encoding="utf-8"))
-        expected = {k: (int(v["object_count"]), int(v["stored_bytes"])) for k, v in ledger.items()}
+        if not isinstance(ledger, dict):
+            raise OpsRefusal("ledger JSON must be an object")
+        expected: dict[str, tuple[int, int]] = {}
+        for k, v in ledger.items():
+            if not isinstance(v, dict):
+                raise OpsRefusal(f"ledger entry for {k!r} must be an object")
+            expected[str(k)] = (int(v["object_count"]), int(v["stored_bytes"]))
         checks = [
-            CheckResult("counters_seeded", bool(snap.get("seeded")), f"seeded={snap.get('seeded')}"),
+            CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
             CheckResult("bucket_totals_match_ledger", observed == expected, f"observed={observed} expected={expected}"),
         ]
         if args.over_quota_put_url and not args.dry_run:

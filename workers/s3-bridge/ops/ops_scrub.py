@@ -21,7 +21,9 @@ from ops_lib import (  # noqa: E402
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    json_object,
     read_secret_file,
+    require_list,
     run_procedure,
     sql_literal,
 )
@@ -384,7 +386,14 @@ def _state_unchanged(before: dict, after: dict) -> bool:
     return True
 
 
-def _replan_call(client: AdminClient, action: str, extents: list[dict], *, retry: bool = False) -> dict:
+def _replan_call(
+    client: AdminClient,
+    action: str,
+    extents: list[dict],
+    *,
+    retry: bool = False,
+    partial_actions: list[ActionRecord] | None = None,
+) -> dict:
     resp = client.request(
         "POST",
         "/_admin/replan",
@@ -393,7 +402,36 @@ def _replan_call(client: AdminClient, action: str, extents: list[dict], *, retry
     )
     if resp.status != 200:
         raise OpsFailure(f"POST /_admin/replan ({action}) returned HTTP {resp.status}: {resp.text()[:240]}")
-    return resp.json()
+    try:
+        body = json_object(resp.json(), label=f"POST /_admin/replan ({action})")
+        if "action" in body and body["action"] != action:
+            raise OpsFailure(f"POST /_admin/replan ({action}) returned mismatched action {body['action']!r}")
+        rows = require_list(body, "rows", label=f"POST /_admin/replan ({action})")
+        if len(rows) != len(extents):
+            raise OpsFailure(
+                f"POST /_admin/replan ({action}) returned {len(rows)} row(s) for {len(extents)} extent(s)"
+            )
+        for idx, row in enumerate(rows):
+            row_obj = json_object(row, label=f"POST /_admin/replan ({action}) row[{idx}]")
+            if not isinstance(row_obj.get("outcome"), str):
+                raise OpsFailure(f"POST /_admin/replan ({action}) row[{idx}] missing string 'outcome'")
+        return body
+    except OpsFailure:
+        if partial_actions is not None:
+            partial_actions.append(
+                ActionRecord(
+                    f"POST /_admin/replan ({action})",
+                    False,
+                    "HTTP 200 received with malformed response body; outcome unverified, inspect server state before retrying",
+                    data={
+                        "action": action,
+                        "http_status": 200,
+                        "outcome_verified": False,
+                        "extents": [str(t.get("extent", "")) for t in extents],
+                    },
+                )
+            )
+        raise
 
 
 def cmd_replan_batch(args: argparse.Namespace) -> int:
@@ -500,14 +538,14 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
         if action == "arm":
             if dry_run:
                 return [ActionRecord("POST /_admin/replan (arm)", False, f"would arm {len(targets)} row(s)")]
-            res = _replan_call(client, "arm", targets, retry=True)
+            res = _replan_call(client, "arm", targets, retry=True, partial_actions=ctx.setdefault("_actions", []))
             ctx["arm_result"] = res
             return [ActionRecord("POST /_admin/replan (arm)", True, f"armed {len(targets)} row(s)", data=res)]
         if action == "undo":
             if dry_run:
                 return [ActionRecord("POST /_admin/replan (undo)", False, f"would undo {len(targets)} row(s)")]
             # Require caller-recorded live_at so retries cannot silently undo a newer activation.
-            res = _replan_call(client, "undo", targets, retry=True)
+            res = _replan_call(client, "undo", targets, retry=True, partial_actions=ctx.setdefault("_actions", []))
             ctx["undo_result"] = res
             return [ActionRecord("POST /_admin/replan (undo)", True, f"undo sent for {len(targets)} row(s)", data=res)]
         if action == "prove-uses":
@@ -522,13 +560,23 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
 
     def post_check(ctx: dict) -> list[CheckResult]:
         if action == "arm":
-            rows = (ctx.get("arm_result") or {}).get("rows", [])
-            ok = all(r.get("outcome") in ("armed", "running") for r in rows)
-            return [CheckResult("armed_verified", ok, f"outcomes={[r.get('outcome') for r in rows]}")]
+            rows = (ctx.get("arm_result") or {}).get("rows")
+            ok = (
+                isinstance(rows, list)
+                and len(rows) == len(ctx["targets"])
+                and all(isinstance(r, dict) and r.get("outcome") in ("armed", "running") for r in rows)
+            )
+            outcomes = [r.get("outcome") if isinstance(r, dict) else None for r in rows] if isinstance(rows, list) else []
+            return [CheckResult("armed_verified", ok, f"outcomes={outcomes}")]
         if action == "undo":
-            rows = (ctx.get("undo_result") or {}).get("rows", [])
-            ok = all(r.get("outcome") == "undone" for r in rows)
-            return [CheckResult("undo_verified", ok, f"outcomes={[r.get('outcome') for r in rows]}")]
+            rows = (ctx.get("undo_result") or {}).get("rows")
+            ok = (
+                isinstance(rows, list)
+                and len(rows) == len(ctx["targets"])
+                and all(isinstance(r, dict) and r.get("outcome") == "undone" for r in rows)
+            )
+            outcomes = [r.get("outcome") if isinstance(r, dict) else None for r in rows] if isinstance(rows, list) else []
+            return [CheckResult("undo_verified", ok, f"outcomes={outcomes}")]
         if action in ("prove-uses", "prove-full"):
             verdict = ctx.get("proof_verdict", {})
             return [
@@ -652,13 +700,19 @@ def _run_prove_uses(
                 verdict = f"unexpected_http_{resp.status}"
                 all_proven = False
                 break
-            body = resp.json()
+            body = json_object(resp.json(), label=f"POST {path}")
             rebuilt = body.get("rebuilt")
+            size_val = body.get("size")
+            extents_val = body.get("extents")
             identity_ok = (
                 body.get("source") == "nntp"
-                and body.get("extents") == 1
+                and isinstance(extents_val, int)
+                and not isinstance(extents_val, bool)
+                and extents_val == 1
                 and body.get("generation") == use["generation"]
-                and int(body.get("size", -1)) == int(use["size"])
+                and isinstance(size_val, int)
+                and not isinstance(size_val, bool)
+                and size_val == int(use["size"])
                 and _range_matches(body.get("range"), int(use["size"]), int(use["first"]), int(use["last"]))
                 and isinstance(rebuilt, int)
                 and not isinstance(rebuilt, bool)
@@ -787,21 +841,32 @@ def _run_prove_full(
             if resp is None or resp.status != 200:
                 ok_ver = False
                 break
-            body = resp.json()
-            run_bytes = (body.get("running") or {}).get("bytes")
+            body = json_object(resp.json(), label=f"POST {path}")
+            running = body.get("running")
+            run_bytes = running.get("bytes") if isinstance(running, dict) else None
+            size_val = body.get("size")
+            rebuilt_val = body.get("rebuilt")
             expected_bytes = last + 1 if size > 0 else 0
+            state_tok_raw = body.get("state")
             if (
                 body.get("source") != "nntp"
                 or body.get("generation") != gen
-                or int(body.get("size", -1)) != size
+                or not isinstance(size_val, int)
+                or isinstance(size_val, bool)
+                or size_val != size
                 or not _range_matches(body.get("range"), size, pos, last)
                 or body.get("match") is not True
-                or body.get("rebuilt") != 0
+                or not isinstance(rebuilt_val, int)
+                or isinstance(rebuilt_val, bool)
+                or rebuilt_val != 0
+                or not isinstance(run_bytes, int)
+                or isinstance(run_bytes, bool)
                 or run_bytes != expected_bytes
+                or (state_tok_raw is not None and not isinstance(state_tok_raw, str))
             ):
                 ok_ver = False
                 break
-            state_tok = body.get("state")
+            state_tok = state_tok_raw
             pos = expected_bytes
             if size == 0:
                 break

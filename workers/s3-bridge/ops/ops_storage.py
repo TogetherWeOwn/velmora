@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import configparser
-import json
 from pathlib import Path
 import sys
 import time
@@ -21,8 +20,12 @@ from ops_lib import (  # noqa: E402
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    json_object,
     read_json_file,
     read_secret_file,
+    require_bool,
+    require_list,
+    require_nonneg_int,
     run_procedure,
     sql_literal,
 )
@@ -101,18 +104,23 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
                 return checks
             if resp.status != 200:
                 raise OpsFailure(f"GET {path} returned HTTP {resp.status}: {resp.text()[:240]}")
-            data = resp.json()
+            data = json_object(resp.json(), label=f"GET {path}")
+            if data.get("blocked") is not None:
+                checks.append(CheckResult("gc_dry_run_unblocked", False, f"blocked={data['blocked']!r}"))
+                return checks
             pages += 1
-            scanned += int(data.get("scanned", 0))
-            candidates += len(data.get("candidates") or [])
-            held += len(data.get("held") or [])
+            scanned += require_nonneg_int(data, "scanned", label=f"GET {path}")
+            candidates += len(require_list(data, "candidates", label=f"GET {path}"))
+            held += len(require_list(data, "held", label=f"GET {path}"))
             nxt = data.get("next")
+            if nxt is not None and not isinstance(nxt, str):
+                raise OpsFailure(f"GET {path} field 'next' must be a string or null")
             if not nxt:
                 break
             if nxt in seen:
                 raise OpsFailure("gc-dry-run cursor repeated")
             seen.add(nxt)
-            after = str(nxt)
+            after = nxt
         ctx["summary"] = {"pages": pages, "scanned": scanned, "candidates": candidates, "held": held}
         checks.append(CheckResult("gc_dry_run_unblocked", True, f"pages={pages} scanned={scanned} candidates={candidates} held={held}", data=ctx["summary"]))
         return checks
@@ -293,13 +301,13 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
                 raise OpsFailure(f"PACKED_PLANS is off (HTTP 409): {resp.text()[:240]}")
             if resp.status != 200:
                 raise OpsFailure(f"POST /_admin/pack-plans returned HTTP {resp.status}: {resp.text()[:240]}")
-            body = resp.json()
+            body = json_object(resp.json(), label="POST /_admin/pack-plans")
+            looked = require_nonneg_int(body, "looked", label="POST /_admin/pack-plans")
+            packed = require_nonneg_int(body, "packed", label="POST /_admin/pack-plans")
+            step_end = require_bool(body, "end", label="POST /_admin/pack-plans")
             calls += 1
-            looked = int(body.get("looked", 0))
-            packed = int(body.get("packed", 0))
             total_looked += looked
             total_packed += packed
-            step_end = bool(body.get("end"))
             partial.append(
                 ActionRecord(
                     f"POST /_admin/pack-plans (call {calls})",
@@ -449,8 +457,9 @@ def cmd_quota_preflight(args: argparse.Namespace) -> int:
     psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
 
     def pre_check(ctx: dict) -> list[CheckResult]:
-        _, snap = client.get_json("/_admin/ops-snapshot")
-        seeded = bool(isinstance(snap, dict) and snap.get("seeded"))
+        _, raw_snap = client.get_json("/_admin/ops-snapshot")
+        snap = json_object(raw_snap, label="GET /_admin/ops-snapshot")
+        seeded = require_bool(snap, "seeded", label="GET /_admin/ops-snapshot")
         rows = psql.query_tsv(
             "SELECT t.id, t.external_ref, t.created_at_ms, "
             "COUNT(b.id) AS buckets, COALESCE(SUM(ub.live_bytes), 0) AS bytes "
@@ -465,7 +474,7 @@ def cmd_quota_preflight(args: argparse.Namespace) -> int:
         for r in rows:
             if len(r) < 5:
                 continue
-            tid, ref, created, b_cnt, used_b = r[0], r[1], int(r[2]), int(r[3]), int(r[4])
+            tid, _ref, created, b_cnt, used_b = r[0], r[1], int(r[2]), int(r[3]), int(r[4])
             max_created = max(max_created, created)
             if b_cnt > MAX_TENANT_BUCKETS or used_b > args.storage_limit_bytes:
                 over.append({"tenant": tid, "buckets": b_cnt, "bytes": used_b, "created_at_ms": created})
