@@ -253,6 +253,8 @@ jobs:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.tests).rust-test }}
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -294,14 +296,12 @@ jobs:
           key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}-${{ env.NEXTEST_SHA256 }}
       - &run-tests
         name: Run this part of the test plan
-        env:
-          PART: ${{ matrix.part || 1 }}
         run: node .github/scripts/test-plan.cjs run "$GITHUB_JOB" "$PART" "$RUNNER_TEMP/test-report"
       - &report-tests
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-report-${{ github.job }}-${{ matrix.part || 1 }}
+          name: test-report-${{ github.job }}-${{ env.PART }}
           path: ${{ runner.temp }}/test-report
           # GitHub can rerun failed jobs for 30 days, without the ones that passed.
           retention-days: 30
@@ -315,6 +315,8 @@ jobs:
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      PART: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -381,6 +383,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
+      PART: 1
       CC_wasm32_unknown_unknown: clang-18
       AR_wasm32_unknown_unknown: llvm-ar-18
       # Must equal the locked wasm-bindgen; the runner refuses another schema.
@@ -520,6 +523,8 @@ jobs:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.tests).bridge-native }}
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -557,6 +562,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.tests).bridge-postgres }}
     env:
+      PART: ${{ matrix.part }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services: &postgres
       postgres:
@@ -588,7 +594,6 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.part == 1 }}
       - name: Run this part of the test plan on PostgreSQL
         env:
-          PART: ${{ matrix.part }}
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
         run: |
@@ -598,8 +603,6 @@ jobs:
       - *report-tests
       - name: List the SQL this part ran, each statement once
         if: ${{ !cancelled() }}
-        env:
-          PART: ${{ matrix.part }}
         run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/part-$PART.jsonl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -618,6 +621,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      PART: 1
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services: *postgres
     steps:
@@ -642,7 +646,7 @@ jobs:
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
-        run: node .github/scripts/test-plan.cjs run "$GITHUB_JOB" 1 "$RUNNER_TEMP/test-report"
+        run: node .github/scripts/test-plan.cjs run "$GITHUB_JOB" "$PART" "$RUNNER_TEMP/test-report"
       - *report-tests
 
   bridge-postgres-differential:
@@ -656,6 +660,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(needs.changes.outputs.tests).bridge-postgres-differential }}
     env:
+      PART: ${{ matrix.part }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
       postgres:
@@ -686,7 +691,6 @@ jobs:
       - name: Compare PostgreSQL write transports
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
-          PART: ${{ matrix.part }}
         run: |
           : "${VELMORA_TEST_PG_URL:?}"
           set -euo pipefail
