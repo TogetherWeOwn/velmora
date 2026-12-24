@@ -77,7 +77,10 @@ def _load_json_or_cmd(file_path: str | None, cmd: list[str]) -> object:
 def _extract_version_vars(version_json: dict) -> dict[str, str]:
     if isinstance(version_json.get("vars"), dict):
         return {str(k): str(v) for k, v in version_json["vars"].items()}
-    bindings = version_json.get("resources", {}).get("bindings") or []
+    resources = version_json.get("resources")
+    bindings = resources.get("bindings") if isinstance(resources, dict) else None
+    if not isinstance(bindings, list):
+        bindings = []
     out: dict[str, str] = {}
     for b in bindings:
         if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
@@ -109,7 +112,8 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         ctx["prior_value"] = serving_vars.get(args.switch_var)
 
         checks: list[CheckResult] = []
-        msg = str(serving.get("annotations", {}).get("workers/message") or serving.get("message") or "")
+        ann = serving.get("annotations")
+        msg = str((ann.get("workers/message") if isinstance(ann, dict) else None) or serving.get("message") or "")
         m = CI_MSG_RE.match(msg)
         checks.append(CheckResult("ci_message_format", m is not None, f"message={msg!r}"))
         checks.append(
@@ -224,7 +228,8 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             return [CheckResult("after_version_object", False, f"after-version payload must be a JSON object, got {type(after).__name__}")]
         after_vars = _extract_version_vars(after)
         expected = ctx.get("expected_vars") or {}
-        after_msg = str((after.get("annotations") or {}).get("workers/message") or after.get("message") or "")
+        after_ann = after.get("annotations")
+        after_msg = str((after_ann.get("workers/message") if isinstance(after_ann, dict) else None) or after.get("message") or "")
         after_m = CI_MSG_RE.match(after_msg)
         after_sha_ok = bool(
             after_m
@@ -278,10 +283,48 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _validate_version_item(item: object, *, source: str, idx: int, exc_cls: type[Exception]) -> dict:
+    if not isinstance(item, dict):
+        raise exc_cls(f"{source} item[{idx}] must be a JSON object")
+    vid = item.get("id")
+    if not isinstance(vid, str) or not vid.strip():
+        raise exc_cls(f"{source} item[{idx}] missing non-empty string 'id'")
+    ann = item.get("annotations")
+    if ann is not None and not isinstance(ann, dict):
+        raise exc_cls(f"{source} item[{idx}] 'annotations' must be a JSON object or null")
+    if isinstance(ann, dict):
+        for fld in ("workers/message", "workers/triggered_by"):
+            val = ann.get(fld)
+            if val is not None and not isinstance(val, str):
+                raise exc_cls(f"{source} item[{idx}] annotations[{fld!r}] must be a string or null")
+    for fld in ("message", "triggered_by"):
+        val = item.get(fld)
+        if val is not None and not isinstance(val, str):
+            raise exc_cls(f"{source} item[{idx}] {fld!r} must be a string or null")
+    return item
+
+
+def _extract_versions_envelope(payload: object, *, source: str, exc_cls: type[Exception]) -> list[dict]:
+    if not isinstance(payload, dict):
+        raise exc_cls(f"{source} must be a JSON object")
+    if "success" in payload and payload["success"] is not True:
+        raise exc_cls(f"{source} reported success={payload['success']!r}")
+    if "result" not in payload or not isinstance(payload["result"], dict):
+        raise exc_cls(f"{source} missing JSON object 'result'")
+    result = payload["result"]
+    if "items" not in result or not isinstance(result["items"], list):
+        raise exc_cls(f"{source} missing JSON array 'result.items'")
+    return [_validate_version_item(it, source=source, idx=i, exc_cls=exc_cls) for i, it in enumerate(result["items"])]
+
+
 def _fetch_all_versions(args: argparse.Namespace) -> list[dict]:
     if args.versions_json:
         data = read_json_file(args.versions_json, label="versions JSON")
-        return data if isinstance(data, list) else data.get("result", {}).get("items", [])
+        if isinstance(data, list):
+            return [_validate_version_item(it, source="versions JSON", idx=i, exc_cls=OpsRefusal) for i, it in enumerate(data)]
+        return _extract_versions_envelope(data, source="versions JSON", exc_cls=OpsRefusal)
+    if not args.cf_token_file or not args.account_id:
+        raise OpsRefusal("--cf-token-file and --account-id are required when --versions-json is omitted")
     token = read_secret_file(args.cf_token_file, label="Cloudflare API token file")
     client = AdminClient(args.cf_api_base, token)
     items: list[dict] = []
@@ -289,7 +332,7 @@ def _fetch_all_versions(args: argparse.Namespace) -> list[dict]:
     while True:
         path = f"/accounts/{args.account_id}/workers/scripts/{args.script_name}/versions?page={page}&per_page=50"
         _, payload = client.get_json(path)
-        batch = payload.get("result", {}).get("items", []) if isinstance(payload, dict) else []
+        batch = _extract_versions_envelope(payload, source=f"versions API page {page}", exc_cls=OpsFailure)
         if not batch:
             break
         items.extend(batch)
@@ -495,12 +538,14 @@ def cmd_probe_mgmt(args: argparse.Namespace) -> int:
             if args.standard_token_file:
                 std = AdminClient(args.mgmt_base_url, read_secret_file(args.standard_token_file, label="standard mgmt token"))
                 r_std = std.request("GET", "/v1/readiness")
-                ok_std = r_std.status == 200 and isinstance(r_std.json(), dict) and r_std.json().get("status") == "ready"
+                std_body = r_std.json() if r_std.status == 200 else None
+                ok_std = isinstance(std_body, dict) and std_body.get("status") == "ready"
                 checks.append(CheckResult("readiness_standard_200", ok_std, f"HTTP {r_std.status}"))
             if args.confirmed_token_file:
                 cnf = AdminClient(args.mgmt_base_url, read_secret_file(args.confirmed_token_file, label="confirmed mgmt token"))
                 r_cnf = cnf.request("GET", "/v1/readiness")
-                ok_cnf = r_cnf.status == 200 and isinstance(r_cnf.json(), dict) and r_cnf.json().get("status") == "ready"
+                cnf_body = r_cnf.json() if r_cnf.status == 200 else None
+                ok_cnf = isinstance(cnf_body, dict) and cnf_body.get("status") == "ready"
                 checks.append(CheckResult("readiness_confirmed_200", ok_cnf, f"HTTP {r_cnf.status}"))
         if args.presign_url:
             pre_client = AdminClient(args.mgmt_base_url or args.presign_url)
