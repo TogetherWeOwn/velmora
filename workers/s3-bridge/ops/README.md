@@ -1774,7 +1774,8 @@ batch, as any delete does. A delete with `versionId` stores no record.
 **Refused deletes.** A delete reads the bucket's status before its
 batch. When versioning is configured in between, the unversioned batch
 is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
-key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+key, a conditional DeleteObject `501`, a key of DeleteObjects with an
+`ETag` `NotImplemented`) and deletes nothing. A retry of
 a plain delete leaves a marker; a retry of a conditional delete gets
 `501` again, as every conditional delete on a bucket with versioning
 configured does. Residual: a delete that was refused or lost keeps its

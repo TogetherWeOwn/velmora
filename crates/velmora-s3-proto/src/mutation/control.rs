@@ -11,6 +11,9 @@ pub struct DeleteRequest {
     pub keys: Vec<String>,
     /// The `VersionId` of each entry, parallel to `keys`.
     pub version_ids: Vec<Option<String>>,
+    /// The `ETag` of each entry as sent, parallel to `keys`. The caller
+    /// must hold the delete of the key to it or refuse the request.
+    pub etags: Vec<Option<String>>,
     pub quiet: bool,
 }
 
@@ -198,7 +201,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     let root = tree(
         bytes,
         policy.limits.control_xml_bytes,
-        3 * maximum.min(1000) + 2,
+        4 * maximum.min(1000) + 2,
     )?;
     if root.name != "Delete" {
         return Err(ErrorCode::MalformedXML);
@@ -207,6 +210,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     let mut quiet = None;
     let mut keys = Vec::new();
     let mut version_ids = Vec::new();
+    let mut etags = Vec::new();
     for node in root.children {
         match node.name.as_str() {
             "Quiet" if quiet.is_none() => {
@@ -221,16 +225,18 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
                 if node
                     .children
                     .iter()
-                    .any(|c| matches!(c.name.as_str(), "ETag" | "LastModifiedTime" | "Size"))
+                    .any(|c| matches!(c.name.as_str(), "LastModifiedTime" | "Size"))
                 {
                     return Err(ErrorCode::NotImplemented);
                 }
                 let mut key = None;
                 let mut version_id = None;
+                let mut etag = None;
                 for field in &node.children {
                     match field.name.as_str() {
                         "Key" if key.is_none() => key = Some(field.leaf()?),
                         "VersionId" if version_id.is_none() => version_id = Some(field.leaf()?),
+                        "ETag" if etag.is_none() => etag = Some(field.leaf()?),
                         _ => return Err(ErrorCode::InvalidRequest),
                     }
                 }
@@ -245,6 +251,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
                 }
                 keys.push(key.to_owned());
                 version_ids.push(version_id.map(str::to_owned));
+                etags.push(etag.map(str::to_owned));
             }
             _ => return Err(ErrorCode::InvalidRequest),
         }
@@ -255,6 +262,7 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     Ok(DeleteRequest {
         keys,
         version_ids,
+        etags,
         quiet: quiet.unwrap_or(false),
     })
 }

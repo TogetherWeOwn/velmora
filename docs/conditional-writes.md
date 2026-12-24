@@ -23,8 +23,8 @@ Everything else is `501 NotImplemented`. A condition is never ignored:
   `If-Match` together with `If-None-Match`;
 - any of these headers on CreateMultipartUpload, UploadPart,
   AbortMultipartUpload and DeleteObjects;
-- a condition on one key of a DeleteObjects document (`ETag`,
-  `LastModifiedTime`, `Size`).
+- `LastModifiedTime` or `Size` on a key of a DeleteObjects document. Its
+  `ETag` is understood, see [DeleteObjects](#deleteobjects).
 
 The conditions of a copy on its source (`x-amz-copy-source-if-*`) are
 separate headers and not part of this.
@@ -94,6 +94,17 @@ catalogue call for all its keys: one read of their ids, one batch that
 raises their floors, one that settles them, one that deletes. The
 tombstones are stored one record a key, six at a time within a chunk.
 
+- A key with an `ETag` is deleted as a DeleteObject with that value in
+  `If-Match`: only while the object has this ETag, judged in the batch
+  that deletes it. Otherwise the key is reported with
+  `PreconditionFailed`, or with `NoSuchKey` when it has no object. Other
+  keys are not affected. These keys go one by one, six at a time, after
+  the keys without an `ETag`.
+- An `ETag` that `If-Match` would not take, two different conditions on
+  one key, or an `ETag` in a request that names a `VersionId` or on a
+  bucket with versioning configured is `501 NotImplemented` for the whole
+  request, and no key is deleted. When versioning is configured while the
+  request runs, the key is reported with `NotImplemented`.
 - A key named more than once is deleted once; every mention gets the
   answer of the first.
 - A key whose tombstone cannot be stored is reported with
@@ -111,8 +122,8 @@ tombstones are stored one record a key, six at a time within a chunk.
   deleted when it is gone, and with `InternalError` when a write has
   taken it meanwhile or the outcome cannot be told.
 
-A request of 1,000 live keys with nothing else at work on them makes
-about 100 catalogue calls and 1,000 store calls (before: about 7,000 and
+A request of 1,000 live keys without an `ETag` and with nothing else at
+work on them makes about 100 catalogue calls and 1,000 store calls (before: about 7,000 and
 1,000). When every chunk is refused once it is about 6 calls a key; a
 key that keeps meeting newer writes ends as `SlowDown` after four
 tries, as before.
