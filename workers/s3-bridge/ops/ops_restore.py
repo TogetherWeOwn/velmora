@@ -8,11 +8,14 @@ import base64
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import urllib.parse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+OPS_DIR = Path(__file__).resolve().parent
+WORKER_DIR = OPS_DIR.parent
+sys.path.insert(0, str(OPS_DIR))
 from ops_lib import (  # noqa: E402
     ActionRecord,
     AdminClient,
@@ -776,23 +779,40 @@ def _validate_kek_escrow(path: Path, active_version: int | None) -> tuple[list[s
 
 def cmd_restore_kek(args: argparse.Namespace) -> int:
     wrangler_args = args.wrangler_arg or []
+    worker_dir = Path(args.worker_dir).resolve() if args.worker_dir else WORKER_DIR
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        checks = [
+            CheckResult(
+                "worker_dir_exists",
+                worker_dir.is_dir(),
+                f"worker_dir={worker_dir}" if worker_dir.is_dir() else f"worker directory missing: {worker_dir}",
+            )
+        ]
         names, secrets = _validate_kek_escrow(Path(args.escrow_file), args.active_version)
         ctx["names"] = names
         ctx["secrets"] = secrets
-        return [CheckResult("escrow_valid", True, f"validated {len(names)} KEK(s): {', '.join(names)}")]
+        checks.append(CheckResult("escrow_valid", True, f"validated {len(names)} KEK(s): {', '.join(names)}"))
+        return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         names: list[str] = ctx["names"]
         if dry_run:
-            return [ActionRecord("wrangler secret put", False, f"would set {', '.join(names)}", data={"names": names})]
+            return [
+                ActionRecord(
+                    "wrangler secret put",
+                    False,
+                    f"would set {', '.join(names)}",
+                    data={"names": names, "worker_dir": str(worker_dir)},
+                )
+            ]
         actions: list[ActionRecord] = ctx.setdefault("_actions", [])
         for name in names:
             try:
                 proc = subprocess.run(
                     [args.wrangler_bin, "secret", "put", name, *wrangler_args],
                     input=ctx["secrets"][name],
+                    cwd=str(worker_dir),
                     capture_output=True,
                     text=True,
                     check=False,
@@ -811,6 +831,7 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
         try:
             proc = subprocess.run(
                 [args.wrangler_bin, "secret", "list", "--format", "json", *wrangler_args],
+                cwd=str(worker_dir),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -819,14 +840,29 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
             return [CheckResult("secret_list", False, f"wrangler binary failed: {exc.strerror or exc}")]
         if proc.returncode != 0:
             return [CheckResult("secret_list", False, f"wrangler secret list exited {proc.returncode}")]
-        listed = {item["name"] for item in json.loads(proc.stdout) if isinstance(item, dict) and "name" in item}
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return [CheckResult("secret_list", False, f"wrangler secret list invalid JSON: {exc.msg}")]
+        if not isinstance(parsed, list):
+            return [CheckResult("secret_list", False, f"wrangler secret list returned {type(parsed).__name__}")]
+        listed = {item["name"] for item in parsed if isinstance(item, dict) and "name" in item}
         missing = [n for n in ctx["names"] if n not in listed]
         return [CheckResult("keks_listed", not missing, "all KEKs present" if not missing else f"missing={missing}")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        parts = ["python3", "ops/ops_restore.py", "restore-kek", "--escrow-file", "<prior-escrow-0600>"]
+        if args.active_version is not None:
+            parts.extend(["--active-version", str(args.active_version)])
+        if args.worker_dir:
+            parts.extend(["--worker-dir", shlex.quote(args.worker_dir)])
+        if args.wrangler_bin != "wrangler":
+            parts.extend(["--wrangler-bin", shlex.quote(args.wrangler_bin)])
+        for warg in wrangler_args:
+            parts.append(f"--wrangler-arg={shlex.quote(warg)}")
         return RollbackPlan(
-            command=f"python3 ops/ops_restore.py restore-kek --escrow-file <prior-escrow-0600>",
-            notes="Re-apply the prior 0600 escrow file; never delete an active or historical KEK.",
+            command=" ".join(parts),
+            notes="Re-apply the prior 0600 escrow file against the same Worker target; never delete an active or historical KEK.",
         )
 
     code, report = run_procedure(
@@ -895,6 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("restore-kek", help="Validate and restore VELMORA_KEK_* secrets from a 0600 escrow file.")
     sp.add_argument("--escrow-file", required=True)
     sp.add_argument("--active-version", type=int)
+    sp.add_argument("--worker-dir", help="Worker directory for wrangler commands (defaults to workers/s3-bridge).")
     sp.add_argument("--wrangler-bin", default="wrangler")
     sp.add_argument("--wrangler-arg", action="append")
     sp.add_argument("--dry-run", action="store_true")
