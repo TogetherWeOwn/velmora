@@ -126,14 +126,15 @@ impl CreatedSet {
     /// `(exponent, data)` pairs for the recovery slices, in exponent order.
     /// Each data slice is exactly [`Self::block_size`] bytes.
     pub fn recovery_pairs(&self) -> Vec<(u16, Vec<u8>)> {
-        let mut out = Vec::with_capacity(self.recovery_slices as usize);
+        let mut out = Vec::with_capacity(usize::try_from(self.recovery_slices).unwrap_or(0));
         for packet in self.packets.iter().skip(3) {
             let body = &packet[64..];
-            let exponent = u32::from_le_bytes(
+            let exponent = u16::try_from(u32::from_le_bytes(
                 *body
                     .first_chunk::<4>()
                     .expect("created recovery packet carries 4-byte exponent"),
-            ) as u16;
+            ))
+            .expect("created recovery exponent fits in u16");
             out.push((exponent, body[4..].to_vec()));
         }
         out
@@ -270,7 +271,8 @@ impl Par2Creator {
             let zeros = [0u8; ZERO_CHUNK_SIZE];
             let mut left = pad as u64;
             while left > 0 {
-                let take = left.min(zeros.len() as u64) as usize;
+                let take = usize::try_from(left.min(zeros.len() as u64))
+                    .expect("clamped padding chunk fits in usize");
                 self.slice_md5.consume(&zeros[..take]);
                 self.slice_crc.update(&zeros[..take]);
                 left -= take as u64;
@@ -290,7 +292,8 @@ impl Par2Creator {
         }
         let base = self.bases[index];
         for e in 0..self.recovery_slices {
-            let factor = gf16::pow(base, e as u32);
+            let exp = u32::try_from(e).expect("recovery slice count fits in u32");
+            let factor = gf16::pow(base, exp);
             if factor == 0 {
                 continue;
             }
@@ -365,7 +368,8 @@ impl Par2Creator {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
             let mut body = Vec::with_capacity(4 + self.slice_size);
-            body.extend_from_slice(&(e as u32).to_le_bytes());
+            let exp = u32::try_from(e).expect("recovery slice count fits in u32");
+            body.extend_from_slice(&exp.to_le_bytes());
             body.extend_from_slice(&row_bytes);
             packets.push(packet(&set_id, &ptype(b"RecvSlic"), &body));
         }
@@ -416,7 +420,7 @@ pub fn recover_slices(
     recovery: &[(u16, Vec<u8>)],
 ) -> Result<Vec<(u32, Vec<u8>)>> {
     let block_size = block_size.as_usize();
-    if data_count == 0 || data_count > MAX_DATA_SLICES as usize {
+    if data_count == 0 || (data_count as u64) > MAX_DATA_SLICES {
         return Err(malformed("recovery needs a sane data slice count"));
     }
     let mut is_present = vec![false; data_count];
@@ -500,7 +504,12 @@ pub fn recover_slices(
     Ok(missing
         .into_iter()
         .zip(out)
-        .map(|(i, w)| (i as u32, words_to_bytes(&w)))
+        .map(|(i, w)| {
+            (
+                u32::try_from(i).expect("data slice index fits in u32"),
+                words_to_bytes(&w),
+            )
+        })
         .collect())
 }
 

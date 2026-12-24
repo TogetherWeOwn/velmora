@@ -395,13 +395,15 @@ impl RecoverySet {
                 detail: "whole-file MD5 mismatch".into(),
             });
         }
+        let bs_usize = self.block_size.as_usize();
         for (i, &want) in file.block_crc32s.iter().enumerate() {
-            let start = i as u64 * bs;
-            let end = (start + bs).min(data.len() as u64);
+            let start = i.saturating_mul(bs_usize);
+            let end = start.saturating_add(bs_usize).min(data.len());
             let mut hash = crc32fast::Hasher::new();
-            hash.update(&data[start as usize..end as usize]);
-            if end - start < bs {
-                update_zero_run(&mut hash, bs - (end - start));
+            hash.update(&data[start..end]);
+            let chunk_len = end - start;
+            if chunk_len < bs_usize {
+                update_zero_run(&mut hash, (bs_usize - chunk_len) as u64);
             }
             if hash.finalize() != want {
                 return Err(Error::Par2Unhealthy {
@@ -770,7 +772,8 @@ fn gf2_matrix_square(square: &mut [u32; GF2_DIMENSION], mat: &[u32; GF2_DIMENSIO
 fn update_zero_run(hash: &mut crc32fast::Hasher, mut n: u64) {
     let zeros = [0u8; ZERO_CHUNK_SIZE];
     while n > 0 {
-        let take = n.min(ZERO_CHUNK_SIZE as u64) as usize;
+        let take = usize::try_from(n.min(ZERO_CHUNK_SIZE as u64))
+            .expect("clamped zero run fits in ZERO_CHUNK_SIZE");
         hash.update(&zeros[..take]);
         n -= take as u64;
     }

@@ -64,9 +64,12 @@ pub const FORMAT_LABEL: &str = "velmora.media.v1";
 
 pub const NONCE_SIZE: usize = 16;
 pub const COMMITMENT_SIZE: usize = 32;
-pub const HEADER_SIZE: u64 = (NONCE_SIZE + COMMITMENT_SIZE) as u64;
-pub const PLAIN_CHUNK_SIZE: u64 = 64 * 1024;
-pub const TAG_SIZE: u64 = 16;
+const HEADER_LEN: usize = NONCE_SIZE + COMMITMENT_SIZE;
+const PLAIN_CHUNK_LEN: usize = 64 * 1024;
+const TAG_LEN: usize = 16;
+pub const HEADER_SIZE: u64 = HEADER_LEN as u64;
+pub const PLAIN_CHUNK_SIZE: u64 = PLAIN_CHUNK_LEN as u64;
+pub const TAG_SIZE: u64 = TAG_LEN as u64;
 pub const CIPHER_CHUNK_SIZE: u64 = PLAIN_CHUNK_SIZE + TAG_SIZE;
 pub const KEY_SIZE: usize = 32;
 /// RFC 9497 ristretto255-SHA512 OPRF output bytes (PublicConvergent input).
@@ -235,14 +238,14 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn to_bytes(&self) -> [u8; HEADER_SIZE as usize] {
-        let mut out = [0u8; HEADER_SIZE as usize];
+    pub fn to_bytes(&self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
         out[..NONCE_SIZE].copy_from_slice(&self.nonce);
         out[NONCE_SIZE..].copy_from_slice(&self.commitment);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; HEADER_SIZE as usize]) -> Self {
+    pub fn from_bytes(bytes: &[u8; HEADER_LEN]) -> Self {
         let mut nonce = [0u8; NONCE_SIZE];
         let mut commitment = [0u8; COMMITMENT_SIZE];
         nonce.copy_from_slice(&bytes[..NONCE_SIZE]);
@@ -251,7 +254,7 @@ impl Header {
     }
 
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes: &[u8; HEADER_SIZE as usize] = bytes
+        let bytes: &[u8; HEADER_LEN] = bytes
             .try_into()
             .map_err(|_| media_error("header must be 48 bytes"))?;
         Ok(Self::from_bytes(bytes))
@@ -339,7 +342,7 @@ impl Stream {
     /// Seals one chunk: returns `ct ‖ tag`. The buffer holds plaintext
     /// until encryption runs, so it is wiped if sealing fails.
     fn seal(&self, index: u64, last: bool, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_SIZE as usize));
+        let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_LEN));
         out.extend_from_slice(plaintext);
         let tag = self
             .aead
@@ -358,10 +361,10 @@ impl Stream {
         AEAD_OPENS.with(|n| n.set(n.get() + 1));
         let ct_len = sealed
             .len()
-            .checked_sub(TAG_SIZE as usize)
+            .checked_sub(TAG_LEN)
             .ok_or_else(|| media_error("chunk shorter than its tag"))?;
         let (ct, tag_bytes) = sealed.split_at_mut(ct_len);
-        let mut tag = [0u8; TAG_SIZE as usize];
+        let mut tag = [0u8; TAG_LEN];
         tag.copy_from_slice(tag_bytes);
         let opened = self.aead.decrypt_inout_detached(
             &chunk_nonce(index, last),
@@ -478,7 +481,8 @@ impl ContentHasher {
         self.whole.update(data);
         self.plaintext_len = self.plaintext_len.saturating_add(data.len() as u64);
         while !data.is_empty() {
-            let room = (PLAIN_CHUNK_SIZE - self.in_chunk) as usize;
+            let room = usize::try_from(PLAIN_CHUNK_SIZE - self.in_chunk)
+                .expect("remaining plain chunk size fits in usize");
             let take = room.min(data.len());
             self.chunk.update(&data[..take]);
             self.in_chunk += take as u64;
@@ -732,7 +736,7 @@ impl Sealer {
             out.extend_from_slice(&self.seal_chunk(&[], true)?);
             return Ok(out);
         }
-        let mut chunks = plaintext.chunks(PLAIN_CHUNK_SIZE as usize).peekable();
+        let mut chunks = plaintext.chunks(PLAIN_CHUNK_LEN).peekable();
         while let Some(chunk) = chunks.next() {
             let last = chunks.peek().is_none();
             out.extend_from_slice(&self.seal_chunk(chunk, last)?);
@@ -751,13 +755,12 @@ pub trait ReadAt {
 
 impl ReadAt for [u8] {
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
-        // Compare in u64 first: `off as usize` truncates above 32 bits on
-        // 32-bit targets (including wasm32), which would silently return the
-        // wrong bytes instead of end-of-source.
-        if off >= self.len() as u64 {
+        let Ok(off) = usize::try_from(off) else {
+            return Ok(0);
+        };
+        if off >= self.len() {
             return Ok(0);
         }
-        let off = off as usize;
         let n = buf.len().min(self.len() - off);
         buf[..n].copy_from_slice(&self[off..off + n]);
         Ok(n)
@@ -943,7 +946,7 @@ impl ChunkReader<'_> {
         let plain_len = chunk_plain_len(self.plaintext_size, index).ok_or_else(out_of_range)?;
         let sealed_len = usize::try_from(plain_len)
             .ok()
-            .and_then(|n| n.checked_add(TAG_SIZE as usize))
+            .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or_else(out_of_range)?;
         if sealed.len() != sealed_len {
             return Err(media_error("incorrect sealed chunk length"));
@@ -965,7 +968,7 @@ impl ChunkReader<'_> {
         let plain_len = chunk_plain_len(self.plaintext_size, index).ok_or_else(out_of_range)?;
         let sealed_len = usize::try_from(plain_len)
             .ok()
-            .and_then(|n| n.checked_add(TAG_SIZE as usize))
+            .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or_else(out_of_range)?;
         let off = chunk_offset(index).ok_or_else(out_of_range)?;
         buf.clear();
@@ -986,7 +989,8 @@ impl ChunkReader<'_> {
         if off == self.plaintext_size || dst.is_empty() {
             return Ok(0);
         }
-        let keep = (dst.len() as u64).min(self.plaintext_size - off) as usize;
+        let keep = usize::try_from((dst.len() as u64).min(self.plaintext_size - off))
+            .expect("clamped read length fits in usize");
         let dst = &mut dst[..keep];
         let range_end = off + keep as u64;
         let first = off / PLAIN_CHUNK_SIZE;
@@ -996,8 +1000,10 @@ impl ChunkReader<'_> {
         for index in first..=last {
             let plain_len = self.open_chunk(src, index, &mut buf)?;
             let chunk_start = index * PLAIN_CHUNK_SIZE;
-            let from = (off.max(chunk_start) - chunk_start) as usize;
-            let to = (range_end.min(chunk_start + plain_len as u64) - chunk_start) as usize;
+            let from = usize::try_from(off.max(chunk_start) - chunk_start)
+                .expect("chunk-relative start fits in usize");
+            let to = usize::try_from(range_end.min(chunk_start + plain_len as u64) - chunk_start)
+                .expect("chunk-relative end fits in usize");
             let n = to - from;
             dst[written..written + n].copy_from_slice(&buf[from..to]);
             written += n;
@@ -1010,7 +1016,7 @@ impl ChunkReader<'_> {
     /// at index `L-1`, and the source ends immediately after it. Returns
     /// the SHA-256 of the plaintext.
     pub fn verify_all(&self, src: &(impl ReadAt + ?Sized)) -> Result<[u8; 32]> {
-        let mut wire = [0u8; HEADER_SIZE as usize];
+        let mut wire = [0u8; HEADER_LEN];
         read_exact_at(src, &mut wire, 0).map_err(Error::Io)?;
         self.check_wire_header(&wire)?;
         let mut hasher = Sha256::new();

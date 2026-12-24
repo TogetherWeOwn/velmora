@@ -166,6 +166,14 @@ pub struct Document {
     pub encoded_bytes: EncodedBytes,
 }
 
+fn bound_limit_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn bound_limit_usize(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 pub fn parse(xml: &[u8]) -> Result<Document> {
     Parser::with_default_limits()?.parse(xml)
 }
@@ -188,7 +196,8 @@ impl<R: BufRead> BufRead for BoundedReader<R> {
                 "NZB document byte limit exceeded",
             ));
         }
-        let len = (bytes.len() as u64).min(self.remaining) as usize;
+        let len = usize::try_from((bytes.len() as u64).min(self.remaining))
+            .expect("clamped fill_buf slice fits in usize");
         Ok(&bytes[..len])
     }
 
@@ -242,7 +251,7 @@ impl Parser {
         if bounded.exceeded {
             Err(Error::Bounds {
                 bound: "document bytes",
-                limit: self.limits.document_bytes as i64,
+                limit: bound_limit_u64(self.limits.document_bytes),
             })
         } else {
             result
@@ -260,7 +269,7 @@ impl Parser {
                     if reader.buffer_position() > MAX_PROLOG_BYTES {
                         return Err(Error::Bounds {
                             bound: "XML prolog bytes",
-                            limit: MAX_PROLOG_BYTES as i64,
+                            limit: bound_limit_u64(MAX_PROLOG_BYTES),
                         });
                     }
                     break local_name(&e.name());
@@ -319,7 +328,7 @@ impl Parser {
                             if doc.files.len() >= self.limits.files {
                                 return Err(Error::Bounds {
                                     bound: "file count",
-                                    limit: self.limits.files as i64,
+                                    limit: bound_limit_usize(self.limits.files),
                                 });
                             }
                             let ordinal = doc.files.len();
@@ -461,7 +470,7 @@ impl Parser {
                     if file.segments.len() >= self.limits.segments_per_file {
                         return Err(Error::Bounds {
                             bound: "segments in file",
-                            limit: self.limits.segments_per_file as i64,
+                            limit: bound_limit_usize(self.limits.segments_per_file),
                         });
                     }
                     let segment =
@@ -593,7 +602,7 @@ fn copy_metadata<R: BufRead>(
     if depth > MAX_METADATA_DEPTH {
         return Err(Error::Bounds {
             bound: "metadata nesting depth",
-            limit: MAX_METADATA_DEPTH as i64,
+            limit: bound_limit_usize(MAX_METADATA_DEPTH),
         });
     }
     let mut has_password = is_password_meta(name, &attrs);
@@ -604,7 +613,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -620,7 +629,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -663,7 +672,7 @@ fn skip_element<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 if matches!(event, Event::Start(_)) {
@@ -911,7 +920,9 @@ pub fn digest_message_ids(message_ids: &[String]) -> Result<[u8; 32]> {
             )));
         }
         previous = Some(id);
-        hash.update((id.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id.len())
+            .map_err(|_| Error::Malformed("Message-ID length overflows u32".into()))?;
+        hash.update(id_len.to_be_bytes());
         hash.update(id.as_bytes());
     }
     Ok(hash.finalize().into())
