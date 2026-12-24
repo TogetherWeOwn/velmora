@@ -605,8 +605,10 @@ pub async fn serve(state: &State, mut req: Request) -> Result<Response> {
                     vec![
                         row.day.into(),
                         batch.id.clone().into(),
-                        (row.downloaded_bytes as i64).into(),
-                        (row.requests as i64).into(),
+                        i64::try_from(row.downloaded_bytes)
+                            .unwrap_or(i64::MAX)
+                            .into(),
+                        i64::try_from(row.requests).unwrap_or(i64::MAX).into(),
                         i64::from(late).into(),
                     ],
                 )?;

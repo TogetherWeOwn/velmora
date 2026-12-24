@@ -33,7 +33,7 @@ pub struct WorkerClock;
 
 impl Clock for WorkerClock {
     fn now(&self) -> UnixMs {
-        UnixMs(worker::Date::now().as_millis() as i64)
+        crate::unix_ms_from_u64(worker::Date::now().as_millis())
     }
 }
 

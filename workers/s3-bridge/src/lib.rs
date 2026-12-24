@@ -12,7 +12,16 @@
 //! closed). Logs carry method, bucket, key hash, status and request ID;
 //! never credentials, presigned queries, bodies or provider text.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
 
 mod catalog_sql;
 mod d1;
@@ -177,10 +186,16 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .filter(|ray| !ray.is_empty())
         .unwrap_or_else(|| {
             use worker::js_sys::{Date, Math};
-            velmora_bridge::local_request_id(
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "JS Date::now and Math::random*2^32 are non-negative in-range values"
+            )]
+            let (now_ms, salt) = (
                 Date::now() as u64,
                 (Math::random() * 4_294_967_296.0) as u32,
-            )
+            );
+            velmora_bridge::local_request_id(now_ms, salt)
         });
     let early = |resp: S3Response| {
         let mut resp = resp;
@@ -673,9 +688,22 @@ fn log_post_trace(job: &Job, outcome: &JobOutcome) {
     }
 }
 
+pub(crate) fn unix_ms_from_u64(ms: u64) -> UnixMs {
+    UnixMs(i64::try_from(ms).unwrap_or(i64::MAX))
+}
+
+pub(crate) fn unix_ms_from_f64(ms: f64) -> UnixMs {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JS millisecond timestamps lie inside f64 exact integer range"
+    )]
+    let raw = ms as i64;
+    UnixMs(raw)
+}
+
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
-    let scheduled = UnixMs(event.schedule() as i64);
+    let scheduled = unix_ms_from_f64(event.schedule());
     if velmora_bridge::copy::pass_due(scheduled) {
         let env = env.clone();
         ctx.wait_until(async move {
@@ -803,7 +831,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         }
         Err(e) => console_error!("dispatch failed: {}", error_class(&e)),
     }
-    if velmora_bridge::probe::probe_tick(UnixMs(event.schedule() as i64)) {
+    if velmora_bridge::probe::probe_tick(scheduled) {
         match bridge.probe_providers().await {
             Ok(probed) => {
                 for (id, outcome) in probed {
