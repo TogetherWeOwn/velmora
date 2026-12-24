@@ -22,6 +22,7 @@ from ops_lib import (  # noqa: E402
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    read_json_file,
     read_secret_file,
     run_procedure,
     sql_literal,
@@ -32,16 +33,144 @@ B64_32_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 CRON_MARGIN_MS = 300_000
 
 
+def _read_lines(path: str | Path, *, label: str) -> list[str]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OpsRefusal(f"{label} unreadable: {exc.strerror or exc}") from exc
+    return [s.strip() for s in raw.splitlines() if s.strip()]
+
+
+def _parse_replay_report_text(raw: str, *, label: str = "replay report") -> dict:
+    # Accept raw JSON or saved catalog-replay.sh stdout ("catalog-replay: complete..." + JSON).
+    lines = raw.splitlines()
+    idx = 0
+    while idx < len(lines):
+        s = lines[idx].strip()
+        if not s or s.startswith("catalog-replay:"):
+            idx += 1
+            continue
+        break
+    payload_text = "\n".join(lines[idx:]).strip()
+    if not payload_text:
+        raise OpsRefusal(f"{label} is empty")
+    try:
+        obj = json.loads(payload_text)
+    except json.JSONDecodeError as exc:
+        raise OpsRefusal(f"{label} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
+    if not isinstance(obj, dict):
+        raise OpsRefusal(f"{label} must be a JSON object")
+    return obj
+
+
+def _load_replay_report(path: str | Path, *, label: str = "replay report") -> dict:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OpsRefusal(f"{label} unreadable: {exc.strerror or exc}") from exc
+    return _parse_replay_report_text(raw, label=label)
+
+
+def _load_record_evidence(path: str | Path) -> list[dict]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise OpsRefusal(f"record evidence unreadable: {exc.strerror or exc}") from exc
+    if not raw:
+        raise OpsRefusal("record evidence file is empty")
+    items: list[dict] = []
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    raise OpsRefusal("record evidence list entries must be JSON objects")
+                items.append(entry)
+        elif isinstance(parsed, dict):
+            if isinstance(parsed.get("records"), list):
+                for entry in parsed["records"]:
+                    if not isinstance(entry, dict):
+                        raise OpsRefusal("record evidence records entries must be JSON objects")
+                    items.append(entry)
+            elif "id" in parsed and "bucket" in parsed:
+                items.append(parsed)
+            else:
+                for rec_id, val in parsed.items():
+                    if isinstance(val, str):
+                        items.append({"id": str(rec_id), "bucket": val})
+                    elif isinstance(val, dict) and val.get("bucket"):
+                        items.append({"id": str(rec_id), "bucket": str(val["bucket"]), "bucket_id": val.get("bucket_id")})
+                    else:
+                        raise OpsRefusal(f"record evidence entry for {rec_id!r} missing bucket")
+        else:
+            for lineno, line in enumerate(raw.splitlines(), 1):
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except json.JSONDecodeError as exc:
+                    raise OpsRefusal(f"record evidence line {lineno} invalid JSON: {exc.msg}") from exc
+                if not isinstance(entry, dict):
+                    raise OpsRefusal(f"record evidence line {lineno} must be a JSON object")
+                items.append(entry)
+    else:
+        raise OpsRefusal("record evidence must be JSON or JSONL")
+    normalized: list[dict] = []
+    for entry in items:
+        rec_id = str(entry.get("id") or "").strip()
+        bucket = str(entry.get("bucket") or "").strip()
+        bucket_id = str(entry.get("bucket_id") or "").strip() or None
+        if not rec_id or not bucket:
+            raise OpsRefusal("every record evidence entry requires non-empty id and bucket")
+        normalized.append({"id": rec_id, "bucket": bucket, "bucket_id": bucket_id})
+    return normalized
+
+
+def _load_resolutions(path: str | Path) -> list[dict]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise OpsRefusal(f"resolutions file unreadable: {exc.strerror or exc}") from exc
+    if not raw:
+        raise OpsRefusal("resolutions file is empty")
+    entries: list[dict] = []
+    if raw.startswith("["):
+        parsed = read_json_file(path, label="resolutions file")
+        if not isinstance(parsed, list):
+            raise OpsRefusal("resolutions file must contain a JSON array or JSONL")
+        entries = parsed
+    else:
+        for lineno, line in enumerate(raw.splitlines(), 1):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise OpsRefusal(f"resolutions line {lineno} invalid JSON: {exc.msg}") from exc
+            entries.append(obj)
+    out: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("id") or not isinstance(entry.get("acknowledged"), bool):
+            raise OpsRefusal("each resolution entry requires id, boolean acknowledged, and resolution note")
+        out.append(entry)
+    return out
+
+
 def _client(args: argparse.Namespace) -> AdminClient:
     token = read_secret_file(args.token_file, label="admin token file")
     return AdminClient(args.base_url, token, retry_delay_s=args.retry_delay_s)
 
 
 def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         status = client.get_status()
         ctx["status"] = status
         checks = [
@@ -53,13 +182,15 @@ def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
         ]
         if psql is not None:
             rs_rows = psql.query_tsv("SELECT state, since_ms FROM restore_state WHERE id = 1;")
-            st_rows = psql.query_tsv("SELECT counter FROM rollback_stamp WHERE id = 1;")
+            st_rows = psql.query_tsv("SELECT counter, catalogue_id FROM rollback_stamp WHERE id = 1;")
             rs_state = rs_rows[0][0] if rs_rows and len(rs_rows[0]) >= 2 else None
             rs_since = int(rs_rows[0][1]) if rs_rows and len(rs_rows[0]) >= 2 and rs_rows[0][1] else None
             counter = int(st_rows[0][0]) if st_rows and st_rows[0][0] else 0
+            row_cat_id = st_rows[0][1] if st_rows and len(st_rows[0]) >= 2 and st_rows[0][1] else args.catalogue_id
             ctx["restore_state"] = {"state": rs_state, "since_ms": rs_since}
             ctx["counter"] = counter
-            ctx["stamp_key"] = f"rs/{args.catalogue_id}/{counter:020d}"
+            ctx["catalogue_id"] = row_cat_id
+            ctx["stamp_key"] = f"rs/{row_cat_id}/{counter:020d}"
             # Double-restore trap: replaying with since_ms == -1 invalidates bookmark time.
             double_restore = rs_state == "replaying" and rs_since == -1
             ctx["double_restore_detected"] = double_restore
@@ -86,6 +217,7 @@ def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
         data = {
             "catalogue_rolled_back": ctx["status"].get("catalogue_rolled_back"),
             "replay_unfinished": ctx["status"].get("replay_unfinished"),
+            "catalogue_id": ctx.get("catalogue_id"),
             "stamp_key": ctx.get("stamp_key"),
             "double_restore_detected": ctx.get("double_restore_detected", False),
             "recommended_since_ms": ctx.get("recommended_since_ms"),
@@ -94,6 +226,7 @@ def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
         return [ActionRecord("inspect rollback stamp", False, "read-only stamp diagnosis", data=data)]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         status = client.get_status()
         return [
             CheckResult(
@@ -128,23 +261,90 @@ def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
 
 
 def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         status = client.get_status()
-        report_data = json.loads(Path(args.replay_report).read_text(encoding="utf-8"))
-        listed = report_data.get("other_bucket") or []
-        in_report = any(
-            (item == args.bucket) or (isinstance(item, dict) and item.get("bucket") == args.bucket)
-            for item in listed
-        )
-        return [
+        report_data = _load_replay_report(args.replay_report)
+        listed_raw = report_data.get("other_bucket") or []
+        listed_ids = [str(item) for item in listed_raw if isinstance(item, str) and item.strip()]
+        total = int(report_data.get("other_bucket_total", len(listed_ids)))
+        checks = [
             CheckResult("maintenance_restore", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}"),
             CheckResult("initial_replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
-            CheckResult("bucket_in_other_bucket", in_report, f"bucket={args.bucket} listed={len(listed)}"),
+            CheckResult("other_bucket_present", total > 0 and len(listed_ids) > 0, f"other_bucket_total={total} listed={len(listed_ids)}"),
+            CheckResult("bucket_not_record_id", args.bucket not in listed_ids, f"bucket={args.bucket}"),
         ]
+        if not args.record_evidence:
+            checks.append(
+                CheckResult(
+                    "record_evidence_provided",
+                    False,
+                    "--record-evidence is required to prove which bucket the other_bucket write record IDs belong to",
+                )
+            )
+            return checks
+        evidence = _load_record_evidence(args.record_evidence)
+        ev_by_id: dict[str, dict] = {}
+        conflicts: list[str] = []
+        for rec in evidence:
+            prev = ev_by_id.get(rec["id"])
+            if prev is not None and (prev["bucket"] != rec["bucket"] or prev["bucket_id"] != rec["bucket_id"]):
+                conflicts.append(rec["id"])
+            else:
+                ev_by_id[rec["id"]] = rec
+        checks.append(
+            CheckResult(
+                "consistent_record_evidence",
+                not conflicts,
+                "consistent" if not conflicts else f"conflicting evidence for record IDs: {sorted(set(conflicts))}",
+            )
+        )
+        missing_ev = [rid for rid in listed_ids if rid not in ev_by_id]
+        checks.append(
+            CheckResult(
+                "all_listed_records_evidenced",
+                len(listed_ids) > 0 and not missing_ev,
+                f"evidenced={len(listed_ids) - len(missing_ev)}/{len(listed_ids)}"
+                if not missing_ev
+                else f"unlinked other_bucket record IDs: {missing_ev[:5]}",
+            )
+        )
+        matched = [ev_by_id[rid] for rid in listed_ids if rid in ev_by_id]
+        matched_buckets = sorted({m["bucket"] for m in matched})
+        checks.append(
+            CheckResult(
+                "unambiguous_target_bucket",
+                matched_buckets == [args.bucket],
+                f"target={args.bucket} evidenced_buckets={matched_buckets}",
+            )
+        )
+        matched_bucket_ids = sorted({m["bucket_id"] for m in matched if m.get("bucket_id")})
+        checks.append(
+            CheckResult(
+                "unambiguous_record_bucket_id",
+                len(matched_bucket_ids) <= 1,
+                f"record_bucket_ids={matched_bucket_ids}"
+                if len(matched_bucket_ids) <= 1
+                else f"ambiguous: multiple record bucket_ids {matched_bucket_ids} share name {args.bucket}",
+            )
+        )
+        if psql is not None and len(matched_bucket_ids) == 1:
+            rows = psql.query_tsv(f"SELECT id FROM buckets WHERE name = {sql_literal(args.bucket)};")
+            cat_id = rows[0][0] if rows and rows[0] else None
+            distinct = cat_id is not None and cat_id != matched_bucket_ids[0]
+            checks.append(
+                CheckResult(
+                    "catalogue_bucket_is_stale_copy",
+                    distinct,
+                    f"catalogue_bucket_id={cat_id} record_bucket_id={matched_bucket_ids[0]}",
+                )
+            )
+        return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
+        client: AdminClient = ctx["client"]
         path = f"/{urllib.parse.quote(args.bucket, safe='')}"
         if dry_run:
             return [ActionRecord(f"DELETE {path}", False, "planned stale empty bucket deletion under maintenance")]
@@ -153,16 +353,24 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
             raise OpsRefusal(f"DELETE {path} refused (HTTP 409): stale bucket holds data; stop and choose owner manually")
         if resp.status != 204:
             raise OpsFailure(f"DELETE {path} returned HTTP {resp.status}: {resp.text()[:240]}")
-        actions = [ActionRecord(f"DELETE {path}", True, "HTTP 204 stale empty bucket removed")]
+        actions = ctx.setdefault("_actions", [])
+        actions.append(ActionRecord(f"DELETE {path}", True, "HTTP 204 stale empty bucket removed"))
         if args.replay_after_cmd:
-            proc = subprocess.run(args.replay_after_cmd, shell=False, capture_output=True, text=True, check=False)
+            try:
+                proc = subprocess.run(args.replay_after_cmd, shell=False, capture_output=True, text=True, check=False)
+            except OSError as exc:
+                raise OpsFailure(f"follow-up replay failed to start: {exc.strerror or exc}") from exc
             if proc.returncode != 0:
                 raise OpsFailure(f"follow-up replay exited {proc.returncode}: {proc.stderr.strip()[:240]}")
-            ctx["followup_replay"] = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout.strip()}
+            try:
+                ctx["followup_replay"] = _parse_replay_report_text(proc.stdout, label="follow-up replay")
+            except OpsRefusal:
+                ctx["followup_replay"] = {"raw": proc.stdout.strip()}
             actions.append(ActionRecord("follow-up replay", True, "completed", data=ctx["followup_replay"]))
-        return actions
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         status = client.get_status()
         checks = [
             CheckResult("still_in_maintenance", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}")
@@ -191,48 +399,116 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
 
 def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
-        cur = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        cur = _load_replay_report(args.report)
         ctx["cur"] = cur
         replay_exit = cur.get("replay_exit", args.replay_exit)
+        held_missing_total = int(cur.get("held_missing_total", 0))
+        held_missing = cur.get("held_missing") or []
+        damaged_total = int(cur.get("damaged_total", 0))
+        damaged = cur.get("damaged") or []
+        other_bucket_total = int(cur.get("other_bucket_total", 0))
+        other_bucket = cur.get("other_bucket") or []
+        unreadable = cur.get("unreadable") or []
+        unpublishable = cur.get("unpublishable") or []
+        twins = cur.get("twins") or []
+        # PostgreSQL restore step 6: damaged_unpublished must be the only non-empty list.
         checks = [
             CheckResult(
                 "diagnostics_complete",
-                replay_exit != 3,
+                replay_exit in (0, 2),
                 "replay exited 3 (retry may hide damage diagnostics); rerun replay cleanly"
                 if replay_exit == 3
-                else f"replay_exit={replay_exit}",
+                else (
+                    f"replay_exit={replay_exit}"
+                    if replay_exit in (0, 2)
+                    else f"replay_exit={replay_exit} (replay did not finish cleanly)"
+                ),
             ),
-            CheckResult("held_missing_zero", cur.get("held_missing_total", 0) == 0, f"held_missing_total={cur.get('held_missing_total', 0)}"),
-            CheckResult("damaged_zero", cur.get("damaged_total", 0) == 0, f"damaged_total={cur.get('damaged_total', 0)}"),
+            CheckResult(
+                "held_missing_zero",
+                held_missing_total == 0 and len(held_missing) == 0,
+                f"held_missing_total={held_missing_total} listed={len(held_missing)}",
+            ),
+            CheckResult(
+                "damaged_zero",
+                damaged_total == 0 and len(damaged) == 0,
+                f"damaged_total={damaged_total} listed={len(damaged)}",
+            ),
+            CheckResult(
+                "other_bucket_zero",
+                other_bucket_total == 0 and len(other_bucket) == 0,
+                f"other_bucket_total={other_bucket_total} listed={len(other_bucket)}",
+            ),
+            CheckResult("unreadable_empty", len(unreadable) == 0, f"unreadable={len(unreadable)}"),
+            CheckResult("unpublishable_empty", len(unpublishable) == 0, f"unpublishable={len(unpublishable)}"),
+            CheckResult("twins_empty", len(twins) == 0, f"twins={len(twins)}"),
         ]
         entries = cur.get("damaged_unpublished") or []
         prior_ids: set[str] = set()
         if args.prior_report:
-            prior = json.loads(Path(args.prior_report).read_text(encoding="utf-8"))
+            prior = _load_replay_report(args.prior_report, label="prior replay report")
             prior_ids = {str(e.get("id")) for e in (prior.get("damaged_unpublished") or [])}
         ack_keys: set[tuple[str, str]] = set()
+        ack_ids: set[str] = set()
         if args.ack_log:
-            for line in Path(args.ack_log).read_text(encoding="utf-8").splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                obj = json.loads(s)
-                ack_keys.add((str(obj["bucket"]), str(obj["key"])))
-        acked = [e for e in entries if (str(e.get("bucket")), str(e.get("key"))) in ack_keys]
-        known = [e for e in entries if str(e.get("id")) in prior_ids and e not in acked]
-        new_unacked = [e for e in entries if e not in acked and e not in known]
+            for lineno, s in enumerate(_read_lines(args.ack_log, label="ack log"), 1):
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError as exc:
+                    raise OpsRefusal(f"ack log line {lineno} invalid JSON: {exc.msg}") from exc
+                if not isinstance(obj, dict):
+                    raise OpsRefusal(f"ack log line {lineno} must be a JSON object")
+                if "bucket" in obj and "key" in obj:
+                    ack_keys.add((str(obj["bucket"]), str(obj["key"])))
+                if obj.get("id"):
+                    ack_ids.add(str(obj["id"]))
+        res_by_id: dict[str, dict] = {}
+        if args.resolutions_file:
+            for rec in _load_resolutions(args.resolutions_file):
+                res_by_id[str(rec["id"])] = rec
+
+        acked: list[dict] = []
+        known: list[dict] = []
+        resolved_new: list[dict] = []
+        unresolved: list[dict] = []
+        for e in entries:
+            eid = str(e.get("id"))
+            res = res_by_id.get(eid)
+            is_acked = (
+                (str(e.get("bucket")), str(e.get("key"))) in ack_keys
+                or eid in ack_ids
+                or (res is not None and res.get("acknowledged") is True)
+            )
+            if is_acked:
+                acked.append(e)
+            elif eid in prior_ids:
+                known.append(e)
+            elif res is not None and res.get("acknowledged") is False and str(res.get("resolution") or "").strip():
+                resolved_new.append({**e, "resolution": str(res["resolution"]).strip()})
+            else:
+                unresolved.append(e)
         ctx["summary"] = {
             "total": len(entries),
             "acknowledged_data_loss": acked,
             "known_unacknowledged": known,
-            "new_unacknowledged": new_unacked,
+            "resolved_unacknowledged": resolved_new,
+            "unresolved": unresolved,
         }
         checks.append(
             CheckResult(
                 "no_acknowledged_loss",
                 len(acked) == 0,
-                f"acknowledged_loss={len(acked)} known_unacked={len(known)} new_unacked={len(new_unacked)}",
+                f"acknowledged_loss={len(acked)} known_unacked={len(known)} resolved={len(resolved_new)} unresolved={len(unresolved)}",
                 data=ctx["summary"],
+            )
+        )
+        checks.append(
+            CheckResult(
+                "all_entries_resolved",
+                len(unresolved) == 0,
+                "all damaged_unpublished entries resolved"
+                if not unresolved
+                else f"unresolved={len(unresolved)}; pass --resolutions-file or --prior-report after checking client ack logs",
             )
         )
         return checks
@@ -261,23 +537,52 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
 
 
 def cmd_verify_restore_post(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         status = client.get_status()
         ctx["status"] = status
         checks = [
             CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
             CheckResult("stamp_level", not status.get("catalogue_rolled_back"), f"catalogue_rolled_back={status.get('catalogue_rolled_back')}"),
         ]
+        if args.tenants_file and psql is None:
+            checks.append(CheckResult("pg_env_for_tenants", False, "--pg-env is required when --tenants-file is supplied"))
+        if args.disabled_tokens_file and psql is None:
+            checks.append(CheckResult("pg_env_for_disabled_tokens", False, "--pg-env is required when --disabled-tokens-file is supplied"))
+        if psql is not None:
+            if not args.tenants_file and not args.no_post_restore_tenants:
+                checks.append(
+                    CheckResult(
+                        "tenants_check_supplied",
+                        False,
+                        "pass --tenants-file <file> or --no-post-restore-tenants for PostgreSQL restore step 7",
+                    )
+                )
+            if not args.disabled_tokens_file and not args.no_post_restore_disabled_tokens:
+                checks.append(
+                    CheckResult(
+                        "disabled_tokens_check_supplied",
+                        False,
+                        "pass --disabled-tokens-file <file> or --no-post-restore-disabled-tokens for PostgreSQL restore step 7",
+                    )
+                )
+        elif not any((args.tenants_file, args.disabled_tokens_file, args.revoked_keys_file, args.probe_object_path)):
+            checks.append(
+                CheckResult(
+                    "verification_inputs_supplied",
+                    False,
+                    "supply PostgreSQL step 7 inputs (--pg-env with lists) or --revoked-keys-file / --probe-object-path",
+                )
+            )
         if args.revoked_keys_file:
-            revoked = [s.strip() for s in Path(args.revoked_keys_file).read_text(encoding="utf-8").splitlines() if s.strip()]
+            revoked = _read_lines(args.revoked_keys_file, label="revoked keys file")
             live = {k["access_key_id"] for k in client.list_all_keys()}
             leaked = sorted(set(revoked) & live)
             checks.append(CheckResult("revoked_keys_absent", not leaked, f"leaked={leaked}" if leaked else f"checked={len(revoked)}"))
         if psql is not None and args.tenants_file:
-            refs = [s.strip() for s in Path(args.tenants_file).read_text(encoding="utf-8").splitlines() if s.strip()]
+            refs = _read_lines(args.tenants_file, label="tenants file")
             missing = []
             for ref in refs:
                 rows = psql.query_tsv(f"SELECT id FROM tenants WHERE external_ref = {sql_literal(ref)};")
@@ -285,7 +590,7 @@ def cmd_verify_restore_post(args: argparse.Namespace) -> int:
                     missing.append(ref)
             checks.append(CheckResult("post_restore_tenants_present", not missing, f"missing={len(missing)} checked={len(refs)}"))
         if psql is not None and args.disabled_tokens_file:
-            digests = [s.strip() for s in Path(args.disabled_tokens_file).read_text(encoding="utf-8").splitlines() if s.strip()]
+            digests = _read_lines(args.disabled_tokens_file, label="disabled tokens file")
             missing_tok = []
             for dig in digests:
                 rows = psql.query_tsv(f"SELECT 1 FROM mgmt_tokens_disabled WHERE token_sha256 = {sql_literal(dig)};")
@@ -367,28 +672,36 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
         names: list[str] = ctx["names"]
         if dry_run:
             return [ActionRecord("wrangler secret put", False, f"would set {', '.join(names)}", data={"names": names})]
-        actions: list[ActionRecord] = []
+        actions: list[ActionRecord] = ctx.setdefault("_actions", [])
         for name in names:
+            try:
+                proc = subprocess.run(
+                    [args.wrangler_bin, "secret", "put", name, *wrangler_args],
+                    input=ctx["secrets"][name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                ctx.pop("secrets", None)
+                raise OpsFailure(f"wrangler binary {args.wrangler_bin!r} failed: {exc.strerror or exc}") from exc
+            if proc.returncode != 0:
+                ctx.pop("secrets", None)
+                raise OpsFailure(f"wrangler secret put {name} failed (exit {proc.returncode})")
+            actions.append(ActionRecord(f"wrangler secret put {name}", True, "set via stdin"))
+        ctx.pop("secrets", None)
+        return list(actions)
+
+    def post_check(ctx: dict) -> list[CheckResult]:
+        try:
             proc = subprocess.run(
-                [args.wrangler_bin, "secret", "put", name, *wrangler_args],
-                input=ctx["secrets"][name],
+                [args.wrangler_bin, "secret", "list", "--format", "json", *wrangler_args],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode != 0:
-                raise OpsFailure(f"wrangler secret put {name} failed (exit {proc.returncode})")
-            actions.append(ActionRecord(f"wrangler secret put {name}", True, "set via stdin"))
-        ctx.pop("secrets", None)
-        return actions
-
-    def post_check(ctx: dict) -> list[CheckResult]:
-        proc = subprocess.run(
-            [args.wrangler_bin, "secret", "list", "--format", "json", *wrangler_args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        except OSError as exc:
+            return [CheckResult("secret_list", False, f"wrangler binary failed: {exc.strerror or exc}")]
         if proc.returncode != 0:
             return [CheckResult("secret_list", False, f"wrangler secret list exited {proc.returncode}")]
         listed = {item["name"] for item in json.loads(proc.stdout) if isinstance(item, dict) and "name" in item}
@@ -432,6 +745,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--token-file", required=True)
     sp.add_argument("--bucket", required=True)
     sp.add_argument("--replay-report", required=True)
+    sp.add_argument("--record-evidence", help="JSON or JSONL file mapping other_bucket record IDs to bucket names.")
+    sp.add_argument("--pg-env", help="Optional 0600 PostgreSQL connection env file to verify stale bucket id.")
+    sp.add_argument("--psql-bin", default="psql")
     sp.add_argument("--replay-after-cmd", nargs="+", help="Optional command to rerun replay after DELETE.")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--retry-delay-s", type=float, default=1.0)
@@ -441,6 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--report", required=True)
     sp.add_argument("--prior-report")
     sp.add_argument("--ack-log", help="JSONL file with {bucket, key} acknowledged writes.")
+    sp.add_argument("--resolutions-file", help="JSON or JSONL file recording {id, acknowledged, resolution} per entry.")
     sp.add_argument("--replay-exit", type=int, default=2)
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_diff_damaged_unpublished)
@@ -451,7 +768,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pg-env")
     sp.add_argument("--psql-bin", default="psql")
     sp.add_argument("--tenants-file", help="Newline-separated post-restore external_ref values.")
+    sp.add_argument("--no-post-restore-tenants", action="store_true", help="Confirm zero tenants were created after T.")
     sp.add_argument("--disabled-tokens-file", help="Newline-separated post-restore token_sha256 values.")
+    sp.add_argument("--no-post-restore-disabled-tokens", action="store_true", help="Confirm zero mgmt tokens were disabled after T.")
     sp.add_argument("--revoked-keys-file", help="Newline-separated revoked access_key_id values.")
     sp.add_argument("--probe-object-path", help="Optional GET path to verify readback.")
     sp.add_argument("--dry-run", action="store_true")

@@ -109,6 +109,18 @@ def parse_env_file(path: str | Path, *, label: str = "env file") -> dict[str, st
     return env
 
 
+def read_json_file(path: str | Path, *, label: str = "JSON file") -> object:
+    p = Path(path)
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OpsRefusal(f"{label} unreadable: {exc.strerror or exc}") from exc
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise OpsRefusal(f"{label} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
+
+
 def write_private_file(path: str | Path, content: str) -> None:
     p = Path(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -194,6 +206,17 @@ class HttpResponse:
         return json.loads(self.text())
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 class AdminClient:
     """Minimal stdlib HTTP client for Velmora /_admin/*, /v1/*, and S3 endpoints."""
 
@@ -223,6 +246,7 @@ class AdminClient:
         retry_statuses: tuple[int, ...] = (),
     ) -> HttpResponse:
         url = path if path.startswith(("http://", "https://")) else f"{self.base_url}{path}"
+        parsed_url = urllib.parse.urlsplit(url)
         req_headers: dict[str, str] = {}
         if self.token is not None:
             req_headers["Authorization"] = f"Bearer {self.token}"
@@ -232,13 +256,16 @@ class AdminClient:
             req_headers["Content-Type"] = "application/json"
         if headers:
             req_headers.update(headers)
+        has_auth = any(k.lower() == "authorization" for k in req_headers)
+        if has_auth and parsed_url.scheme != "https" and (parsed_url.hostname or "").lower() not in LOOPBACK_HOSTS:
+            raise OpsRefusal(f"refusing to send Authorization over non-HTTPS URL: {parsed_url.scheme}://{parsed_url.netloc}")
 
         attempts = self.max_retries + 1 if retry_statuses else 1
         last_exc: Exception | None = None
         for attempt in range(attempts):
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                     return HttpResponse(
                         status=resp.status,
                         headers={k.lower(): v for k, v in resp.headers.items()},
@@ -313,17 +340,23 @@ class PsqlRunner:
         return env
 
     def query_tsv(self, sql: str) -> list[list[str]]:
-        proc = subprocess.run(
-            [self.psql_bin, "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", sql],
-            env=self._subprocess_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [self.psql_bin, "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                env=self._subprocess_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise OpsFailure(f"psql binary {self.psql_bin!r} failed: {exc.strerror or exc}") from exc
         if proc.returncode != 0:
             raise OpsFailure(f"psql exited {proc.returncode}: {proc.stderr.strip()[:240]}")
         rows: list[list[str]] = []
-        for line in proc.stdout.splitlines():
+        # Split strictly on '\n' so Unicode line separators (U+0085, U+2028) stay inside values.
+        for line in proc.stdout.split("\n"):
+            if line.endswith("\r"):
+                line = line[:-1]
             if line == "":
                 continue
             rows.append(line.split("\t"))
@@ -334,13 +367,16 @@ class PsqlRunner:
             "SELECT COALESCE(json_agg(t), '[]'::json)::text "
             f"FROM ({sql.rstrip().rstrip(';')}) AS t;"
         )
-        proc = subprocess.run(
-            [self.psql_bin, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", wrapped],
-            env=self._subprocess_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [self.psql_bin, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", wrapped],
+                env=self._subprocess_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise OpsFailure(f"psql binary {self.psql_bin!r} failed: {exc.strerror or exc}") from exc
         if proc.returncode != 0:
             raise OpsFailure(f"psql exited {proc.returncode}: {proc.stderr.strip()[:240]}")
         text = proc.stdout.strip() or "[]"
@@ -350,13 +386,16 @@ class PsqlRunner:
         return data
 
     def execute(self, sql: str) -> str:
-        proc = subprocess.run(
-            [self.psql_bin, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
-            env=self._subprocess_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [self.psql_bin, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                env=self._subprocess_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise OpsFailure(f"psql binary {self.psql_bin!r} failed: {exc.strerror or exc}") from exc
         if proc.returncode != 0:
             raise OpsFailure(f"psql execute exited {proc.returncode}: {proc.stderr.strip()[:240]}")
         return proc.stdout.strip()
@@ -414,10 +453,14 @@ def run_procedure(
         report.ok = True
         return EXIT_OK, report
     except OpsRefusal as exc:
+        if ctx.get("_actions"):
+            report.actions.extend(ctx["_actions"])
         report.error = str(exc)
         report.rollback = rollback_builder(ctx)
         return EXIT_REFUSED, report
     except OpsFailure as exc:
+        if ctx.get("_actions"):
+            report.actions.extend(ctx["_actions"])
         report.error = str(exc)
         report.rollback = rollback_builder(ctx)
         return EXIT_FAILED, report

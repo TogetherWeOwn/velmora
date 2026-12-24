@@ -41,13 +41,23 @@ def _extract_admin_routes() -> tuple[list[str], list[str]]:
 
     admin = _read("crates/velmora-bridge/src/service/admin.rs")
     routes: set[str] = set()
-    for pat in (
-        r'\.strip_prefix\("(/[^"]+)"\)',
-        r'"(/[^"]+)"\s+if\s+(?:get|post)\b',
-    ):
-        for hit in re.findall(pat, admin):
-            if hit.startswith("/") and hit != "/_admin":
-                routes.add("/_admin" + hit)
+    for hit in re.findall(r'"(/[^"]+)"\s+if\s+(?:get|post)\b', admin):
+        if hit.startswith("/") and hit != "/_admin":
+            routes.add("/_admin" + hit)
+    # Extract parameterized admin route templates including required suffixes.
+    if 'rest.strip_prefix("/object/")' in admin:
+        routes.add("/_admin/object/{bucket}/{key}")
+    if 'rest.strip_prefix("/evict/")' in admin:
+        routes.add("/_admin/evict/{bucket}/{key}")
+    if 'rest.strip_prefix("/drill/")' in admin:
+        routes.add("/_admin/drill/{bucket}/{key}")
+    if 'rest.strip_prefix("/keys/")' in admin:
+        if 'strip_suffix("/grants")' in admin:
+            routes.add("/_admin/keys/{id}/grants")
+        if "revoke_key(" in admin:
+            routes.add("/_admin/keys/{id}")
+    if re.search(r'\.strip_prefix\("/tenants/"\)[\s\S]{0,80}\.strip_suffix\("/assign"\)', admin):
+        routes.add("/_admin/tenants/{id}/assign")
     usage = _read("workers/s3-bridge/src/usage.rs")
     m_dl = re.search(r'ADMIN_DOWNLOADS_PATH\s*:\s*&str\s*=\s*"([^"]+)"', usage)
     if m_dl:
@@ -57,19 +67,24 @@ def _extract_admin_routes() -> tuple[list[str], list[str]]:
 
 def _extract_mgmt_routes() -> tuple[list[str], list[tuple[str, str]]]:
     route_rs = _read("crates/velmora-bridge/src/mgmt/route.rs")
-    served = sorted(set(re.findall(r'"(/v1/[^"]+)"', route_rs)))
     paths_rs = _read("crates/velmora-mgmt-types/src/paths.rs")
-    m = re.search(r"NOT_SERVED\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[([\s\S]*?)\];", paths_rs)
-    if not m:
+    consts: dict[str, str] = {}
+    for src in (paths_rs, route_rs):
+        for name, val in re.findall(r'const\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*"(/v1/[^"]+)"', src):
+            consts[name] = val
+    m_srv = re.search(r"pub const SERVED\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[([\s\S]*?)\];", route_rs)
+    if not m_srv:
+        raise RuntimeError("missing SERVED in crates/velmora-bridge/src/mgmt/route.rs")
+    served_pairs: list[str] = []
+    for method, sym in re.findall(r'\("([A-Z]+)",\s*([A-Z0-9_]+)\)', m_srv.group(1)):
+        if sym not in consts:
+            raise RuntimeError(f"unresolved SERVED route const {sym}")
+        served_pairs.append(f"{method} {consts[sym]}")
+    m_ns = re.search(r"NOT_SERVED\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[([\s\S]*?)\];", paths_rs)
+    if not m_ns:
         raise RuntimeError("missing NOT_SERVED in velmora-mgmt-types/src/paths.rs")
-    not_served = re.findall(r'\("([A-Z]+)",\s*"(/v1/[^"]+)"\)', m.group(1))
-    # Remove NOT_SERVED paths that appear only in tests or error checks.
-    not_served_paths = {p for _, p in not_served}
-    served = [p for p in served if p not in not_served_paths]
-    if "/v1/smoke-tenants/erase" in paths_rs:
-        served.append("/v1/smoke-tenants/erase")
-        served = sorted(set(served))
-    return served, not_served
+    not_served = re.findall(r'\("([A-Z]+)",\s*"(/v1/[^"]+)"\)', m_ns.group(1))
+    return sorted(set(served_pairs)), not_served
 
 
 def _extract_metrics_indices() -> tuple[list[str], list[str], list[str]]:
