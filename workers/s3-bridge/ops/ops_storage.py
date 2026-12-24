@@ -17,9 +17,11 @@ from ops_lib import (  # noqa: E402
     AdminClient,
     CheckResult,
     OpsFailure,
+    OpsRefusal,
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    read_json_file,
     read_secret_file,
     run_procedure,
     sql_literal,
@@ -30,6 +32,27 @@ MIN_INFLIGHT_16MIB = 43_658_464
 MIN_FANOUT = 1 << 20
 MAX_FANOUT = 2 << 30
 MAX_TENANT_BUCKETS = 100
+
+
+def _parse_record_extents(path: str | Path) -> set[str]:
+    """Parse --mark-kept-from-records strictly as [extent_id, ...] or {'extents': [...]}."""
+    raw = read_json_file(path, label="records file")
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict) and set(raw.keys()) == {"extents"} and isinstance(raw["extents"], list):
+        items = raw["extents"]
+    else:
+        raise OpsRefusal(
+            "records file must be a JSON array of extent ID strings or {\"extents\": [...]}; refusing unrecognized shape"
+        )
+    out: set[str] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip():
+            raise OpsRefusal(
+                f"records file entry {idx} must be a non-empty extent ID string, got {type(item).__name__}"
+            )
+        out.add(item.strip())
+    return out
 
 
 def _client(args: argparse.Namespace) -> AdminClient:
@@ -238,10 +261,11 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
 
 
 def cmd_pack_plans(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+        ctx["psql"] = psql
         status = client.get_status()
         checks = [
             CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
@@ -257,6 +281,7 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
             return [ActionRecord(f"POST /_admin/pack-plans?limit={args.limit}", False, "planned pack-plans loop")]
+        client: AdminClient = ctx["client"]
         total_looked = 0
         total_packed = 0
         calls = 0
@@ -292,6 +317,7 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
     def post_check(ctx: dict) -> list[CheckResult]:
         summary = ctx.get("pack_summary") or {}
         checks = [CheckResult("reached_end", bool(summary.get("end")), f"end={summary.get('end')}")]
+        psql: PsqlRunner | None = ctx.get("psql")
         if psql is not None:
             rows = psql.query_tsv("SELECT COUNT(*) FROM articles;")
             after = int(rows[0][0]) if rows and rows[0][0] else 0
@@ -316,10 +342,11 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
 
 
 def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+        ctx["psql"] = psql
         status = client.get_status()
         wi = status.get("write_intents") or {}
         ctx["write_intents"] = wi
@@ -352,8 +379,7 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
             )
             deferred_extents = sorted({r[0] for r in rows if r and r[0]})
             if args.mark_kept_from_records:
-                records = json.loads(Path(args.mark_kept_from_records).read_text(encoding="utf-8"))
-                rec_extents = set(records if isinstance(records, list) else records.get("extents", []))
+                rec_extents = _parse_record_extents(args.mark_kept_from_records)
                 matched = sorted(e for e in deferred_extents if e in rec_extents)
                 ctx["mark_extents"] = matched
                 checks.append(
@@ -381,6 +407,7 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
             return [ActionRecord("check write_intents", False, "no deferred intents require state='kept' update")]
         if dry_run:
             return [ActionRecord("UPDATE write_intents SET state='kept'", False, f"would mark {len(extents)} row(s)", data={"extents": extents})]
+        psql: PsqlRunner = ctx["psql"]
         actions = ctx.setdefault("_actions", [])
         for eid in extents:
             psql.execute(f"UPDATE write_intents SET state = 'kept' WHERE extent_id = {sql_literal(eid)};")
@@ -388,6 +415,7 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
         return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        psql: PsqlRunner | None = ctx.get("psql")
         if ctx.get("mark_extents") and psql is not None:
             ids_sql = ", ".join(sql_literal(i) for i in ctx["mark_extents"])
             rows = psql.query_tsv(f"SELECT count(*) FROM write_intents WHERE extent_id IN ({ids_sql}) AND state <> 'kept';")

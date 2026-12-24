@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -13,10 +15,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 
 OPS_DIR = Path(__file__).resolve().parent
 PYTHON = sys.executable
+sys.path.insert(0, str(OPS_DIR))
+import ops_observe  # noqa: E402
 
 
 def _write_0600(path: Path, text: str) -> Path:
@@ -80,6 +85,7 @@ class Group2StandIn:
         self.recount_calls = 0
         self.keys: dict[str, dict] = {}
         self.next_key = 1
+        self.fail_ro_mint = False
         self.s3_secret = secrets.token_hex(20)
         self.minted_secret = secrets.token_hex(20)
         self.replan_outcome = "ready"
@@ -212,6 +218,9 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
                 st.seeded = False
                 self._send(200, {"counters": "off"})
             elif parsed.path == "/_admin/keys":
+                if st.fail_ro_mint and body.get("perm") == "ro":
+                    self._send(500, {"error": "ro_mint_failed"})
+                    return
                 akid = f"AKVLprobe{st.next_key:03d}"
                 st.next_key += 1
                 st.keys[akid] = {"access_key_id": akid, "kind": "s3", "grants": [{"bucket": b, "perm": body["perm"]} for b in body["buckets"]]}
@@ -650,6 +659,101 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(rc_x, 1)
             self.assertEqual(len(rep_x["actions"]), 1)
             self.assertIn("extents_scrub_watch", rep_x["actions"][0]["action"])
+        with self.subTest("intent-sweep-check rejects unrecognized or malformed records file shapes"):
+            recs = self.tmp / "bad_recs.json"
+            for bad_body in ({"records": ["x_def_1"]}, {"error": "not found"}, {}, [{"extent_id": "x_def_1"}]):
+                recs.write_text(json.dumps(bad_body), encoding="utf-8")
+                rc_r, rep_r = _run_cli(
+                    "ops_storage.py",
+                    ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)],
+                )
+                self.assertEqual(rc_r, 2, f"expected refusal for {bad_body!r}")
+                self.assertFalse(rep_r["ok"])
+            recs.write_text("{not valid json", encoding="utf-8")
+            rc_inv, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            self.assertEqual(rc_inv, 2)
+            # Valid {"extents": [...]} shape is still accepted.
+            db = json.loads(self.db_file.read_text(encoding="utf-8"))
+            db["marked_intents"] = ["x_def_ok"]
+            db.pop("fail_intent", None)
+            self.db_file.write_text(json.dumps(db), encoding="utf-8")
+            recs.write_text(json.dumps({"extents": ["x_def_ok"]}), encoding="utf-8")
+            rc_ok, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            self.assertEqual(rc_ok, 0)
+        with self.subTest("rollback-precheck refuses when --pg-env is omitted"):
+            rc_rb, rep_rb = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--elapsed-secs", "900"])
+            self.assertEqual(rc_rb, 2)
+            self.assertIn("pg_env_provided", rep_rb["error"])
+        with self.subTest("pack-plans preserves call records when connection drops on call 3"):
+            hits: dict[str, int] = {}
+
+            class LossyPack(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def _go(self):
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        self.rfile.read(n)
+                    path = self.path.split("?")[0]
+                    hits[path] = hits.get(path, 0) + 1
+                    if self.command == "POST" and path.endswith("/pack-plans") and hits[path] >= 3:
+                        self.close_connection = True
+                        return
+                    out = {"maintenance": "off", "replay_unfinished": False, "looked": 1, "packed": 1, "end": False}
+                    raw = json.dumps(out).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                do_GET = do_POST = _go
+
+            lsrv = ThreadingHTTPServer(("127.0.0.1", 0), LossyPack)
+            threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+            self.addCleanup(lsrv.server_close)
+            self.addCleanup(lsrv.shutdown)
+            lurl = f"http://127.0.0.1:{lsrv.server_address[1]}"
+            p_pack = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_storage.py"), "pack-plans", "--base-url", lurl, "--token-file", str(self.tok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_pack.returncode, 1)
+            self.assertEqual(p_pack.stderr, "")
+            self.assertIn("(call 2)", p_pack.stdout)
+        with self.subTest("cx-probe-setup preflights out-file dir, records partial steps, and handles post-mint write failure"):
+            before_keys = set(self.state.keys)
+            p_miss = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_observe.py"), "cx-probe-setup", *base, "--out-file", str(self.tmp / "missing" / "x")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_miss.returncode, 2)
+            self.assertEqual(p_miss.stderr, "")
+            self.assertEqual(set(self.state.keys), before_keys)
+            # Second mint failure preserves earlier bucket, temp rw mint, fixture put, and temp rw delete actions.
+            self.state.fail_ro_mint = True
+            try:
+                rc_m2, rep_m2 = _run_cli("ops_observe.py", ["cx-probe-setup", *base, "--out-file", str(self.tmp / "cx_fail2.env")])
+            finally:
+                self.state.fail_ro_mint = False
+            self.assertEqual(rc_m2, 1)
+            act_names = [a["action"] for a in rep_m2["actions"]]
+            self.assertIn("PUT /velmora-cx-probe", act_names)
+            self.assertIn("PUT /velmora-cx-probe/fixture.txt", act_names)
+            self.assertTrue(any(n.startswith("DELETE /_admin/keys/") for n in act_names))
+            # Post-mint write_private_file failure auto-revokes ro key with zero secret leak.
+            buf_cx = io.StringIO()
+            with mock.patch.object(ops_observe, "write_private_file", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                with mock.patch.object(sys, "stdout", buf_cx):
+                    rc_cx = ops_observe.main(["cx-probe-setup", *base, "--out-file", str(self.tmp / "cx_enospc.env")])
+            rep_cx = json.loads(buf_cx.getvalue())
+            self.assertEqual(rc_cx, 1)
+            self.assertNotIn(self.state.minted_secret, buf_cx.getvalue())
+            self.assertEqual(set(self.state.keys), before_keys)
 
 
 if __name__ == "__main__":

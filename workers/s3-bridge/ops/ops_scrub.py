@@ -398,21 +398,31 @@ def _replan_call(client: AdminClient, action: str, extents: list[dict], *, retry
 
 def cmd_replan_batch(args: argparse.Namespace) -> int:
     action = args.action
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-    client = (
-        AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"), retry_delay_s=args.retry_delay_s)
-        if args.base_url and args.token_file
-        else None
-    )
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+        client = (
+            AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"), retry_delay_s=args.retry_delay_s)
+            if args.base_url and args.token_file
+            else None
+        )
+        ctx["psql"] = psql
+        ctx["client"] = client
         if action == "rollback-precheck":
             checks = [
                 CheckResult("replan_off", args.scrub_replan == "off", f"SCRUB_REPLAN={args.scrub_replan}"),
                 CheckResult("replan_recovery_zero", args.scrub_replan_recovery == 0, f"SCRUB_REPLAN_RECOVERY={args.scrub_replan_recovery}"),
                 CheckResult("wait_15m_elapsed", args.elapsed_secs >= REPLAN_ROLLBACK_WAIT_SECS, f"elapsed={args.elapsed_secs}s min={REPLAN_ROLLBACK_WAIT_SECS}s"),
             ]
-            if psql is not None:
+            if psql is None:
+                checks.append(
+                    CheckResult(
+                        "pg_env_provided",
+                        False,
+                        "--pg-env is required to verify zero outbox rows in stage='post' with plan_rev > 1",
+                    )
+                )
+            else:
                 rows = psql.query_tsv(
                     "SELECT count(*) FROM outbox o JOIN extents e ON e.id = o.extent_id "
                     "WHERE o.stage = 'post' AND e.plan_rev > 1;"
@@ -482,6 +492,8 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if action == "rollback-precheck":
             return [ActionRecord("rollback precheck", False, "checked replan rollback gates")]
+        client: AdminClient = ctx["client"]
+        psql: PsqlRunner = ctx["psql"]
         targets = ctx["targets"]
         if action == "inspect":
             return [ActionRecord("POST /_admin/replan (inspect)", False, "inspected targets", data={"inspect": ctx["inspect"], "uses": ctx["uses"]})]

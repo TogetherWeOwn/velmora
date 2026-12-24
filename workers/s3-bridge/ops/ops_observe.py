@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -48,9 +49,9 @@ def _client(args: argparse.Namespace) -> AdminClient:
 
 
 def cmd_usage_recount(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         status = client.get_status()
         return [
             CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
@@ -68,8 +69,10 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
         qs = urllib.parse.urlencode(params)
         if dry_run:
             return [ActionRecord(f"POST /_admin/usage/recount?{qs}", False, "planned recount loop")]
+        client: AdminClient = ctx["client"]
         calls = 0
         finished = False
+        partial = ctx.setdefault("_actions", [])
         while calls < args.max_calls:
             call_qs = qs if calls == 0 else urllib.parse.urlencode({"steps": str(args.steps), "chunk": str(args.chunk), **({"adopt": "1"} if args.adopt else {})})
             resp = client.request("POST", f"/_admin/usage/recount?{call_qs}")
@@ -77,7 +80,9 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                 raise OpsFailure(f"POST /_admin/usage/recount returned HTTP {resp.status}: {resp.text()[:240]}")
             body = resp.json()
             calls += 1
-            if body.get("finished"):
+            step_fin = bool(body.get("finished"))
+            partial.append(ActionRecord(f"POST /_admin/usage/recount (call {calls})", True, f"finished={step_fin}"))
+            if step_fin:
                 finished = True
                 break
         ctx["recount_calls"] = calls
@@ -85,6 +90,7 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
         return [ActionRecord("POST /_admin/usage/recount", True, f"calls={calls} finished={finished}")]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         _, snap = client.get_json("/_admin/ops-snapshot")
         seeded = bool(isinstance(snap, dict) and snap.get("seeded"))
         return [
@@ -434,9 +440,9 @@ def cmd_symbolicate_wasm(args: argparse.Namespace) -> int:
 
 
 def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        ctx["client"] = client
         st = client.get_status()
         checks = [
             CheckResult("maintenance_off", st.get("maintenance") == "off", f"maintenance={st.get('maintenance')}"),
@@ -444,22 +450,59 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
         ]
         if not args.dry_run:
             checks.append(CheckResult("out_file_provided", bool(args.out_file), "--out-file required to store minted ro secret in mode 0600"))
+        if args.out_file:
+            out_p = Path(args.out_file)
+            parent_ok = out_p.parent.is_dir() and os.access(out_p.parent, os.W_OK | os.X_OK)
+            target_ok = (not out_p.exists() and not out_p.is_symlink()) or (
+                out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
+            )
+            checks.append(
+                CheckResult(
+                    "out_file_path_ready",
+                    parent_ok and target_ok,
+                    f"parent_dir={out_p.parent}"
+                    if (parent_ok and target_ok)
+                    else f"output path not writable or parent directory missing: {out_p}",
+                )
+            )
+        ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
         return checks
+
+    def _find_added_keys(client: AdminClient, seen_before: set[str]) -> list[str]:
+        try:
+            after = client.list_all_keys()
+        except OpsFailure:
+            return []
+        return [str(k["access_key_id"]) for k in after if k.get("access_key_id") and k["access_key_id"] not in seen_before]
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
             return [ActionRecord("bootstrap velmora-cx-probe", False, "planned bucket, temp rw SigV4 PUT fixture.txt, revoke rw, mint ro key to 0600 out-file")]
-        actions = []
+        client: AdminClient = ctx["client"]
+        actions = ctx.setdefault("_actions", [])
+        seen_keys: set[str] = set(ctx.get("keys_before") or set())
+
         r_bkt = client.request("PUT", f"/{CX_PROBE_BUCKET}")
         if r_bkt.status not in (200, 409):
             raise OpsFailure(f"PUT /{CX_PROBE_BUCKET} -> HTTP {r_bkt.status}")
         actions.append(ActionRecord(f"PUT /{CX_PROBE_BUCKET}", True, f"HTTP {r_bkt.status}"))
 
-        r_rw = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "rw"})
+        try:
+            r_rw = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "rw"})
+        except OpsFailure as exc:
+            added = _find_added_keys(client, seen_keys)
+            if added:
+                actions.append(ActionRecord("POST /_admin/keys (temp rw)", False, f"mint answer lost; observed live key(s): {', '.join(added)}", data={"observed_new_keys": added}))
+                raise OpsFailure(f"{exc}; observed live temp key(s) {', '.join(added)}, revoke manually") from exc
+            raise
         if r_rw.status not in (200, 201):
             raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
         rw_data = r_rw.json()
-        rw_id, rw_secret = rw_data["access_key_id"], rw_data["secret"]
+        if not isinstance(rw_data, dict) or not rw_data.get("access_key_id") or not rw_data.get("secret"):
+            raise OpsFailure("mint temp rw key response missing access_key_id or secret")
+        rw_id, rw_secret = str(rw_data["access_key_id"]), str(rw_data["secret"])
+        seen_keys.add(rw_id)
+        actions.append(ActionRecord("POST /_admin/keys (temp rw)", True, f"minted temp rw key {rw_id}", data={"rw_key_id": rw_id}))
         try:
             obj_url = f"{args.base_url.rstrip('/')}/{CX_PROBE_BUCKET}/{CX_PROBE_KEY}"
             sig_headers = sign_s3_headers("PUT", obj_url, CX_PROBE_BODY, rw_id, rw_secret)
@@ -469,30 +512,80 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
                 raise OpsFailure(f"PUT fixture -> HTTP {r_obj.status}")
             actions.append(ActionRecord(f"PUT /{CX_PROBE_BUCKET}/{CX_PROBE_KEY}", True, f"{len(CX_PROBE_BODY)} bytes (SigV4)"))
         finally:
-            r_del = client.request("DELETE", f"/_admin/keys/{rw_id}", retry_statuses=(500,))
-            ctx["rw_revoked"] = r_del.status in (204, 404)
-            actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", True, f"HTTP {r_del.status}"))
+            try:
+                r_del = client.request("DELETE", f"/_admin/keys/{rw_id}", retry_statuses=(500,))
+                ctx["rw_revoked"] = r_del.status in (204, 404)
+                actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", ctx["rw_revoked"], f"HTTP {r_del.status}", data={"rw_key_id": rw_id}))
+            except OpsFailure as rev_exc:
+                ctx["rw_revoked"] = False
+                actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", False, f"revoke failed ({rev_exc}); revoke temp key {rw_id} manually", data={"rw_key_id": rw_id}))
 
-        r_ro = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "ro"})
+        try:
+            r_ro = client.request("POST", "/_admin/keys", json_body={"buckets": [CX_PROBE_BUCKET], "perm": "ro"})
+        except OpsFailure as exc:
+            added = _find_added_keys(client, seen_keys)
+            if added:
+                if len(added) == 1:
+                    ctx["ro_key_id"] = added[0]
+                actions.append(ActionRecord("mint ro probe key", False, f"mint answer lost; observed live key(s): {', '.join(added)}", data={"observed_new_keys": added}))
+                raise OpsFailure(f"{exc}; observed new live ro key(s) {', '.join(added)} with uncaptured secret, revoke using rollback.command") from exc
+            raise
         if r_ro.status not in (200, 201):
             raise OpsFailure(f"mint ro key -> HTTP {r_ro.status}")
         ro_data = r_ro.json()
-        ctx["ro_key_id"] = ro_data["access_key_id"]
-        write_private_file(
-            args.out_file,
-            f"VELMORA_CX_PROBE_KEY_ID={ro_data['access_key_id']}\nVELMORA_CX_PROBE_SECRET={ro_data['secret']}\n",
+        if not isinstance(ro_data, dict) or not ro_data.get("access_key_id") or not ro_data.get("secret"):
+            raise OpsFailure("mint ro key response missing access_key_id or secret")
+        ro_id = str(ro_data["access_key_id"])
+        ctx["ro_key_id"] = ro_id
+        ro_action = ActionRecord(
+            "mint ro probe key",
+            True,
+            f"minted {ro_id}",
+            data={"ro_key_id": ro_id, "out_file": args.out_file},
         )
-        actions.append(
-            ActionRecord(
-                "mint ro probe key",
-                True,
-                f"key_id={ctx['ro_key_id']} written to 0600 file",
-                data={"ro_key_id": ctx["ro_key_id"], "out_file": args.out_file},
+        actions.append(ro_action)
+        try:
+            write_private_file(
+                args.out_file,
+                f"VELMORA_CX_PROBE_KEY_ID={ro_id}\nVELMORA_CX_PROBE_SECRET={ro_data['secret']}\n",
             )
-        )
-        return actions
+        except OSError as exc:
+            err_desc = exc.strerror or type(exc).__name__
+            revoke_path = f"/_admin/keys/{urllib.parse.quote(ro_id, safe='')}"
+            auto_revoked = False
+            try:
+                rev = client.request("DELETE", revoke_path, retry_statuses=(500,))
+                auto_revoked = rev.status in (204, 404)
+            except OpsFailure:
+                auto_revoked = False
+            if auto_revoked:
+                actions.append(
+                    ActionRecord(
+                        f"DELETE {revoke_path}",
+                        True,
+                        f"auto-revoked {ro_id} after out-file write failure",
+                        data={"ro_key_id": ro_id},
+                    )
+                )
+                raise OpsFailure(
+                    f"failed to write {args.out_file} ({err_desc}) after minting {ro_id}; automatically revoked {ro_id}"
+                ) from exc
+            actions.append(
+                ActionRecord(
+                    f"DELETE {revoke_path}",
+                    False,
+                    f"auto-revoke failed; live key {ro_id} must be revoked manually",
+                    data={"ro_key_id": ro_id},
+                )
+            )
+            raise OpsFailure(
+                f"failed to write {args.out_file} ({err_desc}) after minting live key {ro_id}; auto-revoke failed, revoke {ro_id} using rollback.command"
+            ) from exc
+        ro_action.detail = f"key_id={ro_id} written to 0600 file"
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         keys = {k["access_key_id"] for k in client.list_all_keys()}
         return [
             CheckResult("temp_rw_revoked", bool(ctx.get("rw_revoked")), "temporary rw key revoked"),
@@ -522,9 +615,8 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
-    client = _client(args)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        ctx["client"] = _client(args)
         return [
             CheckResult("workflow_disabled_first", args.workflow_disabled, "disable cx-probe.yml before revoking ro key"),
             CheckResult("ro_key_specified", bool(args.ro_key_id), f"ro_key_id={args.ro_key_id}"),
@@ -533,7 +625,8 @@ def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
             return [ActionRecord("teardown velmora-cx-probe", False, f"would revoke {args.ro_key_id}, SigV4 DELETE fixture via temp rw key, and DELETE bucket")]
-        actions = []
+        client: AdminClient = ctx["client"]
+        actions = ctx.setdefault("_actions", [])
         r_rev = client.request("DELETE", f"/_admin/keys/{args.ro_key_id}", retry_statuses=(500,))
         if r_rev.status not in (204, 404):
             raise OpsFailure(f"DELETE ro key -> HTTP {r_rev.status}")
@@ -544,6 +637,7 @@ def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
             raise OpsFailure(f"mint temp rw key -> HTTP {r_rw.status}")
         rw_data = r_rw.json()
         rw_id, rw_secret = rw_data["access_key_id"], rw_data["secret"]
+        actions.append(ActionRecord("POST /_admin/keys (temp rw)", True, f"minted temp rw key {rw_id}", data={"rw_key_id": rw_id}))
         try:
             obj_url = f"{args.base_url.rstrip('/')}/{CX_PROBE_BUCKET}/{CX_PROBE_KEY}"
             sig_headers = sign_s3_headers("DELETE", obj_url, b"", rw_id, rw_secret)
@@ -552,17 +646,22 @@ def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
                 raise OpsFailure(f"DELETE fixture -> HTTP {r_del_obj.status}")
             actions.append(ActionRecord(f"DELETE /{CX_PROBE_BUCKET}/{CX_PROBE_KEY}", True, f"HTTP {r_del_obj.status} (SigV4)"))
         finally:
-            r_drop_rw = client.request("DELETE", f"/_admin/keys/{rw_id}", retry_statuses=(500,))
-            ctx["rw_revoked"] = r_drop_rw.status in (204, 404)
-            actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", True, f"HTTP {r_drop_rw.status}"))
+            try:
+                r_drop_rw = client.request("DELETE", f"/_admin/keys/{rw_id}", retry_statuses=(500,))
+                ctx["rw_revoked"] = r_drop_rw.status in (204, 404)
+                actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", ctx["rw_revoked"], f"HTTP {r_drop_rw.status}", data={"rw_key_id": rw_id}))
+            except OpsFailure as rev_exc:
+                ctx["rw_revoked"] = False
+                actions.append(ActionRecord(f"DELETE /_admin/keys/{rw_id}", False, f"revoke failed ({rev_exc}); revoke temp key {rw_id} manually", data={"rw_key_id": rw_id}))
 
         r_del_bkt = client.request("DELETE", f"/{CX_PROBE_BUCKET}")
         if r_del_bkt.status not in (204, 404):
             raise OpsFailure(f"DELETE /{CX_PROBE_BUCKET} -> HTTP {r_del_bkt.status}")
         actions.append(ActionRecord(f"DELETE /{CX_PROBE_BUCKET}", True, f"HTTP {r_del_bkt.status}"))
-        return actions
+        return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        client: AdminClient = ctx["client"]
         keys = {k["access_key_id"] for k in client.list_all_keys()}
         return [
             CheckResult("ro_key_removed", args.ro_key_id not in keys, f"ro_key_id={args.ro_key_id}"),
