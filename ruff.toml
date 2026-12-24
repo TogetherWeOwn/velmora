@@ -77,18 +77,46 @@ select = [
   "RUF043",
   "RUF059",
   "T10",
+  "TID251",
   "DTZ011",
   "DTZ012",
 ]
 
+[lint.flake8-tidy-imports.banned-api]
+"json.load".msg = "Parse outside JSON through .github/scripts/json_boundary.py instead of raw json.load."
+"json.loads".msg = "Parse outside JSON through .github/scripts/json_boundary.py instead of raw json.loads."
+"json.JSONDecoder".msg = "Parse outside JSON through .github/scripts/json_boundary.py instead of raw json.JSONDecoder."
+
 [lint.per-file-ignores]
-"**/test_*.py" = ["S101", "PLW1510"]
-"**/test-*.py" = ["S101", "PLW1510"]
-"**/e2e/**/*.py" = ["S101", "PLW1510"]
-"tests/**/*.py" = ["S101", "PLW1510"]
-"crates/**/tests/**/*.py" = ["S101", "PLW1510"]
-"**/*_acceptance.py" = ["S101", "PLW1510"]
-"**/*_selftest.py" = ["S101", "PLW1510"]
+".github/scripts/json_boundary.py" = ["TID251"]
+"**/test_*.py" = ["S101", "PLW1510", "TID251"]
+"**/test-*.py" = ["S101", "PLW1510", "TID251"]
+"**/e2e/**/*.py" = ["S101", "PLW1510", "TID251"]
+"tests/**/*.py" = ["S101", "PLW1510", "TID251"]
+"crates/**/tests/**/*.py" = ["S101", "PLW1510", "TID251"]
+"**/*_acceptance.py" = ["S101", "PLW1510", "TID251"]
+"**/*_selftest.py" = ["S101", "PLW1510", "TID251"]
 "**/*_smoke.py" = ["S101", "PLW1510"]
+"workers/alerts/test/observability-redaction.py" = ["TID251"]
 # File changed by open PR #551 at adoption time.
-"workers/s3-bridge/tools/test_pg_migrate.py" = ["S101", "PLW1510", "F541"]
+"workers/s3-bridge/tools/test_pg_migrate.py" = ["S101", "PLW1510", "TID251", "F541"]
+# Legacy scripts not yet migrated to .github/scripts/json_boundary.py.
+"bench/drill.py" = ["TID251"]
+"bench/opening-day/get_cost.py" = ["TID251"]
+"bench/opening-day/headroom.py" = ["TID251"]
+"bench/opening-day/run.py" = ["TID251"]
+"bench/pg_stats.py" = ["TID251"]
+"bench/replay/mix.py" = ["TID251"]
+"bench/replay/readback.py" = ["TID251"]
+"bench/replay/replay.py" = ["TID251"]
+"bench/report.py" = ["TID251"]
+"workers/s3-bridge/ops/canary/canary_client.py" = ["TID251"]
+"workers/s3-bridge/ops/canary/sample_check.py" = ["TID251"]
+"workers/s3-bridge/ops/cx_readback.py" = ["TID251"]
+"workers/s3-bridge/ops/dr_drill.py" = ["TID251"]
+"workers/s3-bridge/ops/pg_catalog.py" = ["TID251"]
+"workers/s3-bridge/ops/pg_inventory.py" = ["TID251"]
+"workers/s3-bridge/ops/recovery_shred.py" = ["TID251"]
+"workers/s3-bridge/ops/recovery_stage.py" = ["TID251"]
+"workers/s3-bridge/ops/sql_longest_statement.py" = ["TID251"]
+"workers/s3-bridge/tools/link_ledger.py" = ["TID251"]

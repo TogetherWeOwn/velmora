@@ -76,17 +76,21 @@ def cutover_ops():
     commit before later stages ship (pg-copy.py refuses any other)."""
     if not _CHECKOUT:
         root = Path(tempfile.mkdtemp(prefix="velmora-cutover-checkout-"))
-        shutil.copytree(OPS, root / "ops", ignore=shutil.ignore_patterns("__pycache__"))
-        (root / "pg").mkdir()
+        bridge = root / "workers" / "s3-bridge"
+        shutil.copytree(OPS, bridge / "ops", ignore=shutil.ignore_patterns("__pycache__"))
+        (root / ".github" / "scripts").mkdir(parents=True)
+        shutil.copy2(BRIDGE.parents[1] / ".github" / "scripts" / "json_boundary.py",
+                     root / ".github" / "scripts" / "json_boundary.py")
+        (bridge / "pg").mkdir()
         for f in (BRIDGE / "pg").iterdir():
             if not f.name[:4].isdigit() or f.name[:4] in BASELINE:
-                shutil.copy2(f, root / "pg" / f.name)
-        (root / "migrations").mkdir()
+                shutil.copy2(f, bridge / "pg" / f.name)
+        (bridge / "migrations").mkdir()
         for f in (BRIDGE / "migrations").glob("*.sql"):
             if int(f.name[:4]) <= 27:
-                shutil.copy2(f, root / "migrations" / f.name)
+                shutil.copy2(f, bridge / "migrations" / f.name)
         _CHECKOUT.append(root)
-    return _CHECKOUT[0] / "ops"
+    return _CHECKOUT[0] / "workers" / "s3-bridge" / "ops"
 
 
 def tearDownModule():

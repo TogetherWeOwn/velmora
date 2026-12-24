@@ -1,0 +1,20 @@
+{
+	"pythonVersion": "3.11",
+	"pythonPlatform": "Linux",
+	"typeCheckingMode": "basic",
+	"extraPaths": ["."],
+	"reportAny": "error",
+	"reportUnknownVariableType": "error",
+	"reportUnknownArgumentType": "error",
+	"reportUnknownMemberType": "error",
+	"baselineFile": "../../.basedpyright/github-scripts-baseline.json",
+	"executionEnvironments": [
+		{
+			"root": "json_boundary.py",
+			"reportAny": "none",
+			"reportUnknownVariableType": "none",
+			"reportUnknownArgumentType": "none",
+			"reportUnknownMemberType": "none"
+		}
+	]
+}

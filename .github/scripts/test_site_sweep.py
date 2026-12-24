@@ -42,6 +42,7 @@ if _HERE not in sys.path:
 
 from json_boundary import (
     JsonObject,
+    canonical_json,
     decode_json,
     expect_list,
     expect_object,
@@ -49,6 +50,7 @@ from json_boundary import (
     optional_list,
     optional_object,
     optional_str,
+    optional_value,
     require_str,
 )
 
@@ -120,15 +122,15 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code}")
             body = expect_object(raw_body, label=f"GET {path} response")
-            raw_res = body.get("result")
+            raw_res = optional_value(body, "result")
             if raw_res is None:
                 res: list[object] = []
-            elif isinstance(raw_res, dict):
+            elif isinstance(raw_res, (dict, JsonObject)):
                 res = optional_list(expect_object(raw_res, label=f"GET {path} result"), key or "buckets", label=f"GET {path} result")
             else:
                 res = expect_list(raw_res, label=f"GET {path} result")
             rows = [expect_object(item, label=f"GET {path}[{idx}]") for idx, item in enumerate(res)]
-            first = json.dumps(rows[0], sort_keys=True) if rows else None
+            first = canonical_json(rows[0]) if rows else None
             if not rows or first in seen:  # empty, or an endpoint that ignores paging
                 return out
             seen.add(first)

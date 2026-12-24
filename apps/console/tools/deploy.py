@@ -354,20 +354,37 @@ def page_is_tagged(headers, body, analytics_token):
 
 
 def staging_config(name: str, collector: str) -> dict[str, object]:
-    source = tomllib.loads((APP / "wrangler.toml").read_text())
+    source = expect_object(
+        tomllib.loads((APP / "wrangler.toml").read_text()),
+        label="wrangler.toml",
+        error=DeployError,
+    )
     env_table = require_object(source, "env", label="wrangler.toml", error=DeployError)
     staging = require_object(env_table, "staging", label="wrangler.toml.env", error=DeployError)
-    assets = dict(require_object(staging, "assets", label="wrangler.toml.env.staging", error=DeployError))
+    assets = require_object(staging, "assets", label="wrangler.toml.env.staging", error=DeployError)
+    obs = require_object(staging, "observability", label="wrangler.toml.env.staging", error=DeployError)
+    obs_logs = require_object(obs, "logs", label="wrangler.toml.env.staging.observability", error=DeployError)
+    obs_traces = require_object(obs, "traces", label="wrangler.toml.env.staging.observability", error=DeployError)
     assets_dir = require_str(assets, "directory", label="wrangler.toml.env.staging.assets", non_empty=True, error=DeployError)
-    assets["directory"] = str(APP / assets_dir)
     return {
-        **staging,
         "name": name,
         "main": str(APP / require_str(source, "main", label="wrangler.toml", non_empty=True, error=DeployError)),
         "compatibility_date": require_str(source, "compatibility_date", label="wrangler.toml", non_empty=True, error=DeployError),
+        "workers_dev": require_bool(staging, "workers_dev", label="wrangler.toml.env.staging", error=DeployError),
+        "preview_urls": require_bool(staging, "preview_urls", label="wrangler.toml.env.staging", error=DeployError),
+        "routes": require_list(staging, "routes", label="wrangler.toml.env.staging", error=DeployError),
         "services": [{"binding": "TELEMETRY", "service": collector}],
         "logpush": False,
-        "assets": assets,
+        "assets": {
+            "directory": str(APP / assets_dir),
+            "binding": require_str(assets, "binding", label="wrangler.toml.env.staging.assets", non_empty=True, error=DeployError),
+            "run_worker_first": require_bool(assets, "run_worker_first", label="wrangler.toml.env.staging.assets", error=DeployError),
+        },
+        "observability": {
+            "enabled": require_bool(obs, "enabled", label="wrangler.toml.env.staging.observability", error=DeployError),
+            "logs": {"enabled": require_bool(obs_logs, "enabled", label="wrangler.toml.env.staging.observability.logs", error=DeployError)},
+            "traces": {"enabled": require_bool(obs_traces, "enabled", label="wrangler.toml.env.staging.observability.traces", error=DeployError)},
+        },
     }
 
 

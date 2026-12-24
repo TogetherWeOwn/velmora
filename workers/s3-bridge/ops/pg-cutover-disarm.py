@@ -17,9 +17,27 @@ from time import time_ns
 _OPS_DIR = str(Path(__file__).resolve().parent)
 if _OPS_DIR not in sys.path:
     sys.path.insert(0, _OPS_DIR)
+_BOUNDARY_DIR = str(Path(__file__).resolve().parents[3] / ".github/scripts")
+if _BOUNDARY_DIR not in sys.path:
+    sys.path.insert(0, _BOUNDARY_DIR)
 
+from json_boundary import (
+    canonical_json,
+    decode_json,
+    expect_list,
+    expect_object,
+    optional_int,
+    optional_object,
+    optional_value,
+    require_bool,
+    require_int,
+    require_list,
+    require_nullable_int,
+    require_object,
+    require_str,
+)
 from pg_catalog import (
-    F7_PREFIX, D1_UUID, RESTORE_COLUMNS, cloudflare, d1_query, diagnostic_main, f1_receipt,
+    F7_PREFIX, D1_UUID, RESTORE_COLUMNS, Failure, cloudflare, d1_query, diagnostic_main, f1_receipt,
     ident, idents, json_input, require, safe_int, validate_f1,
 )
 
@@ -60,112 +78,124 @@ class ReplayCensus:
 
 
 def parse_d1_result(raw: object, *, require_success: bool, require_meta: bool, message: str) -> D1QueryResult:
-    require(isinstance(raw, dict), message)
-    if not isinstance(raw, dict):
-        raise AssertionError("unreachable")
-    if require_success:
-        require(raw.get("success") is True, message)
-    rows = raw.get("results")
-    require(isinstance(rows, list), message)
-    if not isinstance(rows, list):
-        raise AssertionError("unreachable")
-    changes: int | None = None
-    if require_meta:
-        meta = raw.get("meta")
-        require(isinstance(meta, dict), message)
-        raw_changes = meta.get("changes") if isinstance(meta, dict) else None
-        require(type(raw_changes) is int, message)
-        if type(raw_changes) is int:
-            changes = raw_changes
+    try:
+        obj = expect_object(raw, label="D1 result")
+        if require_success:
+            require(require_bool(obj, "success", label="D1 result") is True, message)
+        rows = require_list(obj, "results", label="D1 result")
+        changes: int | None = None
+        if require_meta:
+            meta = require_object(obj, "meta", label="D1 result")
+            changes = require_int(meta, "changes", label="D1 result.meta")
+    except ValueError:
+        raise Failure(message) from None
     return D1QueryResult(results=rows, changes=changes)
 
 
 def parse_deployments_page(raw: object) -> DeploymentsPage:
-    result = raw.get("result") if isinstance(raw, dict) else None
-    entries = result.get("deployments") if isinstance(result, dict) else None
-    require(isinstance(entries, list) and entries, "Worker deploy history does not cover F1")
-    if not isinstance(entries, list):
-        raise AssertionError("unreachable")
+    try:
+        body = expect_object(raw, label="deployments response")
+        result = require_object(body, "result", label="deployments response")
+        entries = require_list(result, "deployments", label="deployments response.result")
+    except ValueError:
+        raise Failure("Worker deploy history does not cover F1") from None
+    require(bool(entries), "Worker deploy history does not cover F1")
     deployments: list[WorkerDeployment] = []
-    for deployment in entries:
-        require(isinstance(deployment, dict), "Worker deploy history has an unreadable entry")
-        if not isinstance(deployment, dict):
-            raise AssertionError("unreachable")
-        when = timestamp_ms(deployment.get("created_on"))
-        ident_ = deployment.get("id")
-        require(isinstance(ident_, str) and ident_, "Worker deploy history has a gap or invalid order")
-        if not isinstance(ident_, str):
-            raise AssertionError("unreachable")
-        raw_versions = deployment.get("versions")
-        require(isinstance(raw_versions, list) and raw_versions, "Worker deployment versions are unreadable")
-        if not isinstance(raw_versions, list):
-            raise AssertionError("unreachable")
+    for entry in entries:
+        try:
+            deployment = expect_object(entry, label="deployment")
+        except ValueError:
+            raise Failure("Worker deploy history has an unreadable entry") from None
+        when = timestamp_ms(optional_value(deployment, "created_on"))
+        try:
+            ident_ = require_str(deployment, "id", label="deployment", non_empty=True)
+        except ValueError:
+            raise Failure("Worker deploy history has a gap or invalid order") from None
+        try:
+            raw_versions = require_list(deployment, "versions", label="deployment")
+        except ValueError:
+            raise Failure("Worker deployment versions are unreadable") from None
+        require(bool(raw_versions), "Worker deployment versions are unreadable")
         version_ids: list[str] = []
         for item in raw_versions:
-            version = item.get("version_id") if isinstance(item, dict) else None
-            require(isinstance(version, str) and D1_UUID.fullmatch(version), "Worker deployment version is unreadable")
-            if isinstance(version, str):
-                version_ids.append(version)
+            try:
+                version_obj = expect_object(item, label="deployment version")
+                version = require_str(version_obj, "version_id", label="deployment version", non_empty=True)
+            except ValueError:
+                raise Failure("Worker deployment version is unreadable") from None
+            require(bool(D1_UUID.fullmatch(version)), "Worker deployment version is unreadable")
+            version_ids.append(version)
         deployments.append(WorkerDeployment(deployment_id=ident_, created_on_ms=when, version_ids=tuple(version_ids)))
-    raw_info = raw.get("result_info") if isinstance(raw, dict) else None
     page: int | None = None
     total_pages: int | None = None
-    if isinstance(raw_info, dict):
-        raw_page = raw_info.get("page")
-        raw_total = raw_info.get("total_pages")
-        if type(raw_page) is int:
-            page = raw_page
-        if type(raw_total) is int:
-            total_pages = raw_total
+    try:
+        info = optional_object(body, "result_info", label="deployments response")
+    except ValueError:
+        info = None
+    if info is not None:
+        try:
+            page = optional_int(info, "page", label="deployments result_info")
+        except ValueError:
+            page = None
+        try:
+            total_pages = optional_int(info, "total_pages", label="deployments result_info")
+        except ValueError:
+            total_pages = None
     return DeploymentsPage(deployments=tuple(deployments), page=page, total_pages=total_pages)
 
 
 def parse_version_bindings(raw: object) -> tuple[VersionBinding, ...]:
-    props = raw.get("result") if isinstance(raw, dict) else None
-    resources = props.get("resources") if isinstance(props, dict) else None
-    raw_bindings = resources.get("bindings") if isinstance(resources, dict) else None
-    require(isinstance(raw_bindings, list), "Worker version bindings are unreadable")
-    if not isinstance(raw_bindings, list):
-        raise AssertionError("unreachable")
-    bindings: list[VersionBinding] = []
-    for item in raw_bindings:
-        require(isinstance(item, dict), "Worker version bindings are unreadable")
-        if not isinstance(item, dict):
-            raise AssertionError("unreachable")
-        name = item.get("name")
-        binding_type = item.get("type")
-        text = item.get("text")
-        require(isinstance(name, str) and isinstance(binding_type, str), "Worker version bindings are unreadable")
-        if isinstance(name, str) and isinstance(binding_type, str):
+    try:
+        body = expect_object(raw, label="version response")
+        props = require_object(body, "result", label="version response")
+        resources = require_object(props, "resources", label="version response.result")
+        raw_bindings = require_list(resources, "bindings", label="version response.result.resources")
+        bindings: list[VersionBinding] = []
+        for item in raw_bindings:
+            entry = expect_object(item, label="version binding")
+            name = require_str(entry, "name", label="version binding")
+            binding_type = require_str(entry, "type", label="version binding")
+            raw_text = optional_value(entry, "text")
             bindings.append(
                 VersionBinding(
                     name=name,
                     binding_type=binding_type,
-                    text=text if isinstance(text, str) else None,
+                    text=raw_text if isinstance(raw_text, str) else None,
                 )
             )
+    except ValueError:
+        raise Failure("Worker version bindings are unreadable") from None
     return tuple(bindings)
 
 
 def parse_replay_census(raw: object) -> ReplayCensus:
-    require(isinstance(raw, dict), "invalid F3 held-extent census")
-    if not isinstance(raw, dict):
-        raise AssertionError("unreachable")
-    attempt_id = raw.get("f1_attempt_id")
-    d1_uuid = raw.get("d1_uuid")
-    require(isinstance(attempt_id, str) and isinstance(d1_uuid, str), "F3 census does not match the F1 attempt")
-    if not (isinstance(attempt_id, str) and isinstance(d1_uuid, str)):
-        raise AssertionError("unreachable")
-    require("s_held_ms" in raw, "invalid F3 held-extent census")
-    held = raw["s_held_ms"]
-    count = raw.get("held_count")
+    try:
+        obj = expect_object(raw, label="F3 census")
+    except ValueError:
+        raise Failure("invalid F3 held-extent census") from None
+    try:
+        attempt_id = require_str(obj, "f1_attempt_id", label="F3 census")
+        d1_uuid = require_str(obj, "d1_uuid", label="F3 census")
+    except ValueError:
+        raise Failure("F3 census does not match the F1 attempt") from None
+    try:
+        held = require_nullable_int(obj, "s_held_ms", label="F3 census")
+        count = require_int(obj, "held_count", label="F3 census", low=0)
+    except ValueError:
+        raise Failure("invalid F3 held-extent census") from None
     require(
-        type(count) is int and count >= 0 and (held is None if count == 0 else safe_int(held)),
+        held is None if count == 0 else safe_int(held),
         "invalid F3 held-extent census",
     )
-    if type(count) is not int or (held is not None and type(held) is not int):
-        raise AssertionError("unreachable")
     return ReplayCensus(f1_attempt_id=attempt_id, d1_uuid=d1_uuid, held_count=count, s_held_ms=held)
+
+
+def _is_returning_id_one(row: object) -> bool:
+    try:
+        obj = expect_object(row, label="D1 returning row")
+        return require_int(obj, "id", label="D1 returning row") == 1 and canonical_json(obj) == '{"id": 1}'
+    except ValueError:
+        return False
 
 
 def prepare_receipt(source, target):
@@ -242,11 +272,10 @@ def local_query(args, sql, params) -> D1QueryResult:
         result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, check=False)
     require(result.returncode == 0, f"Wrangler D1 operation exited {result.returncode}; outcome unknown, stop")
     try:
-        data = json.loads(result.stdout)
+        data = expect_list(decode_json(result.stdout, label="D1 local response"), label="D1 local response")
     except ValueError:
-        require(False, "D1 local response invalid; stop")
-        raise AssertionError("unreachable")
-    require(isinstance(data, list) and len(data) == 1, "D1 local response invalid; stop")
+        raise Failure("D1 local response invalid; stop") from None
+    require(len(data) == 1, "D1 local response invalid; stop")
     return parse_d1_result(data[0], require_success=True, require_meta=False, message="D1 local response invalid; stop")
 
 
@@ -320,7 +349,7 @@ def run_d1(args, receipt):
     result = query(sql, params)
     rows = result.results
     require(
-        rows == [] or (len(rows) == 1 and rows[0] == {"id": 1} and isinstance(rows[0], dict) and type(rows[0]["id"]) is int),
+        rows == [] or (len(rows) == 1 and _is_returning_id_one(rows[0])),
         "D1 returning rows invalid; outcome unknown, stop",
     )
     changes = result.changes if args.remote else len(rows)

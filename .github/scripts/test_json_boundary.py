@@ -10,15 +10,19 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from json_boundary import (
+    JsonObject,
+    canonical_json,
     decode_json,
     expect_list,
     expect_object,
+    has_field,
     load_json_stream,
     optional_bool,
     optional_int,
     optional_list,
     optional_object,
     optional_str,
+    optional_value,
     require_bool,
     require_int,
     require_list,
@@ -34,60 +38,74 @@ class CustomBoundaryError(Exception):
 
 
 class JsonBoundaryTests(unittest.TestCase):
-    def test_decode_rejects_duplicate_keys_and_non_finite_numbers(self):
+    def test_decode_rejects_duplicate_keys_and_non_finite_numbers(self) -> None:
         with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
             decode_json('{"a": 1, "a": 2}')
         for bad in ("NaN", "Infinity", "-Infinity", "1e999", "{not json"):
             with self.subTest(bad=bad), self.assertRaisesRegex(CustomBoundaryError, "not valid JSON"):
                 decode_json(bad, label="provider reply", error=CustomBoundaryError)
         loaded = load_json_stream(io.StringIO('{"ok": true}'))
-        self.assertEqual(expect_object(loaded), {"ok": True})
+        obj = expect_object(loaded)
+        self.assertIsInstance(obj, JsonObject)
+        self.assertIs(expect_object(obj), obj)
+        self.assertEqual(canonical_json(obj), '{"ok": true}')
+        self.assertTrue(has_field(obj, "ok"))
+        self.assertFalse(has_field(obj, "missing"))
+        self.assertIs(optional_value(obj, "ok"), True)
+        self.assertIsNone(optional_value(obj, "missing"))
 
-    def test_missing_nullable_field_is_refused_while_explicit_null_is_accepted(self):
-        self.assertIsNone(require_nullable_int({"last_value": None}, "last_value", label="row"))
-        self.assertEqual(require_nullable_int({"last_value": 42}, "last_value", label="row"), 42)
+    def test_json_object_is_opaque_without_getitem_or_get(self) -> None:
+        obj = expect_object({"last_value": 7})
+        self.assertFalse(hasattr(obj, "__getitem__"))
+        self.assertFalse(hasattr(obj, "get"))
+        self.assertEqual(obj, expect_object({"last_value": 7}))
+        self.assertNotEqual(obj, {"last_value": 7})
+
+    def test_missing_nullable_field_is_refused_while_explicit_null_is_accepted(self) -> None:
+        self.assertIsNone(require_nullable_int(expect_object({"last_value": None}), "last_value", label="row"))
+        self.assertEqual(require_nullable_int(expect_object({"last_value": 42}), "last_value", label="row"), 42)
         with self.assertRaisesRegex(ValueError, "row missing required field 'last_value'"):
-            require_nullable_int({}, "last_value", label="row")
+            require_nullable_int(expect_object({}), "last_value", label="row")
         with self.assertRaisesRegex(ValueError, "must be an integer or null"):
-            require_nullable_int({"last_value": True}, "last_value", label="row")
+            require_nullable_int(expect_object({"last_value": True}), "last_value", label="row")
 
-        self.assertIsNone(require_nullable_str({"source": None}, "source", label="pkg"))
-        self.assertEqual(require_nullable_str({"source": "registry+x"}, "source", label="pkg"), "registry+x")
+        self.assertIsNone(require_nullable_str(expect_object({"source": None}), "source", label="pkg"))
+        self.assertEqual(require_nullable_str(expect_object({"source": "registry+x"}), "source", label="pkg"), "registry+x")
         with self.assertRaisesRegex(ValueError, "pkg missing required field 'source'"):
-            require_nullable_str({}, "source", label="pkg")
+            require_nullable_str(expect_object({}), "source", label="pkg")
 
-    def test_required_helpers_reject_missing_and_wrong_types(self):
+    def test_required_helpers_reject_missing_and_wrong_types(self) -> None:
         with self.assertRaisesRegex(CustomBoundaryError, "missing required field 'name'"):
-            require_str({}, "name", error=CustomBoundaryError)
+            require_str(expect_object({}), "name", error=CustomBoundaryError)
         with self.assertRaisesRegex(ValueError, "non-empty string"):
-            require_str({"name": ""}, "name", non_empty=True)
+            require_str(expect_object({"name": ""}), "name", non_empty=True)
         with self.assertRaisesRegex(ValueError, "must be a boolean"):
-            require_bool({"flag": 1}, "flag")
+            require_bool(expect_object({"flag": 1}), "flag")
         with self.assertRaisesRegex(ValueError, "must be an integer"):
-            require_int({"n": True}, "n")
+            require_int(expect_object({"n": True}), "n")
         with self.assertRaisesRegex(ValueError, "out of bounds"):
-            require_int({"n": -1}, "n", low=0)
+            require_int(expect_object({"n": -1}), "n", low=0)
         with self.assertRaisesRegex(ValueError, "must be a JSON object"):
-            require_object({"child": None}, "child")
+            require_object(expect_object({"child": None}), "child")
         with self.assertRaisesRegex(ValueError, "must be a JSON array"):
-            require_list({"items": {}}, "items")
+            require_list(expect_object({"items": {}}), "items")
         with self.assertRaisesRegex(ValueError, "must be a JSON array"):
             expect_list({})
 
-    def test_optional_helpers_accept_missing_or_null_and_reject_wrong_types(self):
-        self.assertIsNone(optional_str({}, "k"))
-        self.assertIsNone(optional_str({"k": None}, "k"))
-        self.assertEqual(optional_bool({}, "flag", default=True), True)
-        self.assertEqual(optional_bool({"flag": None}, "flag", default=False), False)
-        self.assertIsNone(optional_int({"n": None}, "n"))
-        self.assertEqual(optional_object({"res": None}, "res"), {})
-        self.assertEqual(optional_list({"items": None}, "items"), [])
+    def test_optional_helpers_accept_missing_or_null_and_reject_wrong_types(self) -> None:
+        self.assertIsNone(optional_str(expect_object({}), "k"))
+        self.assertIsNone(optional_str(expect_object({"k": None}), "k"))
+        self.assertEqual(optional_bool(expect_object({}), "flag", default=True), True)
+        self.assertEqual(optional_bool(expect_object({"flag": None}), "flag", default=False), False)
+        self.assertIsNone(optional_int(expect_object({"n": None}), "n"))
+        self.assertEqual(optional_object(expect_object({"res": None}), "res"), expect_object({}))
+        self.assertEqual(optional_list(expect_object({"items": None}), "items"), [])
         with self.assertRaisesRegex(ValueError, "must be a JSON object"):
-            optional_object({"res": []}, "res")
+            optional_object(expect_object({"res": []}), "res")
         with self.assertRaisesRegex(ValueError, "must be a JSON array"):
-            optional_list({"items": "bad"}, "items")
+            optional_list(expect_object({"items": "bad"}), "items")
         with self.assertRaisesRegex(ValueError, "must be a string or null"):
-            optional_str({"k": 123}, "k")
+            optional_str(expect_object({"k": 123}), "k")
 
 
 if __name__ == "__main__":

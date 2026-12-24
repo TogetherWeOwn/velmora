@@ -21,7 +21,7 @@ else
   py_files=()
   while IFS= read -r path; do
     case "$path" in
-      ruff.toml|ty.toml|.ty-baseline.json|scripts/lint-python.sh)
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
         py_config_changed=1
         ;;
       *.py)

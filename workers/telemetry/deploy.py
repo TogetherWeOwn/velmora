@@ -18,12 +18,14 @@ if _BOUNDARY_DIR not in sys.path:
     sys.path.insert(0, _BOUNDARY_DIR)
 
 from json_boundary import (
+    JsonObject,
     expect_list,
     expect_object,
     load_json_stream,
     optional_bool,
     optional_object,
     optional_str,
+    optional_value,
     require_bool,
     require_int,
     require_list,
@@ -92,25 +94,25 @@ class VersionDetails:
     message: str | None
 
 
-def _optional_bool_or_none(obj: dict[str, object], key: str, label: str) -> bool | None:
-    if key not in obj or obj[key] is None:
+def _optional_bool_or_none(obj: JsonObject, key: str, label: str) -> bool | None:
+    value = optional_value(obj, key)
+    if value is None:
         return None
-    value = obj[key]
     if not isinstance(value, bool):
         raise DeployError(f"{label}.{key} must be a boolean")
     return value
 
 
-def _optional_number_or_none(obj: dict[str, object], key: str, label: str) -> int | float | None:
-    if key not in obj or obj[key] is None:
+def _optional_number_or_none(obj: JsonObject, key: str, label: str) -> int | float | None:
+    value = optional_value(obj, key)
+    if value is None:
         return None
-    value = obj[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DeployError(f"{label}.{key} must be a number")
     return value
 
 
-def _parse_stream(raw: dict[str, object], label: str) -> StreamConfig:
+def _parse_stream(raw: JsonObject, label: str) -> StreamConfig:
     return StreamConfig(
         enabled=optional_bool(raw, "enabled", label=label, default=False, error=DeployError),
         persist=_optional_bool_or_none(raw, "persist", label),
@@ -211,7 +213,7 @@ def api(path: str, method: str = "GET", missing_ok: bool = False) -> object:
     body = expect_object(raw, label=f"Cloudflare collector {method} response", error=DeployError)
     if not require_bool(body, "success", label=f"Cloudflare collector {method} response", error=DeployError):
         raise DeployError(f"Cloudflare collector {method} failed.")
-    return body.get("result")
+    return optional_value(body, "result")
 
 
 def active_version(script: str, missing_ok: bool = False) -> str | None:

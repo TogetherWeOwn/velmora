@@ -24,7 +24,9 @@ from json_boundary import (
     expect_list,
     expect_object,
     load_json_stream,
+    optional_list,
     optional_str,
+    optional_value,
     require_bool,
     require_str,
 )
@@ -135,17 +137,17 @@ def cloudflare(path: str, method: str = "GET", missing_ok: bool = False) -> obje
     data = expect_object(raw, label=f"Cloudflare staging {method} response", error=SystemExit)
     if not require_bool(data, "success", label=f"Cloudflare staging {method} response", error=SystemExit):
         raise SystemExit(f"Cloudflare staging {method} failed")
-    return data.get("result")
+    return optional_value(data, "result")
 
 
-def staging_config(name, host, database_id, collector):
+def staging_config(name: str, host: str, database_id: str, collector: str) -> dict[str, object]:
     with open("wrangler.toml", "rb") as file:
-        production = tomllib.load(file)
+        production = expect_object(tomllib.load(file), label="wrangler.toml", error=SystemExit)
     return {
         "name": name,
         "main": str(Path("release/entry.js").resolve()),
-        "compatibility_date": production["compatibility_date"],
-        "compatibility_flags": production.get("compatibility_flags", []),
+        "compatibility_date": require_str(production, "compatibility_date", label="wrangler.toml", non_empty=True, error=SystemExit),
+        "compatibility_flags": optional_list(production, "compatibility_flags", label="wrangler.toml", error=SystemExit),
         "workers_dev": True,
         "preview_urls": False,
         "no_bundle": True,
