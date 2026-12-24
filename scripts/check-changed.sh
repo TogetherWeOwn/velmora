@@ -25,7 +25,11 @@ else
         py_config_changed=1
         ;;
       *.py)
-        [[ -f "$path" ]] && py_files+=("$path")
+        if [[ -f "$path" ]]; then
+          py_files+=("$path")
+        else
+          py_config_changed=1
+        fi
         ;;
     esac
   done <<< "$changed"

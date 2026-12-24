@@ -169,6 +169,18 @@ class P(unittest.TestCase):
             S.custom_domain_breaches(FakeCF(domains=[{"service": "ts-sonari-pr1-api"}]), "ts-sonari-")
         cf = S.Cloudflare("t", "a", http=lambda *_a, **_k: (200, {"result": None, "result_info": None}))
         self.assertEqual(cf.get_all("workers/scripts"), [])
+        empty_bodies: tuple[object, ...] = ({"result": []}, {"result": {"buckets": []}}, {"result": {"buckets": None}})
+        for empty_body in empty_bodies:
+            cf_empty = S.Cloudflare("t", "a", http=lambda *_a, b=empty_body, **_k: (200, b))
+            self.assertEqual(cf_empty.get_all("r2/buckets"), [])
+        bad_bodies: tuple[object, ...] = ({"raw": "<html>bad gateway"}, {}, {"success": True}, {"result": {"wrong": []}})
+        for bad_body in bad_bodies:
+            cf_bad = S.Cloudflare("t", "a", http=lambda *_a, b=bad_body, **_k: (200, b))
+            with self.assertRaisesRegex(ValueError, "missing required field"):
+                cf_bad.get_all("r2/buckets")
+        cf_fail = S.Cloudflare("t", "a", http=lambda *_a, **_k: (200, {"success": False, "result": []}))
+        with self.assertRaisesRegex(RuntimeError, "success=false"):
+            cf_fail.get_all("workers/scripts")
 
 if __name__ == "__main__":
     unittest.main()

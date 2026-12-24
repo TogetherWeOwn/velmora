@@ -120,6 +120,26 @@ class SettingsTests(unittest.TestCase):
                     deploy.api("workers/domains")
                 urlopen.assert_not_called()
 
+    def test_active_deployment_accepts_float_100_and_rejects_partial_or_invalid_percentage(self):
+        version_id = "00000000-0000-0000-0000-000000000000"
+        with patch.object(
+            deploy,
+            "api",
+            return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": 100.0}]}]},
+        ):
+            self.assertEqual(deploy.active_version(deploy.PRODUCTION), version_id)
+        with patch.object(
+            deploy,
+            "api",
+            return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": 99.5}]}]},
+        ), self.assertRaisesRegex(deploy.DeployError, "100%"):
+            deploy.active_version(deploy.PRODUCTION)
+        for bad in (True, float("nan"), "100"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(deploy.DeployError, "must be a finite number"):
+                deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id, "percentage": bad}]}]})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'percentage'"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id}]}]})
+
     def test_valid_credentials_reach_the_provider(self):
         with patch.dict(os.environ, CREDENTIALS, clear=True), patch.object(deploy, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.read.return_value = b'{"success": true, "result": []}'

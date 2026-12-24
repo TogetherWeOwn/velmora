@@ -34,8 +34,8 @@ from json_boundary import (
     optional_str,
     require_bool,
     require_field,
-    require_int,
     require_list,
+    require_number,
     require_object,
     require_str,
 )
@@ -73,7 +73,7 @@ class DeployError(Exception):
 @dataclass(frozen=True)
 class DeploymentVersion:
     version_id: str
-    percentage: int
+    percentage: float
 
 
 @dataclass(frozen=True)
@@ -140,7 +140,7 @@ def parse_active_deployment(raw: object) -> list[DeploymentVersion]:
         versions.append(
             DeploymentVersion(
                 version_id=require_str(version_obj, "version_id", label=label, non_empty=True, error=DeployError),
-                percentage=require_int(version_obj, "percentage", label=label, error=DeployError),
+                percentage=require_number(version_obj, "percentage", label=label, error=DeployError),
             )
         )
     return versions

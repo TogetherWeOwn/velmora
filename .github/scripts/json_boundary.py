@@ -132,7 +132,7 @@ def expect_list(
 ) -> list[JsonValue]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
-    return list(value)
+    return [_wrap_json_value(item) for item in value]
 
 
 def has_field(obj: JsonObject, key: str) -> bool:
@@ -215,6 +215,24 @@ def require_int(
     if (low is not None and value < low) or (high is not None and value > high):
         raise error(f"{label}.{key} is out of bounds")
     return value
+
+
+def require_number(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    low: float | None = None,
+    high: float | None = None,
+    error: type[BaseException] = ValueError,
+) -> float:
+    value = require_field(obj, key, label=label, error=error)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise error(f"{label}.{key} must be a finite number")
+    number = float(value)
+    if (low is not None and number < low) or (high is not None and number > high):
+        raise error(f"{label}.{key} is out of bounds")
+    return number
 
 
 def require_nullable_int(
