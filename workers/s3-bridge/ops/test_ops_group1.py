@@ -482,8 +482,14 @@ class Group1OpsTest(unittest.TestCase):
             rep_once = json.loads(buf_once.getvalue())
             self.assertEqual(rc_once, 1)
             self.assertEqual(len(rep_once["actions"]), 1)
-        with self.subTest("connection drop on assign-tenant and mint-key preserves recovery info"):
-            def _start_lossy(keys_list: list[dict], drop: tuple[str, int], *, mint_on_drop: bool = False):
+        with self.subTest("connection drop on assign-tenant and concurrent key creation on mint-key"):
+            def _start_lossy(
+                keys_list: list[dict],
+                drop: tuple[str, int],
+                *,
+                concurrent_key: dict | None = None,
+                fail_status: int | None = None,
+            ):
                 hits: dict[str, int] = {}
 
                 class LossyH(BaseHTTPRequestHandler):
@@ -492,24 +498,23 @@ class Group1OpsTest(unittest.TestCase):
 
                     def _go(self):
                         n = int(self.headers.get("Content-Length") or 0)
-                        raw_body = self.rfile.read(n) if n else b""
+                        if n:
+                            self.rfile.read(n)
                         path = self.path.split("?")[0]
                         hits[path] = hits.get(path, 0) + 1
                         if self.command == "POST" and path.endswith(drop[0]) and hits[path] >= drop[1]:
                             if drop[0] == "/assign":
                                 for k in keys_list:
                                     k["grants"] = []
-                            elif drop[0] == "/keys" and mint_on_drop:
-                                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                                keys_list.append(
-                                    {
-                                        "access_key_id": "AKVLdropped01",
-                                        "kind": body.get("kind", "s3"),
-                                        "status": "active",
-                                        "created_at": 1,
-                                        "grants": [{"bucket": b, "perm": body.get("perm", "ro")} for b in body.get("buckets", [])],
-                                    }
-                                )
+                            elif drop[0] == "/keys" and concurrent_key is not None:
+                                keys_list.append(dict(concurrent_key))
+                            if fail_status is not None:
+                                raw_err = json.dumps({"error": "InternalError"}).encode()
+                                self.send_response(fail_status)
+                                self.send_header("Content-Length", str(len(raw_err)))
+                                self.end_headers()
+                                self.wfile.write(raw_err)
+                                return
                             self.close_connection = True
                             return
                         out = (
@@ -545,20 +550,50 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(p_assign.stderr, "")
             self.assertIn("AKVLstay", p_assign.stdout)
 
-            msrv, murl = _start_lossy([], ("/keys", 1), mint_on_drop=True)
-            self.addCleanup(msrv.server_close)
-            self.addCleanup(msrv.shutdown)
-            p_mint = subprocess.run(
-                [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "mint-key", "--base-url", murl, "--token-file", str(self.tok), "--bucket", "billing", "--perm", "ro", "--out-file", str(self.tmp / "lost_mint.env"), "--retry-delay-s", "0"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(p_mint.returncode, 1)
-            self.assertEqual(p_mint.stderr, "")
-            rep_mint = json.loads(p_mint.stdout)
-            self.assertIn("AKVLdropped01", rep_mint["rollback"]["command"])
-            self.assertIn("AKVLdropped01", rep_mint["error"])
+            # Ambiguous mint (lost connection or HTTP 500) + concurrent key creation (different or identical grants):
+            # report unconfirmed candidate(s) without recommending revocation.
+            for case_name, f_status, ckey, exp_match in (
+                (
+                    "lost_request_different_grants",
+                    None,
+                    {"access_key_id": "AKVLcustomer", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "their-bucket", "perm": "rw"}]},
+                    False,
+                ),
+                (
+                    "lost_request_identical_grants",
+                    None,
+                    {"access_key_id": "AKVLdropped01", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "billing", "perm": "ro"}]},
+                    True,
+                ),
+                (
+                    "http_500_identical_grants",
+                    500,
+                    {"access_key_id": "AKVL500row", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "billing", "perm": "ro"}]},
+                    True,
+                ),
+            ):
+                msrv, murl = _start_lossy([], ("/keys", 1), concurrent_key=ckey, fail_status=f_status)
+                self.addCleanup(msrv.server_close)
+                self.addCleanup(msrv.shutdown)
+                p_mint = subprocess.run(
+                    [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "mint-key", "--base-url", murl, "--token-file", str(self.tok), "--bucket", "billing", "--perm", "ro", "--out-file", str(self.tmp / f"{case_name}.env"), "--retry-delay-s", "0"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_mint.returncode, 1, case_name)
+                self.assertEqual(p_mint.stderr, "", case_name)
+                rep_mint = json.loads(p_mint.stdout)
+                cid = ckey["access_key_id"]
+                self.assertFalse(rep_mint["rollback"]["automated"], case_name)
+                self.assertNotIn("revoke-key", rep_mint["rollback"]["command"], case_name)
+                self.assertNotIn(cid, rep_mint["rollback"]["command"], case_name)
+                self.assertNotIn("revoke using rollback", rep_mint["error"].lower(), case_name)
+                self.assertIn(cid, rep_mint["error"], case_name)
+                act_data = rep_mint["actions"][0]["data"]
+                self.assertFalse(act_data["provenance_confirmed"], case_name)
+                self.assertEqual(act_data["unconfirmed_candidate_keys"][0]["access_key_id"], cid, case_name)
+                self.assertEqual(act_data["unconfirmed_candidate_keys"][0]["grants_match_request"], exp_match, case_name)
         with self.subTest("AdminClient blocks non-loopback HTTP auth and does not follow redirects"):
             remote_client = ops_lib.AdminClient("http://example.invalid", "tok123")
             with self.assertRaises(ops_lib.OpsRefusal):

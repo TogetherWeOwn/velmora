@@ -157,51 +157,62 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
             return [ActionRecord("POST /_admin/keys", False, "planned key mint", data=body)]
         try:
             resp = client.request("POST", "/_admin/keys", json_body=body)
+            if resp.status not in (200, 201):
+                raise OpsFailure(f"POST /_admin/keys returned HTTP {resp.status}: {resp.text()[:240]}")
+            payload = resp.json()
+            if not isinstance(payload, dict) or not payload.get("access_key_id"):
+                raise OpsFailure("POST /_admin/keys response missing access_key_id")
         except OpsFailure as exc:
-            added_ids: list[str] = []
+            ctx["mint_ambiguous"] = True
+            candidates: list[dict] = []
             try:
                 after_keys = client.list_all_keys()
                 before_ids = ctx.get("keys_before") or set()
-                added = [k for k in after_keys if k.get("access_key_id") not in before_ids]
-                added_ids = [str(k["access_key_id"]) for k in added if k.get("access_key_id")]
                 expected = {(b, args.perm) for b in buckets}
-                matching = [
-                    str(k["access_key_id"])
-                    for k in added
-                    if k.get("kind", "s3") == args.kind
-                    and {(g.get("bucket"), g.get("perm")) for g in k.get("grants", [])} == expected
-                ]
-                if len(matching) == 1:
-                    ctx["minted_id"] = matching[0]
-                elif len(added_ids) == 1:
-                    ctx["minted_id"] = added_ids[0]
+                for k in after_keys:
+                    kid = k.get("access_key_id")
+                    if not kid or kid in before_ids:
+                        continue
+                    k_kind = k.get("kind", "s3")
+                    k_grants = k.get("grants", [])
+                    grants_match = k_kind == args.kind and {(g.get("bucket"), g.get("perm")) for g in k_grants} == expected
+                    candidates.append(
+                        {
+                            "access_key_id": str(kid),
+                            "kind": k_kind,
+                            "grants": k_grants,
+                            "grants_match_request": grants_match,
+                        }
+                    )
             except OpsFailure:
-                added_ids = []
-            if added_ids:
+                candidates = []
+            cand_ids = [c["access_key_id"] for c in candidates]
+            if cand_ids:
                 ctx.setdefault("_actions", []).append(
                     ActionRecord(
                         "POST /_admin/keys",
                         False,
-                        f"mint answer lost; observed new live key(s): {', '.join(added_ids)}",
-                        data={"observed_new_keys": added_ids, "secret_written_to": "not_written"},
+                        f"mint outcome unconfirmed; observed newly listed candidate key(s) (ownership unverified): {', '.join(cand_ids)}",
+                        data={
+                            "provenance_confirmed": False,
+                            "unconfirmed_candidate_keys": candidates,
+                            "secret_written_to": "not_written",
+                        },
                     )
                 )
                 raise OpsFailure(
-                    f"{exc}; observed new live key(s) {', '.join(added_ids)} with uncaptured secret, revoke using rollback.command"
+                    f"{exc}; mint outcome unconfirmed; newly listed candidate key(s): {', '.join(cand_ids)}; "
+                    "ownership is ambiguous even when grants match and may belong to another operator; verify provenance before taking any action"
                 ) from exc
             ctx.setdefault("_actions", []).append(
                 ActionRecord(
                     "POST /_admin/keys",
                     False,
-                    "mint answer lost; inspect GET /_admin/keys before retrying to verify no live key was left behind",
+                    "mint outcome unconfirmed; inspect GET /_admin/keys and check with other operators before retrying",
+                    data={"provenance_confirmed": False, "unconfirmed_candidate_keys": [], "secret_written_to": "not_written"},
                 )
             )
             raise
-        if resp.status not in (200, 201):
-            raise OpsFailure(f"POST /_admin/keys returned HTTP {resp.status}: {resp.text()[:240]}")
-        payload = resp.json()
-        if not isinstance(payload, dict) or not payload.get("access_key_id"):
-            raise OpsFailure("POST /_admin/keys response missing access_key_id")
         akid = str(payload["access_key_id"])
         ctx["minted_id"] = akid
         safe_data = {
@@ -267,6 +278,19 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         ]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        if ctx.get("mint_ambiguous"):
+            return RollbackPlan(
+                command=(
+                    "Inspect GET /_admin/keys and confirm key ownership with other operators; "
+                    "do not revoke unconfirmed keys."
+                ),
+                notes=(
+                    "POST /_admin/keys did not confirm a key ID, so provenance of any newly listed key is "
+                    "ambiguous even when kind and grants match. Revocation is permanent (writes m/rk/<id>); "
+                    "verify ownership out of band before taking any revocation action."
+                ),
+                automated=False,
+            )
         akid = ctx.get("minted_id", "<access_key_id>")
         extra = " --confirm-permanent" if args.kind == "app_password" else ""
         return RollbackPlan(
