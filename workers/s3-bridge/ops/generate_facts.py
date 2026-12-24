@@ -45,8 +45,10 @@ def _extract_admin_routes() -> tuple[list[str], list[str]]:
         if hit.startswith("/") and hit != "/_admin":
             routes.add("/_admin" + hit)
     # Extract parameterized admin route templates including required suffixes.
-    if 'rest.strip_prefix("/object/")' in admin:
-        routes.add("/_admin/object/{bucket}/{key}")
+    if 'rest.strip_prefix("/dev/")' in admin and '"guard-selftest"' in admin:
+        routes.add("/_admin/dev/guard-selftest")
+    if 'rest.strip_prefix("/objects/")' in admin:
+        routes.add("/_admin/objects/{bucket}/{key}")
     if 'rest.strip_prefix("/evict/")' in admin:
         routes.add("/_admin/evict/{bucket}/{key}")
     if 'rest.strip_prefix("/drill/")' in admin:

@@ -50,18 +50,42 @@ def _replacement_lines(
     grants: list[dict],
     kind: str,
     principal: str | None = None,
+    key_id: str = "",
 ) -> tuple[list[str], str]:
     grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
-    # Admin mint only accepts admin-owned buckets; tenant-owned keys use the management plane.
-    if principal and principal != "admin":
+    is_app_password = kind == "app_password" or key_id.startswith("APVL")
+    is_scoped = key_id.startswith("ASVL")
+    # Scoped keys (ASVL) wrap prefix and expiry limits omitted by GET /_admin/keys.
+    if is_scoped:
+        target = principal if (principal and principal != "admin") else "<tenant_id>"
         return [
-            f"Issue replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] (admin mint-key rejects tenant-owned buckets)."
+            f"Issue scoped replacement via management API POST /v1/tenants/{target}/keys with grants [{grant_desc}] "
+            "AND the original scope (prefix and expires_at_ms); GET /_admin/keys omits scope, so never issue an unscoped replacement."
+        ], "scoped_tenant"
+    # Admin mint only accepts admin-owned buckets; tenant-owned keys require tenant-aware replacement.
+    if principal and principal != "admin":
+        if is_app_password:
+            lines = [
+                f"python3 ops/ops_access.py mint-key --base-url {base_url} "
+                f"--token-file {token_file} --bucket <admin-bucket> --perm ro --kind app_password --out-file <0600-creds-file>",
+                f"python3 ops/ops_access.py assign-tenant --base-url {base_url} "
+                f"--token-file {token_file} --tenant {principal} --key <new-key-id> --drop-other-grants",
+            ]
+            for g in grants:
+                lines.append(
+                    f"python3 ops/ops_access.py grant-key --base-url {base_url} "
+                    f"--token-file {token_file} --key-id <new-key-id> --bucket {g['bucket']} --perm {g.get('perm', 'ro')}"
+                )
+            return lines, "tenant_app_password"
+        return [
+            f"Issue replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] "
+            "(if the key was scoped, supply original scope with prefix and expires_at_ms; admin mint-key rejects tenant-owned buckets)."
         ], "tenant"
     owner_kind = "admin" if principal == "admin" else "unknown"
     if not grants:
         return [
             f"python3 ops/ops_access.py mint-key --base-url {base_url} "
-            f"--token-file {token_file} --bucket <bucket> --perm ro --out-file <0600-creds-file>"
+            f"--token-file {token_file} --bucket <bucket> --perm ro --kind {kind} --out-file <0600-creds-file>"
         ], owner_kind
     b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
     rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
@@ -84,13 +108,23 @@ def _replacement_lines(
     ], owner_kind
 
 
-def _unknown_owner_note(grants: list[dict]) -> str:
+def _unknown_owner_note(grants: list[dict], *, kind: str = "s3", key_id: str = "") -> str:
     grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
+    if kind == "app_password" or key_id.startswith("APVL"):
+        return (
+            "Key owner is unknown because GET /_admin/keys omits principal: "
+            "for an admin-owned app_password run the ops_access.py mint-key --kind app_password command(s) above; "
+            "for a tenant-owned APVL app_password, management key creation accepts only s3 (not app_password), "
+            "so mint an app_password on an admin bucket, move it with ops_access.py assign-tenant --tenant <tenant_id> "
+            f"--key <new-key-id> --drop-other-grants, then restore [{grant_desc}] via ops_access.py grant-key, "
+            "or pass --pg-env or --owner to resolve ownership automatically."
+        )
     return (
         "Key owner is unknown because GET /_admin/keys omits principal: "
         "for an admin-owned key run the ops_access.py mint-key command(s) above; "
-        "for a tenant-owned key (where admin mint-key fails with 409 CrossOwnerGrantRefused) "
-        f"replace via management API POST /v1/tenants/<tenant_id>/keys with grants [{grant_desc}], "
+        "for a tenant-owned S3 key (where admin mint-key fails with 409 CrossOwnerGrantRefused) "
+        f"replace via management API POST /v1/tenants/<tenant_id>/keys with grants [{grant_desc}] "
+        "(if scoped, such as an ASVL key, include the original scope with prefix and expires_at_ms because GET /_admin/keys omits scope), "
         "or pass --pg-env or --owner to resolve ownership automatically."
     )
 
@@ -133,18 +167,28 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         if args.out_file:
             out_p = Path(args.out_file)
             parent_ok = out_p.parent.is_dir() and os.access(out_p.parent, os.W_OK | os.X_OK)
-            target_ok = (not out_p.exists() and not out_p.is_symlink()) or (
-                out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
-            )
-            checks.append(
-                CheckResult(
-                    "out_file_path_ready",
-                    parent_ok and target_ok,
-                    f"parent_dir={out_p.parent}"
-                    if (parent_ok and target_ok)
-                    else f"output path not writable or parent directory missing: {out_p}",
+            exists_or_link = out_p.exists() or out_p.is_symlink()
+            if exists_or_link and not args.overwrite:
+                checks.append(
+                    CheckResult(
+                        "out_file_path_ready",
+                        False,
+                        f"output file already exists (pass --overwrite to replace): {out_p}",
+                    )
                 )
-            )
+            else:
+                target_ok = (not exists_or_link) or (
+                    out_p.is_file() and not out_p.is_symlink() and os.access(out_p, os.W_OK)
+                )
+                checks.append(
+                    CheckResult(
+                        "out_file_path_ready",
+                        parent_ok and target_ok,
+                        f"parent_dir={out_p.parent}"
+                        if (parent_ok and target_ok)
+                        else f"output path not writable or parent directory missing: {out_p}",
+                    )
+                )
         status = client.get_status()
         checks.extend(_check_mutable(status))
         ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
@@ -231,6 +275,7 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
                 write_private_file(
                     args.out_file,
                     f"ACCESS_KEY_ID={akid}\nSECRET_ACCESS_KEY={secret_val}\n",
+                    overwrite=args.overwrite,
                 )
             except OSError as exc:
                 err_desc = exc.strerror or type(exc).__name__
@@ -370,13 +415,25 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         grants = before.get("grants") or []
         kind = before.get("kind", "s3")
         principal = ctx.get("key_owner")
-        lines, owner_kind = _replacement_lines(args.base_url, args.token_file, grants, kind, principal)
-        if owner_kind == "tenant":
+        lines, owner_kind = _replacement_lines(
+            args.base_url, args.token_file, grants, kind, principal, key_id=args.key_id
+        )
+        if owner_kind == "scoped_tenant":
+            note = (
+                "Revocation is irreversible (m/rk/<id> stays in SAFETY). "
+                "Scoped ASVL keys carry prefix and expiry limits omitted by GET /_admin/keys; supply the original scope when recreating."
+            )
+        elif owner_kind == "tenant_app_password":
+            note = (
+                f"Revocation is irreversible (m/rk/<id> stays in SAFETY). Key belonged to tenant {principal} as an APVL app_password; "
+                "management POST /v1/tenants/<tenant>/keys only creates s3 keys, so mint on an admin bucket, assign-tenant with --drop-other-grants, and re-grant."
+            )
+        elif owner_kind == "tenant":
             note = f"Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to tenant {principal}, so mint the replacement via the management plane."
         elif owner_kind == "admin":
             note = "Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to admin, mint a replacement key to restore access."
         else:
-            note = f"Revocation is irreversible (m/rk/<id> stays in SAFETY). {_unknown_owner_note(grants)}"
+            note = f"Revocation is irreversible (m/rk/<id> stays in SAFETY). {_unknown_owner_note(grants, kind=kind, key_id=args.key_id)}"
         return RollbackPlan(command="\n".join(lines), notes=note, automated=False)
 
     code, report = run_procedure(
@@ -459,11 +516,20 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
             f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
             f"--token-file {args.token_file} --key-id {args.key_id}{extra}"
         ]
-        repl_lines, owner_kind = _replacement_lines(args.base_url, args.token_file, pre_grants, kind, principal)
+        repl_lines, owner_kind = _replacement_lines(
+            args.base_url, args.token_file, pre_grants, kind, principal, key_id=args.key_id
+        )
         lines.extend(repl_lines)
         base_note = "Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with pre-change grants above."
-        if owner_kind == "unknown":
-            note = f"{base_note} {_unknown_owner_note(pre_grants)}"
+        if owner_kind == "scoped_tenant":
+            note = f"{base_note} Scoped ASVL keys carry prefix and expiry limits omitted by GET /_admin/keys; supply the original scope."
+        elif owner_kind == "tenant_app_password":
+            note = (
+                f"{base_note} Key belonged to tenant {principal} as an APVL app_password; "
+                "management key creation accepts only s3, so use the admin mint, assign-tenant, and grant-key steps above."
+            )
+        elif owner_kind == "unknown":
+            note = f"{base_note} {_unknown_owner_note(pre_grants, kind=kind, key_id=args.key_id)}"
         elif owner_kind == "tenant":
             note = f"{base_note} Key belonged to tenant {principal}, so mint the replacement via the management plane."
         else:
@@ -657,7 +723,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--bucket", action="append", required=True)
     sp.add_argument("--perm", choices=("ro", "rw"), required=True)
     sp.add_argument("--kind", choices=("s3", "app_password"), default="s3")
-    sp.add_argument("--out-file", help="Write minted credentials to a 0600 file.")
+    sp.add_argument("--out-file", help="Write minted credentials to a new 0600 file (refuses existing files unless --overwrite is set).")
+    sp.add_argument("--overwrite", action="store_true", help="Overwrite an existing --out-file instead of refusing.")
     sp.set_defaults(func=cmd_mint_key)
 
     sp = sub.add_parser("revoke-key", help="Permanently revoke an access key (writes m/rk/<id>).")

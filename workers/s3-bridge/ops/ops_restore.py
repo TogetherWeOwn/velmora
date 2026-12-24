@@ -60,17 +60,23 @@ def _validate_replay_report_shape(report: dict) -> list[str]:
     return issues
 
 
+def _split_lf(raw: str) -> list[str]:
+    """Split lines on LF only so U+0085 and U+2028 stay intact inside JSON strings."""
+    return [line[:-1] if line.endswith("\r") else line for line in raw.split("\n")]
+
+
 def _read_lines(path: str | Path, *, label: str) -> list[str]:
     try:
         raw = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
         raise OpsRefusal(f"{label} unreadable: {exc.strerror or exc}") from exc
-    return [s.strip() for s in raw.splitlines() if s.strip()]
+    return [s.strip() for s in _split_lf(raw) if s.strip()]
 
 
 def _parse_replay_report_text(raw: str, *, label: str = "replay report") -> dict:
     # Accept raw JSON or saved catalog-replay.sh stdout ("catalog-replay: complete..." + JSON).
-    lines = raw.splitlines()
+    # Split only on LF so unescaped U+0085 / U+2028 inside JSON strings are preserved.
+    lines = _split_lf(raw)
     idx = 0
     while idx < len(lines):
         s = lines[idx].strip()
@@ -133,7 +139,7 @@ def _load_record_evidence(path: str | Path) -> list[dict]:
                     else:
                         raise OpsRefusal(f"record evidence entry for {rec_id!r} missing bucket")
         else:
-            for lineno, line in enumerate(raw.splitlines(), 1):
+            for lineno, line in enumerate(_split_lf(raw), 1):
                 s = line.strip()
                 if not s:
                     continue
@@ -171,7 +177,7 @@ def _load_resolutions(path: str | Path) -> list[dict]:
             raise OpsRefusal("resolutions file must contain a JSON array or JSONL")
         entries = parsed
     else:
-        for lineno, line in enumerate(raw.splitlines(), 1):
+        for lineno, line in enumerate(_split_lf(raw), 1):
             s = line.strip()
             if not s:
                 continue
@@ -390,10 +396,29 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
             if proc.returncode != 0:
                 raise OpsFailure(f"follow-up replay exited {proc.returncode}: {proc.stderr.strip()[:240]}")
             try:
-                ctx["followup_replay"] = _parse_replay_report_text(proc.stdout, label="follow-up replay")
-            except OpsRefusal:
-                ctx["followup_replay"] = {"raw": proc.stdout.strip()}
-            actions.append(ActionRecord("follow-up replay", True, "completed", data=ctx["followup_replay"]))
+                followup = _parse_replay_report_text(proc.stdout, label="follow-up replay")
+            except OpsRefusal as exc:
+                raise OpsFailure(f"follow-up replay emitted invalid report: {exc}") from exc
+            total_val = followup.get("other_bucket_total")
+            if (
+                "other_bucket_total" not in followup
+                or isinstance(total_val, bool)
+                or not isinstance(total_val, int)
+                or total_val < 0
+            ):
+                raise OpsFailure("follow-up replay report missing valid non-negative integer other_bucket_total")
+            other_list = followup.get("other_bucket")
+            if other_list is not None and not isinstance(other_list, list):
+                raise OpsFailure("follow-up replay report field other_bucket must be a JSON array")
+            ctx["followup_replay"] = followup
+            actions.append(
+                ActionRecord(
+                    "follow-up replay",
+                    True,
+                    f"completed (other_bucket_total={total_val})",
+                    data=followup,
+                )
+            )
         return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
@@ -403,8 +428,22 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
             CheckResult("still_in_maintenance", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}")
         ]
         if "followup_replay" in ctx:
-            total = ctx["followup_replay"].get("other_bucket_total", 0)
-            checks.append(CheckResult("other_bucket_cleared", total == 0, f"other_bucket_total={total}"))
+            followup = ctx["followup_replay"]
+            total = followup.get("other_bucket_total")
+            other_list = followup.get("other_bucket")
+            cleared = (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and total == 0
+                and (other_list is None or (isinstance(other_list, list) and len(other_list) == 0))
+            )
+            checks.append(
+                CheckResult(
+                    "other_bucket_cleared",
+                    cleared,
+                    f"other_bucket_total={total} listed={len(other_list) if isinstance(other_list, list) else 'absent'}",
+                )
+            )
         return checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -498,13 +537,32 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
         entries = cur["damaged_unpublished"]
         if any(not isinstance(e, dict) for e in entries):
             raise OpsRefusal("damaged_unpublished entries must be JSON objects")
-        prior_ids: set[str] = set()
+        prior_resolved: dict[str, str] = {}
+        prior_seen_ids: set[str] = set()
         if args.prior_report:
             prior = _load_replay_report(args.prior_report, label="prior replay report")
-            prior_issues = _validate_replay_report_shape(prior)
-            if prior_issues:
-                raise OpsRefusal(f"incomplete prior replay report: {', '.join(prior_issues)}")
-            prior_ids = {str(e.get("id")) for e in prior["damaged_unpublished"] if isinstance(e, dict)}
+            if prior.get("command") == "ops_restore.py diff-damaged-unpublished":
+                if prior.get("ok") is not True:
+                    raise OpsRefusal("prior classification report did not succeed (ok != true)")
+                p_actions = prior.get("actions") or []
+                summary = p_actions[0].get("data") if p_actions and isinstance(p_actions[0], dict) else None
+                if not isinstance(summary, dict):
+                    raise OpsRefusal("prior classification report missing classification summary")
+                if (summary.get("acknowledged_data_loss") or []) or (summary.get("unresolved") or []):
+                    raise OpsRefusal("prior classification report contains acknowledged loss or unresolved entries")
+                for group_key in ("resolved_unacknowledged", "known_unacknowledged"):
+                    for rec in summary.get(group_key) or []:
+                        if not isinstance(rec, dict) or not rec.get("id") or not str(rec.get("resolution") or "").strip():
+                            raise OpsRefusal(f"prior classification report {group_key} entry missing id or resolution")
+                        rid = str(rec["id"])
+                        prior_resolved[rid] = str(rec["resolution"]).strip()
+                        prior_seen_ids.add(rid)
+            else:
+                prior_issues = _validate_replay_report_shape(prior)
+                if prior_issues:
+                    raise OpsRefusal(f"incomplete prior replay report: {', '.join(prior_issues)}")
+                # Raw replay entries carry no resolution or acknowledgement evidence; track for diffing only.
+                prior_seen_ids = {str(e.get("id")) for e in prior["damaged_unpublished"] if isinstance(e, dict) and e.get("id")}
         ack_keys: set[tuple[str, str]] = set()
         ack_ids: set[str] = set()
         if args.ack_log:
@@ -538,12 +596,12 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
             )
             if is_acked:
                 acked.append(e)
-            elif eid in prior_ids:
-                known.append(e)
             elif res is not None and res.get("acknowledged") is False and str(res.get("resolution") or "").strip():
-                resolved_new.append({**e, "resolution": str(res["resolution"]).strip()})
+                resolved_new.append({**e, "resolution": str(res["resolution"]).strip(), "in_prior_report": eid in prior_seen_ids})
+            elif eid in prior_resolved:
+                known.append({**e, "resolution": prior_resolved[eid]})
             else:
-                unresolved.append(e)
+                unresolved.append({**e, "in_prior_report": eid in prior_seen_ids})
         ctx["summary"] = {
             "total": len(entries),
             "acknowledged_data_loss": acked,

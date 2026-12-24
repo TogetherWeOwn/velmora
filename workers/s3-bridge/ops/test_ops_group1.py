@@ -195,12 +195,18 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                     self._send(503, {"error": "SlowDown"})
                     return
                 tenant = parsed.path.split("/")[3]
+                missing_b = [b for b in body.get("buckets", []) if b not in state.buckets]
+                if missing_b:
+                    self._send(404, {"error": "NoSuchBucket", "bucket": missing_b[0]})
+                    return
+                missing_k = [k for k in body.get("keys", []) if k not in state.keys]
+                if missing_k:
+                    self._send(404, {"error": "NoSuchAccessKey", "key": missing_k[0]})
+                    return
                 for b in body.get("buckets", []):
-                    if b in state.buckets:
-                        state.buckets[b]["owner"] = tenant
+                    state.buckets[b]["owner"] = tenant
                 for k in body.get("keys", []):
-                    if k in state.keys:
-                        state.key_owners[k] = tenant
+                    state.key_owners[k] = tenant
                 self._send(200, {"tenant": tenant, "buckets": body.get("buckets", []), "keys": body.get("keys", []), "drop_other_grants": body.get("drop_other_grants", False)})
             else:
                 self._send(404, {"error": "not_found"})
@@ -339,12 +345,17 @@ class Group1OpsTest(unittest.TestCase):
 
     def test_printed_way_back_restores_what_was_there(self) -> None:
         base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        self.state.buckets["billing"] = {"empty": False}
+        self.state.buckets["app"] = {"empty": False}
         self.state.keys["AKVLmix"] = {
             "access_key_id": "AKVLmix",
             "kind": "s3",
             "grants": [{"bucket": "app", "perm": "rw"}, {"bucket": "billing", "perm": "ro"}],
         }
-        with self.subTest("assign-tenant names the grants to restore"):
+        with self.subTest("assign-tenant fails on unknown bucket and names saved grants on valid bucket"):
+            rc_404, rep_404 = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "no-such-bucket"])
+            self.assertEqual(rc_404, 1)
+            self.assertIn("404", rep_404["error"])
             rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "billing"])
             self.assertEqual(rc, 0)
             self.assertIn("restore 1 recorded grant", rep["rollback"]["notes"])
@@ -390,6 +401,21 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("--confirm-permanent", rep["rollback"]["command"])
             ap_id = rep["actions"][0]["data"]["access_key_id"]
+            # Existing credential file is refused unless --overwrite is explicitly set.
+            prior_text = ap_creds.read_text(encoding="utf-8")
+            rc_exist, rep_exist = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(ap_creds)],
+            )
+            self.assertEqual(rc_exist, 2)
+            self.assertIn("--overwrite", rep_exist["error"])
+            self.assertEqual(ap_creds.read_text(encoding="utf-8"), prior_text)
+            rc_ow, _ = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(ap_creds), "--overwrite"],
+            )
+            self.assertEqual(rc_ow, 0)
+            self.assertEqual(stat.S_IMODE(ap_creds.stat().st_mode), 0o600)
             rc_rev, _ = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", ap_id, "--confirm-permanent"])
             self.assertEqual(rc_rev, 0)
         with self.subTest("post-mint file write failure auto-revokes or names live key without leaking secret"):
@@ -429,7 +455,8 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_gw, 0)
             self.assertIn("--confirm-permanent", rep_gw["rollback"]["command"])
             self.assertIn("--perm ro", rep_gw["rollback"]["command"])
-            self.assertIn("/v1/tenants/", rep_gw["rollback"]["notes"])
+            self.assertIn("assign-tenant", rep_gw["rollback"]["notes"])
+            self.assertNotIn("POST /v1/tenants/", rep_gw["rollback"]["notes"])
             self.assertEqual(rep_gw["actions"][0]["data"]["pre_change_grants"], [{"bucket": "bkt-a", "perm": "ro"}])
             # Real GET /_admin/keys response shape (5 fields only, no principal/tenant).
             self.state.keys["AKVLten"] = {
@@ -443,7 +470,7 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_tr, 0)
             self.assertIn("/v1/tenants/", json.dumps(rep_tr["rollback"]))
             self.assertIn("unknown", rep_tr["rollback"]["notes"].lower())
-            # With authoritative --pg-env lookup, tenant key points exclusively to management API.
+            # With authoritative --pg-env lookup, tenant S3, APVL, and scoped ASVL keys get exact kind/scope guidance.
             pg_owner_env = _write_0600(self.tmp / "pg_owner.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
             fake_owner_psql = self.tmp / "fake_owner_psql.py"
             fake_owner_psql.write_text("#!/usr/bin/env python3\nprint('t_0123456789abcdef')\n", encoding="utf-8")
@@ -462,6 +489,36 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_tr2, 0)
             self.assertIn("/v1/tenants/t_0123456789abcdef/keys", rep_tr2["rollback"]["command"])
             self.assertNotIn("ops_access.py mint-key", rep_tr2["rollback"]["command"])
+            self.state.keys["APVLten01"] = {
+                "access_key_id": "APVLten01",
+                "kind": "app_password",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "rw"}],
+            }
+            rc_ap, rep_ap = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "APVLten01", "--confirm-permanent", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_ap, 0)
+            self.assertNotIn("POST /v1/tenants/", rep_ap["rollback"]["command"])
+            self.assertIn("--kind app_password", rep_ap["rollback"]["command"])
+            self.assertIn("--drop-other-grants", rep_ap["rollback"]["command"])
+            self.state.keys["ASVLscoped01"] = {
+                "access_key_id": "ASVLscoped01",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "ro"}],
+            }
+            rc_as, rep_as = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "ASVLscoped01", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_as, 0)
+            self.assertIn("original scope", rep_as["rollback"]["command"].lower())
+            self.assertIn("prefix", rep_as["rollback"]["command"].lower())
+            self.assertIn("expires_at_ms", rep_as["rollback"]["command"].lower())
         with self.subTest("post-check 500 after mint lists mint action once"):
             out_once = self.tmp / "once.env"
             orig_list = ops_lib.AdminClient.list_all_keys
@@ -781,6 +838,46 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("bkt-stale", self.state.buckets)
 
+        # Follow-up replay fails closed on exit-0 malformed, empty, missing-total, or non-zero outputs while preserving DELETE.
+        for f_name, f_out, exp_rc in (
+            ("malformed", "not valid json", 1),
+            ("empty", "", 1),
+            ("missing_total", json.dumps({"other_bucket": []}), 1),
+            ("nonzero_total", json.dumps({"other_bucket_total": 1, "other_bucket": ["g_left"]}), 1),
+            ("valid_control", "catalog-replay: complete after 1 calls\n" + json.dumps({"other_bucket_total": 0, "other_bucket": []}), 0),
+        ):
+            self.state.buckets["bkt-stale"] = {"empty": True}
+            f_cmd = self.tmp / f"followup_{f_name}.py"
+            f_cmd.write_text(f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({f_out!r})\n", encoding="utf-8")
+            os.chmod(f_cmd, 0o755)
+            rc_f, rep_f = _run_cli(
+                "ops_restore.py",
+                [
+                    "resolve-other-bucket",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                    "--bucket",
+                    "bkt-stale",
+                    "--replay-report",
+                    str(real_stdout),
+                    "--record-evidence",
+                    str(ev_good),
+                    "--replay-after-cmd",
+                    str(f_cmd),
+                ],
+            )
+            self.assertEqual(rc_f, exp_rc, f"follow-up case {f_name}")
+            self.assertTrue(
+                any(a["action"] == "DELETE /bkt-stale" and a["applied"] for a in rep_f["actions"]),
+                f"DELETE action missing for {f_name}",
+            )
+            if exp_rc == 0:
+                self.assertTrue(any(c["name"] == "other_bucket_cleared" and c["ok"] for c in rep_f["post_checks"]))
+            else:
+                self.assertFalse(rep_f["ok"], f_name)
+
         # diff-damaged-unpublished enforces step 6 (required --replay-exit, complete shape, no other lists, and resolution).
         clean_replay = {
             "held_missing_total": 0,
@@ -843,9 +940,34 @@ class Group1OpsTest(unittest.TestCase):
         # Resolved new entry passes when acknowledged is false and resolution note is recorded.
         res_f = self.tmp / "resolutions.jsonl"
         res_f.write_text(json.dumps({"id": "g1", "acknowledged": False, "resolution": "aborted upload verified in client logs"}) + "\n", encoding="utf-8")
+        # Passing raw replay report as --prior-report without resolution evidence MUST fail closed.
+        rc_raw_prior, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--prior-report", str(cur), "--replay-exit", "2"])
+        self.assertEqual(rc_raw_prior, 2)
         rc, rep = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2", "--resolutions-file", str(res_f)])
         self.assertEqual(rc, 0)
         self.assertEqual(len(rep["actions"][0]["data"]["resolved_unacknowledged"]), 1)
+        # Saved validated classification report carries recorded resolution forward via --prior-report.
+        prior_cls = self.tmp / "prior_classified.json"
+        prior_cls.write_text(json.dumps(rep), encoding="utf-8")
+        rc_cls, rep_cls = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--prior-report", str(prior_cls), "--replay-exit", "2"])
+        self.assertEqual(rc_cls, 0)
+        self.assertEqual(len(rep_cls["actions"][0]["data"]["known_unacknowledged"]), 1)
+        # Unescaped U+0085 and U+2028 in replay JSON and JSONL resolution files stay intact (LF-only split).
+        uni_cur = self.tmp / "uni_cur.json"
+        uni_cur.write_text(
+            "catalog-replay: complete after 1 calls\n"
+            + json.dumps({**clean_replay, "damaged_unpublished": [{"id": "g_uni", "bucket": "b", "key": "a\u0085b\u2028c"}]}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        uni_res = self.tmp / "uni_res.jsonl"
+        uni_res.write_text(
+            json.dumps({"id": "g_uni", "acknowledged": False, "resolution": "checked\u0085and\u2028verified"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        rc_uni, rep_uni = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(uni_cur), "--replay-exit", "2", "--resolutions-file", str(uni_res)])
+        self.assertEqual(rc_uni, 0)
+        self.assertEqual(rep_uni["actions"][0]["data"]["resolved_unacknowledged"][0]["key"], "a\u0085b\u2028c")
 
         # verify-restore-post requires --pg-env with lists and requires lists (or explicit --no-*) with --pg-env.
         tenants_f = self.tmp / "tenants.txt"

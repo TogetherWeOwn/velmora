@@ -74,7 +74,7 @@ Do not hand-edit. CI checks freshness (`test_generate_facts.py`) and runtime con
 ## Admin routes (`/_admin/*`)
 
 - Read-only token (`ADMIN_READ_TOKEN`) routes: `/_admin/status`, `/_admin/ops-snapshot`, `/_admin/usage/buckets`, `/_admin/cost`
-- All `/_admin/*` routes: `/_admin/buckets`, `/_admin/cost`, `/_admin/drill/{bucket}/{key}`, `/_admin/evict/{bucket}/{key}`, `/_admin/gc-dry-run`, `/_admin/keys`, `/_admin/keys/{id}`, `/_admin/keys/{id}/grants`, `/_admin/ops-snapshot`, `/_admin/ops-tenant`, `/_admin/pack-plans`, `/_admin/replan`, `/_admin/restore`, `/_admin/status`, `/_admin/tenants/{id}/assign`, `/_admin/usage/buckets`, `/_admin/usage/off`, `/_admin/usage/recount`, `/_admin/usage/tenant-downloads`
+- All `/_admin/*` routes: `/_admin/buckets`, `/_admin/cost`, `/_admin/dev/guard-selftest`, `/_admin/drill/{bucket}/{key}`, `/_admin/evict/{bucket}/{key}`, `/_admin/gc-dry-run`, `/_admin/keys`, `/_admin/keys/{id}`, `/_admin/keys/{id}/grants`, `/_admin/objects/{bucket}/{key}`, `/_admin/ops-snapshot`, `/_admin/ops-tenant`, `/_admin/pack-plans`, `/_admin/replan`, `/_admin/restore`, `/_admin/status`, `/_admin/tenants/{id}/assign`, `/_admin/usage/buckets`, `/_admin/usage/off`, `/_admin/usage/recount`, `/_admin/usage/tenant-downloads`
 
 ## Management plane routes (`/v1/*`)
 
