@@ -7,7 +7,7 @@ test("the shards of a job run each of its test targets once", () => {
   for (const [job, { packages }] of Object.entries(JOBS)) {
     const own = metadata.packages.filter((p) => !packages || packages.includes(p.name));
     const kinds = new Set(own.flatMap((p) => p.targets.filter((t) => t.test).flatMap((t) => t.kind)));
-    for (const kind of kinds) assert.ok(["lib", "cdylib", "bin", "test"].includes(kind), `${job}: no shard runs ${kind}`);
+    for (const kind of kinds) assert.ok(["lib", "cdylib", "rlib", "bin", "test"].includes(kind), `${job}: no shard runs ${kind}`);
     const files = new Set(own.flatMap((p) => p.targets.filter((t) => t.kind.includes("test")).map((t) => t.name)));
     for (const total of [1, 3, 5]) {
       const shards = Array.from({ length: total }, (_, i) => flags(metadata, job, i + 1, total));
