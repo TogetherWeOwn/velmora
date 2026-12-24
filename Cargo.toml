@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-guard", "crates/velmora-s3-proto", "crates/velmora-bridge", "crates/velmora-parity-bench", "crates/velmora-cpu-bench", "crates/velmora-kit", "crates/velmora-recover", "crates/velmora-mgmt-types", "workers/s3-bridge", "workers/pg-load"]
+members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-guard", "crates/velmora-s3-proto", "crates/velmora-bridge", "crates/velmora-parity-bench", "crates/velmora-cpu-bench", "crates/velmora-kit", "crates/velmora-inventory", "crates/velmora-recover", "crates/velmora-mgmt-types", "workers/s3-bridge", "workers/pg-load"]
 resolver = "2"
 exclude = ["vendor/tokio-postgres-0.7.18"]
 
@@ -134,3 +134,6 @@ opt-level = 3
 
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres-0.7.18" }
+
+[profile.release.package.velmora-inventory]
+opt-level = 3
