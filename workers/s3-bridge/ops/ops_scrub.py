@@ -90,30 +90,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
         pause_triggers: list[str] = []
         flows: dict[str, dict] = {}
+        answered_map: dict[str, dict[str, int]] = {}
+        if args.log_file:
+            for line in Path(args.log_file).read_text(encoding="utf-8").splitlines():
+                if "ended=stopped" in line:
+                    pause_triggers.append("run ended=stopped")
+                if "scrub-incident" in line:
+                    pause_triggers.append("scrub-incident logged")
+                m = re.search(r"due_answered_by_backbone=(\{[^}]*\})", line)
+                if m:
+                    parsed = json.loads(m.group(1))
+                    for bb, counts in parsed.items():
+                        acc = answered_map.setdefault(bb, {"stat": 0, "full": 0})
+                        if isinstance(counts, list) and len(counts) == 2:
+                            acc["stat"] += int(counts[0])
+                            acc["full"] += int(counts[1])
+                        elif isinstance(counts, dict):
+                            acc["stat"] += int(counts.get("stat", 0))
+                            acc["full"] += int(counts.get("full", 0))
         if args.prev_snapshot:
             prev = json.loads(Path(args.prev_snapshot).read_text(encoding="utf-8"))
             if int(state.get("incidents", 0)) > int(prev.get("state", {}).get("incidents", 0)):
                 pause_triggers.append("scrub-incident count rose")
             if int(state.get("unrecoverable", 0)) > int(prev.get("state", {}).get("unrecoverable", 0)):
                 pause_triggers.append("unrecoverable count rose")
-            answered_map: dict[str, dict[str, int]] = {}
-            if args.log_file:
-                for line in Path(args.log_file).read_text(encoding="utf-8").splitlines():
-                    if "ended=stopped" in line:
-                        pause_triggers.append("run ended=stopped")
-                    if "scrub-incident" in line:
-                        pause_triggers.append("scrub-incident logged")
-                    m = re.search(r"due_answered_by_backbone=(\{[^}]*\})", line)
-                    if m:
-                        parsed = json.loads(m.group(1))
-                        for bb, counts in parsed.items():
-                            acc = answered_map.setdefault(bb, {"stat": 0, "full": 0})
-                            if isinstance(counts, list) and len(counts) == 2:
-                                acc["stat"] += int(counts[0])
-                                acc["full"] += int(counts[1])
-                            elif isinstance(counts, dict):
-                                acc["stat"] += int(counts.get("stat", 0))
-                                acc["full"] += int(counts.get("full", 0))
             for bb in args.backbone:
                 prev_due = prev.get("backbones", {}).get(bb, {}).get("due", {})
                 cur_due = backbones_data[bb]["due"]
@@ -464,6 +464,14 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
             vvars = _extract_vars(v)
             hold_ok = int(vvars.get("SAFETY_MIN_AGE_SECS", "0")) > 0 and vvars.get("EVICTION") == "paused"
             checks.append(CheckResult("safety_hold_active", hold_ok, f"SAFETY_MIN_AGE_SECS={vvars.get('SAFETY_MIN_AGE_SECS')} EVICTION={vvars.get('EVICTION')}"))
+        elif action == "arm":
+            checks.append(
+                CheckResult(
+                    "safety_hold_active",
+                    False,
+                    "--serving-version-json required to prove active safety hold before arming",
+                )
+            )
         insp = _replan_call(client, "inspect", targets)
         ctx["inspect"] = insp
         if action == "arm":
@@ -683,20 +691,29 @@ def _run_prove_uses(
 
         if verdict != "proven":
             all_proven = False
-        results.append(
-            {
-                "extent": ext,
-                "generation": use["generation"],
-                "seq": use["seq"],
-                "attempts": attempts,
-                "verdict": verdict,
-                "undo_authorized": undo_authorized,
-            }
-        )
+        entry: dict[str, object] = {
+            "extent": ext,
+            "generation": use["generation"],
+            "seq": use["seq"],
+            "attempts": attempts,
+            "mismatches": mismatches,
+            "verdict": verdict,
+            "undo_authorized": undo_authorized,
+        }
+        if verdict == "proven" and mismatches > 0:
+            entry["transient_mismatch"] = True
+            entry["warning"] = "attempt mismatched before matching; report this case"
+        results.append(entry)
         if not all_proven:
             break
 
-    ctx["proof_verdict"] = {"all_proven": all_proven, "uses": results, "extents_checked": extent_ids}
+    transient = [r["extent"] for r in results if r.get("transient_mismatch")]
+    ctx["proof_verdict"] = {
+        "all_proven": all_proven,
+        "uses": results,
+        "extents_checked": extent_ids,
+        "transient_mismatches": transient,
+    }
     return [ActionRecord("prove-uses 4-part drill", True, f"all_proven={all_proven}", data=ctx["proof_verdict"])]
 
 

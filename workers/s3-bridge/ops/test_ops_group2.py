@@ -243,6 +243,9 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
                     base["rebuilt"] = 2
                 elif st.drill_mode == "mismatch":
                     base["match"] = False
+                elif st.drill_mode == "mismatch_then_match":
+                    if st.drill_calls == 1:
+                        base["match"] = False
                 elif st.drill_mode == "overwritten":
                     base["generation"] = "g_other"
                     base["match"] = False
@@ -540,11 +543,50 @@ class Group2OpsTest(unittest.TestCase):
         rc, _ = _run_cli("ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(ledger_f), "--over-quota-put-url", f"{self.url}/over-quota/key", "--s3-creds-file", str(s3_creds)])
         self.assertEqual(rc, 0)
 
-        rc, _ = _run_cli("ops_observe.py", ["recovery-site-refused-post", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--extent-id", "x_1", "--verify-after"])
+        rc, _ = _run_cli("ops_observe.py", ["recovery-site-refused-post", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--extent-id", "x_1"])
         self.assertEqual(rc, 0)
 
         rc, _ = _run_cli("ops_observe.py", ["local-ci-omitted", "--psql-bin", str(self.fake_psql), "--cargo-bin", str(self.fake_psql), "--dry-run"])
         self.assertEqual(rc, 0)
+
+    def test_release_review(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+        with self.subTest("arm needs proof of the hold"):
+            targets = self.tmp / "t.json"
+            targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
+            rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(targets)])
+            self.assertEqual(rc, 2)
+        with self.subTest("a logged incident is not healthy"):
+            log = self.tmp / "l.log"
+            log.write_text('scrub-incident ["alpha"]\nscrub: checked=10 ended=stopped\n', encoding="utf-8")
+            rc, _ = _run_cli("ops_scrub.py", ["watch", *pg, "--backbone", "alpha", "--log-file", str(log)])
+            self.assertEqual(rc, 2)
+        with self.subTest("prove-uses reports mismatch-then-match"):
+            targets = self.tmp / "t_mm.json"
+            targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
+            self.state.replan_outcome = "replaced"
+            self.state.drill_calls = 0
+            self.state.drill_mode = "mismatch_then_match"
+            rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base, *pg, "--targets-json", str(targets), "--retry-delay-s", "0"])
+            self.assertEqual(rc, 0)
+            verdict = rep["actions"][0]["data"]
+            self.assertTrue(verdict["all_proven"])
+            self.assertEqual(verdict["transient_mismatches"], ["x_1"])
+            self.assertTrue(verdict["uses"][0]["transient_mismatch"])
+            self.assertEqual(verdict["uses"][0]["mismatches"], 1)
+            self.assertIn("warning", verdict["uses"][0])
+        with self.subTest("--verify-after passes once the extent is done"):
+            p = self.fake_psql
+            p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    "'stage': 'post', 'next_at': 1700000000000, 'sent_at': None",
+                    "'stage': 'done', 'next_at': 1700000000000, 'sent_at': None",
+                ),
+                encoding="utf-8",
+            )
+            rc, rep = _run_cli("ops_observe.py", ["recovery-site-refused-post", *base, *pg, "--extent-id", "x_1", "--verify-after"])
+            self.assertEqual(rc, 0, rep.get("error"))
 
 
 if __name__ == "__main__":

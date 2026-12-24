@@ -660,16 +660,21 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
             f"FROM outbox WHERE extent_id = {sql_literal(args.extent_id)}"
         )
         row = rows[0] if rows else None
-        ok_row = (
-            row is not None
-            and row.get("stage") == "post"
-            and row.get("sent_at") is None
-            and not row.get("lease_until")
-        )
+        if args.verify_after:
+            ok_row = row is not None and row.get("stage") == "done" and not row.get("lease_until")
+            row_check = CheckResult("post_row_done", ok_row, f"row={row}")
+        else:
+            ok_row = (
+                row is not None
+                and row.get("stage") == "post"
+                and row.get("sent_at") is None
+                and not row.get("lease_until")
+            )
+            row_check = CheckResult("stalled_post_row_matched", ok_row, f"row={row}")
         return [
             CheckResult("maintenance_off", st.get("maintenance") == "off", f"maintenance={st.get('maintenance')}"),
             CheckResult("replay_finished", not st.get("replay_unfinished"), f"replay_unfinished={st.get('replay_unfinished')}"),
-            CheckResult("stalled_post_row_matched", ok_row, f"row={row}"),
+            row_check,
         ]
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
