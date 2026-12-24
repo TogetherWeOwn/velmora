@@ -251,7 +251,10 @@ impl SessionPool {
     }
 
     fn take_pending(&self, runtime: Id) -> Option<PendingSession> {
-        let mut pending = self.0.lock().unwrap();
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Only the originating runtime can drive the socket and reset task.
         let index = pending
             .iter()
@@ -272,7 +275,10 @@ impl SessionPool {
     }
 
     fn checkin(&self, runtime: Id, session: Session) {
-        let mut pending = self.0.lock().unwrap();
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.len() < MAX_IDLE_SESSIONS {
             let reset = tokio::spawn(async move {
                 let reset = session.0.batch_execute(RESET_SESSION).await;
@@ -349,11 +355,16 @@ impl TestPostgres {
         let serial = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .map_err(|_| BridgeError::Sql("pg testkit: clock before unix epoch".into()))?
             .as_nanos();
         let schema = format!("velmora_wp4_{:x}_{time:x}_{serial:x}", std::process::id());
         let hash = Sha256::digest(schema.as_bytes());
-        let lock_key = i64::from_be_bytes(hash[..8].try_into().unwrap());
+        let lock_key = i64::from_be_bytes(
+            *hash
+                .as_slice()
+                .first_chunk::<8>()
+                .expect("sha256 digest has 32 bytes"),
+        );
         let mut scoped = base.clone();
         scoped.options(format!("-c search_path={schema},pg_temp"));
         // Arbitrary fixture SQL can leave session state that RESET cannot
