@@ -614,7 +614,8 @@ jobs:
           name: pg-statements-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard-${{ matrix.shard }}.jsonl
           if-no-files-found: error
-          retention-days: 1
+          # GitHub can rerun the coverage job alone for 30 days, without these shards.
+          retention-days: 30
 
   bridge-postgres-coverage:
     name: bridge PostgreSQL SQL coverage
