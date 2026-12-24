@@ -9,6 +9,8 @@
 //! decoded upload bytes may enter the retained-cache commit. These types neither
 //! prove encryption nor grant a durable commit.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod auth;
 mod checksum;
 pub mod chunked;

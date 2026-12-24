@@ -46,6 +46,8 @@
 //! switches those reads and writes together. The caller does not send
 //! `not_served` requests in the initial release.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod codes;
 pub mod examples;
 pub mod headers;

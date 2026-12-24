@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::{
     fs::File,
     io::{self, BufWriter, Write},

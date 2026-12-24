@@ -141,7 +141,11 @@ impl CreatedSet {
         let mut out = Vec::with_capacity(self.recovery_slices as usize);
         for packet in self.packets.iter().skip(3) {
             let body = &packet[64..];
-            let exponent = u32::from_le_bytes(body[..4].try_into().unwrap()) as u16;
+            let exponent = u32::from_le_bytes(
+                *body
+                    .first_chunk::<4>()
+                    .expect("created recovery packet carries 4-byte exponent"),
+            ) as u16;
             out.push((exponent, body[4..].to_vec()));
         }
         out

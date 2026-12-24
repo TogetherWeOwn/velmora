@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[cfg(feature = "archive-provider")]
 pub mod archive;
 pub mod article;

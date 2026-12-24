@@ -5,6 +5,8 @@
 //! # }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod fixtures;
 pub mod server;
 pub mod socks5;

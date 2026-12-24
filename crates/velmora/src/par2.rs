@@ -167,7 +167,7 @@ impl RecoverySetBuilder {
             // hostile length like (1 << 32) + 68 to a plausible 68 on wasm32
             // and admit a forged packet. The checks below refuse anything
             // that cannot fit `remaining` on any target.
-            let declared = u64::from_le_bytes(remaining[8..16].try_into().unwrap());
+            let declared = read_u64_le(&remaining[8..16], "truncated packet length")?;
             if declared < PACKET_HEADER_SIZE as u64
                 || declared % 4 != 0
                 || declared > remaining.len() as u64
@@ -180,13 +180,13 @@ impl RecoverySetBuilder {
                 malformed(format!("packet length overflows usize at offset {offset}"))
             })?;
             let packet = &remaining[..length];
-            let declared_md5: [u8; 16] = packet[16..32].try_into().unwrap();
+            let declared_md5: [u8; 16] = read_array(&packet[16..32], "truncated packet checksum")?;
             if md5::compute(&packet[32..]).0 != declared_md5 {
                 return Err(malformed(format!(
                     "packet checksum mismatch at offset {offset}"
                 )));
             }
-            let set_id: [u8; 16] = packet[32..48].try_into().unwrap();
+            let set_id: [u8; 16] = read_array(&packet[32..48], "truncated packet set ID")?;
             if !*set_id_seen {
                 set.set_id = set_id;
                 *set_id_seen = true;
@@ -215,7 +215,7 @@ impl RecoverySetBuilder {
                 if body.len() < 4 {
                     return Err(malformed("recovery slice body too short"));
                 }
-                let exponent = u32::from_le_bytes(body[..4].try_into().unwrap());
+                let exponent = read_u32_le(&body[..4], "recovery slice body too short")?;
                 let digest = md5::compute(body).0;
                 match recovery_packets.get(&exponent) {
                     Some(prev) if *prev != digest => {
@@ -485,7 +485,7 @@ fn parse_main_body(
         ));
     }
     let listed = (body.len() - MAIN_HEADER_SIZE) / 16;
-    let recoverable = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let recoverable = read_u32_le(&body[8..12], "Main packet body too short")?;
     if recoverable == 0 || recoverable as usize > listed {
         return Err(malformed(format!(
             "Main packet declares {recoverable} recovery files but lists {listed} file IDs"
@@ -496,7 +496,7 @@ fn parse_main_body(
             "Main packet lists {listed} file IDs, more than the bound of {MAX_PAR2_FILES}"
         )));
     }
-    let block_size = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    let block_size = read_u64_le(&body[0..8], "Main packet body too short")?;
     if block_size == 0 || block_size % 4 != 0 {
         return Err(malformed(format!(
             "Main packet slice size {block_size} is not a non-zero multiple of 4"
@@ -559,7 +559,7 @@ fn parse_filedesc_body(
     whole_md5.copy_from_slice(&body[16..32]);
     let mut first16k = [0u8; 16];
     first16k.copy_from_slice(&body[32..48]);
-    let length = u64::from_le_bytes(body[48..56].try_into().unwrap());
+    let length = read_u64_le(&body[48..56], "FileDesc packet body too short")?;
     let name = &body[56..];
     let end = name.iter().rposition(|&b| b != 0).map_or(0, |n| n + 1);
     let name = &name[..end];
@@ -655,7 +655,7 @@ fn parse_ifsc_body(
         .as_chunks::<IFSC_ENTRY_SIZE>()
         .0
         .iter()
-        .map(|e| u32::from_le_bytes(e[16..20].try_into().unwrap()))
+        .map(|e| u32::from_le_bytes([e[16], e[17], e[18], e[19]]))
         .collect();
     let file = set.files.entry(file_id).or_insert(RecoveryFile {
         file_id,
@@ -673,6 +673,18 @@ fn parse_ifsc_body(
 }
 
 const GF2_DIMENSION: usize = 32;
+
+fn read_array<const N: usize>(slice: &[u8], what: &str) -> Result<[u8; N]> {
+    slice.try_into().map_err(|_| malformed(what))
+}
+
+fn read_u32_le(slice: &[u8], what: &str) -> Result<u32> {
+    Ok(u32::from_le_bytes(read_array(slice, what)?))
+}
+
+fn read_u64_le(slice: &[u8], what: &str) -> Result<u64> {
+    Ok(u64::from_le_bytes(read_array(slice, what)?))
+}
 
 /// CRC-32 (IEEE) of the concatenation of two byte sequences, given the CRC-32
 /// of each and the byte length of the second. Lets a whole-file CRC32 be

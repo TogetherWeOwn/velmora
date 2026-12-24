@@ -1,6 +1,8 @@
 //! Offline, explicitly invoked record staging adapter. Network and escrow
 //! locations are the caller's concern; the key ring is read on stdin only.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};

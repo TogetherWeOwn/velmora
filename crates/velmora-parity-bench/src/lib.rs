@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};

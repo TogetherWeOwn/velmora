@@ -1,5 +1,9 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -62,7 +66,7 @@ impl TestSocks5Proxy {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                accept.seen.lock().unwrap().connections += 1;
+                lock(&accept.seen).connections += 1;
                 let shared = Arc::clone(&accept);
                 sessions.spawn(async move {
                     let _ = serve(stream, &shared).await;
@@ -77,24 +81,24 @@ impl TestSocks5Proxy {
     }
 
     pub fn set_mode(&self, mode: ProxyMode) {
-        *self.shared.mode.lock().unwrap() = mode;
+        *lock(&self.shared.mode) = mode;
     }
 
     pub fn resolve(&self, name: &str, addr: SocketAddr) {
-        self.shared.names.lock().unwrap().push((name.into(), addr));
+        lock(&self.shared.names).push((name.into(), addr));
     }
 
     pub fn connections(&self) -> usize {
-        self.shared.seen.lock().unwrap().connections
+        lock(&self.shared.seen).connections
     }
 
     pub fn targets(&self) -> Vec<(String, u16)> {
-        self.shared.seen.lock().unwrap().targets.clone()
+        lock(&self.shared.seen).targets.clone()
     }
 }
 
 async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
-    let mode = *shared.mode.lock().unwrap();
+    let mode = *lock(&shared.mode);
 
     // Greeting: VER, NMETHODS, METHODS.
     let mut head = [0u8; 2];
@@ -142,12 +146,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
     client.read_exact(&mut port).await?;
     let host = String::from_utf8_lossy(&name).into_owned();
     let port = u16::from_be_bytes(port);
-    shared
-        .seen
-        .lock()
-        .unwrap()
-        .targets
-        .push((host.clone(), port));
+    lock(&shared.seen).targets.push((host.clone(), port));
 
     const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     match mode {
@@ -160,10 +159,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
         ProxyMode::TruncatedReply => return client.write_all(&OK[..6]).await,
         _ => {}
     }
-    let named = shared
-        .names
-        .lock()
-        .unwrap()
+    let named = lock(&shared.names)
         .iter()
         .find(|(name, _)| *name == host)
         .map(|(_, addr)| *addr);

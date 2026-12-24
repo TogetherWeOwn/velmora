@@ -12,6 +12,8 @@
 //! closed). Logs carry method, bucket, key hash, status and request ID;
 //! never credentials, presigned queries, bodies or provider text.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod catalog_sql;
 mod d1;
 mod e2;
