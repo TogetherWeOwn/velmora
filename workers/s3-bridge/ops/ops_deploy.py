@@ -220,8 +220,17 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         if not args.after_version_json:
             return [CheckResult("post_deploy_pending", True, "pass --after-version-json after deploy to verify live switch")]
         after = _load_json_or_cmd(args.after_version_json, [])
-        after_vars = _extract_version_vars(after) if isinstance(after, dict) else {}
+        if not isinstance(after, dict):
+            return [CheckResult("after_version_object", False, f"after-version payload must be a JSON object, got {type(after).__name__}")]
+        after_vars = _extract_version_vars(after)
         expected = ctx.get("expected_vars") or {}
+        after_msg = str((after.get("annotations") or {}).get("workers/message") or after.get("message") or "")
+        after_m = CI_MSG_RE.match(after_msg)
+        after_sha_ok = bool(
+            after_m
+            and args.main_sha
+            and (args.main_sha.startswith(after_m.group(3)) or after_m.group(3).startswith(args.main_sha))
+        )
         ok_target = after_vars.get(args.switch_var) == args.target_value
         after_drift = {
             k: {"expected": expected.get(k), "after": after_vars.get(k)}
@@ -229,6 +238,11 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             if k != args.switch_var and expected.get(k) != after_vars.get(k)
         }
         return [
+            CheckResult(
+                "after_ci_message_matches_main",
+                after_sha_ok,
+                f"after_message={after_msg!r} main_sha={args.main_sha}",
+            ),
             CheckResult(
                 "target_var_live",
                 ok_target,
@@ -452,27 +466,45 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
 def cmd_probe_mgmt(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         checks: list[CheckResult] = []
-        unauth = AdminClient(args.mgmt_base_url)
-        r_unauth = unauth.request("GET", "/v1/readiness")
-        checks.append(
-            CheckResult(
-                "readiness_unauthenticated_401",
-                r_unauth.status == 401,
-                f"GET /v1/readiness (no auth) -> HTTP {r_unauth.status}",
+        if not args.mgmt_base_url and not args.retire_presign_key:
+            checks.append(
+                CheckResult(
+                    "mgmt_base_url_required",
+                    False,
+                    "--mgmt-base-url is required unless running standalone --retire-presign-key cutoff",
+                )
             )
-        )
-        if args.standard_token_file:
-            std = AdminClient(args.mgmt_base_url, read_secret_file(args.standard_token_file, label="standard mgmt token"))
-            r_std = std.request("GET", "/v1/readiness")
-            ok_std = r_std.status == 200 and isinstance(r_std.json(), dict) and r_std.json().get("status") == "ready"
-            checks.append(CheckResult("readiness_standard_200", ok_std, f"HTTP {r_std.status}"))
-        if args.confirmed_token_file:
-            cnf = AdminClient(args.mgmt_base_url, read_secret_file(args.confirmed_token_file, label="confirmed mgmt token"))
-            r_cnf = cnf.request("GET", "/v1/readiness")
-            ok_cnf = r_cnf.status == 200 and isinstance(r_cnf.json(), dict) and r_cnf.json().get("status") == "ready"
-            checks.append(CheckResult("readiness_confirmed_200", ok_cnf, f"HTTP {r_cnf.status}"))
+        if (args.standard_token_file or args.confirmed_token_file) and not args.mgmt_base_url:
+            checks.append(
+                CheckResult(
+                    "mgmt_base_url_for_tokens",
+                    False,
+                    "--mgmt-base-url is required with --standard-token-file or --confirmed-token-file",
+                )
+            )
+        if args.mgmt_base_url:
+            unauth = AdminClient(args.mgmt_base_url)
+            r_unauth = unauth.request("GET", "/v1/readiness")
+            checks.append(
+                CheckResult(
+                    "readiness_unauthenticated_401",
+                    r_unauth.status == 401,
+                    f"GET /v1/readiness (no auth) -> HTTP {r_unauth.status}",
+                )
+            )
+            if args.standard_token_file:
+                std = AdminClient(args.mgmt_base_url, read_secret_file(args.standard_token_file, label="standard mgmt token"))
+                r_std = std.request("GET", "/v1/readiness")
+                ok_std = r_std.status == 200 and isinstance(r_std.json(), dict) and r_std.json().get("status") == "ready"
+                checks.append(CheckResult("readiness_standard_200", ok_std, f"HTTP {r_std.status}"))
+            if args.confirmed_token_file:
+                cnf = AdminClient(args.mgmt_base_url, read_secret_file(args.confirmed_token_file, label="confirmed mgmt token"))
+                r_cnf = cnf.request("GET", "/v1/readiness")
+                ok_cnf = r_cnf.status == 200 and isinstance(r_cnf.json(), dict) and r_cnf.json().get("status") == "ready"
+                checks.append(CheckResult("readiness_confirmed_200", ok_cnf, f"HTTP {r_cnf.status}"))
         if args.presign_url:
-            r_pre = unauth.request("GET", args.presign_url)
+            pre_client = AdminClient(args.mgmt_base_url or args.presign_url)
+            r_pre = pre_client.request("GET", args.presign_url)
             checks.append(CheckResult("presign_download_200", r_pre.status == 200, f"HTTP {r_pre.status}"))
         if args.retire_presign_key:
             checks.append(
@@ -508,7 +540,10 @@ def cmd_probe_mgmt(args: argparse.Namespace) -> int:
     def rollback_builder(ctx: dict) -> RollbackPlan:
         return RollbackPlan(
             command="Set VELMORA_MGMT_OBJECTS_PRESIGN=false or VELMORA_MGMT_ENTRY=off and run switch-only deploy.",
-            notes="Existing presigned URLs expire within 900 s; pass --retire-presign-key AIVL... for immediate cutoff.",
+            notes=(
+                "Existing presigned URLs expire within 900 s; for immediate cutoff even with MGMT_ENTRY=off, run "
+                "ops_deploy.py probe-mgmt --retire-presign-key AIVL... --admin-base-url <url> --admin-token-file <file>."
+            ),
         )
 
     code, report = run_procedure(
@@ -565,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_probe_s3_hosts)
 
     sp = sub.add_parser("probe-mgmt", help="Probe MgmtEntry readiness, presign download, or retire an AIVL key.")
-    sp.add_argument("--mgmt-base-url", required=True)
+    sp.add_argument("--mgmt-base-url", help="Management plane base URL (omit for standalone --retire-presign-key cutoff).")
     sp.add_argument("--standard-token-file")
     sp.add_argument("--confirmed-token-file")
     sp.add_argument("--presign-url")

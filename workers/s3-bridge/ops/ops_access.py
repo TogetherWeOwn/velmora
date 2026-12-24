@@ -55,13 +55,28 @@ def _replacement_lines(
     grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
     is_app_password = kind == "app_password" or key_id.startswith("APVL")
     is_scoped = key_id.startswith("ASVL")
-    # Scoped keys (ASVL) wrap prefix and expiry limits omitted by GET /_admin/keys.
+    # Scoped keys (ASVL) wrap prefix, expiry, and operation limits omitted by GET /_admin/keys.
     if is_scoped:
-        target = principal if (principal and principal != "admin") else "<tenant_id>"
+        if principal == "admin":
+            return [
+                f"Manual recovery required for admin-owned scoped ASVL key (grants [{grant_desc}]): "
+                "POST /_admin/keys mints unscoped keys only and management POST /v1/tenants/<tenant_id>/keys rejects admin and requires tenant-owned buckets. "
+                "To recreate with scope, move the bucket to an active tenant, issue a scoped key via management POST /v1/tenants/<tenant_id>/keys "
+                "with the original scope (prefixes, expires_at_ms, and operations), then move both back to admin with ops_access.py assign-tenant --tenant admin if needed; "
+                "GET /_admin/keys omits scope, so never issue an unscoped replacement."
+            ], "scoped_admin"
+        if principal:
+            return [
+                f"Issue scoped replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] "
+                "and the original scope (prefixes, expires_at_ms, and operations); GET /_admin/keys omits scope, so never issue an unscoped replacement."
+            ], "scoped_tenant"
         return [
-            f"Issue scoped replacement via management API POST /v1/tenants/{target}/keys with grants [{grant_desc}] "
-            "AND the original scope (prefix and expires_at_ms); GET /_admin/keys omits scope, so never issue an unscoped replacement."
-        ], "scoped_tenant"
+            f"Manual owner verification required for scoped ASVL key (grants [{grant_desc}]): "
+            "if tenant-owned, issue a scoped replacement via management API POST /v1/tenants/<tenant_id>/keys with the original scope "
+            "(prefixes, expires_at_ms, and operations); if admin-owned, management routes reject admin and POST /_admin/keys is unscoped only, "
+            "so move the bucket to an active tenant to mint the scoped key and move both back to admin if needed; "
+            "GET /_admin/keys omits scope, so never issue an unscoped replacement."
+        ], "scoped_unknown"
     # Admin mint only accepts admin-owned buckets; tenant-owned keys require tenant-aware replacement.
     if principal and principal != "admin":
         if is_app_password:
@@ -79,7 +94,7 @@ def _replacement_lines(
             return lines, "tenant_app_password"
         return [
             f"Issue replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] "
-            "(if the key was scoped, supply original scope with prefix and expires_at_ms; admin mint-key rejects tenant-owned buckets)."
+            "(if the key was scoped, supply the original scope with prefixes, expires_at_ms, and operations; admin mint-key rejects tenant-owned buckets)."
         ], "tenant"
     owner_kind = "admin" if principal == "admin" else "unknown"
     if not grants:
@@ -124,7 +139,7 @@ def _unknown_owner_note(grants: list[dict], *, kind: str = "s3", key_id: str = "
         "for an admin-owned key run the ops_access.py mint-key command(s) above; "
         "for a tenant-owned S3 key (where admin mint-key fails with 409 CrossOwnerGrantRefused) "
         f"replace via management API POST /v1/tenants/<tenant_id>/keys with grants [{grant_desc}] "
-        "(if scoped, such as an ASVL key, include the original scope with prefix and expires_at_ms because GET /_admin/keys omits scope), "
+        "(if scoped, such as an ASVL key, include the original scope with prefixes, expires_at_ms, and operations because GET /_admin/keys omits scope), "
         "or pass --pg-env or --owner to resolve ownership automatically."
     )
 
@@ -418,10 +433,22 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         lines, owner_kind = _replacement_lines(
             args.base_url, args.token_file, grants, kind, principal, key_id=args.key_id
         )
-        if owner_kind == "scoped_tenant":
+        if owner_kind == "scoped_admin":
             note = (
                 "Revocation is irreversible (m/rk/<id> stays in SAFETY). "
-                "Scoped ASVL keys carry prefix and expiry limits omitted by GET /_admin/keys; supply the original scope when recreating."
+                "Admin-owned scoped ASVL keys require manual recovery: management routes reject admin, POST /_admin/keys is unscoped only, "
+                "and GET /_admin/keys omits scope (prefixes, expires_at_ms, and operations). Never issue an unscoped replacement."
+            )
+        elif owner_kind == "scoped_tenant":
+            note = (
+                "Revocation is irreversible (m/rk/<id> stays in SAFETY). "
+                "Scoped ASVL keys carry scope (prefixes, expires_at_ms, and operations) omitted by GET /_admin/keys; supply the original scope when recreating."
+            )
+        elif owner_kind == "scoped_unknown":
+            note = (
+                "Revocation is irreversible (m/rk/<id> stays in SAFETY). "
+                "Owner of this scoped ASVL key is unknown because GET /_admin/keys omits principal and scope (prefixes, expires_at_ms, and operations); "
+                "pass --pg-env or --owner to resolve ownership, and never issue an unscoped replacement."
             )
         elif owner_kind == "tenant_app_password":
             note = (
@@ -521,8 +548,18 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         )
         lines.extend(repl_lines)
         base_note = "Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with pre-change grants above."
-        if owner_kind == "scoped_tenant":
-            note = f"{base_note} Scoped ASVL keys carry prefix and expiry limits omitted by GET /_admin/keys; supply the original scope."
+        if owner_kind == "scoped_admin":
+            note = (
+                f"{base_note} Admin-owned scoped ASVL keys require manual recovery: management routes reject admin, "
+                "POST /_admin/keys is unscoped only, and GET /_admin/keys omits scope (prefixes, expires_at_ms, and operations)."
+            )
+        elif owner_kind == "scoped_tenant":
+            note = f"{base_note} Scoped ASVL keys carry scope (prefixes, expires_at_ms, and operations) omitted by GET /_admin/keys; supply the original scope."
+        elif owner_kind == "scoped_unknown":
+            note = (
+                f"{base_note} Owner of this scoped ASVL key is unknown because GET /_admin/keys omits principal and scope "
+                "(prefixes, expires_at_ms, and operations); pass --pg-env or --owner to resolve ownership."
+            )
         elif owner_kind == "tenant_app_password":
             note = (
                 f"{base_note} Key belonged to tenant {principal} as an APVL app_password; "
@@ -642,7 +679,26 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
             raise OpsRefusal(f"assign refused (HTTP 409): {resp.text()[:400]}")
         if resp.status != 200:
             raise OpsFailure(f"POST {path} returned HTTP {resp.status}: {resp.text()[:240]}")
-        payload = resp.json()
+        try:
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise OpsFailure(
+                    f"POST {path} returned unexpected JSON {type(payload).__name__}; expected JSON object"
+                )
+        except OpsFailure:
+            ctx.setdefault("_actions", []).append(
+                ActionRecord(
+                    f"POST {path}",
+                    True,
+                    "HTTP 200 received with unexpected response body; inspect server state and restore saved_grants if move committed",
+                    data={
+                        "request": body,
+                        "saved_grants": ctx.get("saved_grants", []),
+                        "saved_internal_grants": ctx.get("saved_internal_grants", []),
+                    },
+                )
+            )
+            raise
         ctx["response"] = payload
         return [
             ActionRecord(
@@ -660,7 +716,16 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
     def post_check(ctx: dict) -> list[CheckResult]:
         client: AdminClient = ctx["client"]
         status = client.get_status()
-        resp = ctx.get("response") or {}
+        resp = ctx.get("response")
+        if not isinstance(resp, dict):
+            return [
+                CheckResult("response_is_object", False, f"unexpected response type={type(resp).__name__}"),
+                CheckResult(
+                    "stamp_still_level",
+                    not status.get("catalogue_rolled_back"),
+                    f"catalogue_rolled_back={status.get('catalogue_rolled_back')}",
+                ),
+            ]
         return [
             CheckResult("tenant_matched", resp.get("tenant") == args.tenant, f"tenant={resp.get('tenant')}"),
             CheckResult(
