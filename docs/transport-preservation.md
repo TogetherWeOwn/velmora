@@ -35,7 +35,7 @@ All hashes below are SHA-256 of file bytes, not Git object hashes.
 | `velmora/tests/fixtures/peer_tls/ca.der` | `bbfb04f3867caca38b21d157fe6fe8a084068909e94b2b21b38f540dd6451eeb` | Byte-identical |
 | `velmora/tests/fixtures/peer_tls/server-key.der` | `080982fbd94977236b37188850c5d04d95bd443fc816d544942e8d80cf0e0673` | Byte-identical public test key |
 | `velmora/tests/fixtures/peer_tls/server.der` | `f4489c01b2d72fa50cc96fed7d45cf0a062c489e13eab4d79ed626af50efccb5` | Byte-identical |
-| `velmora-ssrf-guard/Cargo.toml` | `bc6dffb2e067ad8520c4e0bcf2bb42e2a8309d1c447bc5d5b04271721c2f9f08` | Source (SHA-256 `eee57918a82fb4a62df6f0be5956114eaa068858523f3ffb855f6d83d5501361`) plus `[lints] workspace = true` only |
+| `velmora-ssrf-guard/Cargo.toml` | `bc6dffb2e067ad8520c4e0bcf2bb42e2a8309d1c447bc5d5b04271721c2f9f08` | Package/library name and repository URL changes from source (`8cf0944c65f87a04229fd8c34a90d0a8debe4042957a7f596a37cd5163209a86`, pre-lint destination SHA-256 `eee57918a82fb4a62df6f0be5956114eaa068858523f3ffb855f6d83d5501361`), plus `[lints] workspace = true` only |
 
 The source `peer_tls.rs` hash is
 `c53e18716d67424be5c5f6315ded6a8a2aa6c5f18cffb456f53676ee3875a0c0`;
