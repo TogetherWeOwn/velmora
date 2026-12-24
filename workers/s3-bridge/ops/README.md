@@ -315,12 +315,14 @@ A remote run of `e2e/slice.sh` revokes the keys it made when it exits.
 An export, or a Time Travel point, from before a revocation still holds
 the key's row. The first call of a replay (`since_ms`) deletes every key
 that has a `m/rk/` record before it replays anything. Until then, while
-`MAINTENANCE = "restore"`, every request also checks the key against
-its `m/rk/` record (one `SAFETY` lookup per request, in that mode only),
-so a key revoked after the export stays refused although maintenance
-serves reads. Keep maintenance on until the replay has ended (Restore,
-step 6): with maintenance off, only the replay's first call deletes such
-a key, so that call is never skipped. A revocation record is never deleted: every later
+`MAINTENANCE = "restore"` or the catalogue is closed for a replay
+(Restore, step 2), every request also checks the key against its `m/rk/`
+record (one `SAFETY` lookup per request, only then), so a key revoked
+after the export stays refused although reads are served, also when
+maintenance is switched off too early. A copy that was not closed has no
+such protection with maintenance off: never skip the last command of
+step 2, and keep maintenance on until the replay has ended (Restore,
+step 6). A revocation record is never deleted: every later
 replay deletes that id again. The ids the Worker mints are random, so a
 new key does not get the id of a revoked one.
 

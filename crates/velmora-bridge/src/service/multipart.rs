@@ -455,23 +455,23 @@ where
             .as_deref()
             .filter(|key| with_status && !key.is_empty())
             .zip(upload_id(&target).ok());
-        let (found, flag) = match asked {
+        let found = match asked {
             Some((key, id)) => {
-                let (found, flag, status) = bridge
+                let (found, status) = bridge
                     .catalog
                     .part_authority(&akid, &target.bucket, key, &id)
                     .await
                     .inspect_err(observed.on_error(Stage::Auth))?;
                 upload_status = status;
-                (found, flag)
+                found
             }
             None => bridge
                 .catalog
-                .write_authority(&akid, &target.bucket)
+                .authority(&akid, &target.bucket)
                 .await
                 .inspect_err(observed.on_error(Stage::Auth))?,
         };
-        replaying = Some(flag);
+        replaying = Some(found.replaying);
         if let Some(row) = found
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
