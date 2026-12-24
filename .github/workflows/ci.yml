@@ -1,3 +1,5 @@
+# Control for #574. Never merged. A dispatch of this branch takes the path filter of a
+# pull request, and its last commit touches bridge paths alone.
 name: CI
 
 on:
@@ -126,7 +128,7 @@ jobs:
           fi
       - id: filter
         env:
-          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_NAME: pull_request
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -847,7 +849,7 @@ jobs:
   worker-e2e:
     name: worker e2e (wrangler dev, ${{ matrix.leg }})
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.bridge == 'true'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -1007,8 +1009,8 @@ jobs:
                   changes: "success",
                   lint: "success",
                   "worker-e2e": (if $event == "pull_request" then "skipped" else "success" end),
-                  "public-pr-security": (if $event == "pull_request" then "success" else "skipped" end),
-                  "diff-rules": (if $event == "pull_request" then "success" else "skipped" end)
+                  "public-pr-security": "skipped",
+                  "diff-rules": "skipped"
                 };
                 reduce $group.value[] as $job (.;
                   .[$job] = (if $areas[$group.key] == "true" then "success" else "skipped" end)
@@ -1022,7 +1024,7 @@ jobs:
           echo "Check: all required jobs passed"
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_NAME: pull_request
           AREA_FLAGS: ${{ toJSON(needs.changes.outputs) }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ !cancelled() }}
