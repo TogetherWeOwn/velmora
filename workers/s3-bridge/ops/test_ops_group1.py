@@ -90,7 +90,7 @@ class StandInState:
 
 def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
         def _send(self, code: int, body: bytes | str | dict, headers: dict[str, str] | None = None) -> None:
@@ -244,8 +244,7 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
-    host, port = srv.server_address
-    return srv, f"http://{host}:{port}"
+    return srv, f"http://127.0.0.1:{srv.server_port}"
 
 
 class Group1OpsTest(unittest.TestCase):
@@ -588,7 +587,7 @@ class Group1OpsTest(unittest.TestCase):
                 hits: dict[str, int] = {}
 
                 class LossyH(BaseHTTPRequestHandler):
-                    def log_message(self, *a):
+                    def log_message(self, format: str, *args: object) -> None:
                         pass
 
                     def _go(self):
@@ -652,7 +651,7 @@ class Group1OpsTest(unittest.TestCase):
                 ("malformed_json", b'not-json'),
             ):
                 class BadAssignH(BaseHTTPRequestHandler):
-                    def log_message(self, *a):
+                    def log_message(self, format: str, *args: object) -> None:
                         pass
 
                     def _go(self):
@@ -1499,6 +1498,166 @@ class Group1OpsTest(unittest.TestCase):
         floor_check = next(c for c in rep["pre_checks"] if c["name"] == "floor_version_found")
         self.assertEqual(floor_check["data"]["safe_count"], 2)
 
+        # File input accepts valid envelope objects and rejects malformed envelopes, items, ids, and annotations.
+        env_versions_f = self.tmp / "versions_env.json"
+        env_versions_f.write_text(
+            json.dumps({"success": True, "result": {"items": [{"id": "v-env", "annotations": {"workers/message": f"ci 2.1 {c2}"}}]}}),
+            encoding="utf-8",
+        )
+        rc_env, rep_env = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(env_versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_env, 0)
+        self.assertEqual(rep_env["actions"][0]["data"]["id"], "v-env")
+        for f_label, bad_file_payload in (
+            ("file_string", "not-an-array-or-object"),
+            ("file_empty_obj", {}),
+            ("file_result_null", {"result": None}),
+            ("file_items_null", {"result": {"items": None}}),
+            ("file_item_non_dict", [1]),
+            ("file_missing_id", [{"annotations": {"workers/message": f"ci 2.1 {c2}"}}]),
+            ("file_empty_id", [{"id": "   ", "annotations": {"workers/message": f"ci 2.1 {c2}"}}]),
+            ("file_bad_annotations", [{"id": "v1", "annotations": ["bad"]}]),
+            ("file_bad_message_type", [{"id": "v1", "annotations": {"workers/message": 42}}]),
+        ):
+            bf = self.tmp / f"{f_label}.json"
+            bf.write_text(json.dumps(bad_file_payload), encoding="utf-8")
+            p_bf = subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_deploy.py"),
+                    "rollback-floor",
+                    "--repo",
+                    str(repo),
+                    "--floor-commit",
+                    c2,
+                    "--versions-json",
+                    str(bf),
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_bf.returncode, 2, f_label)
+            self.assertEqual(p_bf.stderr, "", f_label)
+            rep_bf = json.loads(p_bf.stdout)
+            self.assertFalse(rep_bf["ok"], f_label)
+            self.assertNotIn("wrangler rollback", rep_bf["rollback"]["command"], f_label)
+
+        # Loopback Cloudflare versions API pagination: valid 2nd page, valid empty 2nd page, and malformed 2nd pages.
+        page1_items = [
+            {"id": f"n{i}", "annotations": {"workers/message": f"ci {200 - i}.1 {c2}"}}
+            for i in range(50)
+        ]
+
+        def _run_api_floor(page2_payload: object) -> subprocess.CompletedProcess[str]:
+            class CfApiH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    page_num = qs.get("page", ["1"])[0]
+                    body = {"success": True, "result": {"items": page1_items}} if page_num == "1" else page2_payload
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            cf_srv = ThreadingHTTPServer(("127.0.0.1", 0), CfApiH)
+            threading.Thread(target=cf_srv.serve_forever, daemon=True).start()
+            self.addCleanup(cf_srv.server_close)
+            self.addCleanup(cf_srv.shutdown)
+            return subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_deploy.py"),
+                    "rollback-floor",
+                    "--repo",
+                    str(repo),
+                    "--floor-commit",
+                    c2,
+                    "--cf-api-base",
+                    f"http://127.0.0.1:{cf_srv.server_port}",
+                    "--cf-token-file",
+                    str(self.tok),
+                    "--account-id",
+                    "acct-test",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Valid 2nd page with older safe v1 beats n49 from page 1.
+        p_v2 = _run_api_floor({"success": True, "result": {"items": [{"id": "v1", "annotations": {"workers/message": f"ci 10.1 {c2}"}}]}})
+        self.assertEqual(p_v2.returncode, 0)
+        self.assertEqual(p_v2.stderr, "")
+        rep_v2 = json.loads(p_v2.stdout)
+        self.assertTrue(rep_v2["ok"])
+        self.assertEqual(rep_v2["actions"][0]["data"]["id"], "v1")
+        self.assertIn("wrangler rollback v1", rep_v2["rollback"]["command"])
+
+        # Valid empty 2nd page stops cleanly and picks n49.
+        for empty_lbl, empty_p2 in (
+            ("empty_envelope", {"result": {"items": []}}),
+            ("empty_envelope_success", {"success": True, "result": {"items": []}}),
+        ):
+            p_emp = _run_api_floor(empty_p2)
+            self.assertEqual(p_emp.returncode, 0, empty_lbl)
+            self.assertEqual(p_emp.stderr, "", empty_lbl)
+            rep_emp = json.loads(p_emp.stdout)
+            self.assertTrue(rep_emp["ok"], empty_lbl)
+            self.assertEqual(rep_emp["actions"][0]["data"]["id"], "n49", empty_lbl)
+
+        # Malformed 2nd pages MUST fail nonzero with structured JSON and NO rollback recommendation (never silently return n49).
+        for bad_lbl, bad_p2 in (
+            ("p2_array", [1]),
+            ("p2_empty_obj", {}),
+            ("p2_missing_items", {"result": {}}),
+            ("p2_items_null", {"result": {"items": None}}),
+            ("p2_result_null", {"result": None}),
+            ("p2_result_list", {"result": []}),
+            ("p2_result_num", {"result": 123}),
+            ("p2_success_false", {"success": False, "result": {"items": []}}),
+            ("p2_item_int", {"result": {"items": [1]}}),
+            ("p2_item_missing_id", {"result": {"items": [{"annotations": {"workers/message": f"ci 10.1 {c2}"}}]}}),
+            ("p2_item_bad_annotations", {"result": {"items": [{"id": "v1", "annotations": [1]}]}}),
+            ("p2_item_bad_message", {"result": {"items": [{"id": "v1", "annotations": {"workers/message": 123}}]}}),
+        ):
+            p_bad2 = _run_api_floor(bad_p2)
+            self.assertEqual(p_bad2.returncode, 1, bad_lbl)
+            self.assertEqual(p_bad2.stderr, "", bad_lbl)
+            rep_bad2 = json.loads(p_bad2.stdout)
+            self.assertFalse(rep_bad2["ok"], bad_lbl)
+            self.assertNotIn("wrangler rollback", rep_bad2["rollback"]["command"], bad_lbl)
+
         # probe-s3-hosts customer sandbox header checks (pass and fail) via patched AdminClient.request.
         def _fake_probe_req(_self, _method, url, **_kw):
             if url.endswith("/sandbox.html"):
@@ -1607,6 +1766,51 @@ class Group1OpsTest(unittest.TestCase):
         )
         self.assertEqual(rc_cut, 0)
         self.assertNotIn("AIVLinternal02", self.state.keys)
+
+        # probe-mgmt rejects non-object JSON 200 on authenticated /v1/readiness without crashing.
+        class BadReadyH(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.headers.get("Authorization"):
+                    raw = b"[1]"
+                    self.send_response(200)
+                else:
+                    raw = b'{"error":"unauthenticated"}'
+                    self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        br_srv = ThreadingHTTPServer(("127.0.0.1", 0), BadReadyH)
+        threading.Thread(target=br_srv.serve_forever, daemon=True).start()
+        self.addCleanup(br_srv.server_close)
+        self.addCleanup(br_srv.shutdown)
+        p_br = subprocess.run(
+            [
+                PYTHON,
+                "-I",
+                str(OPS_DIR / "ops_deploy.py"),
+                "probe-mgmt",
+                "--mgmt-base-url",
+                f"http://127.0.0.1:{br_srv.server_port}",
+                "--standard-token-file",
+                str(self.tok),
+                "--confirmed-token-file",
+                str(self.tok),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_br.returncode, 2)
+        self.assertEqual(p_br.stderr, "")
+        rep_br = json.loads(p_br.stdout)
+        self.assertFalse(rep_br["ok"])
+        self.assertIn("readiness_standard_200", rep_br["error"])
+        self.assertIn("readiness_confirmed_200", rep_br["error"])
 
     @unittest.skipUnless(
         os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
