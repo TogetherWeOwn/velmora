@@ -293,6 +293,63 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("AKVLminted001", self.state.keys)
 
+    def test_printed_way_back_restores_what_was_there(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        self.state.keys["AKVLmix"] = {
+            "access_key_id": "AKVLmix",
+            "kind": "s3",
+            "grants": [{"bucket": "app", "perm": "rw"}, {"bucket": "billing", "perm": "ro"}],
+        }
+        with self.subTest("assign-tenant names the grants to restore"):
+            rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "billing"])
+            self.assertEqual(rc, 0)
+            self.assertIn("restore 1 recorded grant", rep["rollback"]["notes"])
+            self.assertIn("AKVLmix", json.dumps(rep))
+            self.assertEqual(
+                rep["actions"][0]["data"]["saved_grants"],
+                [{"key_id": "AKVLmix", "bucket": "billing", "perm": "ro"}],
+            )
+        with self.subTest("revoke-key does not widen billing"):
+            rc, rep = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLmix"])
+            self.assertEqual(rc, 0)
+            cmd = rep["rollback"]["command"]
+            self.assertNotRegex(cmd, r"--bucket billing.*--perm rw")
+            lines = cmd.splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("--perm ro", lines[0])
+            self.assertIn("--bucket app --perm rw", lines[1])
+            # Execute printed replacement flow and verify exact grants without widening.
+            repl_creds = self.tmp / "repl.env"
+            rc_m, rep_m = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "app", "--bucket", "billing", "--perm", "ro", "--kind", "s3", "--out-file", str(repl_creds)],
+            )
+            self.assertEqual(rc_m, 0)
+            new_id = rep_m["actions"][0]["data"]["access_key_id"]
+            rc_g, _ = _run_cli("ops_access.py", ["grant-key", *base, "--key-id", new_id, "--bucket", "app", "--perm", "rw"])
+            self.assertEqual(rc_g, 0)
+            grants = {g["bucket"]: g["perm"] for g in self.state.keys[new_id]["grants"]}
+            self.assertEqual(grants, {"app": "rw", "billing": "ro"})
+        with self.subTest("mint-key checks out-file before minting and app_password rollback works"):
+            before_keys = set(self.state.keys)
+            rc, _ = _run_cli("ops_access.py", ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(set(self.state.keys), before_keys)
+            missing_dir_file = self.tmp / "no_such_dir" / "creds.env"
+            rc, _ = _run_cli("ops_access.py", ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(missing_dir_file)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(set(self.state.keys), before_keys)
+            ap_creds = self.tmp / "ap.env"
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--kind", "app_password", "--out-file", str(ap_creds)],
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("--confirm-permanent", rep["rollback"]["command"])
+            ap_id = rep["actions"][0]["data"]["access_key_id"]
+            rc_rev, _ = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", ap_id, "--confirm-permanent"])
+            self.assertEqual(rc_rev, 0)
+
     def test_restore_commands_with_fake_psql_and_wrangler(self) -> None:
         pg_env = _write_0600(self.tmp / "pg.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
         fake_psql = self.tmp / "fake_psql.py"

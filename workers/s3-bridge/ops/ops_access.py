@@ -52,6 +52,24 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
             CheckResult("perm_valid", args.perm in ("ro", "rw"), f"perm={args.perm}"),
             CheckResult("kind_valid", args.kind in ("s3", "app_password"), f"kind={args.kind}"),
         ]
+        if not args.dry_run:
+            checks.append(
+                CheckResult(
+                    "out_file_required",
+                    bool(args.out_file),
+                    f"out_file={args.out_file}" if args.out_file else "--out-file required on apply so secret is not lost",
+                )
+            )
+        if args.out_file:
+            out_p = Path(args.out_file)
+            parent_ok = out_p.parent.is_dir() and not out_p.is_dir()
+            checks.append(
+                CheckResult(
+                    "out_file_path_ready",
+                    parent_ok,
+                    f"parent_dir={out_p.parent}" if parent_ok else f"parent directory missing or path is a dir: {out_p}",
+                )
+            )
         status = client.get_status()
         checks.extend(_check_mutable(status))
         return checks
@@ -92,10 +110,11 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         akid = ctx.get("minted_id", "<access_key_id>")
+        extra = " --confirm-permanent" if args.kind == "app_password" else ""
         return RollbackPlan(
             command=(
                 f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} --key-id {akid}"
+                f"--token-file {args.token_file} --key-id {akid}{extra}"
             ),
             notes="Revocation writes a permanent m/rk/ record and deletes the key.",
             automated=True,
@@ -164,13 +183,31 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         kind = before.get("kind", "s3")
         if grants:
             b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
-            perm = "rw" if any(g.get("perm") == "rw" for g in grants) else "ro"
+            rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
+            ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
+            # Mint mixed grants at ro first so no ro bucket is widened, then grant rw per bucket.
+            if rw_buckets and ro_buckets:
+                lines = [
+                    f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
+                    f"--token-file {args.token_file} {b_flags} --perm ro --kind {kind} --out-file <0600-creds-file>"
+                ]
+                for b in rw_buckets:
+                    lines.append(
+                        f"python3 ops/ops_access.py grant-key --base-url {args.base_url} "
+                        f"--token-file {args.token_file} --key-id <new-key-id> --bucket {b} --perm rw"
+                    )
+                cmd = "\n".join(lines)
+            else:
+                perm = "rw" if rw_buckets else "ro"
+                cmd = (
+                    f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
+                    f"--token-file {args.token_file} {b_flags} --perm {perm} --kind {kind} --out-file <0600-creds-file>"
+                )
+        else:
             cmd = (
                 f"python3 ops/ops_access.py mint-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} {b_flags} --perm {perm} --kind {kind}"
+                f"--token-file {args.token_file} --bucket <bucket> --perm ro --out-file <0600-creds-file>"
             )
-        else:
-            cmd = f"python3 ops/ops_access.py mint-key --base-url {args.base_url} --token-file {args.token_file} --bucket <bucket> --perm ro"
         return RollbackPlan(
             command=cmd,
             notes="Revocation is irreversible (m/rk/<id> stays in SAFETY); mint a replacement key to restore access.",
@@ -322,7 +359,14 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
             raise OpsFailure(f"POST {path} returned HTTP {resp.status}: {resp.text()[:240]}")
         payload = resp.json()
         ctx["response"] = payload
-        return [ActionRecord(f"POST {path}", True, f"assigned to {args.tenant}", data=payload)]
+        return [
+            ActionRecord(
+                f"POST {path}",
+                True,
+                f"assigned to {args.tenant}",
+                data={"response": payload, "saved_grants": ctx.get("saved_grants", [])},
+            )
+        ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
         status = client.get_status()
@@ -340,13 +384,24 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         b_flags = " ".join(f"--bucket {b}" for b in buckets)
         k_flags = " ".join(f"--key {k}" for k in keys_arg)
         prior = args.previous_owner or "admin"
-        cmd = (
-            f"python3 ops/ops_access.py assign-tenant --base-url {args.base_url} "
-            f"--token-file {args.token_file} --tenant {prior} {b_flags} {k_flags}"
-        ).strip()
+        lines = [
+            (
+                f"python3 ops/ops_access.py assign-tenant --base-url {args.base_url} "
+                f"--token-file {args.token_file} --tenant {prior} {b_flags} {k_flags}"
+            ).strip()
+        ]
         saved = ctx.get("saved_grants", [])
-        grant_note = f"Then restore {len(saved)} recorded grant(s) via ops_access.py grant-key."
-        return RollbackPlan(command=cmd, notes=grant_note, automated=False)
+        for g in saved:
+            lines.append(
+                f"python3 ops/ops_access.py grant-key --base-url {args.base_url} "
+                f"--token-file {args.token_file} --key-id {g['key_id']} --bucket {g['bucket']} --perm {g['perm']}"
+            )
+        if saved:
+            summary = ", ".join(f"{g['key_id']}:{g['bucket']}={g['perm']}" for g in saved)
+            grant_note = f"Then restore {len(saved)} recorded grant(s) via ops_access.py grant-key: {summary}."
+        else:
+            grant_note = "Then restore 0 recorded grant(s) via ops_access.py grant-key."
+        return RollbackPlan(command="\n".join(lines), notes=grant_note, automated=False)
 
     code, report = run_procedure(
         "ops_access.py assign-tenant",
