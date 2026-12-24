@@ -17,14 +17,31 @@ from ops_lib import (  # noqa: E402
     CheckResult,
     OpsFailure,
     OpsRefusal,
+    PsqlRunner,
     RollbackPlan,
     emit_report,
     read_secret_file,
     run_procedure,
+    sql_literal,
     write_private_file,
 )
 
 TENANT_RE = re.compile(r"^(?:admin|t_[0-9a-f]{16})$")
+
+
+def _resolve_key_owner(args: argparse.Namespace, key_id: str) -> str | None:
+    """Resolve key principal from an authoritative source (--owner or PostgreSQL access_keys)."""
+    if getattr(args, "owner", None):
+        return str(args.owner)
+    pg_env = getattr(args, "pg_env", None)
+    if pg_env:
+        psql = PsqlRunner(pg_env, psql_bin=getattr(args, "psql_bin", "psql"))
+        rows = psql.query_tsv(
+            f"SELECT principal FROM access_keys WHERE access_key_id = {sql_literal(key_id)};"
+        )
+        if rows and rows[0] and rows[0][0]:
+            return rows[0][0]
+    return None
 
 
 def _replacement_lines(
@@ -33,18 +50,19 @@ def _replacement_lines(
     grants: list[dict],
     kind: str,
     principal: str | None = None,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], str]:
+    grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
     # Admin mint only accepts admin-owned buckets; tenant-owned keys use the management plane.
     if principal and principal != "admin":
-        grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
         return [
             f"Issue replacement via management API POST /v1/tenants/{principal}/keys with grants [{grant_desc}] (admin mint-key rejects tenant-owned buckets)."
-        ], True
+        ], "tenant"
+    owner_kind = "admin" if principal == "admin" else "unknown"
     if not grants:
         return [
             f"python3 ops/ops_access.py mint-key --base-url {base_url} "
             f"--token-file {token_file} --bucket <bucket> --perm ro --out-file <0600-creds-file>"
-        ], False
+        ], owner_kind
     b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
     rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
     ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
@@ -58,12 +76,23 @@ def _replacement_lines(
                 f"python3 ops/ops_access.py grant-key --base-url {base_url} "
                 f"--token-file {token_file} --key-id <new-key-id> --bucket {b} --perm rw"
             )
-        return lines, False
+        return lines, owner_kind
     perm = "rw" if rw_buckets else "ro"
     return [
         f"python3 ops/ops_access.py mint-key --base-url {base_url} "
         f"--token-file {token_file} {b_flags} --perm {perm} --kind {kind} --out-file <0600-creds-file>"
-    ], False
+    ], owner_kind
+
+
+def _unknown_owner_note(grants: list[dict]) -> str:
+    grant_desc = ", ".join(f"{g['bucket']}:{g.get('perm', 'ro')}" for g in grants) or "<bucket>:ro"
+    return (
+        "Key owner is unknown because GET /_admin/keys omits principal: "
+        "for an admin-owned key run the ops_access.py mint-key command(s) above; "
+        "for a tenant-owned key (where admin mint-key fails with 409 CrossOwnerGrantRefused) "
+        f"replace via management API POST /v1/tenants/<tenant_id>/keys with grants [{grant_desc}], "
+        "or pass --pg-env or --owner to resolve ownership automatically."
+    )
 
 
 def _client(args: argparse.Namespace) -> AdminClient:
@@ -118,6 +147,7 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
             )
         status = client.get_status()
         checks.extend(_check_mutable(status))
+        ctx["keys_before"] = {k["access_key_id"] for k in client.list_all_keys()}
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -125,7 +155,48 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         body = {"buckets": buckets, "perm": args.perm, "kind": args.kind}
         if dry_run:
             return [ActionRecord("POST /_admin/keys", False, "planned key mint", data=body)]
-        resp = client.request("POST", "/_admin/keys", json_body=body)
+        try:
+            resp = client.request("POST", "/_admin/keys", json_body=body)
+        except OpsFailure as exc:
+            added_ids: list[str] = []
+            try:
+                after_keys = client.list_all_keys()
+                before_ids = ctx.get("keys_before") or set()
+                added = [k for k in after_keys if k.get("access_key_id") not in before_ids]
+                added_ids = [str(k["access_key_id"]) for k in added if k.get("access_key_id")]
+                expected = {(b, args.perm) for b in buckets}
+                matching = [
+                    str(k["access_key_id"])
+                    for k in added
+                    if k.get("kind", "s3") == args.kind
+                    and {(g.get("bucket"), g.get("perm")) for g in k.get("grants", [])} == expected
+                ]
+                if len(matching) == 1:
+                    ctx["minted_id"] = matching[0]
+                elif len(added_ids) == 1:
+                    ctx["minted_id"] = added_ids[0]
+            except OpsFailure:
+                added_ids = []
+            if added_ids:
+                ctx.setdefault("_actions", []).append(
+                    ActionRecord(
+                        "POST /_admin/keys",
+                        False,
+                        f"mint answer lost; observed new live key(s): {', '.join(added_ids)}",
+                        data={"observed_new_keys": added_ids, "secret_written_to": "not_written"},
+                    )
+                )
+                raise OpsFailure(
+                    f"{exc}; observed new live key(s) {', '.join(added_ids)} with uncaptured secret, revoke using rollback.command"
+                ) from exc
+            ctx.setdefault("_actions", []).append(
+                ActionRecord(
+                    "POST /_admin/keys",
+                    False,
+                    "mint answer lost; inspect GET /_admin/keys before retrying to verify no live key was left behind",
+                )
+            )
+            raise
         if resp.status not in (200, 201):
             raise OpsFailure(f"POST /_admin/keys returned HTTP {resp.status}: {resp.text()[:240]}")
         payload = resp.json()
@@ -222,17 +293,21 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         client = _client(args)
         ctx["client"] = client
+        checks: list[CheckResult] = []
+        if args.owner is not None:
+            checks.append(CheckResult("owner_valid", bool(TENANT_RE.match(args.owner)), f"owner={args.owner}"))
         keys = client.list_all_keys()
         found = next((k for k in keys if k.get("access_key_id") == args.key_id), None)
         ctx["key_before"] = found
-        checks = [
+        ctx["key_owner"] = _resolve_key_owner(args, args.key_id) if found else None
+        checks.append(
             CheckResult(
                 "key_exists",
                 found is not None,
                 f"key {args.key_id} present" if found else f"key {args.key_id} not found",
                 data=found,
             )
-        ]
+        )
         # App password 500s on rollback require rolling forward, not revoking.
         if found and found.get("kind") == "app_password" and not args.dry_run:
             checks.append(
@@ -270,13 +345,14 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         before = ctx.get("key_before") or {}
         grants = before.get("grants") or []
         kind = before.get("kind", "s3")
-        principal = before.get("principal") or before.get("tenant")
-        lines, is_tenant = _replacement_lines(args.base_url, args.token_file, grants, kind, principal)
-        note = (
-            f"Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to tenant {principal}, so mint the replacement via the management plane."
-            if is_tenant
-            else "Revocation is irreversible (m/rk/<id> stays in SAFETY); mint a replacement key to restore access."
-        )
+        principal = ctx.get("key_owner")
+        lines, owner_kind = _replacement_lines(args.base_url, args.token_file, grants, kind, principal)
+        if owner_kind == "tenant":
+            note = f"Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to tenant {principal}, so mint the replacement via the management plane."
+        elif owner_kind == "admin":
+            note = "Revocation is irreversible (m/rk/<id> stays in SAFETY); key belonged to admin, mint a replacement key to restore access."
+        else:
+            note = f"Revocation is irreversible (m/rk/<id> stays in SAFETY). {_unknown_owner_note(grants)}"
         return RollbackPlan(command="\n".join(lines), notes=note, automated=False)
 
     code, report = run_procedure(
@@ -298,10 +374,13 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
             CheckResult("perm_valid", args.perm in ("ro", "rw"), f"perm={args.perm}"),
             CheckResult("not_internal_key", not args.key_id.startswith("AIVL"), f"key_id={args.key_id}"),
         ]
+        if args.owner is not None:
+            checks.append(CheckResult("owner_valid", bool(TENANT_RE.match(args.owner)), f"owner={args.owner}"))
         checks.extend(_check_mutable(client.get_status()))
         keys = client.list_all_keys()
         found = next((k for k in keys if k.get("access_key_id") == args.key_id), None)
         ctx["key_before"] = found
+        ctx["key_owner"] = _resolve_key_owner(args, args.key_id) if found else None
         checks.append(CheckResult("key_exists", found is not None, f"key_id={args.key_id}"))
         if found:
             existing = next((g for g in found.get("grants", []) if g.get("bucket") == args.bucket), None)
@@ -349,18 +428,25 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
     def rollback_builder(ctx: dict) -> RollbackPlan:
         before = ctx.get("key_before") or {}
         kind = before.get("kind", "s3")
-        principal = before.get("principal") or before.get("tenant")
+        principal = ctx.get("key_owner")
         pre_grants = before.get("grants") or []
         extra = " --confirm-permanent" if kind == "app_password" else ""
         lines = [
             f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
             f"--token-file {args.token_file} --key-id {args.key_id}{extra}"
         ]
-        repl_lines, _ = _replacement_lines(args.base_url, args.token_file, pre_grants, kind, principal)
+        repl_lines, owner_kind = _replacement_lines(args.base_url, args.token_file, pre_grants, kind, principal)
         lines.extend(repl_lines)
+        base_note = "Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with pre-change grants above."
+        if owner_kind == "unknown":
+            note = f"{base_note} {_unknown_owner_note(pre_grants)}"
+        elif owner_kind == "tenant":
+            note = f"{base_note} Key belonged to tenant {principal}, so mint the replacement via the management plane."
+        else:
+            note = base_note
         return RollbackPlan(
             command="\n".join(lines),
-            notes="Single-grant DELETE is 405 and rw->ro narrowing is 409; revoke and re-mint with pre-change grants above.",
+            notes=note,
             automated=False,
         )
 
@@ -446,7 +532,22 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                     },
                 )
             ]
-        resp = client.request("POST", path, json_body=body, retry_statuses=(500, 503))
+        try:
+            resp = client.request("POST", path, json_body=body, retry_statuses=(500, 503))
+        except OpsFailure:
+            ctx.setdefault("_actions", []).append(
+                ActionRecord(
+                    f"POST {path}",
+                    False,
+                    "assignment answer lost or failed; inspect server state and restore saved_grants if move committed",
+                    data={
+                        "request": body,
+                        "saved_grants": ctx.get("saved_grants", []),
+                        "saved_internal_grants": ctx.get("saved_internal_grants", []),
+                    },
+                )
+            )
+            raise
         if resp.status == 409:
             raise OpsRefusal(f"assign refused (HTTP 409): {resp.text()[:400]}")
         if resp.status != 200:
@@ -539,6 +640,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp)
     sp.add_argument("--key-id", required=True)
     sp.add_argument("--confirm-permanent", action="store_true")
+    sp.add_argument("--owner", help="Optional known key principal (admin or t_<16 hex>) for exact replacement route.")
+    sp.add_argument("--pg-env", help="Optional 0600 PostgreSQL env file to read access_keys.principal.")
+    sp.add_argument("--psql-bin", default="psql")
     sp.set_defaults(func=cmd_revoke_key)
 
     sp = sub.add_parser("grant-key", help="Grant or widen a key's permission on a same-owner bucket.")
@@ -546,6 +650,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--key-id", required=True)
     sp.add_argument("--bucket", required=True)
     sp.add_argument("--perm", choices=("ro", "rw"), required=True)
+    sp.add_argument("--owner", help="Optional known key principal (admin or t_<16 hex>) for exact replacement route.")
+    sp.add_argument("--pg-env", help="Optional 0600 PostgreSQL env file to read access_keys.principal.")
+    sp.add_argument("--psql-bin", default="psql")
     sp.set_defaults(func=cmd_grant_key)
 
     sp = sub.add_parser("assign-tenant", help="Move 1-32 buckets and/or keys to an active tenant or admin.")
