@@ -1,0 +1,429 @@
+"""Shared self-checking procedure engine for Velmora S3 bridge operations."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import datetime
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_REFUSED = 2
+
+SAFE_INT_MAX = 2**53 - 1
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+class OpsRefusal(Exception):
+    """Raised when a precondition fails closed before any mutation."""
+
+
+class OpsFailure(Exception):
+    """Raised when an action or post-check fails."""
+
+
+@dataclass
+class CheckResult:
+    name: str
+    ok: bool
+    detail: str
+    data: dict | None = None
+
+
+@dataclass
+class ActionRecord:
+    action: str
+    applied: bool
+    detail: str
+    data: dict | None = None
+
+
+@dataclass
+class RollbackPlan:
+    command: str
+    notes: str = ""
+    automated: bool = False
+
+
+@dataclass
+class StepReport:
+    command: str
+    mode: str
+    ok: bool
+    pre_checks: list[CheckResult] = field(default_factory=list)
+    actions: list[ActionRecord] = field(default_factory=list)
+    post_checks: list[CheckResult] = field(default_factory=list)
+    rollback: RollbackPlan = field(default_factory=lambda: RollbackPlan(command=""))
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def read_secret_file(path: str | Path, *, label: str = "secret file") -> str:
+    p = Path(path)
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        raise OpsRefusal(f"{label} unreadable: {exc.strerror}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise OpsRefusal(f"{label} must be a regular file, not a symlink or directory")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        raise OpsRefusal(f"{label} must have mode 0600")
+    val = p.read_text(encoding="utf-8").strip()
+    if not val:
+        raise OpsRefusal(f"{label} is empty")
+    return val
+
+
+def parse_env_file(path: str | Path, *, label: str = "env file") -> dict[str, str]:
+    raw = read_secret_file(path, label=label)
+    env: dict[str, str] = {}
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "=" not in s:
+            raise OpsRefusal(f"{label} line {lineno} is not KEY=VALUE")
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if not KEY_RE.match(k):
+            raise OpsRefusal(f"{label} line {lineno} has invalid variable name")
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k] = v
+    return env
+
+
+def write_private_file(path: str | Path, content: str) -> None:
+    p = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(p, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def sql_literal(val: str) -> str:
+    if "\x00" in val:
+        raise OpsRefusal("SQL string literal contains NUL byte")
+    return "'" + val.replace("'", "''") + "'"
+
+
+def read_s3_creds(path: str | Path) -> tuple[str, str]:
+    env = parse_env_file(path, label="S3 credentials file")
+    kid = env.get("ACCESS_KEY_ID") or env.get("AWS_ACCESS_KEY_ID") or ""
+    sec = env.get("SECRET_ACCESS_KEY") or env.get("AWS_SECRET_ACCESS_KEY") or ""
+    if not kid or not sec:
+        raise OpsRefusal("S3 credentials file must set ACCESS_KEY_ID and SECRET_ACCESS_KEY")
+    return kid, sec
+
+
+def sign_s3_headers(
+    method: str,
+    url: str,
+    body: bytes,
+    key_id: str,
+    secret: str,
+    *,
+    region: str = "auto",
+    extra: dict[str, str] | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc
+    path = urllib.parse.quote(parsed.path or "/", safe="/-_.~")
+    q_pairs = sorted(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    canon_query = "&".join(
+        f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}" for k, v in q_pairs
+    )
+    payload_hash = hashlib.sha256(body).hexdigest()
+    ts = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    day = ts[:8]
+    headers = {"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": ts}
+    for k, v in (extra or {}).items():
+        headers[k.lower()] = v
+    names = sorted(headers)
+    canon_headers = "".join(f"{n}:{headers[n].strip()}\n" for n in names)
+    signed = ";".join(names)
+    canonical = "\n".join([method, path, canon_query, canon_headers, signed, payload_hash])
+    scope = f"{day}/{region}/s3/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", ts, scope, hashlib.sha256(canonical.encode("utf-8")).hexdigest()])
+    derived = ("AWS4" + secret).encode("utf-8")
+    for part in (day, region, "s3", "aws4_request"):
+        derived = hmac.new(derived, part.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(derived, to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    out = {k: v for k, v in headers.items() if k != "host"}
+    out["Authorization"] = f"AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    return out
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+    def json(self) -> object:
+        return json.loads(self.text())
+
+
+class AdminClient:
+    """Minimal stdlib HTTP client for Velmora /_admin/*, /v1/*, and S3 endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        *,
+        timeout: float = 30.0,
+        retry_delay_s: float = 1.0,
+        max_retries: int = 3,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+        self.retry_delay_s = retry_delay_s
+        self.max_retries = max_retries
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: object | None = None,
+        raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        retry_statuses: tuple[int, ...] = (),
+    ) -> HttpResponse:
+        url = path if path.startswith(("http://", "https://")) else f"{self.base_url}{path}"
+        req_headers: dict[str, str] = {}
+        if self.token is not None:
+            req_headers["Authorization"] = f"Bearer {self.token}"
+        data: bytes | None = raw_body
+        if json_body is not None:
+            data = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        if headers:
+            req_headers.update(headers)
+
+        attempts = self.max_retries + 1 if retry_statuses else 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return HttpResponse(
+                        status=resp.status,
+                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        body=resp.read(),
+                    )
+            except urllib.error.HTTPError as exc:
+                body = exc.read()
+                resp = HttpResponse(
+                    status=exc.code,
+                    headers={k.lower(): v for k, v in exc.headers.items()},
+                    body=body,
+                )
+                if exc.code in retry_statuses and attempt + 1 < attempts:
+                    if self.retry_delay_s > 0:
+                        time.sleep(self.retry_delay_s)
+                    continue
+                return resp
+            except urllib.error.URLError as exc:
+                last_exc = exc
+                if retry_statuses and attempt + 1 < attempts:
+                    if self.retry_delay_s > 0:
+                        time.sleep(self.retry_delay_s)
+                    continue
+                raise OpsFailure(f"HTTP {method} {path} transport error: {exc.reason}") from exc
+        raise OpsFailure(f"HTTP {method} {path} failed after retries: {last_exc}")
+
+    def get_json(self, path: str, *, expected: tuple[int, ...] = (200,)) -> tuple[int, object]:
+        resp = self.request("GET", path)
+        if resp.status not in expected:
+            raise OpsFailure(f"GET {path} returned HTTP {resp.status}: {resp.text()[:240]}")
+        return resp.status, resp.json()
+
+    def get_status(self) -> dict:
+        _, payload = self.get_json("/_admin/status")
+        if not isinstance(payload, dict):
+            raise OpsFailure("GET /_admin/status returned non-object JSON")
+        return payload
+
+    def list_all_keys(self) -> list[dict]:
+        keys: list[dict] = []
+        after: str | None = None
+        seen: set[str] = set()
+        while True:
+            path = "/_admin/keys"
+            if after:
+                path += "?" + urllib.parse.urlencode({"after": after})
+            _, payload = self.get_json(path)
+            if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+                raise OpsFailure("GET /_admin/keys returned unexpected payload")
+            for item in payload["keys"]:
+                keys.append(item)
+            nxt = payload.get("next")
+            if not nxt:
+                break
+            if nxt in seen:
+                raise OpsFailure("GET /_admin/keys pagination cursor repeated")
+            seen.add(nxt)
+            after = str(nxt)
+        return keys
+
+
+class PsqlRunner:
+    """Runs PostgreSQL queries via psql with credentials kept strictly in env."""
+
+    def __init__(self, pg_env_file: str | Path, *, psql_bin: str = "psql") -> None:
+        self.env_vars = parse_env_file(pg_env_file, label="pg env file")
+        self.psql_bin = psql_bin
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+        env.update(self.env_vars)
+        return env
+
+    def query_tsv(self, sql: str) -> list[list[str]]:
+        proc = subprocess.run(
+            [self.psql_bin, "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            env=self._subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise OpsFailure(f"psql exited {proc.returncode}: {proc.stderr.strip()[:240]}")
+        rows: list[list[str]] = []
+        for line in proc.stdout.splitlines():
+            if line == "":
+                continue
+            rows.append(line.split("\t"))
+        return rows
+
+    def query_json_rows(self, sql: str) -> list[dict]:
+        wrapped = (
+            "SELECT COALESCE(json_agg(t), '[]'::json)::text "
+            f"FROM ({sql.rstrip().rstrip(';')}) AS t;"
+        )
+        proc = subprocess.run(
+            [self.psql_bin, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", wrapped],
+            env=self._subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise OpsFailure(f"psql exited {proc.returncode}: {proc.stderr.strip()[:240]}")
+        text = proc.stdout.strip() or "[]"
+        data = json.loads(text)
+        if not isinstance(data, list):
+            raise OpsFailure("psql json_agg did not return a JSON array")
+        return data
+
+    def execute(self, sql: str) -> str:
+        proc = subprocess.run(
+            [self.psql_bin, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            env=self._subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise OpsFailure(f"psql execute exited {proc.returncode}: {proc.stderr.strip()[:240]}")
+        return proc.stdout.strip()
+
+
+def run_procedure(
+    command: str,
+    *,
+    dry_run: bool,
+    pre_check,
+    apply_fn,
+    post_check,
+    rollback_builder,
+    mode_label: str | None = None,
+) -> tuple[int, StepReport]:
+    mode = mode_label or ("dry-run" if dry_run else "apply")
+    report = StepReport(command=command, mode=mode, ok=False)
+    ctx: dict = {}
+    try:
+        checks = pre_check(ctx)
+        report.pre_checks.extend(checks)
+        report.rollback = rollback_builder(ctx)
+        failed = [c for c in checks if not c.ok]
+        if failed:
+            report.error = "; ".join(f"{c.name}: {c.detail}" for c in failed)
+            return EXIT_REFUSED, report
+    except OpsRefusal as exc:
+        report.pre_checks.append(CheckResult("precondition", False, str(exc)))
+        report.rollback = rollback_builder(ctx)
+        report.error = str(exc)
+        return EXIT_REFUSED, report
+    except OpsFailure as exc:
+        report.pre_checks.append(CheckResult("precondition", False, str(exc)))
+        report.rollback = rollback_builder(ctx)
+        report.error = str(exc)
+        return EXIT_FAILED, report
+
+    if dry_run:
+        actions = apply_fn(ctx, True)
+        report.actions.extend(actions)
+        report.rollback = rollback_builder(ctx)
+        report.ok = True
+        return EXIT_OK, report
+
+    try:
+        actions = apply_fn(ctx, False)
+        report.actions.extend(actions)
+        report.rollback = rollback_builder(ctx)
+        posts = post_check(ctx)
+        report.post_checks.extend(posts)
+        failed_post = [c for c in posts if not c.ok]
+        if failed_post:
+            report.error = "; ".join(f"{c.name}: {c.detail}" for c in failed_post)
+            return EXIT_FAILED, report
+        report.ok = True
+        return EXIT_OK, report
+    except OpsRefusal as exc:
+        report.error = str(exc)
+        report.rollback = rollback_builder(ctx)
+        return EXIT_REFUSED, report
+    except OpsFailure as exc:
+        report.error = str(exc)
+        report.rollback = rollback_builder(ctx)
+        return EXIT_FAILED, report
+
+
+def emit_report(code: int, report: StepReport) -> int:
+    json.dump(report.to_dict(), sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return code

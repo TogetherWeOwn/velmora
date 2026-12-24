@@ -1,0 +1,627 @@
+{
+  "source_file": "workers/s3-bridge/ops/README.md",
+  "source_bytes": 297658,
+  "source_lines": 4373,
+  "sections": [
+    {
+      "heading": "# Catalogue recovery",
+      "lines": "1-43",
+      "bytes": 2213,
+      "classes": ["fact", "history"],
+      "disposition": "generated-facts",
+      "command": "ops/generate_facts.py",
+      "group": "group1",
+      "reason": "Recovery record prefixes and tables are generated from recovery.rs and pg/*.sql; D1-primary wording is history."
+    },
+    {
+      "heading": "## What a restore gives back",
+      "lines": "44-242",
+      "bytes": 13235,
+      "classes": ["fact", "procedure", "decision", "history"],
+      "disposition": "command+decision",
+      "command": "ops/ops_restore.py diff-damaged-unpublished; ops/ops_restore.py resolve-other-bucket",
+      "group": "group1",
+      "reason": "Replay report remediation mapped to ops_restore.py; pre-0007_key_floors history dropped; bucket-ownership and engineering escalation decisions stay short."
+    },
+    {
+      "heading": "## Revoking an access key",
+      "lines": "243-277",
+      "bytes": 1785,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_access.py revoke-key; ops/ops_access.py mint-key",
+      "group": "group1",
+      "reason": "Replaced by self-checking revoke-key and mint-key with APVL permanent confirmation guard."
+    },
+    {
+      "heading": "## Granting a key on another bucket",
+      "lines": "278-355",
+      "bytes": 4696,
+      "classes": ["procedure", "fact", "history"],
+      "disposition": "command",
+      "command": "ops/ops_access.py grant-key",
+      "group": "group1",
+      "reason": "Replaced by self-checking grant-key; pre-tenancy compatibility note is history."
+    },
+    {
+      "heading": "## Moving buckets and keys to a tenant",
+      "lines": "356-468",
+      "bytes": 6541,
+      "classes": ["procedure", "fact"],
+      "disposition": "command",
+      "command": "ops/ops_access.py assign-tenant",
+      "group": "group1",
+      "reason": "Replaced by self-checking assign-tenant with pre-move grant snapshot and inverse rollback plan."
+    },
+    {
+      "heading": "## Routine: export",
+      "lines": "469-520",
+      "bytes": 3022,
+      "classes": ["procedure", "fact", "history"],
+      "disposition": "existing-command+history",
+      "command": "ops/catalog-export.sh",
+      "group": "existing",
+      "reason": "Already scripted in ops/catalog-export.sh; D1 export routine is legacy since production runs PostgreSQL."
+    },
+    {
+      "heading": "## Restore",
+      "lines": "521-737",
+      "bytes": 13313,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+existing+decision",
+      "command": "ops/pg-migrate.sh; ops/catalog-replay.sh; ops/ops_restore.py verify-restore-post; ops/ops_restore.py restore-kek",
+      "group": "group1",
+      "reason": "PostgreSQL PITR steps use pg-migrate.sh, pg-restore-arm.sql, catalog-replay.sh, and ops_restore.py verify-restore-post; D1 Time Travel/export branches are legacy; stale SAFETY_MIN_AGE_SECS=0 prose fixed by generated facts."
+    },
+    {
+      "heading": "## Record layout",
+      "lines": "738-889",
+      "bytes": 8656,
+      "classes": ["fact", "procedure", "history"],
+      "disposition": "command",
+      "command": "ops/ops_deploy.py switch-check",
+      "group": "group1",
+      "reason": "Switch-only deploy checklist enforced by ops_deploy.py switch-check; obsolete no-segment note removed."
+    },
+    {
+      "heading": "## The rollback stamp",
+      "lines": "890-977",
+      "bytes": 5182,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_restore.py check-rollback-stamp",
+      "group": "group1",
+      "reason": "Pre-arm restore_state inspection and stamp-to-since_ms computation enforced by check-rollback-stamp."
+    },
+    {
+      "heading": "## Rollback floor",
+      "lines": "978-1090",
+      "bytes": 6498,
+      "classes": ["fact", "procedure", "decision", "history"],
+      "disposition": "command+decision",
+      "command": "ops/ops_deploy.py rollback-floor",
+      "group": "group1",
+      "reason": "Version paging and ancestor checks enforced by rollback-floor; pre-100-version floor prose is history."
+    },
+    {
+      "heading": "## More than one S3 host",
+      "lines": "1091-1114",
+      "bytes": 1207,
+      "classes": ["fact", "procedure", "history"],
+      "disposition": "command",
+      "command": "ops/ops_deploy.py probe-s3-hosts",
+      "group": "group1",
+      "reason": "Host syntax validation and unsigned 403 probing enforced by probe-s3-hosts."
+    },
+    {
+      "heading": "## Management plane",
+      "lines": "1115-1157",
+      "bytes": 2610,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_deploy.py switch-check; ops/ops_deploy.py probe-mgmt",
+      "group": "group1",
+      "reason": "Enable/disable guard and MgmtEntry readiness probe enforced by ops_deploy.py."
+    },
+    {
+      "heading": "### Console downloads",
+      "lines": "1158-1181",
+      "bytes": 1275,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_deploy.py switch-check; ops/ops_deploy.py probe-s3-hosts; ops/ops_deploy.py probe-mgmt",
+      "group": "group1",
+      "reason": "Presign toggle, customer host sandbox header check, and AIVL retirement enforced by ops_deploy.py."
+    },
+    {
+      "heading": "## Client settings",
+      "lines": "1182-1283",
+      "bytes": 5024,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py feature-switch-check; ops/ops_storage.py check-client-config",
+      "group": "group2",
+      "reason": "BUCKET_CORS pre-check and rclone/aws-cli 16 MiB profile check moved to ops_storage.py; old benchmark tables are history."
+    },
+    {
+      "heading": "## A PutObject or an UploadPart above one extent",
+      "lines": "1284-1293",
+      "bytes": 553,
+      "classes": ["fact"],
+      "disposition": "generated-facts",
+      "command": "ops/generate_facts.py",
+      "group": "group1",
+      "reason": "MAX_PUT_BYTES, MAX_EXTENT_BYTES, and SLICE_BYTES come from wrangler.toml and config.rs."
+    },
+    {
+      "heading": "### Large multipart uploads",
+      "lines": "1294-1427",
+      "bytes": 9053,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py feature-switch-check; ops/ops_storage.py intent-sweep-check",
+      "group": "group2",
+      "reason": "Large-object profile, INTENT_SWEEP enable, and kept_writes recovery mapped to ops_storage.py; pre-0011/0018 rollback steps are history."
+    },
+    {
+      "heading": "## Full R2 garbage collection",
+      "lines": "1428-1466",
+      "bytes": 2384,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py gc-preflight",
+      "group": "group2",
+      "reason": "Paginated /_admin/gc-dry-run preflight and versioning/31-day restore gates enforced by gc-preflight."
+    },
+    {
+      "heading": "## Upload parts that left their upload",
+      "lines": "1467-1693",
+      "bytes": 12355,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py orphan-check; ops/ops_storage.py abort-stale-uploads",
+      "group": "group2",
+      "reason": "Marked-key inspection, 31-day restore gate, and post-30d upload abort moved to ops_storage.py; initial D1 pre-enable rehearsal is history."
+    },
+    {
+      "heading": "## Object deletion and recovery copies",
+      "lines": "1694-1737",
+      "bytes": 2387,
+      "classes": ["fact", "decision"],
+      "disposition": "existing-command+decision",
+      "command": "ops/recovery_shred.py",
+      "group": "existing",
+      "reason": "Code behavior generated; erasure command lives in ops/recovery_shred.py; external retention policy stays as a short decision."
+    },
+    {
+      "heading": "## Bucket versioning",
+      "lines": "1738-1870",
+      "bytes": 8095,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py feature-switch-check; ops/dr_drill.py",
+      "group": "group2",
+      "reason": "PG 0014-0016 and GC_MODE!=full pre-checks enforced by ops_storage.py; irreversible rollback floor and #382 reconciliation stay short."
+    },
+    {
+      "heading": "## Packed article plans",
+      "lines": "1871-1915",
+      "bytes": 2172,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command",
+      "command": "ops/ops_storage.py pack-plans; ops/catalog-replay.sh",
+      "group": "group2",
+      "reason": "Manual pack loop moved to ops_storage.py pack-plans; corrupt plan repair uses catalog-replay.sh; initial D1 rollout is history."
+    },
+    {
+      "heading": "## Release by the verify job",
+      "lines": "1916-1962",
+      "bytes": 2862,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command",
+      "command": "ops/ops_storage.py feature-switch-check",
+      "group": "group2",
+      "reason": "RELEASE_AT_VERIFY toggle pre/post checks in ops_storage.py; stale SAFETY_MIN_AGE_SECS=0 line replaced by generated facts."
+    },
+    {
+      "heading": "## Permit gate",
+      "lines": "1963-2019",
+      "bytes": 3136,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_permits.py status; ops/ops_permits.py switch-mode",
+      "group": "group2",
+      "reason": "Shard/pool/limit change round-trip through d1 enforced by ops_permits.py."
+    },
+    {
+      "heading": "### Restarts",
+      "lines": "2020-2062",
+      "bytes": 2135,
+      "classes": ["fact", "decision"],
+      "disposition": "generated-facts+decision",
+      "command": "ops/generate_facts.py",
+      "group": "group1",
+      "reason": "Lease and warmup constants come from code; crash-window tradeoff stays as one short decision."
+    },
+    {
+      "heading": "### Turning it on, and back",
+      "lines": "2063-2127",
+      "bytes": 3205,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command",
+      "command": "ops/ops_permits.py switch-mode; ops/ops_permits.py clear-stranded",
+      "group": "group2",
+      "reason": "d1/do switching and 125s-gated stranded holder cleanup moved to ops_permits.py."
+    },
+    {
+      "heading": "### Shipping the gate",
+      "lines": "2128-2213",
+      "bytes": 4389,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "history+decision",
+      "command": "ops/ops_deploy.py rollback-floor",
+      "group": "group1",
+      "reason": "Four-deploy initial rollout is completed history; permanent Cloudflare 100402/100403 DO floor stays as a short decision."
+    },
+    {
+      "heading": "### Cost",
+      "lines": "2214-2247",
+      "bytes": 1793,
+      "classes": ["history", "fact"],
+      "disposition": "retired-history",
+      "command": null,
+      "group": "retired",
+      "reason": "Historical late-2026 microbenchmark and cost justification for already-shipped PERMITS=do; preserved in git."
+    },
+    {
+      "heading": "## The route",
+      "lines": "2248-2261",
+      "bytes": 674,
+      "classes": ["procedure", "fact"],
+      "disposition": "existing-command",
+      "command": "ops/catalog-replay.sh",
+      "group": "existing",
+      "reason": "POST /_admin/restore loop is already implemented by ops/catalog-replay.sh and ops/dr_drill.py."
+    },
+    {
+      "heading": "## A GET above GET_FANOUT_BYTES",
+      "lines": "2262-2428",
+      "bytes": 10299,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+generated-facts",
+      "command": "ops/ops_storage.py check-client-config",
+      "group": "group2",
+      "reason": "INFLIGHT_BUDGET_BYTES and GET_FANOUT_BYTES bounds enforced by config.rs and ops_storage.py; benchmark tables are history."
+    },
+    {
+      "heading": "## Scrub",
+      "lines": "2429-2719",
+      "bytes": 57472,
+      "classes": ["procedure", "fact", "decision", "history"],
+      "disposition": "command+active-repair-keep",
+      "command": "ops/ops_scrub.py watch; ops/ops_scrub.py hold-status; ops/ops_scrub.py fence-check; ops/ops_scrub.py invalid-indexes; ops/ops_scrub.py replan-batch",
+      "group": "group2",
+      "reason": "All scrub, durability fence, hold, VL015, and SCRUB_REPLAN_RECOVERY procedures have self-checking commands in ops_scrub.py; active running-repair subsections (Durability fence, stage 0020, Holding every safety copy, SCRUB_REPLAN_RECOVERY, Watching it) stay verbatim in README until repair and #570 finish."
+    },
+    {
+      "heading": "## Usage counters and metrics",
+      "lines": "2720-2829",
+      "bytes": 5852,
+      "classes": ["fact", "procedure", "decision", "history"],
+      "disposition": "command+generated-facts+decision",
+      "command": "ops/ops_observe.py usage-recount; ops/ops_observe.py usage-off",
+      "group": "group2",
+      "reason": "Recount and usage-off moved to ops_observe.py; routes and observability flags generated; pre-0020 D1 rollback is history."
+    },
+    {
+      "heading": "### Diagnose HTTP 5xx responses",
+      "lines": "2830-2872",
+      "bytes": 2132,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py analytics --query 5xx",
+      "group": "group2",
+      "reason": "req.error.v1 Analytics Engine query moved to ops_observe.py analytics."
+    },
+    {
+      "heading": "### R2 operations per downloaded TB",
+      "lines": "2873-2903",
+      "bytes": 2059,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py analytics --query r2-per-tb",
+      "group": "group2",
+      "reason": "get.r2.v1 / get.body.v1 cost calculation moved to ops_observe.py analytics."
+    },
+    {
+      "heading": "### R2 operations per S3 request",
+      "lines": "2904-2936",
+      "bytes": 1632,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py analytics --query r2-per-req",
+      "group": "group2",
+      "reason": "get.r2.v1 ratio and metadata.r2.v1 zero-op check moved to ops_observe.py analytics."
+    },
+    {
+      "heading": "### Cold-read cache admission",
+      "lines": "2937-2953",
+      "bytes": 919,
+      "classes": ["fact"],
+      "disposition": "generated-facts",
+      "command": "ops/generate_facts.py",
+      "group": "group1",
+      "reason": "COLD_FILL and COLD_FILL_REREAD_MS are code facts in config.rs."
+    },
+    {
+      "heading": "### Sampled queue attempts",
+      "lines": "2954-2979",
+      "bytes": 1588,
+      "classes": ["fact"],
+      "disposition": "generated-facts",
+      "command": "ops/generate_facts.py",
+      "group": "group1",
+      "reason": "JOB_METRICS_SAMPLE and job.v1 schema come from metrics.rs."
+    },
+    {
+      "heading": "### S3 failure stages",
+      "lines": "2980-3088",
+      "bytes": 5441,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py analytics --query failure-stages",
+      "group": "group2",
+      "reason": "Failure stage and small-GET tier p95 queries moved to ops_observe.py analytics; enum variants generated."
+    },
+    {
+      "heading": "### Customer-experience probe",
+      "lines": "3089-3124",
+      "bytes": 1955,
+      "classes": ["fact", "procedure", "history"],
+      "disposition": "command+existing",
+      "command": "ops/ops_observe.py cx-probe-setup; ops/ops_observe.py cx-probe-teardown; tools/cx_probe.py",
+      "group": "group2",
+      "reason": "Bootstrap and teardown automated in ops_observe.py; runner lives in tools/cx_probe.py."
+    },
+    {
+      "heading": "### CX readback",
+      "lines": "3125-3194",
+      "bytes": 4247,
+      "classes": ["procedure", "fact"],
+      "disposition": "existing-command",
+      "command": "ops/cx_readback.py",
+      "group": "existing",
+      "reason": "Already implemented and tested by ops/cx_readback.py and tools/test_cx_readback.py."
+    },
+    {
+      "heading": "## Looking up a request by its ID",
+      "lines": "3195-3240",
+      "bytes": 3209,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py request-lookup",
+      "group": "group2",
+      "reason": "cf-ray normalization and bucketHash derivation moved to ops_observe.py; fixes stale Workers Logs claim against wrangler.toml."
+    },
+    {
+      "heading": "## Where a PutObject spends its time",
+      "lines": "3241-3276",
+      "bytes": 2645,
+      "classes": ["fact", "procedure"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py put-timing",
+      "group": "group2",
+      "reason": "x-kofra-timing probe and Server-Timing parser moved to ops_observe.py put-timing."
+    },
+    {
+      "heading": "## KEK",
+      "lines": "3277-3283",
+      "bytes": 239,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+existing",
+      "command": "ops/ops_restore.py restore-kek; ops/kek-restore.sh",
+      "group": "group1",
+      "reason": "Escrow validation, dry-run, apply, and secret-list post-check wrapped by ops_restore.py restore-kek."
+    },
+    {
+      "heading": "## Naming a wasm frame",
+      "lines": "3284-3305",
+      "bytes": 1060,
+      "classes": ["procedure", "fact"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py symbolicate-wasm",
+      "group": "group2",
+      "reason": "Wasm name-section function index lookup automated in pure Python by ops_observe.py symbolicate-wasm."
+    },
+    {
+      "heading": "## Catalogue cutover to Postgres",
+      "lines": "3306-3399",
+      "bytes": 5850,
+      "classes": ["history", "procedure", "fact"],
+      "disposition": "retired-history",
+      "command": "ops/pg-copy.py; ops/pg-verify.py; ops/pg-cutover-disarm.py",
+      "group": "retired",
+      "reason": "One-time D1-to-PostgreSQL cutover at baseline 0001-0003 is completed (prod runs PG stage 0020 and D1 is frozen); preserved in git."
+    },
+    {
+      "heading": "### Rollback",
+      "lines": "3400-3437",
+      "bytes": 2569,
+      "classes": ["history", "procedure", "fact"],
+      "disposition": "retired-history",
+      "command": "ops/pg-cutover-disarm.py",
+      "group": "retired",
+      "reason": "R0/R1b PG-to-D1 cutover rollback is retired (SCRUB=on requires D1_ROLLBACK_RETIRED=1); standalone pg-restore-arm.sql stays under Restore."
+    },
+    {
+      "heading": "### Rolling back grouped queue notifications",
+      "lines": "3438-3446",
+      "bytes": 432,
+      "classes": ["history", "procedure", "fact"],
+      "disposition": "retired-history",
+      "command": null,
+      "group": "retired",
+      "reason": "Grouped wakes (#374) sit far below active rollback floors; downgrade to pre-#374 Worker is obsolete and preserved in git."
+    },
+    {
+      "heading": "### Class C verification of grouped queue notifications",
+      "lines": "3447-3460",
+      "bytes": 708,
+      "classes": ["history", "procedure", "decision"],
+      "disposition": "retired-history",
+      "command": "ops/canary/sample_check.py",
+      "group": "retired",
+      "reason": "One-time launch verification for #374 grouped queue wakes is completed; ongoing canaries live in ops/canary/."
+    },
+    {
+      "heading": "## Tenant billing traffic",
+      "lines": "3461-3525",
+      "bytes": 3937,
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py quota-preflight",
+      "group": "group2",
+      "reason": "Pre-activation seeded counter check, tenant quota audit, and cutoff calculation moved to ops_storage.py quota-preflight; billing-hold policy stays short."
+    },
+    {
+      "heading": "## S3 release and preview staging",
+      "lines": "3526-3553",
+      "bytes": 1474,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command+existing+decision",
+      "command": "ops/ops_observe.py analytics --query triage-exception; tools/staging_smoke.py; tools/release_digest.py",
+      "group": "group2",
+      "reason": "scriptThrewException triage and digest comparison moved to ops_observe.py; no-prod-501 rule stays short."
+    },
+    {
+      "heading": "### Empty recovery site",
+      "lines": "3554-3616",
+      "bytes": 3385,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "existing-command",
+      "command": "ops/recovery_stage.py",
+      "group": "existing",
+      "reason": "Planning, config rendering, and release digest checks are implemented in ops/recovery_stage.py and tools/release_digest.py."
+    },
+    {
+      "heading": "#### Check storage without billing traffic",
+      "lines": "3617-3636",
+      "bytes": 1165,
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py recovery-site-storage",
+      "group": "group2",
+      "reason": "MgmtEntry usage/buckets vs ops-snapshot reconciliation and over-quota 403 probe moved to ops_observe.py."
+    },
+    {
+      "heading": "#### Recover a refused notification without cron",
+      "lines": "3637-3681",
+      "bytes": 2715,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "command",
+      "command": "ops/ops_observe.py recovery-site-refused-post",
+      "group": "group2",
+      "reason": "Pre-dispatch outbox/queue verification and post-dispatch checks moved to ops_observe.py."
+    },
+    {
+      "heading": "#### Stop a serving site before maintenance",
+      "lines": "3682-3731",
+      "bytes": 2952,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "existing-command",
+      "command": "ops/recovery_stage.py shutdown",
+      "group": "existing",
+      "reason": "Consumer ownership validation and detach/drain check are already implemented by ops/recovery_stage.py shutdown."
+    },
+    {
+      "heading": "#### Restore, return or dismantle",
+      "lines": "3732-3763",
+      "bytes": 2003,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "existing-command",
+      "command": "ops/recovery_stage.py render; ops/pg-migrate.sh; ops/catalog-replay.sh",
+      "group": "existing",
+      "reason": "Restored site rendering, migration, and replay are implemented in existing ops scripts."
+    },
+    {
+      "heading": "## Deferred part stamps",
+      "lines": "3764-3807",
+      "bytes": 2337,
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_storage.py feature-switch-check; ops/ops_storage.py intent-sweep-check",
+      "group": "group2",
+      "reason": "DEFER_PART_STAMPS startup gate and deferred write_intents audit moved to ops_storage.py."
+    },
+    {
+      "heading": "## Recovery drill",
+      "lines": "3808-3877",
+      "bytes": 4013,
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "existing-command",
+      "command": "ops/dr_drill.py preflight; ops/dr_drill.py teardown; tools/release_digest.py",
+      "group": "existing",
+      "reason": "Already implemented and tested by ops/dr_drill.py and tools/test_dr_drill.py."
+    },
+    {
+      "heading": "### Staging rehearsal",
+      "lines": "3878-3935",
+      "bytes": 3429,
+      "classes": ["procedure", "fact", "history"],
+      "disposition": "existing-command",
+      "command": "ops/dr_drill.py rehearse",
+      "group": "existing",
+      "reason": "Already implemented by ops/dr_drill.py rehearse; PR #415 timing table is history."
+    },
+    {
+      "heading": "### Production drill",
+      "lines": "3936-3995",
+      "bytes": 3240,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "existing-command",
+      "command": "ops/dr_drill.py drill",
+      "group": "existing",
+      "reason": "Already implemented by ops/dr_drill.py drill."
+    },
+    {
+      "heading": "### Comparing a catalogue with the ledger and the records",
+      "lines": "3996-4235",
+      "bytes": 18263,
+      "classes": ["procedure", "fact"],
+      "disposition": "existing-command",
+      "command": "ops/pg_inventory.py",
+      "group": "existing",
+      "reason": "Already implemented and tested by ops/pg_inventory.py and ops/test_pg_inventory*.py."
+    },
+    {
+      "heading": "### Judging the links against the ledger",
+      "lines": "4236-4326",
+      "bytes": 5553,
+      "classes": ["procedure", "fact", "decision"],
+      "disposition": "existing-command",
+      "command": "tools/link_ledger.py",
+      "group": "existing",
+      "reason": "Already implemented by tools/link_ledger.py."
+    },
+    {
+      "heading": "### Checks CI omits",
+      "lines": "4327-4351",
+      "bytes": 1180,
+      "classes": ["procedure", "fact"],
+      "disposition": "command+existing",
+      "command": "ops/ops_observe.py local-ci-omitted; ops/segment_boundary.sh",
+      "group": "group2",
+      "reason": "Local PostgreSQL + segment-boundary runner wrapped by ops_observe.py local-ci-omitted."
+    },
+    {
+      "heading": "### New branches answer on their own host",
+      "lines": "4352-4373",
+      "bytes": 1254,
+      "classes": ["fact", "procedure", "decision", "history"],
+      "disposition": "existing-command+decision",
+      "command": "ops/dr_drill.py probe",
+      "group": "existing",
+      "reason": "Already implemented by ops/dr_drill.py probe; initial PITR debugging story is history."
+    }
+  ]
+}
