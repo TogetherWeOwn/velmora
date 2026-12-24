@@ -95,7 +95,7 @@ class GenerateFactsTest(unittest.TestCase):
                     entry["command"] or entry["group"] == "retired",
                     f"unmapped procedure: {entry['heading']}",
                 )
-            if entry["command"] and entry["group"] in ("group1", "existing"):
+            if entry["command"] and entry["group"] in ("group1", "group2", "existing"):
                 for part in entry["command"].split(";"):
                     token = part.strip().split()[0]
                     target = WORKER_DIR / token
