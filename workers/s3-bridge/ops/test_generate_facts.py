@@ -41,6 +41,8 @@ class GenerateFactsTest(unittest.TestCase):
         facts_text = (OPS_DIR / "FACTS.generated.md").read_text(encoding="utf-8")
         self.assertIn("COLD_FILL_REREAD_MS", facts_text)
         self.assertIn("JOB_METRICS_SAMPLE", facts_text)
+        self.assertIn("/_admin/objects/{bucket}/{key}", facts_text)
+        self.assertIn("/_admin/dev/guard-selftest", facts_text)
         self.assertIn("/_admin/keys/{id}/grants", facts_text)
         self.assertIn("/_admin/tenants/{id}/assign", facts_text)
         self.assertIn("GET /v1/tenants/{t}", facts_text)
@@ -88,9 +90,8 @@ class GenerateFactsTest(unittest.TestCase):
         mapped = [s["heading"] for s in proc_map["sections"]]
         readme = OPS_DIR / "README.md"
         self.assertTrue(readme.exists(), "workers/s3-bridge/ops/README.md must exist")
-        if readme.stat().st_size > 100_000:
-            actual = _readme_headings(readme)
-            self.assertEqual(mapped, actual)
+        actual = _readme_headings(readme)
+        self.assertEqual(mapped, actual)
 
         valid_classes = {"procedure", "fact", "decision", "history"}
         for entry in proc_map["sections"]:

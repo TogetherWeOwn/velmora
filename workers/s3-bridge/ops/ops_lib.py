@@ -122,9 +122,9 @@ def read_json_file(path: str | Path, *, label: str = "JSON file") -> object:
         raise OpsRefusal(f"{label} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
 
 
-def write_private_file(path: str | Path, content: str) -> None:
+def write_private_file(path: str | Path, content: str, *, overwrite: bool = False) -> None:
     p = Path(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
     fd = os.open(p, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
