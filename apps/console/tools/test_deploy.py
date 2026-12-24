@@ -77,12 +77,12 @@ class CollectorEnvironmentTests(unittest.TestCase):
         self.assertEqual(received["CLOUDFLARE_ACCOUNT_ID"], "account")
         self.assertEqual(received["CLOUDFLARE_API_TOKEN"], "cloudflare-token")
         self.assertEqual(received["PATH"], self.environment()["PATH"])
-        extra = {name for name in received if name not in deploy.COLLECTOR_ENVIRONMENT}
+        extra = {name for name in received if name not in deploy.CHILD_ENVIRONMENT}
         # The interpreter may add locale variables of its own; nothing else may appear.
         self.assertLessEqual(extra, {"LC_CTYPE"})
 
     def test_allowlist_never_names_secrets(self):
-        self.assertFalse(set(SECRETS) & set(deploy.COLLECTOR_ENVIRONMENT))
+        self.assertFalse(set(SECRETS) & set(deploy.CHILD_ENVIRONMENT))
 
     def test_production_verify_call_scrubs_the_environment(self):
         calls = []
@@ -374,9 +374,12 @@ class ProductionSmokeTests(unittest.TestCase):
 
 
 class WranglerEnvironmentTests(unittest.TestCase):
-    def test_wrangler_environment_excludes_smoke_and_analytics_secrets(self):
-        with mock.patch.dict(os.environ, SECRETS, clear=True), \
+    def test_wrangler_gets_its_settings_and_no_other_variable_of_the_job(self):
+        settings = {"CLOUDFLARE_ACCOUNT_ID": "account", "CLOUDFLARE_API_TOKEN": "cloudflare-token", "PATH": "/usr/bin"}
+        with mock.patch.dict(os.environ, {**SECRETS, **settings, "SOME_FUTURE_SECRET": "marker"}, clear=True), \
                 mock.patch.object(deploy.subprocess, "run", side_effect=Stop) as run:
             with self.assertRaises(Stop):
-                deploy.wrangler("versions", "upload")
-        self.assertFalse(set(SECRETS) & set(run.call_args.kwargs["env"]))
+                deploy.wrangler("versions", "upload", analytics_token=SECRETS[ANALYTICS_BINDING])
+        received = run.call_args.kwargs["env"]
+        self.assertTrue(received.pop("WRANGLER_OUTPUT_FILE_PATH"))
+        self.assertEqual(received, {**settings, "WRANGLER_SEND_METRICS": "false", "CI": "true"})
