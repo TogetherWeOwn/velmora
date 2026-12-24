@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 from pathlib import Path
@@ -203,7 +204,10 @@ class HttpResponse:
         return self.body.decode("utf-8", errors="replace")
 
     def json(self) -> object:
-        return json.loads(self.text())
+        try:
+            return json.loads(self.text())
+        except json.JSONDecodeError as exc:
+            raise OpsFailure(f"HTTP {self.status} response is not valid JSON: {exc.msg}") from exc
 
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -272,7 +276,10 @@ class AdminClient:
                         body=resp.read(),
                     )
             except urllib.error.HTTPError as exc:
-                body = exc.read()
+                try:
+                    body = exc.read()
+                except (http.client.HTTPException, OSError):
+                    body = b""
                 resp = HttpResponse(
                     status=exc.code,
                     headers={k.lower(): v for k, v in exc.headers.items()},
@@ -283,13 +290,14 @@ class AdminClient:
                         time.sleep(self.retry_delay_s)
                     continue
                 return resp
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
                 last_exc = exc
+                detail = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
                 if retry_statuses and attempt + 1 < attempts:
                     if self.retry_delay_s > 0:
                         time.sleep(self.retry_delay_s)
                     continue
-                raise OpsFailure(f"HTTP {method} {path} transport error: {exc.reason}") from exc
+                raise OpsFailure(f"HTTP {method} {path} transport error: {detail}") from exc
         raise OpsFailure(f"HTTP {method} {path} failed after retries: {last_exc}")
 
     def get_json(self, path: str, *, expected: tuple[int, ...] = (200,)) -> tuple[int, object]:
@@ -345,18 +353,18 @@ class PsqlRunner:
                 [self.psql_bin, "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", sql],
                 env=self._subprocess_env(),
                 capture_output=True,
-                text=True,
+                text=False,
                 check=False,
             )
         except OSError as exc:
             raise OpsFailure(f"psql binary {self.psql_bin!r} failed: {exc.strerror or exc}") from exc
         if proc.returncode != 0:
-            raise OpsFailure(f"psql exited {proc.returncode}: {proc.stderr.strip()[:240]}")
+            err = proc.stderr.decode("utf-8", errors="replace").strip()[:240]
+            raise OpsFailure(f"psql exited {proc.returncode}: {err}")
         rows: list[list[str]] = []
-        # Split strictly on '\n' so Unicode line separators (U+0085, U+2028) stay inside values.
-        for line in proc.stdout.split("\n"):
-            if line.endswith("\r"):
-                line = line[:-1]
+        # Read raw bytes and split only on '\n' so CR, U+0085, and U+2028 stay inside field values.
+        stdout_text = proc.stdout.decode("utf-8", errors="replace")
+        for line in stdout_text.split("\n"):
             if line == "":
                 continue
             rows.append(line.split("\t"))
@@ -443,6 +451,7 @@ def run_procedure(
     try:
         actions = apply_fn(ctx, False)
         report.actions.extend(actions)
+        ctx.pop("_actions", None)
         report.rollback = rollback_builder(ctx)
         posts = post_check(ctx)
         report.post_checks.extend(posts)

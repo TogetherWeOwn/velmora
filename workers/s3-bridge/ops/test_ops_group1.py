@@ -59,26 +59,31 @@ class StandInState:
                 "access_key_id": "AKVLexisting",
                 "kind": "s3",
                 "status": "active",
+                "created_at": 1700000000000,
                 "grants": [{"bucket": "bkt-a", "perm": "rw"}],
             },
             "APVLwebdav": {
                 "access_key_id": "APVLwebdav",
                 "kind": "app_password",
                 "status": "active",
+                "created_at": 1700000000000,
                 "grants": [{"bucket": "bkt-a", "perm": "ro"}],
             },
             "AIVLinternal01": {
                 "access_key_id": "AIVLinternal01",
                 "kind": "internal",
                 "status": "active",
+                "created_at": 1700000000000,
                 "grants": [{"bucket": "bkt-a", "perm": "ro"}],
             },
         }
+        self.key_owners: dict[str, str] = {"AKVLexisting": "admin", "APVLwebdav": "admin", "AIVLinternal01": "admin"}
         self.minted_secret = secrets.token_hex(20)
         self.buckets: dict[str, dict] = {"bkt-a": {"empty": False}, "bkt-stale": {"empty": True}}
         self.revoke_fail_once = False
         self.revoke_always_fail = False
         self.assign_fail_once = False
+        self.fail_next_list_keys = False
         self.cf_versions: list[dict] = []
         self.requests: list[tuple[str, str]] = []
 
@@ -116,7 +121,22 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
             if parsed.path == "/_admin/status":
                 self._send(200, state.status)
             elif parsed.path == "/_admin/keys":
-                self._send(200, {"keys": list(state.keys.values()), "next": None})
+                if state.fail_next_list_keys:
+                    state.fail_next_list_keys = False
+                    self._send(500, {"error": "InternalError"})
+                    return
+                # Match admin.rs list_keys shape strictly (never includes principal/tenant).
+                wire_keys = [
+                    {
+                        "access_key_id": k["access_key_id"],
+                        "kind": k["kind"],
+                        "status": k.get("status", "active"),
+                        "created_at": k.get("created_at", 1),
+                        "grants": k.get("grants", []),
+                    }
+                    for k in state.keys.values()
+                ]
+                self._send(200, {"keys": wire_keys, "next": None})
             elif parsed.path == "/v1/readiness":
                 auth = self.headers.get("Authorization", "")
                 if not auth:
@@ -180,7 +200,7 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                         state.buckets[b]["owner"] = tenant
                 for k in body.get("keys", []):
                     if k in state.keys:
-                        state.keys[k]["principal"] = tenant
+                        state.key_owners[k] = tenant
                 self._send(200, {"tenant": tenant, "buckets": body.get("buckets", []), "keys": body.get("keys", []), "drop_other_grants": body.get("drop_other_grants", False)})
             else:
                 self._send(404, {"error": "not_found"})
@@ -295,7 +315,7 @@ class Group1OpsTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(self.state.buckets["bkt-a"].get("owner"), "t_0123456789abcdef")
-        self.assertEqual(self.state.keys["AKVLminted001"].get("principal"), "t_0123456789abcdef")
+        self.assertEqual(self.state.key_owners.get("AKVLminted001"), "t_0123456789abcdef")
         self.assertIn("--tenant admin --bucket bkt-a --key AKVLminted001", rep["rollback"]["command"])
         self.assertNotIn("grant-key --base-url", "\n".join(l for l in rep["rollback"]["command"].splitlines() if "AIVLinternal01" in l))
         self.assertIn("AIVLinternal01", rep["rollback"]["notes"])
@@ -401,7 +421,7 @@ class Group1OpsTest(unittest.TestCase):
             self.assertIn(live_id, self.state.keys)
             self.assertIn(live_id, rep_live["rollback"]["command"])
             self.assertIn("revoke-key", rep_live["rollback"]["command"])
-        with self.subTest("grant-key rollback preserves pre-change grants and app_password confirm, tenant revoke warns"):
+        with self.subTest("grant-key rollback preserves pre-change grants and app_password confirm, real key shape names tenant route"):
             rc_gw, rep_gw = _run_cli(
                 "ops_access.py",
                 ["grant-key", *base, "--key-id", "APVLwebdav", "--bucket", "bkt-a", "--perm", "rw"],
@@ -409,17 +429,136 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_gw, 0)
             self.assertIn("--confirm-permanent", rep_gw["rollback"]["command"])
             self.assertIn("--perm ro", rep_gw["rollback"]["command"])
+            self.assertIn("/v1/tenants/", rep_gw["rollback"]["notes"])
             self.assertEqual(rep_gw["actions"][0]["data"]["pre_change_grants"], [{"bucket": "bkt-a", "perm": "ro"}])
+            # Real GET /_admin/keys response shape (5 fields only, no principal/tenant).
             self.state.keys["AKVLten"] = {
                 "access_key_id": "AKVLten",
                 "kind": "s3",
-                "principal": "t_0123456789abcdef",
-                "grants": [{"bucket": "bkt-t", "perm": "ro"}],
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "rw"}],
             }
             rc_tr, rep_tr = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLten"])
             self.assertEqual(rc_tr, 0)
-            self.assertIn("/v1/tenants/t_0123456789abcdef/keys", rep_tr["rollback"]["command"])
-            self.assertNotIn("ops_access.py mint-key", rep_tr["rollback"]["command"])
+            self.assertIn("/v1/tenants/", json.dumps(rep_tr["rollback"]))
+            self.assertIn("unknown", rep_tr["rollback"]["notes"].lower())
+            # With authoritative --pg-env lookup, tenant key points exclusively to management API.
+            pg_owner_env = _write_0600(self.tmp / "pg_owner.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+            fake_owner_psql = self.tmp / "fake_owner_psql.py"
+            fake_owner_psql.write_text("#!/usr/bin/env python3\nprint('t_0123456789abcdef')\n", encoding="utf-8")
+            os.chmod(fake_owner_psql, 0o755)
+            self.state.keys["AKVLten2"] = {
+                "access_key_id": "AKVLten2",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "ro"}],
+            }
+            rc_tr2, rep_tr2 = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "AKVLten2", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_tr2, 0)
+            self.assertIn("/v1/tenants/t_0123456789abcdef/keys", rep_tr2["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep_tr2["rollback"]["command"])
+        with self.subTest("post-check 500 after mint lists mint action once"):
+            out_once = self.tmp / "once.env"
+            orig_list = ops_lib.AdminClient.list_all_keys
+            list_calls = {"n": 0}
+
+            def _fail_second_list(client_self):
+                list_calls["n"] += 1
+                if list_calls["n"] == 2:
+                    raise ops_lib.OpsFailure("GET /_admin/keys returned HTTP 500")
+                return orig_list(client_self)
+
+            buf_once = io.StringIO()
+            with mock.patch.object(ops_lib.AdminClient, "list_all_keys", _fail_second_list):
+                with mock.patch.object(sys, "stdout", buf_once):
+                    rc_once = ops_access.main(
+                        ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(out_once)]
+                    )
+            rep_once = json.loads(buf_once.getvalue())
+            self.assertEqual(rc_once, 1)
+            self.assertEqual(len(rep_once["actions"]), 1)
+        with self.subTest("connection drop on assign-tenant and mint-key preserves recovery info"):
+            def _start_lossy(keys_list: list[dict], drop: tuple[str, int], *, mint_on_drop: bool = False):
+                hits: dict[str, int] = {}
+
+                class LossyH(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def _go(self):
+                        n = int(self.headers.get("Content-Length") or 0)
+                        raw_body = self.rfile.read(n) if n else b""
+                        path = self.path.split("?")[0]
+                        hits[path] = hits.get(path, 0) + 1
+                        if self.command == "POST" and path.endswith(drop[0]) and hits[path] >= drop[1]:
+                            if drop[0] == "/assign":
+                                for k in keys_list:
+                                    k["grants"] = []
+                            elif drop[0] == "/keys" and mint_on_drop:
+                                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                                keys_list.append(
+                                    {
+                                        "access_key_id": "AKVLdropped01",
+                                        "kind": body.get("kind", "s3"),
+                                        "status": "active",
+                                        "created_at": 1,
+                                        "grants": [{"bucket": b, "perm": body.get("perm", "ro")} for b in body.get("buckets", [])],
+                                    }
+                                )
+                            self.close_connection = True
+                            return
+                        out = (
+                            {"keys": keys_list, "next": None}
+                            if path == "/_admin/keys"
+                            else {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}
+                        )
+                        raw = json.dumps(out).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    do_GET = do_POST = _go
+
+                s = ThreadingHTTPServer(("127.0.0.1", 0), LossyH)
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                return s, f"http://127.0.0.1:{s.server_address[1]}"
+
+            lsrv, lurl = _start_lossy(
+                [{"access_key_id": "AKVLstay", "kind": "s3", "status": "active", "created_at": 1, "grants": [{"bucket": "billing", "perm": "ro"}]}],
+                ("/assign", 1),
+            )
+            self.addCleanup(lsrv.server_close)
+            self.addCleanup(lsrv.shutdown)
+            p_assign = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "assign-tenant", "--base-url", lurl, "--token-file", str(self.tok), "--tenant", "t_0123456789abcdef", "--bucket", "billing", "--retry-delay-s", "0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_assign.returncode, 1)
+            self.assertEqual(p_assign.stderr, "")
+            self.assertIn("AKVLstay", p_assign.stdout)
+
+            msrv, murl = _start_lossy([], ("/keys", 1), mint_on_drop=True)
+            self.addCleanup(msrv.server_close)
+            self.addCleanup(msrv.shutdown)
+            p_mint = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "mint-key", "--base-url", murl, "--token-file", str(self.tok), "--bucket", "billing", "--perm", "ro", "--out-file", str(self.tmp / "lost_mint.env"), "--retry-delay-s", "0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_mint.returncode, 1)
+            self.assertEqual(p_mint.stderr, "")
+            rep_mint = json.loads(p_mint.stdout)
+            self.assertIn("AKVLdropped01", rep_mint["rollback"]["command"])
+            self.assertIn("AKVLdropped01", rep_mint["error"])
         with self.subTest("AdminClient blocks non-loopback HTTP auth and does not follow redirects"):
             remote_client = ops_lib.AdminClient("http://example.invalid", "tok123")
             with self.assertRaises(ops_lib.OpsRefusal):
@@ -494,17 +633,17 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc_no_psql, 1)
         self.assertFalse(rep_no_psql["ok"])
 
-        # PsqlRunner.query_tsv preserves Unicode line separators (U+0085, U+2028) inside fields.
+        # PsqlRunner.query_tsv preserves CR and Unicode line separators (U+0085, U+2028) inside fields.
         uni_psql = self.tmp / "uni_psql.py"
         uni_psql.write_text(
             "#!/usr/bin/env python3\n"
             "import sys\n"
-            "sys.stdout.write('bkt\\ta\\u0085b\\tf1\\nbkt\\tc\\u2028d\\tf2\\n')\n",
+            "sys.stdout.buffer.write('bkt\\ta\\u0085b\\tf1\\nbkt\\tc\\u2028d\\tf2\\nbkt\\te\\rf\\tf3\\n'.encode('utf-8'))\n",
             encoding="utf-8",
         )
         os.chmod(uni_psql, 0o755)
         rows = ops_lib.PsqlRunner(pg_env, psql_bin=str(uni_psql)).query_tsv("SELECT 1;")
-        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"]])
+        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"], ["bkt", "e\rf", "f3"]])
 
         # resolve-other-bucket with real replay write record IDs, catalog-replay.sh stdout, and ambiguity checks.
         rec1 = "g_" + secrets.token_hex(12)
@@ -607,21 +746,50 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("bkt-stale", self.state.buckets)
 
-        # diff-damaged-unpublished enforces step 6 (no other damage lists and every entry resolved).
+        # diff-damaged-unpublished enforces step 6 (required --replay-exit, complete shape, no other lists, and resolution).
+        clean_replay = {
+            "held_missing_total": 0,
+            "damaged_total": 0,
+            "other_bucket_total": 0,
+            "held_missing": [],
+            "damaged": [],
+            "other_bucket": [],
+            "unreadable": [],
+            "unpublishable": [],
+            "twins": [],
+            "damaged_unpublished": [],
+        }
         cur = self.tmp / "cur.json"
         cur.write_text(
             "catalog-replay: complete after 2 calls\n"
-            + json.dumps({"replay_exit": 2, "damaged_unpublished": [{"id": "g1", "bucket": "b", "key": "k1"}]})
+            + json.dumps({**clean_replay, "damaged_unpublished": [{"id": "g1", "bucket": "b", "key": "k1"}]})
             + "\n",
             encoding="utf-8",
         )
         ack = self.tmp / "ack.jsonl"
         ack.write_text(json.dumps({"bucket": "b", "key": "k1"}) + "\n", encoding="utf-8")
+        # Omitting --replay-exit, exit 3, empty object, or /_admin/status JSON must be refused.
+        clean_f = self.tmp / "clean_replay.json"
+        clean_f.write_text(json.dumps(clean_replay), encoding="utf-8")
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f)])
+        self.assertEqual(rc, 2)
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f), "--replay-exit", "3"])
+        self.assertEqual(rc, 2)
+        for bad_name, bad_payload in (
+            ("empty", {}),
+            ("status", {"maintenance": "restore", "replay_unfinished": False}),
+        ):
+            bf = self.tmp / f"{bad_name}.json"
+            bf.write_text(json.dumps(bad_payload), encoding="utf-8")
+            rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(bf), "--replay-exit", "0"])
+            self.assertEqual(rc, 2, f"expected refusal for {bad_name}")
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f), "--replay-exit", "0"])
+        self.assertEqual(rc, 0)
         # Acknowledged loss stops.
-        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--ack-log", str(ack)])
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2", "--ack-log", str(ack)])
         self.assertEqual(rc, 2)
         # Unresolved new entry without resolutions or prior report stops.
-        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur)])
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2"])
         self.assertEqual(rc, 2)
         # Non-empty other_bucket_total, unreadable, unpublishable, or twins stops.
         for bad_field, bad_val in (
@@ -632,15 +800,15 @@ class Group1OpsTest(unittest.TestCase):
         ):
             bad_rep = self.tmp / f"bad_{bad_field}.json"
             bad_rep.write_text(
-                json.dumps({"replay_exit": 2, "damaged_unpublished": [], bad_field: bad_val}),
+                json.dumps({**clean_replay, bad_field: bad_val}),
                 encoding="utf-8",
             )
-            rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(bad_rep)])
+            rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(bad_rep), "--replay-exit", "2"])
             self.assertEqual(rc, 2, f"expected refusal for {bad_field}")
         # Resolved new entry passes when acknowledged is false and resolution note is recorded.
         res_f = self.tmp / "resolutions.jsonl"
         res_f.write_text(json.dumps({"id": "g1", "acknowledged": False, "resolution": "aborted upload verified in client logs"}) + "\n", encoding="utf-8")
-        rc, rep = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--resolutions-file", str(res_f)])
+        rc, rep = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2", "--resolutions-file", str(res_f)])
         self.assertEqual(rc, 0)
         self.assertEqual(len(rep["actions"][0]["data"]["resolved_unacknowledged"]), 1)
 
@@ -1067,9 +1235,9 @@ class Group1OpsTest(unittest.TestCase):
         pg_env = _write_0600(self.tmp / "real_pg.env", "\n".join(pg_lines) + "\n")
         runner = ops_lib.PsqlRunner(pg_env)
         rows = runner.query_tsv(
-            "SELECT 'bkt', U&'a\\0085b', 'f1' UNION ALL SELECT 'bkt', U&'c\\2028d', 'f2';"
+            "SELECT 'bkt', U&'a\\0085b', 'f1' UNION ALL SELECT 'bkt', U&'c\\2028d', 'f2' UNION ALL SELECT 'bkt', U&'e\\000df', 'f3';"
         )
-        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"]])
+        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"], ["bkt", "e\rf", "f3"]])
 
 
 if __name__ == "__main__":

@@ -31,6 +31,33 @@ from ops_lib import (  # noqa: E402
 KEK_NAME_RE = re.compile(r"^VELMORA_KEK_([1-9][0-9]*)$")
 B64_32_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 CRON_MARGIN_MS = 300_000
+REPLAY_REQUIRED_TOTALS = ("held_missing_total", "damaged_total", "other_bucket_total")
+REPLAY_REQUIRED_LISTS = (
+    "held_missing",
+    "damaged",
+    "other_bucket",
+    "unreadable",
+    "unpublishable",
+    "twins",
+    "damaged_unpublished",
+)
+
+
+def _validate_replay_report_shape(report: dict) -> list[str]:
+    issues: list[str] = []
+    for k in REPLAY_REQUIRED_TOTALS:
+        if k not in report:
+            issues.append(f"missing {k}")
+        else:
+            val = report[k]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                issues.append(f"{k} must be a non-negative integer")
+    for k in REPLAY_REQUIRED_LISTS:
+        if k not in report:
+            issues.append(f"missing {k}")
+        elif not isinstance(report[k], list):
+            issues.append(f"{k} must be a JSON array")
+    return issues
 
 
 def _read_lines(path: str | Path, *, label: str) -> list[str]:
@@ -401,53 +428,83 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         cur = _load_replay_report(args.report)
         ctx["cur"] = cur
-        replay_exit = cur.get("replay_exit", args.replay_exit)
-        held_missing_total = int(cur.get("held_missing_total", 0))
-        held_missing = cur.get("held_missing") or []
-        damaged_total = int(cur.get("damaged_total", 0))
-        damaged = cur.get("damaged") or []
-        other_bucket_total = int(cur.get("other_bucket_total", 0))
-        other_bucket = cur.get("other_bucket") or []
-        unreadable = cur.get("unreadable") or []
-        unpublishable = cur.get("unpublishable") or []
-        twins = cur.get("twins") or []
-        # PostgreSQL restore step 6: damaged_unpublished must be the only non-empty list.
+        replay_exit = args.replay_exit
+        shape_issues = _validate_replay_report_shape(cur)
         checks = [
             CheckResult(
-                "diagnostics_complete",
-                replay_exit in (0, 2),
-                "replay exited 3 (retry may hide damage diagnostics); rerun replay cleanly"
-                if replay_exit == 3
-                else (
-                    f"replay_exit={replay_exit}"
-                    if replay_exit in (0, 2)
-                    else f"replay_exit={replay_exit} (replay did not finish cleanly)"
-                ),
+                "replay_exit_provided",
+                replay_exit is not None,
+                f"replay_exit={replay_exit}"
+                if replay_exit is not None
+                else "--replay-exit is required (pass catalog-replay.sh exit status; never accept exit 3)",
             ),
             CheckResult(
-                "held_missing_zero",
-                held_missing_total == 0 and len(held_missing) == 0,
-                f"held_missing_total={held_missing_total} listed={len(held_missing)}",
+                "replay_report_shape",
+                not shape_issues,
+                "all required replay totals and lists present"
+                if not shape_issues
+                else f"incomplete replay report: {', '.join(shape_issues)}",
             ),
-            CheckResult(
-                "damaged_zero",
-                damaged_total == 0 and len(damaged) == 0,
-                f"damaged_total={damaged_total} listed={len(damaged)}",
-            ),
-            CheckResult(
-                "other_bucket_zero",
-                other_bucket_total == 0 and len(other_bucket) == 0,
-                f"other_bucket_total={other_bucket_total} listed={len(other_bucket)}",
-            ),
-            CheckResult("unreadable_empty", len(unreadable) == 0, f"unreadable={len(unreadable)}"),
-            CheckResult("unpublishable_empty", len(unpublishable) == 0, f"unpublishable={len(unpublishable)}"),
-            CheckResult("twins_empty", len(twins) == 0, f"twins={len(twins)}"),
         ]
-        entries = cur.get("damaged_unpublished") or []
+        if replay_exit is not None:
+            checks.append(
+                CheckResult(
+                    "diagnostics_complete",
+                    replay_exit in (0, 2),
+                    "replay exited 3 (retry may hide damage diagnostics); rerun replay cleanly"
+                    if replay_exit == 3
+                    else (
+                        f"replay_exit={replay_exit}"
+                        if replay_exit in (0, 2)
+                        else f"replay_exit={replay_exit} (replay did not finish cleanly)"
+                    ),
+                )
+            )
+        if shape_issues:
+            return checks
+
+        held_missing_total = cur["held_missing_total"]
+        held_missing = cur["held_missing"]
+        damaged_total = cur["damaged_total"]
+        damaged = cur["damaged"]
+        other_bucket_total = cur["other_bucket_total"]
+        other_bucket = cur["other_bucket"]
+        unreadable = cur["unreadable"]
+        unpublishable = cur["unpublishable"]
+        twins = cur["twins"]
+        # PostgreSQL restore step 6: damaged_unpublished must be the only non-empty list.
+        checks.extend(
+            [
+                CheckResult(
+                    "held_missing_zero",
+                    held_missing_total == 0 and len(held_missing) == 0,
+                    f"held_missing_total={held_missing_total} listed={len(held_missing)}",
+                ),
+                CheckResult(
+                    "damaged_zero",
+                    damaged_total == 0 and len(damaged) == 0,
+                    f"damaged_total={damaged_total} listed={len(damaged)}",
+                ),
+                CheckResult(
+                    "other_bucket_zero",
+                    other_bucket_total == 0 and len(other_bucket) == 0,
+                    f"other_bucket_total={other_bucket_total} listed={len(other_bucket)}",
+                ),
+                CheckResult("unreadable_empty", len(unreadable) == 0, f"unreadable={len(unreadable)}"),
+                CheckResult("unpublishable_empty", len(unpublishable) == 0, f"unpublishable={len(unpublishable)}"),
+                CheckResult("twins_empty", len(twins) == 0, f"twins={len(twins)}"),
+            ]
+        )
+        entries = cur["damaged_unpublished"]
+        if any(not isinstance(e, dict) for e in entries):
+            raise OpsRefusal("damaged_unpublished entries must be JSON objects")
         prior_ids: set[str] = set()
         if args.prior_report:
             prior = _load_replay_report(args.prior_report, label="prior replay report")
-            prior_ids = {str(e.get("id")) for e in (prior.get("damaged_unpublished") or [])}
+            prior_issues = _validate_replay_report_shape(prior)
+            if prior_issues:
+                raise OpsRefusal(f"incomplete prior replay report: {', '.join(prior_issues)}")
+            prior_ids = {str(e.get("id")) for e in prior["damaged_unpublished"] if isinstance(e, dict)}
         ack_keys: set[tuple[str, str]] = set()
         ack_ids: set[str] = set()
         if args.ack_log:
@@ -758,7 +815,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--prior-report")
     sp.add_argument("--ack-log", help="JSONL file with {bucket, key} acknowledged writes.")
     sp.add_argument("--resolutions-file", help="JSON or JSONL file recording {id, acknowledged, resolution} per entry.")
-    sp.add_argument("--replay-exit", type=int, default=2)
+    sp.add_argument("--replay-exit", type=int, default=None, help="Exit status of ops/catalog-replay.sh (0 or 2; never 3).")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_diff_damaged_unpublished)
 
