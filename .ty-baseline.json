@@ -1,0 +1,1301 @@
+{
+  "version": 0,
+  "files": {
+    "bench/large-object.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 7,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 20,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "bench/opening-day/run.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 7,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 20,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 12,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 16,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 70,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 70,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 13,
+        "lineCount": 3
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 13,
+        "lineCount": 3
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 70,
+        "lineCount": 2
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 12,
+        "endColumn": 44,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 29,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 81,
+        "lineCount": 2
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 45,
+        "endColumn": 26,
+        "lineCount": 2
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 72,
+        "lineCount": 2
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 21,
+        "lineCount": 4
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 35,
+        "endColumn": 70,
+        "lineCount": 1
+      }
+    ],
+    "bench/opening-day/test_capacity.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 40,
+        "lineCount": 1
+      }
+    ],
+    "bench/opening-day/test_run.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 22,
+        "lineCount": 1
+      }
+    ],
+    "bench/replay/mix.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 13,
+        "lineCount": 7
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 60,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 51,
+        "lineCount": 1
+      }
+    ],
+    "bench/replay/readback.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 4,
+        "endColumn": 74,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 14,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 14,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 14,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 17,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 17,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 17,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 40,
+        "lineCount": 1
+      }
+    ],
+    "bench/replay/replay.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 15,
+        "endColumn": 20,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 13,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 13,
+        "endColumn": 32,
+        "lineCount": 1
+      }
+    ],
+    "bench/replay/test_replay.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 9,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 19,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "bench/report.py": [
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 42,
+        "endColumn": 67,
+        "lineCount": 1
+      }
+    ],
+    "crates/velmora/testdata/age-oracle/gen_age_vectors.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 7,
+        "endColumn": 13,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 44,
+        "lineCount": 1
+      }
+    ],
+    "crates/velmora/testdata/media-v1/gen_vectors.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 44,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/canary/canary_client.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 7,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 20,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/canary/sample_check.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/canary/test_sample_check.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 5,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/dr_drill.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 43,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 25,
+        "endColumn": 48,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/pg-copy.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 21,
+        "endColumn": 35,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/pg_catalog.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 11,
+        "endColumn": 18,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/pg_inventory.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 19,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 64,
+        "endColumn": 74,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 38,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 29,
+        "endColumn": 38,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 92,
+        "endColumn": 101,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 92,
+        "endColumn": 101,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 61,
+        "endColumn": 73,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 24,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 19,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 28,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "no-matching-overload",
+        "startColumn": 95,
+        "endColumn": 111,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 19,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 41,
+        "endColumn": 46,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 40,
+        "endColumn": 49,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/recovery_shred.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 11,
+        "endColumn": 16,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/sql_longest_statement.py": [
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 15,
+        "endColumn": 51,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 23,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 8,
+        "endColumn": 42,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/test_pg_inventory.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 32,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 56,
+        "endColumn": 67,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 13,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 13,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/test_pg_inventory_boundary.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 35,
+        "endColumn": 42,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/ops/test_pg_inventory_integrity.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 24,
+        "endColumn": 58,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/link_ledger.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 44,
+        "endColumn": 67,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 26,
+        "endColumn": 49,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_bundle_size.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 37,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_catalog_export.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 8,
+        "endColumn": 29,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 19,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 8,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 74,
+        "endColumn": 104,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 27,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 41,
+        "endColumn": 56,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 65,
+        "endColumn": 74,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 65,
+        "endColumn": 74,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 16,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 16,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 58,
+        "endColumn": 67,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 30,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 59,
+        "endColumn": 68,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 61,
+        "endColumn": 70,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-operator",
+        "startColumn": 34,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 16,
+        "endColumn": 41,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_cx_readback.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 14,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 14,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 14,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_deploy_config.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 33,
+        "endColumn": 44,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 45,
+        "endColumn": 53,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 14,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 38,
+        "endColumn": 50,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 62,
+        "endColumn": 74,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_dr_drill.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 61,
+        "endColumn": 69,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 15,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "no-matching-overload",
+        "startColumn": 4,
+        "endColumn": 85,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 25,
+        "endColumn": 77,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 30,
+        "endColumn": 64,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 30,
+        "endColumn": 64,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 21,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 37,
+        "endColumn": 56,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 36,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 33,
+        "endColumn": 52,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 16,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 12,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 15,
+        "endColumn": 54,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 24,
+        "endColumn": 58,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_pg_copy.py": [
+      {
+        "rule": "import-not-found",
+        "startColumn": 15,
+        "endColumn": 22,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 13,
+        "endColumn": 20,
+        "lineCount": 1
+      },
+      {
+        "rule": "import-not-found",
+        "startColumn": 13,
+        "endColumn": 20,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_pg_migrate.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 32,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 17,
+        "endColumn": 79,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 17,
+        "endColumn": 79,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 50,
+        "endColumn": 55,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 17,
+        "endColumn": 90,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 17,
+        "endColumn": 90,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 61,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 16,
+        "endColumn": 75,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 50,
+        "endColumn": 55,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 25,
+        "endColumn": 87,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 25,
+        "endColumn": 90,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 63,
+        "endColumn": 67,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 25,
+        "endColumn": 85,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 25,
+        "endColumn": 88,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 60,
+        "endColumn": 65,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-callable",
+        "startColumn": 16,
+        "endColumn": 73,
+        "lineCount": 1
+      },
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 49,
+        "endColumn": 54,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 8,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 24,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 32,
+        "endColumn": 51,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 55,
+        "endColumn": 73,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 28,
+        "endColumn": 47,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 36,
+        "endColumn": 55,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 59,
+        "endColumn": 77,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 20,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 19,
+        "endColumn": 39,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 16,
+        "endColumn": 35,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 12,
+        "endColumn": 31,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 48,
+        "endColumn": 68,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_registry_src_dirs.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 37,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "workers/s3-bridge/tools/test_strip_wasm.py": [
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 37,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 12,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 0,
+        "endColumn": 24,
+        "lineCount": 1
+      }
+    ]
+  }
+}

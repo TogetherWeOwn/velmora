@@ -14,6 +14,28 @@ fi
 
 node .github/scripts/check-comment-length.cjs "${diff[@]}"
 
+if [[ ${1:-} == --staged ]]; then
+  bash scripts/lint-python.sh --staged
+else
+  py_config_changed=0
+  py_files=()
+  while IFS= read -r path; do
+    case "$path" in
+      ruff.toml|ty.toml|.ty-baseline.json|scripts/lint-python.sh)
+        py_config_changed=1
+        ;;
+      *.py)
+        [[ -f "$path" ]] && py_files+=("$path")
+        ;;
+    esac
+  done <<< "$changed"
+  if [[ "$py_config_changed" -eq 1 ]]; then
+    bash scripts/lint-python.sh
+  elif [[ "${#py_files[@]}" -gt 0 ]]; then
+    bash scripts/lint-python.sh -- "${py_files[@]}"
+  fi
+fi
+
 packages=$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root "$PWD/" --arg changed "$changed" '
   ($changed | split("\n") | map(select(length > 0 and (endswith(".md") | not)))) as $paths
   | ($paths | any(test("^(Cargo\\.(toml|lock)|clippy\\.toml|rustfmt\\.toml|rust-toolchain|\\.cargo/|vendor/)"))) as $all
