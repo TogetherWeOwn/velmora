@@ -19,6 +19,7 @@ if _BOUNDARY_DIR not in sys.path:
 
 from json_boundary import (
     JsonObject,
+    JsonValue,
     expect_list,
     expect_object,
     load_json_stream,
@@ -73,7 +74,7 @@ class ObservabilitySettings:
 
 @dataclass(frozen=True)
 class CollectorSettings:
-    bindings: list[object]
+    bindings: list[JsonValue]
     logpush: bool
     observability: ObservabilitySettings
 

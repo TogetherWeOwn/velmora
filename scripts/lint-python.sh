@@ -310,7 +310,12 @@ run_checks() {
   local root_py=()
   local gh_py=()
   local telemetry_py=()
+  local norm_paths=()
   for path in "$@"; do
+    path="${path#"$workdir"/}"
+    path="${path#"$root"/}"
+    path="${path#./}"
+    norm_paths+=("$path")
     case "$path" in
       .github/scripts) gh_py+=(".") ;;
       .github/scripts/*) gh_py+=("${path#.github/scripts/}") ;;
@@ -322,7 +327,7 @@ run_checks() {
 
   (
     cd "$workdir"
-    "$ruff_bin" check --no-cache -- "$@"
+    "$ruff_bin" check --no-cache -- "${norm_paths[@]}"
   )
   if [[ "${#root_py[@]}" -gt 0 ]]; then
     run_bp "$workdir" "$bp_entry" "$stdlib_py" "${root_py[@]}"
@@ -384,6 +389,9 @@ collect_changed() {
   fi
 }
 
+changed_list="$scratch/changed.nul"
+collect_changed > "$changed_list"
+
 while IFS= read -r -d '' path; do
   case "$path" in
     ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
@@ -393,7 +401,7 @@ while IFS= read -r -d '' path; do
       changed_py+=("$path")
       ;;
   esac
-done < <(collect_changed)
+done < "$changed_list"
 
 if [[ "$config_changed" -eq 0 && "${#changed_py[@]}" -eq 0 ]]; then
   exit 0

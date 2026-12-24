@@ -7,6 +7,8 @@
 	"reportUnknownVariableType": "error",
 	"reportUnknownArgumentType": "error",
 	"reportUnknownMemberType": "error",
+	"reportUnnecessaryComparison": "error",
+	"reportUnreachable": "error",
 	"baselineFile": "../../.basedpyright/telemetry-baseline.json",
 	"executionEnvironments": [
 		{

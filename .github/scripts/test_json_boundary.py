@@ -44,11 +44,13 @@ class JsonBoundaryTests(unittest.TestCase):
         for bad in ("NaN", "Infinity", "-Infinity", "1e999", "{not json"):
             with self.subTest(bad=bad), self.assertRaisesRegex(CustomBoundaryError, "not valid JSON"):
                 decode_json(bad, label="provider reply", error=CustomBoundaryError)
-        loaded = load_json_stream(io.StringIO('{"ok": true}'))
+        loaded = load_json_stream(io.StringIO('{"ok": true, "nested": {"n": 1}}'))
+        self.assertIsInstance(loaded, JsonObject)
+        self.assertNotIsInstance(loaded, dict)
         obj = expect_object(loaded)
         self.assertIsInstance(obj, JsonObject)
         self.assertIs(expect_object(obj), obj)
-        self.assertEqual(canonical_json(obj), '{"ok": true}')
+        self.assertEqual(canonical_json(obj), '{"nested": {"n": 1}, "ok": true}')
         self.assertTrue(has_field(obj, "ok"))
         self.assertFalse(has_field(obj, "missing"))
         self.assertIs(optional_value(obj, "ok"), True)

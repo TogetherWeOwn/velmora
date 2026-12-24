@@ -5,20 +5,33 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import json
 import math
-from typing import Protocol
+from typing import Any, Protocol, TypeAlias, final
 
 
 class ReadableStream(Protocol):
     def read(self) -> str | bytes | bytearray: ...
 
 
+def _wrap_json_value(value: Any) -> JsonValue:
+    if isinstance(value, JsonObject):
+        return value
+    if isinstance(value, dict):
+        return JsonObject(value)
+    if isinstance(value, list):
+        return [_wrap_json_value(item) for item in value]
+    return value
+
+
+@final
 class JsonObject:
     """Opaque validated JSON object; fields must be read through typed accessors."""
 
     __slots__ = ("_data",)
 
-    def __init__(self, data: Mapping[str, object]) -> None:
-        self._data: dict[str, object] = dict(data)
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        self._data: dict[str, JsonValue] = {
+            str(key): _wrap_json_value(value) for key, value in data.items()
+        }
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, JsonObject):
@@ -29,18 +42,21 @@ class JsonObject:
         return f"JsonObject({self._data!r})"
 
 
+JsonValue: TypeAlias = None | bool | int | float | str | JsonObject | list["JsonValue"]
+
+
 def _unique_object(
     pairs: list[tuple[str, object]],
     *,
     error: type[BaseException] = ValueError,
     label: str = "JSON payload",
-) -> dict[str, object]:
+) -> JsonObject:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
             raise error(f"{label} contains duplicate JSON object key {key!r}")
         result[key] = value
-    return result
+    return JsonObject(result)
 
 
 def _reject_constant(value: str) -> float:
@@ -59,8 +75,8 @@ def decode_json(
     *,
     label: str = "JSON payload",
     error: type[BaseException] = ValueError,
-) -> object:
-    hook: Callable[[list[tuple[str, object]]], dict[str, object]] = (
+) -> JsonValue:
+    hook: Callable[[list[tuple[str, object]]], JsonObject] = (
         lambda pairs: _unique_object(pairs, error=error, label=label)
     )
     try:
@@ -81,12 +97,18 @@ def load_json_stream(
     *,
     label: str = "JSON payload",
     error: type[BaseException] = ValueError,
-) -> object:
+) -> JsonValue:
     return decode_json(stream.read(), label=label, error=error)
 
 
+def _json_default(value: object) -> object:
+    if isinstance(value, JsonObject):
+        return value._data
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def canonical_json(obj: JsonObject) -> str:
-    return json.dumps(obj._data, sort_keys=True)
+    return json.dumps(obj._data, sort_keys=True, default=_json_default)
 
 
 def expect_object(
@@ -107,7 +129,7 @@ def expect_list(
     *,
     label: str = "JSON payload",
     error: type[BaseException] = ValueError,
-) -> list[object]:
+) -> list[JsonValue]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
     return list(value)
@@ -117,7 +139,7 @@ def has_field(obj: JsonObject, key: str) -> bool:
     return key in obj._data
 
 
-def optional_value(obj: JsonObject, key: str) -> object:
+def optional_value(obj: JsonObject, key: str) -> JsonValue:
     return obj._data.get(key)
 
 
@@ -127,7 +149,7 @@ def require_field(
     *,
     label: str = "JSON object",
     error: type[BaseException] = ValueError,
-) -> object:
+) -> JsonValue:
     if key not in obj._data:
         raise error(f"{label} missing required field {key!r}")
     return obj._data[key]
@@ -234,7 +256,7 @@ def require_list(
     *,
     label: str = "JSON object",
     error: type[BaseException] = ValueError,
-) -> list[object]:
+) -> list[JsonValue]:
     return expect_list(
         require_field(obj, key, label=label, error=error),
         label=f"{label}.{key}",
@@ -312,7 +334,7 @@ def optional_list(
     *,
     label: str = "JSON object",
     error: type[BaseException] = ValueError,
-) -> list[object]:
+) -> list[JsonValue]:
     if key not in obj._data or obj._data[key] is None:
         return []
     return expect_list(obj._data[key], label=f"{label}.{key}", error=error)

@@ -32,6 +32,8 @@ const SYNTHETIC_ROOT_PYRIGHT = JSON.stringify(
     reportUnknownVariableType: "error",
     reportUnknownArgumentType: "error",
     reportUnknownMemberType: "error",
+    reportUnnecessaryComparison: "error",
+    reportUnreachable: "error",
     executionEnvironments: [
       {
         root: ".github/scripts/json_boundary.py",
@@ -56,6 +58,8 @@ const SYNTHETIC_GH_PYRIGHT = JSON.stringify(
     reportUnknownVariableType: "error",
     reportUnknownArgumentType: "error",
     reportUnknownMemberType: "error",
+    reportUnnecessaryComparison: "error",
+    reportUnreachable: "error",
     executionEnvironments: [
       {
         root: "json_boundary.py",
@@ -80,6 +84,8 @@ const SYNTHETIC_TELEMETRY_PYRIGHT = JSON.stringify(
     reportUnknownVariableType: "error",
     reportUnknownArgumentType: "error",
     reportUnknownMemberType: "error",
+    reportUnnecessaryComparison: "error",
+    reportUnreachable: "error",
     executionEnvironments: [
       {
         root: "../../.github/scripts/json_boundary.py",
@@ -364,6 +370,102 @@ def parse_live_sequences(raw: str) -> list[LiveSequence]:
 
 def active_values(rows: Sequence[LiveSequence]) -> list[int]:
     return [row.last_value for row in rows if row.last_value is not None]
+
+
+def validated_dict_lookup(data: dict[str, int] | None, key: str) -> int:
+    if isinstance(data, dict) and key in data and isinstance(data[key], int):
+        return data[key]
+    return 0
+`;
+
+const UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP = `from json_boundary import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        if not isinstance(row, dict) or not isinstance(row["last_value"], int):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_NULLABLE_LOOP_DICT = `from json_boundary import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int | None]:
+    out: list[int | None] = []
+    for row in expect_list(decode_json(raw)):
+        if not isinstance(row, dict) or (row["last_value"] is not None and not isinstance(row["last_value"], int)):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_IS_NONE_DICT = `from json_boundary import decode_json, expect_list
+
+
+def has_null(raw: str) -> bool:
+    for row in expect_list(decode_json(raw)):
+        if isinstance(row, dict) and row["last_value"] is None:
+            return True
+    return False
+`;
+
+const UNSAFE_FSTRING_DICT = `from json_boundary import decode_json, expect_list
+
+
+def labels(raw: str) -> list[str]:
+    out: list[str] = []
+    for row in expect_list(decode_json(raw)):
+        if isinstance(row, dict):
+            out.append(f"{row['last_value']}")
+    return out
+`;
+
+const UNSAFE_SINGLE_OBJECT_DICT = `from json_boundary import decode_json
+
+
+def read_one(raw: str) -> int:
+    row = decode_json(raw)
+    if not isinstance(row, dict) or not isinstance(row["last_value"], int):
+        raise ValueError("bad row")
+    return row["last_value"]
+`;
+
+const UNSAFE_SINGLE_OBJECT_FSTRING = `from json_boundary import decode_json
+
+
+def format_one(raw: str) -> str:
+    row = decode_json(raw)
+    if isinstance(row, dict):
+        return f"{row['account_id']}"
+    return ""
+`;
+
+const UNSAFE_TYPE_IS_DICT = `from json_boundary import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        if type(row) is not dict or not isinstance(row["last_value"], int):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_MATCH_DICT = `from json_boundary import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        match row:
+            case dict():
+                if isinstance(row["last_value"], int):
+                    out.append(row["last_value"])
+    return out
 `;
 
 const UNSAFE_JSON_LOADS = `import json
@@ -509,8 +611,16 @@ test("real git commit and full lint refuse unsafe JSON lookups and ruff bugs whi
       ["json.load nested subscript", UNSAFE_JSON_LOAD, /TID251|reportAny/],
       ["loop over decoded list subscript", UNSAFE_LOOP_DECODED_LIST, /reportIndexIssue/],
       ["loop over expect_object subscript", UNSAFE_LOOP_EXPECT_OBJECT, /reportIndexIssue/],
-      ["dict check then unchecked lookup", UNSAFE_DICT_CHECK_LOOKUP, /reportUnknownVariableType/],
-      ["loop with list+dict check then lookup", UNSAFE_LOOP_DICT_CHECK, /reportUnknown/],
+      ["dict check then unchecked lookup", UNSAFE_DICT_CHECK_LOOKUP, /reportArgumentType|reportUnknown/],
+      ["loop with list+dict check then lookup", UNSAFE_LOOP_DICT_CHECK, /reportArgumentType|reportUnknown/],
+      ["isinstance(row, dict) before isinstance(row[k], int)", UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP, /reportArgumentType|reportCallIssue/],
+      ["nullable loop dict lookup", UNSAFE_NULLABLE_LOOP_DICT, /reportArgumentType|reportCallIssue/],
+      ["dict check with is None lookup", UNSAFE_IS_NONE_DICT, /reportArgumentType|reportCallIssue/],
+      ["dict check with f-string lookup", UNSAFE_FSTRING_DICT, /reportArgumentType|reportCallIssue/],
+      ["single decoded object dict lookup", UNSAFE_SINGLE_OBJECT_DICT, /reportArgumentType|reportCallIssue/],
+      ["single decoded object f-string other field", UNSAFE_SINGLE_OBJECT_FSTRING, /reportArgumentType|reportCallIssue/],
+      ["type(row) is not dict bypass", UNSAFE_TYPE_IS_DICT, /reportUnnecessaryComparison/],
+      ["match case dict() bypass", UNSAFE_MATCH_DICT, /reportUnnecessaryComparison|reportUnreachable/],
       ["py311 f-string quote reuse", UNSAFE_PY311_FSTRING, /invalid-syntax/],
       ["non-string os.environ.get default", UNSAFE_PLW1508, /PLW1508/],
       ["unchecked subprocess.run", UNSAFE_PLW1510, /PLW1510/],
@@ -543,7 +653,7 @@ test("real git commit and full lint refuse unsafe JSON lookups and ruff bugs whi
     writeFileSync(join(dir, ".github", "scripts", "probe.py"), `${VALID_PROBE}\n`, "utf8");
     const badCommit = gitCommit(dir, "broken staged with clean worktree");
     assert.notEqual(badCommit.status, 0, "staged unsafe lookup must fail git commit even when worktree is clean");
-    assert.match(badCommit.stdout + badCommit.stderr, /reportUnknown/);
+    assert.match(badCommit.stdout + badCommit.stderr, /reportArgumentType|reportUnknown/);
 
     // Reset probe.py cleanly and verify staged error routing in workers/telemetry/deploy.py.
     git(dir, ["add", ".github/scripts/probe.py"]);
@@ -557,8 +667,8 @@ test("real git commit and full lint refuse unsafe JSON lookups and ruff bugs whi
     assert.notEqual(telemetryFull.status, 0, "expected full lint to refuse unsafe lookup in workers/telemetry/deploy.py");
     assert.match(telemetryFull.stdout + telemetryFull.stderr, /reportIndexIssue/);
 
-    // Explicit paths mode used by scripts/check-changed.sh continues to work.
-    const explicitBad = runLint(dir, ["--", "workers/telemetry/deploy.py"]);
+    // Explicit paths mode used by scripts/check-changed.sh normalizes leading ./ paths.
+    const explicitBad = runLint(dir, ["--", "./workers/telemetry/deploy.py"]);
     assert.notEqual(explicitBad.status, 0);
     assert.match(explicitBad.stdout + explicitBad.stderr, /reportIndexIssue/);
   } finally {
@@ -607,7 +717,7 @@ test("overlapping good and bad indexes before lint and at snapshot cannot falsel
     writeFileSync(release1, "go\n", "utf8");
     const resA1 = await procA1.done;
     assert.notEqual(resA1.status, 0, "bad index must still fail when good index overlaps before lint");
-    assert.match(resA1.stdout + resA1.stderr, /reportUnknownVariableType/);
+    assert.match(resA1.stdout + resA1.stderr, /reportArgumentType|reportUnknownVariableType/);
     assertCleanScratchAndGitDir(testTmp, [gitDir]);
 
     // Overlap at snapshot while holding bad.index.lock.
@@ -648,7 +758,7 @@ test("overlapping good and bad indexes before lint and at snapshot cannot falsel
       rmSync(badLock, { force: true });
     }
     assert.notEqual(resA2.status, 0, "bad index must still fail when good index overlaps at snapshot");
-    assert.match(resA2.stdout + resA2.stderr, /reportUnknownVariableType/);
+    assert.match(resA2.stdout + resA2.stderr, /reportArgumentType|reportUnknownVariableType/);
     assert.doesNotMatch(resA2.stdout + resA2.stderr, /Unable to create.*\.lock/);
 
     const loggedIndexes = readFileSync(writeTreeLog, "utf8").trim().split("\n");
@@ -729,7 +839,7 @@ test("same bad index overlapping twice and concurrent cold cache stdlib venv sta
       ]) {
         assert.notEqual(res.status, 0, `${phase} proc ${name} must refuse bad index`);
         const combined = res.stdout + res.stderr;
-        assert.match(combined, /reportUnknownVariableType/);
+        assert.match(combined, /reportArgumentType|reportUnknownVariableType/);
         assert.doesNotMatch(combined, /Unable to create.*\.lock/);
       }
 
@@ -777,7 +887,7 @@ test("same bad index overlapping twice and concurrent cold cache stdlib venv sta
     const [coldBadRes, coldGoodRes] = await Promise.all([coldBad.done, coldGood.done]);
     assert.equal(coldGoodRes.status, 0, `cold cache good failed: ${coldGoodRes.stdout}\n${coldGoodRes.stderr}`);
     assert.notEqual(coldBadRes.status, 0, "cold cache bad must fail");
-    assert.match(coldBadRes.stdout + coldBadRes.stderr, /reportUnknownVariableType/);
+    assert.match(coldBadRes.stdout + coldBadRes.stderr, /reportArgumentType|reportUnknownVariableType/);
     assert.ok(existsSync(join(coldCache, "stdlib-venv-3.11-bp", "bin", "python")));
     assert.ok(existsSync(join(coldCache, "stdlib-venv-3.11-bp", "pyvenv.cfg")));
     const coldLocks = readdirSync(coldCache).filter((name) => name.endsWith(".lock"));
@@ -823,7 +933,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only 
       GIT_INDEX_FILE: relBad,
     });
     assert.notEqual(relBadRoot.status, 0);
-    assert.match(relBadRoot.stdout + relBadRoot.stderr, /reportUnknownVariableType/);
+    assert.match(relBadRoot.stdout + relBadRoot.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     const relBadSub = spawnSync("bash", ["../scripts/lint-python.sh", "--staged"], {
       cwd: join(dir, "scripts"),
@@ -831,7 +941,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only 
       encoding: "utf8",
     });
     assert.notEqual(relBadSub.status, 0);
-    assert.match(relBadSub.stdout + relBadSub.stderr, /reportUnknownVariableType/);
+    assert.match(relBadSub.stdout + relBadSub.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     const relGoodRoot = runLint(dir, ["--staged"], {
       ...process.env,
@@ -849,14 +959,14 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only 
         TMPDIR: testTmp,
       });
       assert.notEqual(stagedBadTree.status, 0);
-      assert.match(stagedBadTree.stdout + stagedBadTree.stderr, /reportUnknownVariableType/);
+      assert.match(stagedBadTree.stdout + stagedBadTree.stderr, /reportArgumentType|reportUnknownVariableType/);
 
       const bareBadTree = runLint(dir, ["--tree", badTree], {
         ...process.env,
         TMPDIR: testTmp,
       });
       assert.notEqual(bareBadTree.status, 0);
-      assert.match(bareBadTree.stdout + bareBadTree.stderr, /reportUnknownVariableType/);
+      assert.match(bareBadTree.stdout + bareBadTree.stderr, /reportArgumentType|reportUnknownVariableType/);
 
       const stagedGoodTree = runLint(dir, ["--staged", "--tree", goodTree], {
         ...process.env,
@@ -922,7 +1032,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only 
     writeFileSync(wtRelease, "go\n", "utf8");
     const mainBadRes = await mainBadCommit.done;
     assert.notEqual(mainBadRes.status, 0);
-    assert.match(mainBadRes.stdout + mainBadRes.stderr, /reportUnknownVariableType/);
+    assert.match(mainBadRes.stdout + mainBadRes.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     writeFileSync(join(wtDir, ".github", "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
     const wtOnlyBad = gitCommit(
@@ -932,7 +1042,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, staged-only 
       ["--only", "--", ".github/scripts/probe.py"],
     );
     assert.notEqual(wtOnlyBad.status, 0);
-    assert.match(wtOnlyBad.stdout + wtOnlyBad.stderr, /reportUnknownVariableType/);
+    assert.match(wtOnlyBad.stdout + wtOnlyBad.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     // SIGTERM cleans up per-invocation scratch directory with no stale locks.
     const termArrived = join(aux, "term-arrived");

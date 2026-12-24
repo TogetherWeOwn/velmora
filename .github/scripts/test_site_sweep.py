@@ -42,6 +42,7 @@ if _HERE not in sys.path:
 
 from json_boundary import (
     JsonObject,
+    JsonValue,
     canonical_json,
     decode_json,
     expect_list,
@@ -124,9 +125,9 @@ class Cloudflare:
             body = expect_object(raw_body, label=f"GET {path} response")
             raw_res = optional_value(body, "result")
             if raw_res is None:
-                res: list[object] = []
-            elif isinstance(raw_res, (dict, JsonObject)):
-                res = optional_list(expect_object(raw_res, label=f"GET {path} result"), key or "buckets", label=f"GET {path} result")
+                res: list[JsonValue] = []
+            elif isinstance(raw_res, JsonObject):
+                res = optional_list(raw_res, key or "buckets", label=f"GET {path} result")
             else:
                 res = expect_list(raw_res, label=f"GET {path} result")
             rows = [expect_object(item, label=f"GET {path}[{idx}]") for idx, item in enumerate(res)]

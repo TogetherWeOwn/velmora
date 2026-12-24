@@ -22,6 +22,7 @@ if _BOUNDARY_DIR not in sys.path:
     sys.path.insert(0, _BOUNDARY_DIR)
 
 from json_boundary import (
+    JsonValue,
     canonical_json,
     decode_json,
     expect_list,
@@ -44,7 +45,7 @@ from pg_catalog import (
 
 @dataclass(frozen=True)
 class D1QueryResult:
-    results: list[object]
+    results: list[JsonValue]
     changes: int | None
 
 
