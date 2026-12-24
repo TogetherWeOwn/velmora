@@ -110,7 +110,10 @@ class KV(unittest.TestCase):
     def test_real_kv_marker_roundtrip(self):
         store = {}
         def http(m, url, tok, body=None, ctype=None):
-            if m == "PUT": store[url] = json.loads(body); return 200, {}
+            if m == "PUT":
+                assert body is not None
+                store[url] = json.loads(body)
+                return 200, {}
             return (200, store[url]) if url in store else (404, {})
         cf = S.Cloudflare("t", "a", http=http)
         first = cf.kv_seen("n1", NOW)
@@ -148,12 +151,23 @@ class P(unittest.TestCase):
         self.assertEqual(S.site_key("ts-sonari-pr1abc-api", p), "ts-sonari-pr1abc")
         self.assertNotEqual(S.site_key("ts-sonari-loginflow-api", p), S.site_key("ts-sonari-loginv2-api", p))
     def test_naive_timestamp_is_utc(self):
-        self.assertIsNotNone(S.ts("2026-12-04T10:00:00").tzinfo)
+        parsed = S.ts("2026-12-04T10:00:00")
+        assert parsed is not None
+        self.assertIsNotNone(parsed.tzinfo)
     def test_only_ignores_unrelated_domain_breach(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
                     domains=[{"id": "d9", "service": "ts-sonari-pr8-api", "hostname": "x.example.com"}])
         rc, _out = run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+    def test_missing_api_fields_raise_clear_value_error(self):
+        with self.assertRaisesRegex(ValueError, "missing required field 'id'"):
+            S.inventory(FakeCF(scripts=[{"created_on": iso(1)}]), "ts-sonari-", NOW)
+        with self.assertRaisesRegex(ValueError, "missing required field 'uuid'"):
+            S.inventory(FakeCF(d1=[{"name": "ts-sonari-pr1-db"}]), "ts-sonari-", NOW)
+        with self.assertRaisesRegex(ValueError, "missing required field 'id'"):
+            S.custom_domain_breaches(FakeCF(domains=[{"service": "ts-sonari-pr1-api"}]), "ts-sonari-")
+        cf = S.Cloudflare("t", "a", http=lambda *_a, **_k: (200, {"result": None, "result_info": None}))
+        self.assertEqual(cf.get_all("workers/scripts"), [])
 
 if __name__ == "__main__":
     unittest.main()

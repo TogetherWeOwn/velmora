@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from dataclasses import dataclass
 import http.client
 import json
 import os
@@ -17,6 +18,27 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from uuid import UUID
+
+_BOUNDARY_DIR = str(Path(__file__).resolve().parents[3] / ".github/scripts")
+if _BOUNDARY_DIR not in sys.path:
+    sys.path.insert(0, _BOUNDARY_DIR)
+
+from json_boundary import (
+    JsonObject,
+    decode_json,
+    expect_list,
+    expect_object,
+    load_json_stream,
+    optional_bool,
+    optional_object,
+    optional_str,
+    require_bool,
+    require_field,
+    require_int,
+    require_list,
+    require_object,
+    require_str,
+)
 
 APP = Path(__file__).resolve().parents[1]
 WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
@@ -48,20 +70,167 @@ class DeployError(Exception):
     pass
 
 
-def require(condition, message):
+@dataclass(frozen=True)
+class DeploymentVersion:
+    version_id: str
+    percentage: int
+
+
+@dataclass(frozen=True)
+class WorkerBinding:
+    name: str
+    kind: str
+    service: str | None
+    text: str | None
+    raw: JsonObject
+
+
+@dataclass(frozen=True)
+class ObservabilityConfig:
+    enabled: bool
+    logs_enabled: bool
+    traces_enabled: bool
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    logpush: bool
+    observability: ObservabilityConfig
+    bindings: tuple[WorkerBinding, ...]
+
+
+@dataclass(frozen=True)
+class SubdomainStatus:
+    enabled: bool
+    previews_enabled: bool
+
+
+@dataclass(frozen=True)
+class AccountSubdomain:
+    subdomain: str
+
+
+@dataclass(frozen=True)
+class CustomDomain:
+    hostname: str
+    service: str
+
+
+@dataclass(frozen=True)
+class WranglerRecord:
+    record_type: str
+    version_id: str | None
+
+
+def require(condition: object, message: str) -> None:
     if not condition:
         raise DeployError(message)
 
 
-def child_environment(**settings):
+def parse_active_deployment(raw: object) -> list[DeploymentVersion]:
+    obj = expect_object(raw, label="Worker deployments", error=DeployError)
+    entries = require_list(obj, "deployments", label="Worker deployments", error=DeployError)
+    require(entries, "Expected at least one Worker deployment.")
+    first = expect_object(entries[0], label="Worker deployments[0]", error=DeployError)
+    raw_versions = require_list(first, "versions", label="Worker deployments[0]", error=DeployError)
+    versions: list[DeploymentVersion] = []
+    for index, item in enumerate(raw_versions):
+        label = f"Worker deployments[0].versions[{index}]"
+        version_obj = expect_object(item, label=label, error=DeployError)
+        versions.append(
+            DeploymentVersion(
+                version_id=require_str(version_obj, "version_id", label=label, non_empty=True, error=DeployError),
+                percentage=require_int(version_obj, "percentage", label=label, error=DeployError),
+            )
+        )
+    return versions
+
+
+def parse_worker_settings(raw: object) -> WorkerSettings:
+    obj = expect_object(raw, label="Worker settings", error=DeployError)
+    obs = optional_object(obj, "observability", label="Worker settings", error=DeployError)
+    logs = optional_object(obs, "logs", label="Worker observability", error=DeployError)
+    traces = optional_object(obs, "traces", label="Worker observability", error=DeployError)
+    raw_bindings = require_list(obj, "bindings", label="Worker settings", error=DeployError)
+    bindings: list[WorkerBinding] = []
+    for index, item in enumerate(raw_bindings):
+        label = f"Worker settings.bindings[{index}]"
+        binding_obj = expect_object(item, label=label, error=DeployError)
+        bindings.append(
+            WorkerBinding(
+                name=require_str(binding_obj, "name", label=label, non_empty=True, error=DeployError),
+                kind=require_str(binding_obj, "type", label=label, non_empty=True, error=DeployError),
+                service=optional_str(binding_obj, "service", label=label, error=DeployError),
+                text=optional_str(binding_obj, "text", label=label, error=DeployError),
+                raw=binding_obj,
+            )
+        )
+    return WorkerSettings(
+        logpush=optional_bool(obj, "logpush", label="Worker settings", default=False, error=DeployError),
+        observability=ObservabilityConfig(
+            enabled=optional_bool(obs, "enabled", label="Worker observability", default=False, error=DeployError),
+            logs_enabled=optional_bool(logs, "enabled", label="Worker observability.logs", default=False, error=DeployError),
+            traces_enabled=optional_bool(traces, "enabled", label="Worker observability.traces", default=False, error=DeployError),
+        ),
+        bindings=tuple(bindings),
+    )
+
+
+def parse_subdomain_status(raw: object) -> SubdomainStatus:
+    obj = expect_object(raw, label="Worker subdomain", error=DeployError)
+    return SubdomainStatus(
+        enabled=require_bool(obj, "enabled", label="Worker subdomain", error=DeployError),
+        previews_enabled=require_bool(obj, "previews_enabled", label="Worker subdomain", error=DeployError),
+    )
+
+
+def parse_account_subdomain(raw: object) -> AccountSubdomain:
+    obj = expect_object(raw, label="Cloudflare subdomain", error=DeployError)
+    return AccountSubdomain(
+        subdomain=require_str(obj, "subdomain", label="Cloudflare subdomain", non_empty=True, error=DeployError),
+    )
+
+
+def parse_custom_domains(raw: object) -> list[CustomDomain]:
+    rows = expect_list(raw, label="Cloudflare custom domains", error=DeployError)
+    domains: list[CustomDomain] = []
+    for index, item in enumerate(rows):
+        label = f"Cloudflare custom domains[{index}]"
+        obj = expect_object(item, label=label, error=DeployError)
+        domains.append(
+            CustomDomain(
+                hostname=require_str(obj, "hostname", label=label, non_empty=True, error=DeployError),
+                service=require_str(obj, "service", label=label, non_empty=True, error=DeployError),
+            )
+        )
+    return domains
+
+
+def parse_wrangler_records(text: str, output_type: str) -> list[WranglerRecord]:
+    records: list[WranglerRecord] = []
+    for index, line in enumerate(text.splitlines()):
+        if not line.strip():
+            continue
+        label = f"Wrangler output line {index + 1}"
+        obj = expect_object(decode_json(line, label=label, error=DeployError), label=label, error=DeployError)
+        record_type = require_str(obj, "type", label=label, non_empty=True, error=DeployError)
+        if record_type == output_type:
+            version_id: str | None = require_str(obj, "version_id", label=label, non_empty=True, error=DeployError)
+        else:
+            version_id = optional_str(obj, "version_id", label=label, error=DeployError)
+        records.append(WranglerRecord(record_type=record_type, version_id=version_id))
+    return records
+
+
+def child_environment(**settings: str) -> dict[str, str]:
     return {**{key: os.environ[key] for key in CHILD_ENVIRONMENT if key in os.environ}, **settings}
 
 
-def run_collector(action, name, timeout):
+def run_collector(action: str, name: str, timeout: int) -> None:
     subprocess.run([*COLLECTOR_COMMAND, action, name], env=child_environment(), check=True, timeout=timeout)
 
 
-def interrupted(signum, _frame):
+def interrupted(signum: int, _frame: object) -> None:
     # Let cleanup run after the first interrupt, even if the runner sends both
     # SIGINT and SIGTERM. The hourly sweep covers hard termination.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -69,7 +238,7 @@ def interrupted(signum, _frame):
     raise DeployError(f"Deploy interrupted by signal {signum}.")
 
 
-def cloudflare(path, method="GET", missing_ok=False):
+def cloudflare(path: str, method: str = "GET", missing_ok: bool = False) -> object:
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
     token = os.environ["CLOUDFLARE_API_TOKEN"]
     require(account and token, "Cloudflare environment credentials are required.")
@@ -82,16 +251,26 @@ def cloudflare(path, method="GET", missing_ok=False):
         with urllib.request.urlopen(request, timeout=30) as response:
             if method == "DELETE" and response.status == 204:
                 return None
-            payload = json.load(response)
+            raw = load_json_stream(response, label=f"Cloudflare {method} response", error=DeployError)
     except urllib.error.HTTPError as error:
         if missing_ok and error.code == 404:
             return None
         raise DeployError(f"Cloudflare {method} failed (HTTP {error.code}).") from None
-    require(payload.get("success") is True, f"Cloudflare {method} failed.")
-    return payload["result"]
+    payload = expect_object(raw, label=f"Cloudflare {method} response", error=DeployError)
+    require(
+        require_bool(payload, "success", label=f"Cloudflare {method} response", error=DeployError) is True,
+        f"Cloudflare {method} failed.",
+    )
+    return require_field(payload, "result", label=f"Cloudflare {method} response", error=DeployError)
 
 
-def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None, timeout=300):
+def wrangler(
+    *args: str,
+    output_type: str | None = None,
+    config: Path = APP / "wrangler.toml",
+    analytics_token: str | None = None,
+    timeout: int = 300,
+) -> str | None:
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
         if analytics_token is not None:
@@ -111,27 +290,28 @@ def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_to
         require(result.returncode == 0, f"Wrangler {args[0]} failed (exit {result.returncode}).")
         if output_type:
             require(output.exists(), "Wrangler did not report a release version.")
-            records = [json.loads(line) for line in output.read_text().splitlines()]
-            versions = [r["version_id"] for r in records if r["type"] == output_type]
+            records = parse_wrangler_records(output.read_text(), output_type)
+            versions = [r.version_id for r in records if r.record_type == output_type and r.version_id is not None]
             require(len(versions) == 1, "Wrangler did not report exactly one release version.")
             return str(UUID(versions[0]))
+    return None
 
 
-def verify_observability(settings):
-    observability = settings.get("observability") or {}
+def verify_observability(settings: WorkerSettings) -> None:
+    obs = settings.observability
     require(
-        not settings.get("logpush")
-        and not observability.get("enabled")
-        and not (observability.get("logs") or {}).get("enabled")
-        and not (observability.get("traces") or {}).get("enabled"),
+        not settings.logpush
+        and not obs.enabled
+        and not obs.logs_enabled
+        and not obs.traces_enabled,
         "Workers Logs or Traces are enabled.",
     )
 
 
-def active_version(script):
-    versions = cloudflare(f"{script}/deployments")["deployments"][0]["versions"]
-    require(len(versions) == 1 and versions[0]["percentage"] == 100, "Expected one active version at 100%.")
-    return str(UUID(versions[0]["version_id"]))
+def active_version(script: str) -> str:
+    versions = parse_active_deployment(cloudflare(f"{script}/deployments"))
+    require(len(versions) == 1 and versions[0].percentage == 100, "Expected one active version at 100%.")
+    return str(UUID(versions[0].version_id))
 
 
 def probe(hostname, path, headers=None, *, read_limit=32, deadline):
@@ -173,21 +353,25 @@ def page_is_tagged(headers, body, analytics_token):
     )
 
 
-def staging_config(name, collector):
+def staging_config(name: str, collector: str) -> dict[str, object]:
     source = tomllib.loads((APP / "wrangler.toml").read_text())
-    config = {
-        **source["env"]["staging"],
+    env_table = require_object(source, "env", label="wrangler.toml", error=DeployError)
+    staging = require_object(env_table, "staging", label="wrangler.toml.env", error=DeployError)
+    assets = dict(require_object(staging, "assets", label="wrangler.toml.env.staging", error=DeployError))
+    assets_dir = require_str(assets, "directory", label="wrangler.toml.env.staging.assets", non_empty=True, error=DeployError)
+    assets["directory"] = str(APP / assets_dir)
+    return {
+        **staging,
         "name": name,
-        "main": str(APP / source["main"]),
-        "compatibility_date": source["compatibility_date"],
+        "main": str(APP / require_str(source, "main", label="wrangler.toml", non_empty=True, error=DeployError)),
+        "compatibility_date": require_str(source, "compatibility_date", label="wrangler.toml", non_empty=True, error=DeployError),
         "services": [{"binding": "TELEMETRY", "service": collector}],
         "logpush": False,
+        "assets": assets,
     }
-    config["assets"]["directory"] = str(APP / config["assets"]["directory"])
-    return config
 
 
-def stage():
+def stage() -> None:
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(re.fullmatch(r"[0-9]{1,20}", run_id) and re.fullmatch(r"[0-9]{1,4}", attempt), "Invalid run identifier.")
@@ -197,7 +381,7 @@ def stage():
     require(cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is None,
             "Staging collector already exists.")
     require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker already exists.")
-    subdomain = cloudflare("workers/subdomain")["subdomain"]
+    subdomain = parse_account_subdomain(cloudflare("workers/subdomain")).subdomain
     require(re.fullmatch(r"[a-z0-9-]{1,63}", subdomain), "Invalid workers.dev subdomain.")
     hostname = f"{name}.{subdomain}.workers.dev"
 
@@ -215,15 +399,15 @@ def stage():
             generated = Path(directory) / "wrangler.json"
             generated.write_text(json.dumps(staging_config(name, collector)))
             version = wrangler("deploy", output_type="deploy", config=generated)
-        settings = cloudflare(f"{script}/settings")
+        settings = parse_worker_settings(cloudflare(f"{script}/settings"))
         verify_observability(settings)
         require(
-            {(b["name"], b["type"]) for b in settings["bindings"]} == {("ASSETS", "assets"), ("TELEMETRY", "service")}
-            and next(b for b in settings["bindings"] if b["name"] == "TELEMETRY")["service"] == collector,
+            {(b.name, b.kind) for b in settings.bindings} == {("ASSETS", "assets"), ("TELEMETRY", "service")}
+            and next(b for b in settings.bindings if b.name == "TELEMETRY").service == collector,
             "Stage must have only static assets and the isolated collector.",
         )
-        public = cloudflare(f"{script}/subdomain")
-        require(public["enabled"] and not public["previews_enabled"], "Unexpected staging endpoint settings.")
+        public = parse_subdomain_status(cloudflare(f"{script}/subdomain"))
+        require(public.enabled and not public.previews_enabled, "Unexpected staging endpoint settings.")
         require(active_version(script) == version, "The staged version is not active.")
         wait_for_smoke(denied)
     finally:
@@ -239,31 +423,32 @@ def stage():
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
 
 
-def production():
+def production() -> None:
     started = time.monotonic()
     analytics_token = os.environ.get(ANALYTICS_BINDING, "")
     require(re.fullmatch(r"[a-f0-9]{32}", analytics_token), "A valid Web Analytics site token is required.")
     script = f"workers/scripts/{PRODUCTION}"
     previous = active_version(script)
-    before = cloudflare(f"{script}/settings")
+    before = parse_worker_settings(cloudflare(f"{script}/settings"))
     verify_observability(before)
     run_collector("verify", COLLECTOR, timeout=120)
-    bindings = {binding["name"]: binding for binding in before["bindings"]}
+    bindings = {binding.name: binding for binding in before.bindings}
     required = {
         "ACCESS_AUD": "plain_text", "ACCESS_TEAM_DOMAIN": "plain_text", "ALLOWED_EMAILS": "plain_text",
         "S3_HOST": "plain_text", "S3_ACCESS_KEY_ID": "secret_text", "S3_SECRET_ACCESS_KEY": "secret_text",
         "ADMIN_TOKEN": "secret_text", "ASSETS": "assets", "S3": "service",
     }
     require(
-        all(bindings.get(name, {}).get("type") == kind for name, kind in required.items()),
+        all((b := bindings.get(name)) is not None and b.kind == kind for name, kind in required.items()),
         "The existing console is missing required bindings.",
     )
-    subdomain = cloudflare(f"{script}/subdomain")
-    require(not subdomain["enabled"] and not subdomain["previews_enabled"], "Production public previews must be off.")
-    domains = [d["hostname"] for d in cloudflare("workers/domains") if d["service"] == PRODUCTION]
+    subdomain = parse_subdomain_status(cloudflare(f"{script}/subdomain"))
+    require(not subdomain.enabled and not subdomain.previews_enabled, "Production public previews must be off.")
+    domains = [d.hostname for d in parse_custom_domains(cloudflare("workers/domains")) if d.service == PRODUCTION]
     require(len(domains) == 1, "Expected one existing production custom domain.")
-    access_team = bindings["ACCESS_TEAM_DOMAIN"]["text"]
-    require(re.fullmatch(r"[a-z0-9-]+\.cloudflareaccess\.com", access_team), "Invalid Access team domain.")
+    access_team = bindings["ACCESS_TEAM_DOMAIN"].text
+    require(access_team is not None and re.fullmatch(r"[a-z0-9-]+\.cloudflareaccess\.com", access_team),
+            "Invalid Access team domain.")
     client_id = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "")
     client_secret = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_SECRET", "")
     require(re.fullmatch(r"[\w.-]{8,128}", client_id, re.ASCII) and re.fullmatch(r"[\w.-]{16,256}", client_secret, re.ASCII),
@@ -304,7 +489,7 @@ def production():
         return None
 
     if "TELEMETRY" in bindings:
-        require(bindings["TELEMETRY"]["type"] == "service" and bindings["TELEMETRY"]["service"] == COLLECTOR,
+        require(bindings["TELEMETRY"].kind == "service" and bindings["TELEMETRY"].service == COLLECTOR,
                 "The production console points to an unexpected collector.")
     wait_for_smoke(lambda deadline: production_smoke(deadline, strict=not bootstrap))
     print(f"Previous production version: {previous}.", flush=True)
@@ -312,6 +497,7 @@ def production():
         "versions", "upload", "--env", "", "--keep-vars",
         output_type="version-upload", analytics_token=analytics_token,
     )
+    require(version is not None, "Wrangler did not report a release version.")
     require(active_version(script) == previous, "Production changed while uploading the release.")
     promoting = time.monotonic()
     require(promoting - started <= RELEASE_SECONDS - VERIFY_SECONDS - ROLLBACK_SECONDS,
@@ -319,28 +505,31 @@ def production():
     try:
         wrangler("versions", "deploy", f"{version}@100%", "--env", "", "--yes", timeout=VERIFY_SECONDS)
         require(active_version(script) == version, "The promoted version is not active.")
-        after = cloudflare(f"{script}/settings")
+        after = parse_worker_settings(cloudflare(f"{script}/settings"))
         verify_observability(after)
-        promoted_bindings = {b["name"]: b for b in after["bindings"]}
-        relay = promoted_bindings.get("TELEMETRY") or {}
+        promoted_bindings = {b.name: b for b in after.bindings}
+        relay = promoted_bindings.get("TELEMETRY")
+        analytics = promoted_bindings.pop(ANALYTICS_BINDING, None)
         require(
-            promoted_bindings.pop(ANALYTICS_BINDING, {}).get("type") == "secret_text",
+            analytics is not None and analytics.kind == "secret_text",
             "The promoted console is missing its Web Analytics binding.",
         )
+        version_meta = promoted_bindings.pop(VERSION_BINDING, None)
         require(
-            promoted_bindings.pop(VERSION_BINDING, {}).get("type") == "version_metadata",
+            version_meta is not None and version_meta.kind == "version_metadata",
             "The promoted console cannot report its version.",
         )
         bindings.pop(ANALYTICS_BINDING, None)
         bindings.pop(VERSION_BINDING, None)
         require(
-            relay.get("type") == "service" and relay.get("service") == COLLECTOR
-            and {k: v for k, v in promoted_bindings.items() if k != "TELEMETRY"}
-            == {k: v for k, v in bindings.items() if k != "TELEMETRY"},
+            relay is not None and relay.kind == "service" and relay.service == COLLECTOR
+            and {k: v.raw for k, v in promoted_bindings.items() if k != "TELEMETRY"}
+            == {k: v.raw for k, v in bindings.items() if k != "TELEMETRY"},
             "Production bindings did not match the previous configuration plus the private collector, analytics token "
             "and version.",
         )
-        require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
+        require(parse_subdomain_status(cloudflare(f"{script}/subdomain")) == subdomain,
+                "Production preview settings changed.")
         # The control plane reports 100% before every request reaches the new version.
         wait_for_smoke(lambda deadline: production_smoke(deadline, version),
                        promoting + VERIFY_SECONDS - time.monotonic())

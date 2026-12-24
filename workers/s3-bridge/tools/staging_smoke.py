@@ -2,9 +2,11 @@
 """Deploy and smoke the release modules on an isolated, per-attempt Worker."""
 
 import base64
+from dataclasses import dataclass
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import signal
@@ -12,7 +14,20 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+
+_BOUNDARY_DIR = str(Path(__file__).resolve().parents[3] / ".github/scripts")
+if _BOUNDARY_DIR not in sys.path:
+    sys.path.insert(0, _BOUNDARY_DIR)
+
+from json_boundary import (
+    decode_json,
+    expect_list,
+    expect_object,
+    load_json_stream,
+    optional_str,
+    require_bool,
+    require_str,
+)
 
 FIXTURE = "velmora-release-stage"
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -27,11 +42,78 @@ DEPLOY_SETTINGS = (
 SMOKE_SETTINGS = ("PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR")
 
 
+@dataclass(frozen=True)
+class SubdomainResponse:
+    subdomain: str
+
+
+@dataclass(frozen=True)
+class D1Database:
+    name: str
+    uuid: str
+
+
+@dataclass(frozen=True)
+class WranglerEvent:
+    event_type: str
+    version_id: str | None
+
+
+@dataclass(frozen=True)
+class GcDryRunReply:
+    message: str
+
+
+def parse_subdomain(raw: object) -> SubdomainResponse:
+    obj = expect_object(raw, label="Cloudflare subdomain response", error=SystemExit)
+    return SubdomainResponse(
+        subdomain=require_str(obj, "subdomain", label="Cloudflare subdomain response", non_empty=True, error=SystemExit),
+    )
+
+
+def parse_d1_databases(raw: object) -> list[D1Database]:
+    rows = expect_list(raw, label="Cloudflare D1 database list", error=SystemExit)
+    databases: list[D1Database] = []
+    for index, item in enumerate(rows):
+        label = f"Cloudflare D1 database[{index}]"
+        obj = expect_object(item, label=label, error=SystemExit)
+        databases.append(
+            D1Database(
+                name=require_str(obj, "name", label=label, non_empty=True, error=SystemExit),
+                uuid=require_str(obj, "uuid", label=label, non_empty=True, error=SystemExit),
+            )
+        )
+    return databases
+
+
+def parse_wrangler_events(text: str) -> list[WranglerEvent]:
+    events: list[WranglerEvent] = []
+    for index, line in enumerate(text.splitlines()):
+        if not line.strip():
+            continue
+        label = f"Wrangler output line {index + 1}"
+        obj = expect_object(decode_json(line, label=label, error=SystemExit), label=label, error=SystemExit)
+        event_type = require_str(obj, "type", label=label, non_empty=True, error=SystemExit)
+        if event_type == "deploy":
+            version_id: str | None = require_str(obj, "version_id", label=label, non_empty=True, error=SystemExit)
+        else:
+            version_id = optional_str(obj, "version_id", label=label, error=SystemExit)
+        events.append(WranglerEvent(event_type=event_type, version_id=version_id))
+    return events
+
+
+def parse_gc_dry_run(raw: object) -> GcDryRunReply:
+    obj = expect_object(raw, label="GC dry run response", error=SystemExit)
+    return GcDryRunReply(
+        message=require_str(obj, "message", label="GC dry run response", error=SystemExit),
+    )
+
+
 def only(names):
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
-def cloudflare(path, method="GET", missing_ok=False):
+def cloudflare(path: str, method: str = "GET", missing_ok: bool = False) -> object:
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
     token = os.environ["CLOUDFLARE_API_TOKEN"]
     if not re.fullmatch(r"[0-9a-f]{32}", account):
@@ -47,10 +129,11 @@ def cloudflare(path, method="GET", missing_ok=False):
             return None
         if not 200 <= response.status < 300:
             raise SystemExit(f"Cloudflare staging {method} failed (HTTP {response.status})")
-        data = json.load(response)
+        raw = load_json_stream(response, label=f"Cloudflare staging {method} response", error=SystemExit)
     finally:
         connection.close()
-    if not data["success"]:
+    data = expect_object(raw, label=f"Cloudflare staging {method} response", error=SystemExit)
+    if not require_bool(data, "success", label=f"Cloudflare staging {method} response", error=SystemExit):
         raise SystemExit(f"Cloudflare staging {method} failed")
     return data.get("result")
 
@@ -109,7 +192,7 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def gc_dry_run_route(host, admin_token):
+def gc_dry_run_route(host: str, admin_token: str) -> None:
     connection = http.client.HTTPSConnection(host, timeout=30)
     try:
         connection.request("GET", "/_admin/gc-dry-run?after=invalid",
@@ -117,7 +200,8 @@ def gc_dry_run_route(host, admin_token):
         response = connection.getresponse()
         if response.status != 400 or response.getheader("Cache-Control") != "no-store":
             raise SystemExit(f"Staging GC dry run route check failed (HTTP {response.status})")
-        if json.load(response).get("message") != "Invalid GC cursor.":
+        reply = parse_gc_dry_run(load_json_stream(response, label="GC dry run response", error=SystemExit))
+        if reply.message != "Invalid GC cursor.":
             raise SystemExit("Staging GC dry run route did not validate the cursor")
     finally:
         connection.close()
@@ -135,13 +219,13 @@ def main():
     collector_command = [sys.executable, "-I", "../telemetry/deploy.py"]
     if cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is not None:
         raise SystemExit("Staging collector already exists")
-    subdomain = cloudflare("workers/subdomain")["subdomain"]
+    subdomain = parse_subdomain(cloudflare("workers/subdomain")).subdomain
     if not re.fullmatch(LABEL, subdomain):
         raise SystemExit("Invalid Workers account subdomain")
     host = f"{name}.{subdomain}.workers.dev"
     ids = [
-        db["uuid"] for db in cloudflare(f"d1/database?name={FIXTURE}")
-        if db["name"] == FIXTURE
+        db.uuid for db in parse_d1_databases(cloudflare(f"d1/database?name={FIXTURE}"))
+        if db.name == FIXTURE
     ]
     if len(ids) != 1 or not re.fullmatch(UUID, ids[0]):
         raise SystemExit("Expected one dedicated staging D1 database")
@@ -169,8 +253,8 @@ def main():
                     stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=180,
                 )
             versions = [
-                row["version_id"] for row in map(json.loads, output.read_text().splitlines())
-                if row["type"] == "deploy"
+                event.version_id for event in parse_wrangler_events(output.read_text())
+                if event.event_type == "deploy" and event.version_id is not None
             ]
             if len(versions) != 1 or not re.fullmatch(UUID, versions[0]):
                 raise SystemExit("Missing staging deployment version")

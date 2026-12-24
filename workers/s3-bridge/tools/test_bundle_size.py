@@ -140,6 +140,17 @@ class Report(unittest.TestCase):
         md, _ = bs.report(rec(4_000_000), rec(3_000_000))
         self.assertIn("about +10.5 ms per request on a new isolate", md)
 
+    def test_missing_fields_and_missing_nullable_gzip_are_refused(self):
+        md, warnings = bs.report({"upload_bytes": 1_000, "wasm_bytes": 500, "gzip_bytes": None})
+        self.assertIn("1,000 bytes", md)
+        self.assertEqual(warnings, [])
+        with self.assertRaisesRegex(ValueError, "missing required field 'upload_bytes'"):
+            bs.report({"wasm_bytes": 500, "gzip_bytes": None})
+        with self.assertRaisesRegex(ValueError, "missing required field 'gzip_bytes'"):
+            bs.report({"upload_bytes": 1_000, "wasm_bytes": 500})
+        with self.assertRaisesRegex(ValueError, "base size measurement missing required field 'upload_bytes'"):
+            bs.report(rec(100_000), {"wasm_bytes": 500, "gzip_bytes": None})
+
 
 class Cli(unittest.TestCase):
     def run_cli(self, *args, env=None):

@@ -38,13 +38,19 @@ class StagingConfigTests(unittest.TestCase):
         config = staging_config(console, collector)
         self.assertEqual(config["name"], console)
         self.assertEqual(config["services"], [{"binding": "TELEMETRY", "service": collector}])
-        self.assertEqual(config["assets"]["directory"], str(APP / "public"))
+        assets = config["assets"]
+        assert isinstance(assets, dict)
+        self.assertEqual(assets["directory"], str(APP / "public"))
         self.assertEqual(config["routes"], [])
         self.assertTrue(config["workers_dev"])
         self.assertFalse(config["preview_urls"])
         self.assertFalse(config["logpush"])
+        observability = config["observability"]
+        assert isinstance(observability, dict)
         for section in ("logs", "traces"):
-            self.assertFalse(config["observability"][section]["enabled"])
+            stream = observability[section]
+            assert isinstance(stream, dict)
+            self.assertFalse(stream["enabled"])
 
 
 class CollectorEnvironmentTests(unittest.TestCase):
@@ -383,3 +389,21 @@ class WranglerEnvironmentTests(unittest.TestCase):
         received = run.call_args.kwargs["env"]
         self.assertTrue(received.pop("WRANGLER_OUTPUT_FILE_PATH"))
         self.assertEqual(received, {**settings, "WRANGLER_SEND_METRICS": "false", "CI": "true"})
+
+
+class BoundaryParsingTests(unittest.TestCase):
+    def test_missing_provider_or_wrangler_fields_raise_deploy_error(self):
+        with self.assertRaisesRegex(DeployError, "missing required field 'deployments'"):
+            deploy.parse_active_deployment({})
+        with self.assertRaisesRegex(DeployError, "at least one Worker deployment"):
+            deploy.parse_active_deployment({"deployments": []})
+        with self.assertRaisesRegex(DeployError, "missing required field 'percentage'"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": PREVIOUS}]}]})
+        with self.assertRaisesRegex(DeployError, "missing required field 'bindings'"):
+            deploy.parse_worker_settings({})
+        with self.assertRaisesRegex(DeployError, "missing required field 'previews_enabled'"):
+            deploy.parse_subdomain_status({"enabled": False})
+        with self.assertRaisesRegex(DeployError, "missing required field 'hostname'"):
+            deploy.parse_custom_domains([{"service": deploy.PRODUCTION}])
+        with self.assertRaisesRegex(DeployError, "missing required field 'version_id'"):
+            deploy.parse_wrangler_records(json.dumps({"type": "deploy"}), "deploy")

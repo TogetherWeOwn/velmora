@@ -127,3 +127,16 @@ class SettingsTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertIn(CREDENTIALS["CLOUDFLARE_ACCOUNT_ID"], request.full_url)
         self.assertEqual(request.get_header("Authorization"), "Bearer fake-cloudflare-token")
+
+    def test_missing_json_fields_raise_clear_deploy_errors(self):
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'deployments'"):
+            deploy.parse_active_deployment({})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'percentage'"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": "0" * 32}]}]})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'bindings'"):
+            deploy.parse_collector_settings({})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'previews_enabled'"):
+            deploy.parse_subdomain_status({"enabled": False})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'service'"):
+            deploy.parse_custom_domains([{}])
+        self.assertIsNone(deploy.parse_version_details({"annotations": None}).message)

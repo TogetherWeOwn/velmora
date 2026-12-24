@@ -326,6 +326,26 @@ class CopyTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "does not match"):
             verify("wrong-worker", F1, cf("restore", [post, pre]))
 
+    def test_cutover_disarm_boundary_rejects_null_resources_and_missing_nullable_fields(self):
+        disarm = runpy.run_path(str(OPS / "pg-cutover-disarm.py"))
+        verify = disarm["verify_deploy_history"]
+        post = dict(id="post", created_on="1970-01-01T00:17:00Z", versions=[dict(version_id=D1_ID)])
+        pre = dict(id="pre", created_on="1970-01-01T00:16:00Z", versions=[dict(version_id=D1_ID)])
+        def null_resources(path):
+            if "/versions/" in path:
+                return dict(result=dict(resources=None))
+            return dict(result=dict(deployments=[post, pre]))
+        with self.assertRaisesRegex(Failure, "bindings are unreadable"):
+            verify("wp5-local", F1, null_resources)
+        with self.assertRaisesRegex(Failure, "local response invalid"):
+            disarm["parse_d1_result"](None, require_success=True, require_meta=False, message="local response invalid")
+        with self.assertRaisesRegex(Failure, "invalid F3 held-extent census"):
+            disarm["parse_replay_census"]({"f1_attempt_id": ATTEMPT, "d1_uuid": D1_ID, "held_count": 0})
+        parsed = disarm["parse_replay_census"](
+            {"f1_attempt_id": ATTEMPT, "d1_uuid": D1_ID, "held_count": 0, "s_held_ms": None}
+        )
+        self.assertIsNone(parsed.s_held_ms)
+
     def test_cutover_checkout_must_ship_exactly_the_baseline(self):
         check = runpy.run_path(str(OPS / "pg-copy.py"))["require_cutover_checkout"]
         with self.assertRaisesRegex(Failure, "the cutover imports and activates exactly 0001/0002/0003"):
