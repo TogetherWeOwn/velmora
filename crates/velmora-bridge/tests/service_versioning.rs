@@ -516,8 +516,8 @@ async fn multipart(rig: &Rig, signer: &Signer, key: &str, bytes: &[u8]) -> (Stri
     (id, xml)
 }
 
-/// A client that uploads a stream of exactly N parts can end it with an
-/// empty part. That version is copied and restored as any other is.
+/// S3 lets the last part of an upload be empty. Such a version is copied
+/// and restored as any other is.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_reads_a_version_that_ends_with_an_empty_part() {
     let (rig, _, signer) = enabled_rig().await;
