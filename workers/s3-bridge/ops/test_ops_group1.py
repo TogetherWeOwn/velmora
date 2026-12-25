@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import base64
 import errno
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import stat
@@ -79,10 +82,13 @@ class StandInState:
         }
         self.key_owners: dict[str, str] = {"AKVLexisting": "admin", "APVLwebdav": "admin", "AIVLinternal01": "admin"}
         self.minted_secret = secrets.token_hex(20)
+        self.s3_secret = secrets.token_hex(20)
         self.buckets: dict[str, dict] = {"bkt-a": {"empty": False}, "bkt-stale": {"empty": True}}
         self.revoke_fail_once = False
         self.revoke_always_fail = False
         self.assign_fail_once = False
+        self.assign_committed = threading.Event()
+        self.assign_hold: threading.Event | None = None
         self.fail_next_list_keys = False
         self.cf_versions: list[dict] = []
         self.requests: list[tuple[str, str]] = []
@@ -115,10 +121,32 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
             n = int(self.headers.get("Content-Length", "0"))
             return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
 
+        def _signed_by_existing_key(self) -> bool:
+            """Check SigV4 over the path as sent, as the Worker does."""
+            m = re.fullmatch(
+                r"AWS4-HMAC-SHA256 Credential=AKVLexisting/(\d{8}/auto/s3/aws4_request), SignedHeaders=([^,]+), Signature=(\w+)",
+                self.headers.get("Authorization", ""),
+            )
+            if not m:
+                return False
+            scope, signed, signature = m.groups()
+            fields = "".join(f"{n}:{self.headers[n]}\n" for n in signed.split(";"))
+            canonical = "\n".join(["GET", self.path, "", fields, signed, self.headers["x-amz-content-sha256"]])
+            digest = hashlib.sha256(canonical.encode()).hexdigest()
+            to_sign = "\n".join(["AWS4-HMAC-SHA256", self.headers["x-amz-date"], scope, digest])
+            mac = ("AWS4" + state.s3_secret).encode()
+            for part in (*scope.split("/"), to_sign):
+                mac = hmac.digest(mac, part.encode(), "sha256")
+            return hmac.compare_digest(mac.hex(), signature)
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             state.requests.append(("GET", parsed.path))
-            if parsed.path == "/_admin/status":
+            if parsed.path in ("/presign/test.txt", "/sandbox/test.html") and "Authorization" in self.headers:
+                self._send(400, "<Error><Code>InvalidRequest</Code></Error>")
+            elif parsed.path.startswith("/recent/") and not self._signed_by_existing_key():
+                self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+            elif parsed.path == "/_admin/status":
                 self._send(200, state.status)
             elif parsed.path == "/_admin/keys":
                 if state.fail_next_list_keys:
@@ -151,8 +179,12 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                     b"<h1>hi</h1>",
                     {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
                 )
-            elif parsed.path == "/recent/object.txt":
+            elif parsed.path in ("/recent/object.txt", "/recent/r%C3%A9sum%C3%A9%201%2B1.txt"):
                 self._send(200, b"ok")
+            elif parsed.path.startswith("/recent/"):
+                self._send(404, "<Error><Code>NoSuchKey</Code></Error>")
+            elif parsed.path == "/no-grant/object.txt":
+                self._send(404, "<Error><Code>NoSuchBucket</Code></Error>")
             elif parsed.path.startswith("/accounts/") and parsed.path.endswith("/versions"):
                 self._send(200, {"result": {"items": state.cf_versions}})
             elif parsed.path == "/redirect-trap":
@@ -207,6 +239,11 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                     state.buckets[b]["owner"] = tenant
                 for k in body.get("keys", []):
                     state.key_owners[k] = tenant
+                state.assign_committed.set()
+                if state.assign_hold is not None:
+                    state.assign_hold.wait(60)
+                    self.close_connection = True
+                    return
                 self._send(200, {"tenant": tenant, "buckets": body.get("buckets", []), "keys": body.get("keys", []), "drop_other_grants": body.get("drop_other_grants", False)})
             else:
                 self._send(404, {"error": "not_found"})
@@ -341,6 +378,52 @@ class Group1OpsTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertNotIn("AKVLminted001", self.state.keys)
+
+    def test_assign_tenant_killed_before_the_answer_leaves_the_way_back(self) -> None:
+        # Nothing in the process runs after SIGKILL, so what is read here was written before the answer.
+        self.state.assign_hold = threading.Event()
+        self.addCleanup(self.state.assign_hold.set)
+        args = ["--base-url", self.url, "--token-file", str(self.tok), "--tenant", "t_0123456789abcdef"]
+        with subprocess.Popen(
+            [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "assign-tenant", *args, "--bucket", "bkt-a", "--key", "AKVLexisting"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            committed = self.state.assign_committed.wait(30)
+            proc.kill()
+            out, err = proc.communicate(timeout=30)
+        self.assertTrue(committed, err)
+        self.assertEqual(out, "")
+        self.assertIn("--tenant admin --bucket bkt-a --key AKVLexisting\n", err)
+        self.assertIn("--key-id AKVLexisting --bucket bkt-a --perm rw\n", err)
+        self.assertIn("--key-id APVLwebdav --bucket bkt-a --perm ro\n", err)
+        self.assertIn("AIVLinternal01:bkt-a=ro", err)
+
+    def test_verify_restore_post_reads_the_object_as_an_s3_client(self) -> None:
+        good = _write_0600(self.tmp / "good.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.s3_secret}\n")
+        wrong = _write_0600(self.tmp / "wrong.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={secrets.token_hex(20)}\n")
+        base = ["verify-restore-post", "--base-url", self.url, "--token-file", str(self.tok)]
+        obj = "/recent/object.txt"
+        for label, extra, want_rc, want_text in (
+            ("plain key", ["--probe-object-path", obj, "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("raw key", ["--probe-object-path", "/recent/résumé 1+1.txt", "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("encoded key", ["--probe-object-path", "/recent/r%C3%A9sum%C3%A9%201%2B1.txt", "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("missing object", ["--probe-object-path", "/recent/gone.txt", "--s3-creds-file", str(good)], 2, 'HTTP 404 NoSuchKey"'),
+            ("no grant", ["--probe-object-path", "/no-grant/object.txt", "--s3-creds-file", str(good)], 2, "HTTP 404 NoSuchBucket; before another replay"),
+            ("wrong secret", ["--probe-object-path", obj, "--s3-creds-file", str(wrong)], 2, "HTTP 403 AccessDenied; before another replay"),
+            ("no credentials", ["--probe-object-path", obj], 2, "required together"),
+            ("no object", ["--s3-creds-file", str(good)], 2, "required together"),
+            ("presigned path", ["--probe-object-path", f"{obj}?X-Amz-Expires=60", "--s3-creds-file", str(good)], 2, "pass no presigned URL"),
+            ("no inputs", [], 2, "--probe-object-path with --s3-creds-file"),
+        ):
+            with self.subTest(label):
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_restore.py", [*base, *extra])
+                self.assertEqual(rc, want_rc, rep)
+                self.assertIn(want_text, json.dumps(rep["pre_checks"]))
+                sent = any(path.endswith(".txt") for _, path in self.state.requests)
+                self.assertEqual(sent, "HTTP" in want_text)
 
     def test_printed_way_back_restores_what_was_there(self) -> None:
         base = ["--base-url", self.url, "--token-file", str(self.tok)]
@@ -641,7 +724,7 @@ class Group1OpsTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_assign.returncode, 1)
-            self.assertEqual(p_assign.stderr, "")
+            self.assertNotIn("Traceback", p_assign.stderr)
             self.assertIn("AKVLstay", p_assign.stdout)
 
             # Non-dict JSON or malformed JSON on HTTP 200 assign MUST fail cleanly (exit 1, no AttributeError) while preserving saved_grants and rollback.
@@ -716,7 +799,7 @@ class Group1OpsTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(p_bad.returncode, 1, bad_label)
-                self.assertEqual(p_bad.stderr, "", bad_label)
+                self.assertNotIn("Traceback", p_bad.stderr, bad_label)
                 rep_bad = json.loads(p_bad.stdout)
                 self.assertFalse(rep_bad["ok"], bad_label)
                 self.assertIn("AKVLstay2", json.dumps(rep_bad["actions"]), bad_label)
@@ -1121,9 +1204,12 @@ class Group1OpsTest(unittest.TestCase):
                 str(revoked_f),
                 "--probe-object-path",
                 "/recent/object.txt",
+                "--s3-creds-file",
+                str(_write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.s3_secret}\n")),
             ],
         )
         self.assertEqual(rc, 0)
+        self.assertNotIn(self.state.s3_secret, json.dumps(rep))
 
         # restore-kek dry-run, worker-dir anchoring, rollback arg preservation, partial failure reporting, and clean apply.
         kek_val1 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")

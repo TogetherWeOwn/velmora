@@ -659,6 +659,14 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                     },
                 )
             ]
+        # The move drops grants that no later run can read back, so they leave this process before it is sent.
+        plan = rollback_builder(ctx)
+        print(
+            "Way back, recorded before the move. If this command is interrupted, use this copy: "
+            f"a second run no longer sees the grants the move dropped.\n{plan.command}\n{plan.notes}",
+            file=sys.stderr,
+            flush=True,
+        )
         try:
             resp = client.request("POST", path, json_body=body, retry_statuses=(500, 503))
         except OpsFailure:

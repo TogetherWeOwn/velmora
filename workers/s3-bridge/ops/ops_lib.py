@@ -168,7 +168,8 @@ def sign_s3_headers(
 ) -> dict[str, str]:
     parsed = urllib.parse.urlsplit(url)
     host = parsed.netloc
-    path = urllib.parse.quote(parsed.path or "/", safe="/-_.~")
+    # The Worker checks the signature over the path as sent, so an escape is not encoded again.
+    path = parsed.path or "/"
     q_pairs = sorted(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     canon_query = "&".join(
         f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}" for k, v in q_pairs
