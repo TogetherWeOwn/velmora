@@ -999,7 +999,14 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 let (bucket, id) = (BucketId::new(t.bucket_id), GenerationId::new(t.id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(cursor.run(), &bucket, &t.key, &id, now)
+                    .replay_tombstone(
+                        cursor.run(),
+                        &bucket,
+                        &t.key,
+                        &id,
+                        UnixMs(t.deleted_at),
+                        now,
+                    )
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
