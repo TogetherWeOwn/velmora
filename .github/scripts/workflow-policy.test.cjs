@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -105,4 +106,72 @@ test("every job that checks out code does not keep the token unless it pushes", 
       }
     }
   }
+});
+
+// Runs the real console gate and commit-status scripts, as if S3 and alerts had deployed.
+async function consoleRelease({ missing, superseded = false, promotion = "success" }) {
+  const deploy = jobs(workflows.find(({ file }) => file === "deploy-production.yml").text);
+  const gate = steps(deploy["deploy-console"]).find((step) => step.startsWith("id: gate\n"));
+  const [gateEnv, gateScript] = gate.split("        run: |\n");
+  const statusScript = deploy["publish-status"].split("          script: |\n")[1];
+  const tip = superseded ? "newer" : "this";
+
+  const env = { PATH: process.env.PATH, GITHUB_SHA: "this", GITHUB_REPOSITORY: "owner/repo" };
+  for (const [, name, checks] of gateEnv.matchAll(/^ {10}(\w+): \$\{\{ (.+) \}\}$/gm)) {
+    env[name] = String(!checks.split(" && ").includes(`secrets.${missing} != ''`));
+  }
+  const harness = `git() { printf '${tip}\\trefs/heads/main\\n'; }
+    GITHUB_STEP_SUMMARY=/dev/null GITHUB_OUTPUT=$(mktemp)
+    trap 'cat "$GITHUB_OUTPUT" >&2; rm "$GITHUB_OUTPUT"' EXIT\n`;
+  const run = spawnSync("bash", ["-c", harness + gateScript], { encoding: "utf8", env });
+  const outputs = Object.fromEntries(run.stderr.trim().split("\n").map((line) => line.split("=")));
+  const job = run.status !== 0 ? "failure" : outputs.run ? promotion : "success";
+
+  let status;
+  const rest = {
+    repos: {
+      getBranch: async () => ({ data: { commit: { sha: tip } } }),
+      createCommitStatus: async (sent) => (status = sent),
+    },
+    actions: { listWorkflowRuns: async () => ({ data: { total_count: 1 } }) },
+  };
+  const needs = {
+    DEPLOY_RESULT: "success",
+    DEPLOY_DEPLOYED: "true",
+    ALERTS_RESULT: "success",
+    ALERTS_DEPLOYED: "true",
+    CONSOLE_RESULT: job,
+    CONSOLE_DEPLOYED: outputs.run && job === "success" ? "true" : "",
+    CONSOLE_SKIPPED: outputs.skipped ?? "",
+  };
+  const AsyncFunction = (async () => {}).constructor;
+  await new AsyncFunction("process", "github", "context", statusScript)(
+    { env: needs },
+    { rest },
+    { repo: { owner: "owner", repo: "repo" }, sha: "this" },
+  );
+  return { job, log: run.stdout, state: status.state, description: status.description };
+}
+
+test("deploy-production.yml: a missing console setting fails the release", async () => {
+  const settings = [
+    "CONSOLE_SMOKE_ACCESS_CLIENT_ID",
+    "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET",
+    "VELMORA_WEB_ANALYTICS_TOKEN",
+  ];
+  for (const missing of settings) {
+    const release = await consoleRelease({ missing });
+    assert.deepEqual([release.job, release.state], ["failure", "failure"], missing);
+    assert.match(release.description, /console not promoted \(required setting missing\)/);
+    assert.deepEqual(settings.filter((name) => release.log.includes(name)), [missing]);
+
+    const superseded = await consoleRelease({ missing, superseded: true });
+    assert.deepEqual([superseded.job, superseded.state], ["success", "success"], missing);
+    assert.match(superseded.description, /^Superseded/);
+  }
+  const promoted = await consoleRelease({});
+  assert.deepEqual([promoted.job, promoted.state], ["success", "success"]);
+  const failed = await consoleRelease({ promotion: "failure" });
+  assert.deepEqual([failed.job, failed.state], ["failure", "failure"]);
+  assert.doesNotMatch(failed.description, /setting missing/);
 });

@@ -319,7 +319,7 @@ pub(super) async fn extents_in<S: Sql>(
     generation: &GenerationId,
     start: u64,
     end: u64,
-) -> Result<Vec<(ExtentRow, R2Copies)>> {
+) -> Result<Vec<crate::ports::ReadExtent>> {
     let (Ok(start), Ok(end)) = (i64::try_from(start), i64::try_from(end)) else {
         return Err(bad("range offset"));
     };
@@ -335,7 +335,7 @@ pub(super) async fn extents_in<S: Sql>(
             ],
         )
         .await?;
-    rows.into_iter().map(placed_extent).collect()
+    rows.into_iter().map(super::read::read_extent).collect()
 }
 
 pub(super) fn placed_extent(mut row: Row) -> Result<(ExtentRow, R2Copies)> {
@@ -1422,7 +1422,7 @@ const EXTENTS_IN: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    ", e.hot_cache_bytes, e.hot_safety_bytes \
+    ", e.hot_cache_bytes, e.hot_safety_bytes, e.last_read_at \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT MAX(lo, 0) FROM first_ref WHERE hi - lo <= 1) \
@@ -1438,7 +1438,7 @@ const EXTENTS_IN_PG: &str = concat!(
     " \
          SELECT ",
     placed_extent_cols!(),
-    ", e.hot_cache_bytes, e.hot_safety_bytes \
+    ", e.hot_cache_bytes, e.hot_safety_bytes, e.last_read_at \
          FROM generation_extents ge JOIN extents e ON e.id = ge.extent_id \
          WHERE ge.generation_id = ?1 \
            AND ge.seq >= (SELECT GREATEST(lo, 0) FROM first_ref WHERE hi - lo <= 1) \

@@ -30,6 +30,7 @@ use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
     FillStore, FillWrite, COLD_WAIT_MS,
 };
+use crate::hotctl::Counters;
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
 use crate::metrics::download;
 use crate::metrics::{Fault, GetFailureStage as Stage, GetObservation, ServeTier};
@@ -43,29 +44,95 @@ pub const READ_STAMP_MS: i64 = 3_600_000;
 const SMALL_EXTENT_BYTES: u64 = 1024 * 1024;
 const HIT_FLUSH_MS: i64 = 15 * 60 * 1_000;
 const HIT_FLUSH_BYTES: u64 = 1 << 30;
+/// Waits before each further write of a doubt: 15 s of waiting, plus the
+/// writes, inside the 30 s the runtime gives background work.
+const DOUBT_RETRY_MS: [u32; 4] = [1_000, 2_000, 4_000, 8_000];
+/// The longest one report may hold back the next request's: no report
+/// runs longer in a Worker, and a stuck one must not hold them forever.
+const DOUBT_REPORT_MS: i64 = 30_000;
 
+/// What this isolate counted and has not sent. It is sent by the next
+/// request once due, so an isolate that serves nothing more holds it, and
+/// an isolate that is evicted loses it unseen.
 #[derive(Clone, Copy, Default)]
 struct HitAccumulator {
-    bytes: u64,
+    counters: Counters,
     last_flush: Option<UnixMs>,
+    /// Until when a report of the doubts in `counters` is being written.
+    reporting_until: Option<UnixMs>,
+    /// How many times something left `counters`: a flush's number.
+    sends: u64,
+    /// Flushes numbered up to this one had a doubt sent for them.
+    doubted_through: u64,
+    /// Flushes after `doubted_through` with no answer yet.
+    unanswered: u32,
 }
 
 impl HitAccumulator {
-    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<u64> {
-        self.bytes = self.bytes.saturating_add(bytes);
+    fn record(&mut self, bytes: u64, now: UnixMs) -> Option<(Counters, u64)> {
+        self.counters.hit = self.counters.hit.saturating_add(bytes);
         let not_due = self
             .last_flush
             .is_some_and(|at| now.0.saturating_sub(at.0) < HIT_FLUSH_MS);
-        if self.bytes == 0 || (self.bytes < HIT_FLUSH_BYTES && not_due) {
+        let reporting = self.reporting_until.is_some_and(|until| now < until);
+        let small = self.counters.hit < HIT_FLUSH_BYTES && (self.counters.unsure == 0 || reporting);
+        let idle = self.counters == Counters::NONE && self.unanswered == 0;
+        if idle || (small && not_due) {
             return None;
         }
         self.last_flush = Some(now);
-        Some(std::mem::take(&mut self.bytes))
+        self.sends = self.sends.wrapping_add(1);
+        let mut counters = std::mem::take(&mut self.counters);
+        // A flush still unanswered when the next is due may never answer,
+        // even while this isolate serves on: that one carries its doubt.
+        if self.unanswered > 0 {
+            counters.unsure = counters.unsure.saturating_add(1);
+            self.doubted_through = self.sends.wrapping_sub(1);
+            self.unanswered = 0;
+        }
+        self.unanswered = self.unanswered.saturating_add(1);
+        Some((counters, self.sends))
+    }
+
+    /// Whether a later flush already carried a doubt for this one.
+    fn answer(&mut self, flush: u64) -> bool {
+        let doubted = flush <= self.doubted_through;
+        if !doubted {
+            self.unanswered = self.unanswered.saturating_sub(1);
+        }
+        doubted
     }
 }
 
 thread_local! {
-    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { bytes: 0, last_flush: None }) };
+    static HOT_HITS: Cell<HitAccumulator> = const { Cell::new(HitAccumulator { counters: Counters::NONE, last_flush: None, reporting_until: None, sends: 0, doubted_through: 0, unanswered: 0 }) };
+}
+
+fn pending<R>(change: impl FnOnce(&mut HitAccumulator) -> R) -> Option<R> {
+    HOT_HITS
+        .try_with(|slot| {
+            let mut pending = slot.get();
+            let result = change(&mut pending);
+            slot.set(pending);
+            result
+        })
+        .ok()
+}
+
+fn add_doubt() {
+    pending(|p| p.counters.unsure = p.counters.unsure.saturating_add(1));
+}
+
+/// Takes what this isolate counted and has not sent, as a flush would.
+#[cfg(feature = "testkit")]
+pub(crate) fn take_hot_counters() -> Counters {
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        pending.sends = pending.sends.wrapping_add(1);
+        let counters = std::mem::take(&mut pending.counters);
+        slot.set(pending);
+        counters
+    })
 }
 
 pub(super) fn record_hit<C, B, N, J, K, T>(
@@ -89,17 +156,113 @@ pub(super) fn record_hit<C, B, N, J, K, T>(
         slot.set(pending);
         flush
     });
-    if let Some(bytes) = flush {
+    if let Some((counters, flush)) = flush {
         let bridge = Rc::clone(bridge);
-        // A transport error may have committed. Never retry an add.
+        // A transport error may have committed. Never retry an add: count
+        // the doubt instead, before anything else can stop this task.
         spawner(
             async move {
-                let _ = bridge.catalog.hot_counters_add(bytes).await;
+                let unanswered = Unanswered(flush);
+                let result = bridge.catalog.hot_counters_add(&counters).await;
+                std::mem::forget(unanswered);
+                let late = pending(|p| p.answer(flush)).unwrap_or(false);
+                match result {
+                    Ok(()) if !late => return,
+                    // Its counts landed in a later sample than they belong to.
+                    Ok(()) => crate::trace::alert(|| "hot-counters-late".to_string()),
+                    Err(error) => crate::trace::alert(|| format!("hot-counters-unsure {error}")),
+                }
+                add_doubt();
+                report_doubts(&bridge).await;
             }
             .boxed_local(),
         );
     }
 }
+/// A counts write dropped before its answer may have landed: a doubt,
+/// for the next request.
+struct Unanswered(u64);
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        pending(|p| p.answer(self.0));
+        add_doubt();
+    }
+}
+
+/// However a report's task ends, it stops holding back the next request,
+/// unless a newer report holds them now.
+struct Reporting(UnixMs);
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        pending(|p| {
+            if p.reporting_until == Some(self.0) {
+                p.reporting_until = None;
+            }
+        });
+    }
+}
+
+/// Writes this isolate's doubts at most five times, so they land without
+/// waiting for a request. They stay pending until one lands, so a report
+/// that is dropped or stalls loses none. A doubt written twice is harmless:
+/// the controller only asks whether the count moved.
+async fn report_doubts<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>)
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let now = bridge.clock.now();
+    let until = now.plus_ms(DOUBT_REPORT_MS);
+    let started = pending(|p| match p.reporting_until {
+        Some(running) if now < running => false,
+        _ => {
+            p.reporting_until = Some(until);
+            true
+        }
+    });
+    if started != Some(true) {
+        return;
+    }
+    let _reporting = Reporting(until);
+    let sleeper = bridge.budget.sleeper();
+    let mut waits = DOUBT_RETRY_MS.into_iter();
+    for _ in 0..=DOUBT_RETRY_MS.len() {
+        let Some((unsure, sends)) = pending(|p| (p.counters.unsure, p.sends)) else {
+            return;
+        };
+        if unsure == 0 {
+            return;
+        }
+        let doubts = Counters {
+            unsure,
+            ..Counters::NONE
+        };
+        if bridge.catalog.hot_counters_add(&doubts).await.is_ok() {
+            // A flush or report that took them meanwhile sent them too.
+            pending(|p| {
+                if p.sends == sends {
+                    p.counters.unsure = p.counters.unsure.saturating_sub(unsure);
+                    p.sends = p.sends.wrapping_add(1);
+                }
+            });
+            continue;
+        }
+        match (sleeper, waits.next()) {
+            (Some(sleep), Some(ms)) => sleep(ms).await,
+            _ => break,
+        }
+    }
+    if pending(|p| p.counters.unsure).unwrap_or(0) > 0 {
+        crate::trace::alert(|| "hot-counters-doubt-unsent".to_string());
+    }
+}
+
 const STAMP_MEMO: usize = 4096;
 
 thread_local! {
@@ -215,9 +378,24 @@ async fn bounded<F: Future>(sleeper: Option<&Sleeper>, ms: u32, f: F) -> Option<
     }
 }
 
+/// Counts a cold read for the hot-tier controller by how long ago its
+/// extent was read before, as the lookup found it, and sends it with the
+/// next hits. The read never waits for it, and its own stamp cannot hide
+/// that age.
+fn count_miss(now: UnixMs, piece: &Piece) {
+    HOT_HITS.with(|slot| {
+        let mut pending = slot.get();
+        let bytes = piece.extent.cipher_size;
+        pending.counters.add_miss(bytes, now, piece.read_at);
+        slot.set(pending);
+    });
+}
+
 struct Piece {
     extent: ExtentRow,
     copies: Option<R2Copies>,
+    /// When the extent was read before this read, as the lookup found it.
+    read_at: Option<UnixMs>,
     off: u64,
     len: u64,
 }
@@ -342,12 +520,21 @@ pub(super) async fn head_object<
 /// unless they tile the range exactly, the first beginning at or before
 /// `start` and each next one where the last ended: a gap would otherwise
 /// be served as a short or shifted body.
-fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> Option<Vec<Piece>> {
+fn pieces(extents: Vec<ReadExtent>, start: u64, len: u64) -> Option<Vec<Piece>> {
     let end = start.checked_add(len)?;
     let mut out = Vec::new();
-    let mut expect = extents.first()?.0.plain_offset.filter(|&at| at <= start)?;
+    let mut expect = extents
+        .first()?
+        .row
+        .plain_offset
+        .filter(|&at| at <= start)?;
     let mut covered = 0u64;
-    for (extent, copies) in extents {
+    for ReadExtent {
+        row: extent,
+        copies,
+        last_read_at: read_at,
+    } in extents
+    {
         if extent.plain_offset != Some(expect) {
             return None;
         }
@@ -361,6 +548,7 @@ fn pieces(extents: Vec<(ExtentRow, Option<R2Copies>)>, start: u64, len: u64) -> 
                 len: to - from,
                 extent,
                 copies,
+                read_at,
             });
         }
         expect = ext_end;
@@ -631,7 +819,7 @@ fn covers(extents: &[ReadExtent], start: u64, end: u64) -> bool {
     begins && reaches
 }
 
-fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copies>)> {
+fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<ReadExtent> {
     STAMPED.with(|memo| {
         let mut memo = memo.borrow_mut();
         for extent in &extents {
@@ -651,9 +839,6 @@ fn known(extents: Vec<ReadExtent>, now: UnixMs) -> Vec<(ExtentRow, Option<R2Copi
         }
     });
     extents
-        .into_iter()
-        .map(|extent| (extent.row, extent.copies))
-        .collect()
 }
 
 async fn resolve<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
@@ -1417,7 +1602,14 @@ where
     K: Kek,
     T: Clock,
 {
-    let extents = extents.into_iter().map(|extent| (extent, None)).collect();
+    let extents = extents
+        .into_iter()
+        .map(|row| ReadExtent {
+            row,
+            copies: None,
+            last_read_at: None,
+        })
+        .collect();
     let todo = pieces(extents, start, len).ok_or_else(internal)?;
     // A cold extent comes back whole and needs twice its size while it
     // does, and more if articles of it are lost and rebuilt from its
@@ -1991,18 +2183,7 @@ where
             retain(&self.room, work, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))?
         };
         if self.measure {
-            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
-            match bridge.budget.sleeper() {
-                Some(sleep) => self
-                    .wait(bounded(Some(sleep), COLD_FILL_MS, ghost))
-                    .await
-                    .and_then(Result::ok),
-                None => ghost.now_or_never().and_then(Result::ok),
-            }
-            .ok_or(ReadFail::ColdUnavailable(
-                Stage::Lookup,
-                Fault::named("ColdGhostLookup"),
-            ))?;
+            count_miss(bridge.clock.now(), piece);
         }
         let stamp = bounded(
             bridge.budget.sleeper(),
@@ -2201,17 +2382,6 @@ where
                             .or_default(),
                     );
                     let fill = async move {
-                        if measure {
-                            let ghost = bridge.catalog.hot_ghost(&extent.id, bridge.clock.now());
-                            match bridge.budget.sleeper() {
-                                Some(_) => ghost.await.ok(),
-                                None => ghost.now_or_never().and_then(Result::ok),
-                            }
-                            .ok_or(ReadFail::ColdUnavailable(
-                                Stage::Lookup,
-                                Fault::named("ColdGhostLookup"),
-                            ))?;
-                        }
                         let store = Spent::time(
                             &bridge.clock,
                             &spent.put,
@@ -2251,6 +2421,9 @@ where
                         retain(&room, charge, plain).ok_or(ReadFail::ColdBusy(Stage::Budget))
                     };
                     let fill = async move {
+                        if measure {
+                            count_miss(bridge.clock.now(), piece);
+                        }
                         // A write with a lost result may still land. Do not
                         // repeat it automatically, or serve from its input.
                         match bridge.budget.sleeper() {
@@ -2335,10 +2508,30 @@ mod tests {
     fn busy_hit_accumulator_flushes_at_one_gib_without_waiting_fifteen_minutes() {
         const GIB: u64 = 1 << 30;
         let mut pending = HitAccumulator::default();
-        assert_eq!(pending.record(1, UnixMs(0)), Some(1));
-        assert_eq!(pending.record(GIB - 1, UnixMs(1)), None);
-        assert_eq!(pending.record(1, UnixMs(2)), Some(GIB));
-        assert_eq!(pending.record(0, UnixMs(HIT_FLUSH_MS + 2)), None);
+        let flush = |pending: &mut HitAccumulator, bytes, at| {
+            let (counters, flush) = pending.record(bytes, UnixMs(at))?;
+            assert!(!pending.answer(flush));
+            Some(counters)
+        };
+        let hits = |hit| {
+            Some(Counters {
+                hit,
+                ..Counters::NONE
+            })
+        };
+        assert_eq!(flush(&mut pending, 1, 0), hits(1));
+        assert_eq!(flush(&mut pending, GIB - 1, 1), None);
+        assert_eq!(flush(&mut pending, 1, 2), hits(GIB));
+        assert_eq!(flush(&mut pending, 0, HIT_FLUSH_MS + 2), None);
+        pending.counters.add_miss(7, UnixMs(0), None);
+        assert_eq!(flush(&mut pending, 0, HIT_FLUSH_MS + 1), None);
+        let mut misses = Counters::NONE;
+        misses.add_miss(7, UnixMs(0), None);
+        assert_eq!(
+            flush(&mut pending, 0, HIT_FLUSH_MS + 2),
+            Some(misses),
+            "misses go out without a hit"
+        );
     }
 
     #[test]

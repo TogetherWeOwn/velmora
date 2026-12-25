@@ -1300,3 +1300,69 @@ async fn a_record_of_an_unknown_version_is_refused() {
     put_segmented(&rig, &bucket, &sealed).await;
     assert_refused(&rig, &sealed.head_key, None, "segment v 3").await;
 }
+
+/// Writes the format-2 records `ops/test_pg_inventory.py` reads, sealed and
+/// opened, once the reader accepted them, to `VELMORA_SEGMENTED_FIXTURE`.
+/// That test runs it for each run and never commits the records.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "writes the inventory fixture"]
+async fn inventory_fixture() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use velmora_bridge::recovery::read_segment;
+
+    let path = std::env::var("VELMORA_SEGMENTED_FIXTURE").expect("set VELMORA_SEGMENTED_FIXTURE");
+    let rig = small_slices(&Layout::flat());
+    let mut objects = Vec::new();
+    // Two accounts in the tenant layout: three segments of 3, 3 and 1
+    // extents, and three of 2, 2 and 1.
+    for (i, (owner, extents, per)) in [("t_zqseg0a", 7, 3), ("t_zqseg0b", 5, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let (name, key) = (format!("zqsegbucket{i}"), format!("zqseg-object-{i}"));
+        let bucket = rig.bucket_owned(&name, false, owner).await;
+        let akid = format!("AKIDTESTKEY00000001{i}");
+        let signer = rig.key_of(&akid, secret(), KeyStatus::Active, owner).await;
+        rig.grant(&akid, &bucket, Perm::Rw).await;
+        let body = pattern(i as u8, (extents - 1) * SLICE + 100);
+        rig.put(&signer, &name, &key, &body).await.expect(200);
+        rig.bridge.clock.advance_ms(1000);
+        let (_, m) = record_of(&rig, &bucket, &key, &Layout::flat()).await;
+        assert_eq!(m.extents.len(), extents);
+        let layout = Layout::tenant(owner).unwrap();
+        let head_key = layout.generation_key(&GenerationId::new(m.generation.id.clone()));
+        let set = set_id(rig.now().0, i as u64);
+        let sealed = seal(&rig.bridge.kek, &layout, &head_key, &m, &set, per);
+        put_segmented(&rig, &bucket, &sealed).await;
+
+        let (safety, kek) = (&rig.bridge.safety.inner, &rig.bridge.kek);
+        let Ok(Some(StoredGeneration::Segmented(head))) =
+            read_stored_generation(safety, kek, &head_key).await
+        else {
+            panic!("the reader does not take the head");
+        };
+        let mut read = Vec::new();
+        for index in 0..head.segments.len() {
+            read.extend(
+                read_segment(safety, kek, &layout, &head, index)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(
+            read == m.extents,
+            "the segments do not hold the object's extents"
+        );
+        let segments: Vec<_> = sealed
+            .segments
+            .iter()
+            .zip(&sealed.plain)
+            .map(|((name, bytes), record)| {
+                serde_json::json!({"name": name, "sealed": STANDARD.encode(bytes), "record": record})
+            })
+            .collect();
+        objects.push(serde_json::json!({"name": head_key, "record": head, "segments": segments}));
+    }
+    let fixture = serde_json::to_string_pretty(&serde_json::json!({"objects": objects})).unwrap();
+    std::fs::write(path, fixture + "\n").unwrap();
+}

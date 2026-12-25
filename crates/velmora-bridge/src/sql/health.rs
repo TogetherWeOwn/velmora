@@ -142,13 +142,13 @@ pub(super) async fn provider_failed<S: Sql>(
     let (max_ms, max_steps) = cooldown_cap(fault);
     let update = c.sql.dialect().pick(STRIKE, STRIKE_PG);
     c.sql
-        .exec(
+        .exec_unserialized(
             c.sql.dialect().pick(SEED_HEALTH, SEED_HEALTH_PG),
             &[text(provider)],
         )
         .await?;
     c.sql
-        .exec(
+        .exec_unserialized(
             update,
             &[
                 text(provider),
@@ -170,7 +170,7 @@ pub(super) async fn provider_recovered<S: Sql>(
     now: UnixMs,
 ) -> Result<()> {
     c.sql
-        .exec(RECOVER_PROVIDER, &[text(provider), ms(now)])
+        .exec_unserialized(RECOVER_PROVIDER, &[text(provider), ms(now)])
         .await?;
     Ok(())
 }

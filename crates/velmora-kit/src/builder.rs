@@ -321,9 +321,14 @@ pub fn build_entries_with_stats(
                 let mut extent = extent_base(&bucket.id, e)?;
                 let released = annotations.released.as_ref().and_then(|m| m.get(&id));
                 if annotations.released.is_none() || released.is_some() {
-                    if let Some(names) = plans.get(&id) {
+                    if let Some(names) = plans.get_mut(&id) {
+                        // The flat record counts when two differ. The revision
+                        // does not tell: an undo puts back a lower one.
+                        names.sort_by_key(|n| {
+                            !recovery::record_name(n).is_some_and(|r| r.layout.is_flat())
+                        });
                         let mut candidates = Vec::new();
-                        for name in names {
+                        for name in names.iter() {
                             let sealed = load_checked(&mut get, &records, name)?;
                             let plain = open_manifest(kek, name, &sealed)
                                 .map_err(|_| Error::Authentication)?;
@@ -336,12 +341,9 @@ pub fn build_entries_with_stats(
                                 candidates.push(plan);
                             }
                         }
-                        candidates.sort_by_key(|plan| plan.plan_rev);
-                        if let Some(plan) = candidates.pop() {
-                            if candidates
-                                .last()
-                                .is_some_and(|p| p.plan_rev == plan.plan_rev && p != &plan)
-                            {
+                        let mut candidates = candidates.into_iter();
+                        if let Some(plan) = candidates.next() {
+                            if candidates.any(|p| p.plan_rev == plan.plan_rev && p != plan) {
                                 return Err(Error::Record);
                             }
                             stats.parity_omitted += u64::from(attach_plan(&mut extent, plan)?);

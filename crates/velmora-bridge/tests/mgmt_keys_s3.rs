@@ -282,6 +282,14 @@ async fn scoped_key_limits_survive_cached_reads_and_presigning() {
     rig.send(presign(&signer, rig.now(), &path(BUCKET, "2026-peer/a")))
         .await
         .expect_error(403, "AccessDenied");
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
+    let part = [("partNumber", "1"), ("uploadId", &"0".repeat(32))];
+    let peer = path(BUCKET, "2026-peer/a");
+    let before = rig.round_trips();
+    rig.call(&signer, Method::Put, &peer, &part, &[], b"part")
+        .await
+        .expect_error(403, "AccessDenied");
+    assert_eq!(rig.round_trips() - before, 1, "no upload is asked for");
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
     rig.call(&signer, Method::Post, &object, &[("uploads", "")], &[], b"")
         .await

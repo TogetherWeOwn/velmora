@@ -69,6 +69,18 @@ async fn a_write_transaction_is_one_request_with_one_sync() {
 }
 
 #[tokio::test]
+async fn an_exec_is_one_request_with_one_sync() {
+    let Some(s) = schema().await else { return };
+    let (proxy, pg) = proxied(&s, Fault::None).await;
+    assert_eq!(pg.exec(INSERT, &[int(1)]).await.unwrap(), 1);
+    assert_eq!(s.count("m").await, 1);
+    let trace = proxy.trace.lock().unwrap();
+    assert_eq!(trace.single_syncs, 1);
+    assert_eq!(trace.syncs, 1, "one Sync for the whole transaction");
+    assert_eq!(trace.queries, 0, "no simple query on the success path");
+}
+
+#[tokio::test]
 async fn a_guard_at_statement_k_is_a_refusal_and_leaves_no_rows() {
     let Some(s) = schema().await else { return };
     let pg = s.pg(Direct(s.config()), WriteTx::SingleSync);
@@ -109,6 +121,116 @@ async fn w1_held_elsewhere_is_overloaded_and_leaves_no_rows() {
     );
     holder.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(s.count("m").await, 0);
+}
+
+const COUNT: &str = "INSERT INTO m(n, t) VALUES (?1, '1') \
+    ON CONFLICT(n) DO UPDATE SET t = (m.t::bigint + 1)::text";
+
+#[tokio::test]
+async fn an_unserialized_batch_neither_waits_for_w1_nor_takes_it() {
+    for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
+        let Some(s) = schema().await else { return };
+        let pg = s.pg(Direct(s.config()), write_tx);
+        let holder = connect(&s.config()).await;
+        let w1 = format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({}::bigint)",
+            s.lock_key
+        );
+        holder.batch_execute(&w1).await.unwrap();
+        let counts = || vec![(COUNT, vec![int(1)]), (COUNT, vec![int(2)])];
+        assert_eq!(pg.batch_unserialized(counts()).await.unwrap(), [1, 1]);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+
+        // Its second row is locked, so the batch stays open.
+        let row = "BEGIN; UPDATE m SET t = t WHERE n = 2";
+        holder.batch_execute(row).await.unwrap();
+        let mut open = Box::pin(pg.batch_unserialized(counts()));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut open).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        assert_eq!(pg.batch(vec![insert(10)]).await.unwrap(), [1]);
+        let r = open.await;
+        assert!(is(&r, "pg: overloaded"), "lock_timeout is 2 s: {r:?}");
+
+        let mut left = Box::pin(pg.batch_unserialized(counts()));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut left).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        drop(left);
+        assert_eq!(pg.batch(vec![insert(11)]).await.unwrap(), [1]);
+    }
+}
+
+#[tokio::test]
+async fn unserialized_batches_lose_no_count_and_roll_back_whole() {
+    for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
+        let Some(s) = schema().await else { return };
+        let pg = s.pg(Direct(s.config()), write_tx);
+        let counts = || [1, 2, 3].map(|n| (COUNT, vec![int(n)])).to_vec();
+        let adds = (0..20).map(|_| pg.batch_unserialized(counts()));
+        for added in futures_util::future::join_all(adds).await {
+            assert_eq!(added.unwrap(), [1, 1, 1], "{write_tx:?}");
+        }
+        let mut refused = counts();
+        refused.push(("SELECT 1/0", vec![]));
+        let r = pg.batch_unserialized(refused).await;
+        assert!(is(&r, FAILED), "{write_tx:?}: {r:?}");
+        let sum = format!("SELECT array_agg(t ORDER BY n) FROM {}.m", s.name);
+        let row = s.admin.query_one(&sum, &[]).await.unwrap();
+        assert_eq!(row.get::<_, Vec<String>>(0), ["20"; 3], "{write_tx:?}");
+    }
+}
+
+const COUNT_ROWS: &str = "INSERT INTO m(n, t) \
+    SELECT count(*), '1' FROM m, pg_sleep(0.05) RETURNING n";
+
+#[tokio::test]
+async fn a_table_lock_orders_the_writes_of_its_table_and_ignores_w1() {
+    for write_tx in [WriteTx::SingleSync, WriteTx::Pipeline] {
+        let Some(s) = schema().await else { return };
+        let pg = s.pg(Direct(s.config()), write_tx);
+        let holder = connect(&s.config()).await;
+        let w1 = format!(
+            "BEGIN; SELECT pg_advisory_xact_lock({}::bigint)",
+            s.lock_key
+        );
+        holder.batch_execute(&w1).await.unwrap();
+        let adds = (0..5).map(|_| pg.query_locking("m", COUNT_ROWS, &[]));
+        let mut seen = Vec::new();
+        for added in futures_util::future::join_all(adds).await {
+            seen.push(added.unwrap()[0][0].clone());
+        }
+        seen.sort_by_key(|n| format!("{n:?}"));
+        assert_eq!(seen, [0, 1, 2, 3, 4].map(int), "{write_tx:?}");
+        assert_eq!(pg.exec_unserialized(COUNT, &[int(0)]).await.unwrap(), 1);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+
+        // A write of the table under W1, as an older Worker sends it.
+        let row = format!("{w1}; INSERT INTO m(n, t) VALUES (5, '1')");
+        holder.batch_execute(&row).await.unwrap();
+        let mut waiting = Box::pin(pg.query_locking("m", COUNT_ROWS, &[]));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        holder.batch_execute("COMMIT").await.unwrap();
+        assert_eq!(waiting.await.unwrap(), [[int(6)]], "{write_tx:?}");
+
+        const TAKEN: &str = "INSERT INTO m(n, t) VALUES (0, '1') RETURNING n";
+        let locking = pg.query_locking("m", TAKEN, &[]).await.map(|_| vec![]);
+        let alone = pg.exec_unserialized(TAKEN, &[]).await.map(|n| vec![n]);
+        for r in [locking, alone] {
+            assert!(is(&r, "pg: constraint violation"), "{write_tx:?}: {r:?}");
+        }
+        let update = "BEGIN; UPDATE m SET t = t";
+        holder.batch_execute(update).await.unwrap();
+        let r = pg.query_locking("m", COUNT_ROWS, &[]).await;
+        assert!(is(&r.map(|_| vec![]), "pg: overloaded"), "{write_tx:?}");
+        assert_eq!(s.count("m").await, 7);
+
+        let mut left = Box::pin(pg.query_locking("m", COUNT_ROWS, &[]));
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut left).await;
+        assert!(held.is_err(), "{write_tx:?}: {held:?}");
+        drop(left);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        pg.query_locking("m", COUNT_ROWS, &[]).await.unwrap();
+    }
 }
 
 #[tokio::test]

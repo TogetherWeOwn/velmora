@@ -117,6 +117,16 @@ impl Hot {
             }));
     }
 
+    /// Sends what this isolate's GETs counted, as the next request would.
+    async fn flush_counts(&self) {
+        let counters = velmora_bridge::testkit::take_hot_counters();
+        self.bridge()
+            .catalog
+            .hot_counters_add(&counters)
+            .await
+            .unwrap();
+    }
+
     fn cfg_mut(&mut self) -> &mut BridgeConfig {
         &mut Rc::get_mut(&mut self.rig.bridge)
             .expect("no request in flight")
@@ -1122,7 +1132,11 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     hot.check_due();
     let bridge = hot.bridge();
     let cat = &bridge.catalog;
-    cat.hot_counters_add(96 * GIB).await.unwrap();
+    let hits = hotctl::Counters {
+        hit: 96 * GIB,
+        ..hotctl::Counters::NONE
+    };
+    cat.hot_counters_add(&hits).await.unwrap();
     cat.sql
         .inner
         .fixture_exec(
@@ -1175,6 +1189,34 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     );
 }
 
+/// Two dispatches read separate clocks, so the later one can read a little less.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dispatch_whose_clock_is_a_moment_behind_does_not_decide_again() {
+    use velmora_bridge::config::HotCtlMode;
+    let hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = HotCtlMode::Adaptive;
+        cfg.hot_cap_bytes = 100 * GIB;
+    })
+    .await;
+    hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    hot.bridge().clock.advance_secs(3600);
+    let stepped = hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    assert_eq!((stepped.cap_after, stepped.step), (90 * GIB, "shrink"));
+    let state = [
+        "hot_cap_target",
+        "hot_ctl_at",
+        "hot_ctl_sample_at",
+        "hot_ctl_shrink_at",
+    ];
+    let cat = &hot.bridge().catalog;
+    let stored = cat.hot_ctl_load(&state).await.unwrap();
+
+    hot.bridge().clock.advance_ms(-5);
+    let again = hot.dispatch_and_evict().await.0.hot_ctl;
+    assert_eq!(cat.hot_ctl_load(&state).await.unwrap(), stored);
+    assert!(again.is_none(), "one decision an hour: {again:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nntp() {
     use velmora_bridge::config::HotCtlMode;
@@ -1209,6 +1251,7 @@ async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nn
     hot.get_ok("p3-roundtrip").await;
     assert!(hot.bridge().nntp.connects() > connects);
     assert!(hot.has_cache(&x));
+    hot.flush_counts().await;
 
     hot.bridge().clock.advance_secs(3600);
     let (measured, _) = hot.dispatch_and_evict().await;
@@ -1355,7 +1398,7 @@ async fn meta_write_meter_preserves_postgres_rollback_counts() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_write_meta() {
+async fn customer_cold_fill_records_reuse_before_stamping_and_writes_no_meta_on_the_read() {
     let mut hot =
         hot_with(|cfg| cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow).await;
     hot.enable_cold_wait();
@@ -1365,12 +1408,15 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
     let cat = &hot.bridge().catalog;
     let writes = MetaWrites::start(&cat.sql.inner);
     hot.get_ok("signal").await;
+    assert_eq!(writes.count().await, 0);
+    hot.flush_counts().await;
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
         vec![Some(x.cipher_size as i64), None]
     );
     assert_eq!(writes.count().await, 1);
     hot.get_ok("signal").await;
+    hot.flush_counts().await;
     assert_eq!(writes.count().await, 1);
     assert_eq!(
         cat.hot_ctl_load(&["hotg_3h", "hotg_1h"]).await.unwrap(),
@@ -1384,109 +1430,6 @@ async fn customer_cold_fill_records_reuse_before_stamping_and_hot_hit_does_not_w
         velmora_bridge::fetch::ColdFetch::Filled(_)
     ));
     assert_eq!(writes.count().await, before);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_stalled_ghost_write_keeps_the_refill_back_until_it_finishes() {
-    stalled_ghost_write(false).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_ghost_timeout_fails_the_get_without_refilling_or_stamping() {
-    stalled_ghost_write(true).await;
-}
-
-async fn stalled_ghost_write(time_out: bool) {
-    use std::time::Duration;
-    use velmora_bridge::ingress::ByteBudget;
-    let mut hot = hot_with(|cfg| {
-        cfg.hot_ctl.mode = velmora_bridge::config::HotCtlMode::Shadow;
-        cfg.max_extent_bytes = LEN as u64 / 2;
-        cfg.slice_bytes = cfg.max_extent_bytes;
-    })
-    .await;
-    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
-    let clock = bridge.clock.clone();
-    bridge.budget =
-        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
-            let clock = clock.clone();
-            let due = clock.now().0 + i64::from(ms);
-            Box::pin(std::future::poll_fn(move |_| {
-                if clock.now().0 >= due {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }))
-        }));
-    hot.rig
-        .put(&hot.signer, BUCKET, "cold-drop", &Hot::body("cold-drop"))
-        .await
-        .expect(200);
-    let (_, xs) = hot.rig.live(&hot.bucket, "cold-drop").await.unwrap();
-    assert_eq!(xs.len(), 2);
-    hot.pump().await;
-    hot.bridge().evict_batch(0).await.unwrap();
-    assert!(!hot.has_cache(&xs[0]) && !hot.has_safety(&xs[0]));
-    let cat = &hot.bridge().catalog;
-    cat.sql.trip.jitter(42);
-    cat.sql
-        .stall_exec_matching
-        .set(Some("INSERT INTO meta(k, v) SELECT CASE"));
-    let req = hot
-        .signer
-        .sign(
-            hot.rig.now(),
-            Method::Get,
-            &path(BUCKET, "cold-drop"),
-            &[],
-            &[],
-            Vec::new(),
-        )
-        .into_request();
-    let mut handle = pin!(Rc::clone(&hot.rig.bridge).handle(req));
-    let before = hot.num(&xs[0], "last_read_at");
-    let at_miss = tokio::time::timeout(
-        Duration::from_secs(5),
-        std::future::poll_fn(|cx| {
-            let response = handle.as_mut().poll(cx);
-            if response.is_ready() || cat.sql.stall_exec_matching.get().is_none() {
-                Poll::Ready(response)
-            } else {
-                Poll::Pending
-            }
-        }),
-    )
-    .await
-    .expect("GET reached the selected ghost write");
-    assert!(
-        at_miss.is_pending(),
-        "a served miss must not depend on the body continuing to drive its cache refill"
-    );
-    assert!(hot.bridge().nntp.live() > 0);
-    assert!(
-        !hot.has_cache(&xs[0]),
-        "refill must not race the ghost write"
-    );
-    if time_out {
-        hot.bridge().clock.advance_ms(12_000);
-        let resp = tokio::time::timeout(Duration::from_secs(5), async {
-            Resp::collect(handle.await).await
-        })
-        .await
-        .expect("the GET fails while the ghost write is still stalled");
-        resp.expect_error(503, "ServiceUnavailable");
-        assert!(!hot.has_cache(&xs[0]));
-        assert_eq!(hot.num(&xs[0], "last_read_at"), before);
-        assert_eq!(hot.bridge().nntp.live(), 0);
-    } else {
-        cat.sql.selected_exec.release();
-        assert_eq!(handle.await.status, 200);
-        assert_eq!(
-            cat.hot_ctl_load(&["hotg_1h"]).await.unwrap(),
-            vec![Some(xs[0].cipher_size as i64)]
-        );
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2666,6 +2609,7 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
     assert!(resp.body == Hot::body("miss"));
     assert!(!hot.has_cache(&x));
     assert!(tasks.borrow().is_empty(), "no R2 hit to flush");
+    hot.flush_counts().await;
     assert_eq!(
         hot.bridge()
             .catalog
@@ -2674,4 +2618,1412 @@ async fn an_unfilled_cold_read_is_not_counted_as_an_r2_hit() {
             .unwrap(),
         vec![Some(x.cipher_size as i64)]
     );
+}
+
+/// The hot-tier counter write: the one statement a counted miss makes,
+/// with the hits, on a request after its GET.
+const COUNT_MISS: &str = "INSERT INTO meta(k, v) VALUES";
+
+/// How the catalogue takes hot-tier counter writes while a GET runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissCount {
+    Works,
+    /// Never answers one.
+    Hangs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColdAsk {
+    fills: bool,
+    read_ahead: bool,
+    range: Option<(usize, usize)>,
+    lost_extent: Option<usize>,
+    slow_put: bool,
+    /// Extents of the object.
+    parts: usize,
+    late: Late,
+    wall: Wall,
+}
+
+/// How late the GET's timers fire.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Each by this many ms.
+    Every(i64),
+    /// By 0, 1 and so on up to this many ms, one timer after another.
+    UpTo(i64),
+}
+
+impl Late {
+    fn most(self) -> i64 {
+        match self {
+            Self::Every(ms) | Self::UpTo(ms) => ms,
+        }
+    }
+}
+
+/// What the bridge's wall clock does while time moves.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    /// Keeps step with the timers.
+    Ticks,
+    /// Keeps step, and moves by `by` ms once `at` ms have passed.
+    Moves { at: i64, by: i64 },
+    /// As `Moves`, again in every `every` ms.
+    Repeats { at: i64, by: i64, every: i64 },
+    /// Stands still.
+    Stands,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ColdGot {
+    status: u16,
+    body_len: usize,
+    broke_off: bool,
+    r2_gets: u64,
+    r2_puts: usize,
+    cached: Vec<bool>,
+    stamped: Vec<bool>,
+}
+
+struct ColdRun {
+    got: ColdGot,
+    /// Bytes in the miss buckets once the isolate sent what it counted.
+    counted: u64,
+    /// Bytes of the extents read cold.
+    read: u64,
+    /// What the GET waited for counter writes, by the timers.
+    waited_ms: i64,
+}
+
+/// One GET of a released object that R2 does not hold. Time moves 1 ms
+/// at a time, only while a counter write hangs and for 11.6 of the 12 s a
+/// fill may take while a slow PUT is held. The timers follow their own
+/// clock; `ask.wall` says what the wall does.
+async fn cold_get(mode: config::HotCtlMode, misses: MissCount, ask: ColdAsk) -> ColdRun {
+    use config::{ColdFill, COLD_FILL_REREAD_MS};
+    use velmora_bridge::ingress::ByteBudget;
+    use velmora_bridge::testkit::FixedClock;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = mode;
+        cfg.max_extent_bytes = (LEN / ask.parts) as u64;
+        cfg.slice_bytes = cfg.max_extent_bytes;
+        if !ask.fills {
+            cfg.cold_fill = ColdFill::Reread;
+        }
+    })
+    .await;
+    let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+    let timer = FixedClock::new(bridge.clock.now());
+    let clock = timer.clone();
+    let timers = std::cell::Cell::new(0);
+    let mut budget =
+        ByteBudget::new(bridge.cfg.inflight_budget_bytes).with_sleeper(Rc::new(move |ms| {
+            let clock = clock.clone();
+            let late = match ask.late {
+                Late::Every(late) => late,
+                Late::UpTo(most) => timers.replace(timers.get() + 1) % (most + 1),
+            };
+            let due = clock.now().plus_ms(i64::from(ms) + late);
+            Box::pin(async move {
+                if ms < 500 || cold_get_backoff(ms) {
+                    return tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                while clock.now() < due {
+                    tokio::task::yield_now().await;
+                }
+            })
+        }));
+    if ask.read_ahead {
+        budget = budget.with_spawner(Rc::new(|task| {
+            tokio::task::spawn_local(task);
+        }));
+    }
+    bridge.budget = budget;
+
+    let body = Hot::body("cold");
+    hot.rig
+        .put(&hot.signer, BUCKET, "cold", &body)
+        .await
+        .expect(200);
+    let (_, xs) = hot.rig.live(&hot.bucket, "cold").await.unwrap();
+    assert_eq!(xs.len(), ask.parts);
+    hot.pump().await;
+    // Adaptive mode keeps at least its minimum; the GET starts from none.
+    let ctl = std::mem::replace(&mut hot.cfg_mut().hot_ctl.mode, config::HotCtlMode::Fixed);
+    let held = |hot: &Hot| xs.iter().any(|x| hot.has_cache(x) || hot.has_safety(x));
+    for _ in 0..ask.parts {
+        if !held(&hot) {
+            break;
+        }
+        hot.bridge().evict_batch(0).await.unwrap();
+    }
+    assert!(!held(&hot));
+    hot.cfg_mut().hot_ctl.mode = ctl;
+    if !ask.fills {
+        let reread_secs = u32::try_from(COLD_FILL_REREAD_MS / 1000).unwrap();
+        hot.bridge().clock.advance_secs(reread_secs + 60);
+    }
+    let cat = &hot.bridge().catalog;
+    if let Some(lost) = ask.lost_extent {
+        for row in cat.stored_plan(&xs[lost].id).await.unwrap().rows {
+            hot.server.hide(&row.message_id).await;
+        }
+    }
+    if misses == MissCount::Hangs {
+        cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
+    }
+
+    let (cache, safety) = (&hot.bridge().cache, &hot.bridge().safety);
+    if ask.slow_put {
+        *cache.hold_put_prefix.borrow_mut() = Some(xs[0].id.cache_key());
+    }
+    let r2_gets = || cache.gets_under("") + safety.gets_under("");
+    let r2_puts = || cache.puts.borrow().len() + safety.puts.borrow().len();
+    let before = (r2_gets(), r2_puts());
+    let stamps: Vec<_> = xs.iter().map(|x| hot.num(x, "last_read_at")).collect();
+    let (from, to) = ask.range.unwrap_or((0, LEN - 1));
+    let range = format!("bytes={from}-{to}");
+    let headers: &[(&str, &str)] = match ask.range {
+        Some(_) => &[("range", &range)],
+        None => &[],
+    };
+    let cold_path = path(BUCKET, "cold");
+    let asked = hot
+        .rig
+        .call(&hot.signer, Method::Get, &cold_path, &[], headers, b"");
+    let mut waited_ms = 0;
+    let resp = {
+        let wall = &hot.bridge().clock;
+        let mut moved = 0;
+        let mut tick = || {
+            timer.advance_ms(1);
+            moved += 1;
+            match ask.wall {
+                Wall::Ticks => wall.advance_ms(1),
+                Wall::Moves { at, by } => wall.advance_ms(if at == moved { 1 + by } else { 1 }),
+                Wall::Repeats { at, by, every } => {
+                    let due = (moved - 1) % every + 1 == at;
+                    wall.advance_ms(if due { 1 + by } else { 1 });
+                }
+                Wall::Stands => {}
+            }
+        };
+        let hang = async {
+            let mut put_ms = 0;
+            loop {
+                if cache.held.get() && put_ms < 11_600 {
+                    tick();
+                    put_ms += 1;
+                } else if cache.held.get() {
+                    *cache.hold_put_prefix.borrow_mut() = None;
+                }
+                if cat.sql.hanging_execs.get() > 0 {
+                    tick();
+                    waited_ms += 1;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        // The GET sees each step of the clock before the next.
+        tokio::select! {
+            biased;
+            resp = asked => resp,
+            () = hang => unreachable!(),
+        }
+    };
+    if resp.status < 300 {
+        assert!(body[from..=to].starts_with(&resp.body), "other bytes");
+    }
+    assert_eq!(hot.bridge().nntp.live(), 0);
+    assert_eq!(hot.bridge().budget.in_use(), 0);
+    assert_eq!(
+        cat.sql.hanging_execs.get(),
+        0,
+        "a GET sends no counter write"
+    );
+    cat.sql.hang_exec_matching.set(None);
+    let got = ColdGot {
+        status: resp.status,
+        body_len: resp.body.len(),
+        broke_off: resp.stream_error.is_some(),
+        r2_gets: r2_gets() - before.0,
+        r2_puts: r2_puts() - before.1,
+        cached: xs.iter().map(|x| hot.has_cache(x)).collect(),
+        stamped: xs
+            .iter()
+            .zip(stamps)
+            .map(|(x, before)| hot.num(x, "last_read_at") != before)
+            .collect(),
+    };
+    hot.flush_counts().await;
+    let misses = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+    ColdRun {
+        counted: misses.into_iter().flatten().sum::<i64>() as u64,
+        read: xs
+            .iter()
+            .zip(&got.stamped)
+            .filter_map(|(x, read)| read.then_some(x.cipher_size))
+            .sum(),
+        got,
+        waited_ms,
+    }
+}
+
+/// Whole bodies read ahead or pulled, a fill held for 11.6 of its 12 s,
+/// ranges and lost extents: a GET in shadow mode serves what fixed mode
+/// serves, waits for no counter write, and counts each cold read once.
+async fn cold_gets_match_fixed_mode(fills: bool) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let whole = ColdAsk {
+        fills,
+        read_ahead: true,
+        range: None,
+        lost_extent: None,
+        slow_put: false,
+        parts: 4,
+        late: Late::Every(0),
+        wall: Wall::Ticks,
+    };
+    let within = |from, to| ColdAsk {
+        range: Some((from, to)),
+        ..whole
+    };
+    let losing = |extent| ColdAsk {
+        lost_extent: Some(extent),
+        ..whole
+    };
+    let pulled = ColdAsk {
+        read_ahead: false,
+        ..whole
+    };
+    let slow_put = ColdAsk {
+        slow_put: fills,
+        ..whole
+    };
+    let local = tokio::task::LocalSet::new();
+    for (ask, status, sent) in [
+        (whole, 200, Some(LEN)),
+        (pulled, 200, Some(LEN)),
+        (slow_put, 200, Some(LEN)),
+        (within(12_345, 17_000), 206, Some(4_656)),
+        (within(5_000, 34_999), 206, Some(30_000)),
+        (losing(0), 503, None),
+        (losing(2), 200, Some(LEN / 2)),
+    ] {
+        let fixed = local
+            .run_until(cold_get(Fixed, MissCount::Works, ask))
+            .await;
+        assert_eq!(fixed.got.status, status, "{ask:?}");
+        if let Some(sent) = sent {
+            assert_eq!(fixed.got.body_len, sent, "{ask:?}");
+        }
+        assert_eq!(fixed.got.broke_off, ask.lost_extent == Some(2), "{ask:?}");
+        assert_eq!(fixed.counted, 0);
+        for misses in [MissCount::Works, MissCount::Hangs] {
+            let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+            assert_eq!(run.got, fixed.got, "{misses:?} {ask:?}");
+            assert_eq!(run.waited_ms, 0, "{misses:?} {ask:?}");
+            assert_eq!(run.counted, run.read, "{misses:?} {ask:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_filled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfilled_cold_get_in_shadow_mode_serves_as_in_fixed_mode() {
+    cold_gets_match_fixed_mode(false).await;
+}
+
+/// Bodies of `parts` extents with timers `late` and the wall doing `wall`,
+/// with counter writes taken or never answered: the body waits at most
+/// 500 ms and one timer's lateness for its counts, serves fixed mode's
+/// bytes and counts every cold read once.
+async fn counts_never_hold_the_body(fills: bool, cases: &[(usize, Late, Wall)]) {
+    use config::HotCtlMode::{Fixed, Shadow};
+    let local = tokio::task::LocalSet::new();
+    let mut fixed = std::collections::HashMap::new();
+    let mut wrong = Vec::new();
+    for read_ahead in [false, true] {
+        for &(parts, late, wall) in cases {
+            let ask = ColdAsk {
+                fills,
+                read_ahead,
+                range: None,
+                lost_extent: None,
+                slow_put: false,
+                parts,
+                late,
+                wall,
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                fixed.entry((parts, read_ahead))
+            {
+                let run = local
+                    .run_until(cold_get(Fixed, MissCount::Works, ask))
+                    .await;
+                slot.insert(run.got);
+            }
+            for misses in [MissCount::Works, MissCount::Hangs] {
+                let run = local.run_until(cold_get(Shadow, misses, ask)).await;
+                assert_eq!(run.got, fixed[&(parts, read_ahead)], "{misses:?} {ask:?}");
+                if run.waited_ms > 500 + late.most() || run.counted != run.read {
+                    wrong.push(format!(
+                        "{misses:?} {ask:?}: waited {} ms, counted {} of {} bytes",
+                        run.waited_ms, run.counted, run.read
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Many quick reads, every timer late, the wall still, stepping back or
+/// ticking.
+async fn late_timers_never_add_up(fills: bool) {
+    let back = Wall::Moves { at: 3, by: -2 };
+    let cases = [
+        (64, Late::Every(2), Wall::Stands),
+        (16, Late::UpTo(7), back),
+        (16, Late::Every(7), Wall::Ticks),
+    ];
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_a_filled_cold_get() {
+    late_timers_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_timers_never_add_up_on_an_unfilled_cold_get() {
+    late_timers_never_add_up(false).await;
+}
+
+/// The wall steps back or ahead again and again, once, or stands, with
+/// every timer late.
+async fn wall_steps_never_add_up(fills: bool) {
+    let walls = [
+        Wall::Repeats {
+            at: 60,
+            by: -10,
+            every: 70,
+        },
+        Wall::Repeats {
+            at: 5,
+            by: -3,
+            every: 9,
+        },
+        Wall::Repeats {
+            at: 30,
+            by: -20,
+            every: 40,
+        },
+        Wall::Repeats {
+            at: 50,
+            by: 40,
+            every: 100,
+        },
+        Wall::Moves { at: 60, by: -10 },
+        Wall::Moves { at: 120, by: 300 },
+        Wall::Stands,
+        Wall::Ticks,
+    ];
+    let cases: Vec<_> = [Late::Every(7), Late::UpTo(7)]
+        .into_iter()
+        .flat_map(|late| walls.map(|wall| (8, late, wall)))
+        .chain([(4, Late::Every(7), Wall::Moves { at: 60, by: -10 })])
+        .collect();
+    counts_never_hold_the_body(fills, &cases).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_a_filled_cold_get() {
+    wall_steps_never_add_up(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wall_steps_never_add_up_on_an_unfilled_cold_get() {
+    wall_steps_never_add_up(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_counter_write_holds_no_get_and_its_miss_reaches_the_controller() {
+    use std::cell::RefCell;
+    let mut hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+        cfg.hot_ctl.min_reads = 0;
+    })
+    .await;
+    hot.enable_cold_wait();
+    let x = hot.released("lost").await;
+    hot.bridge().evict_batch(0).await.unwrap();
+    hot.set_cap(100 * GIB);
+    let (baseline, _) = hot.dispatch_and_evict().await;
+    assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+
+    let cat = &hot.bridge().catalog;
+    cat.sql.hang_exec_matching.set(Some(COUNT_MISS));
+    hot.get_ok("lost").await;
+    assert_eq!(cat.sql.hanging_execs.get(), 0);
+    cat.sql.hang_exec_matching.set(None);
+
+    let tasks = Rc::new(RefCell::new(Vec::new()));
+    let spawner: velmora_bridge::ingress::Spawner = {
+        let tasks = Rc::clone(&tasks);
+        Rc::new(move |task| tasks.borrow_mut().push(task))
+    };
+    for _ in 0..2 {
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "lost"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&spawner)),
+            )
+            .await;
+        Resp::collect(resp).await.expect(200);
+        let task = tasks.borrow_mut().pop().expect("a flush is queued");
+        task.await;
+        hot.bridge().clock.advance_secs(1800);
+    }
+    // The fixture read it within the hour: its miss is a reuse, not a first read.
+    let bytes = Some(x.cipher_size as i64);
+    let mut misses = vec![None; hotctl::MISS_KEYS.len()];
+    misses[0] = bytes;
+    assert_eq!(cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(), [bytes]);
+    assert_eq!(cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(), misses);
+    let (hour, _) = hot.dispatch_and_evict().await;
+    let ctl = hour.hot_ctl.unwrap();
+    assert_eq!(
+        (ctl.reason, ctl.step, ctl.target),
+        ("hold", "hold", 100 * GIB)
+    );
+}
+
+#[cfg(feature = "testkit-pg")]
+mod open_counts {
+    use futures_util::future::LocalBoxFuture;
+
+    use super::*;
+
+    /// Permits held in memory, as production's Durable Object holds them.
+    #[derive(Default)]
+    struct MemoryPermits {
+        held: std::cell::RefCell<Vec<ports::Permit>>,
+        issued: std::cell::Cell<u64>,
+    }
+
+    impl gate::PermitGate for MemoryPermits {
+        fn active(&self) -> bool {
+            true
+        }
+        fn acquire<'a>(
+            &'a self,
+            p: &'a ProviderConfig,
+            class: ports::PermitClass,
+            _: &'a str,
+        ) -> LocalBoxFuture<'a, Result<Option<ports::Permit>>> {
+            let mut held = self.held.borrow_mut();
+            let taken = |slot: &u32| held.iter().any(|h| h.provider == p.id && h.slot == *slot);
+            let permit = (0..p.max_conns).find(|slot| !taken(slot)).map(|slot| {
+                self.issued.set(self.issued.get() + 1);
+                ports::Permit {
+                    provider: p.id.clone(),
+                    slot,
+                    token: self.issued.get(),
+                    class,
+                }
+            });
+            held.extend(permit.clone());
+            Box::pin(async { Ok(permit) })
+        }
+        fn renew<'a>(
+            &'a self,
+            permits: &'a [ports::Permit],
+        ) -> LocalBoxFuture<'a, Result<Vec<bool>>> {
+            Box::pin(async { Ok(vec![true; permits.len()]) })
+        }
+        fn release<'a>(&'a self, permit: &'a ports::Permit) -> LocalBoxFuture<'a, Result<()>> {
+            self.forget(permit);
+            Box::pin(async { Ok(()) })
+        }
+        fn forget(&self, permit: &ports::Permit) {
+            self.held.borrow_mut().retain(|h| h.token != permit.token);
+        }
+        fn load(&self) -> LocalBoxFuture<'_, Result<Vec<gate::GateLoad>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn hint(&self, _: UnixMs) -> Vec<gate::GateLoad> {
+            Vec::new()
+        }
+        fn unowned(&self) -> bool {
+            false
+        }
+        fn sweep<'a>(&'a self, _: &'a [String]) -> LocalBoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Keeps every counter transaction open after its first row, until a row in
+    /// `count_gate` lets it end: by its COMMIT, or by an error if `fails`. The
+    /// sequence shows from outside that one is open.
+    const HOLD_COUNTS: &str = "CREATE SEQUENCE counts_open; \
+    CREATE TABLE count_gate (fails boolean NOT NULL); \
+    CREATE FUNCTION hold_count() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+        PERFORM nextval('counts_open'); \
+        WHILE NOT EXISTS (SELECT FROM count_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+        IF (SELECT fails FROM count_gate) THEN RAISE EXCEPTION 'count refused'; END IF; \
+        RETURN NULL; END $$; \
+    CREATE TRIGGER hold_count AFTER INSERT OR UPDATE ON meta FOR EACH ROW \
+        WHEN (NEW.k LIKE 'hotc%' OR NEW.k LIKE 'hotg%') EXECUTE FUNCTION hold_count()";
+
+    /// Objects of four extents each with no copy in R2, and for `gone` none
+    /// on Usenet either. With `gated`, permits come from memory.
+    pub(super) async fn evicted(
+        mut hot: Hot,
+        gated: bool,
+        keys: &[&'static str],
+    ) -> (Hot, std::collections::HashMap<&'static str, Vec<ExtentRow>>) {
+        if gated {
+            let bridge = Rc::try_unwrap(hot.rig.bridge).ok().unwrap();
+            let gate = Rc::new(MemoryPermits::default());
+            hot.rig.bridge = Rc::new(Bridge {
+                catalog: sql::SqlCatalog::with_gate(bridge.catalog.sql, gate),
+                ..bridge
+            });
+        }
+        hot.enable_cold_wait();
+        let mut extents = std::collections::HashMap::new();
+        for &key in keys {
+            let body = Hot::body(key);
+            let put = hot.rig.put(&hot.signer, BUCKET, key, &body);
+            put.await.expect(200);
+            extents.insert(key, hot.rig.live(&hot.bucket, key).await.unwrap().1);
+        }
+        hot.pump().await;
+        while extents
+            .values()
+            .flatten()
+            .any(|x| hot.has_cache(x) || hot.has_safety(x))
+        {
+            hot.bridge().evict_batch(0).await.unwrap();
+        }
+        for x in &extents["gone"] {
+            for row in hot.bridge().catalog.stored_plan(&x.id).await.unwrap().rows {
+                hot.server.hide(&row.message_id).await;
+            }
+        }
+        (hot, extents)
+    }
+
+    pub(super) async fn writer_lock_holders(db: &TestSql) -> Vec<Row> {
+        let held = format!(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+             AND (classid::bigint << 32) | objid::bigint = '{}'::bigint",
+            db.postgres_lock_key().unwrap()
+        );
+        db.fixture_query(&held, &[]).await.unwrap()
+    }
+
+    /// Cold GETs while an earlier request's counter transaction stays open in
+    /// PostgreSQL. They end before it does, so no time limit is involved: each
+    /// serves its bytes, or its own error. The counts then land, or are lost
+    /// and reported, in full.
+    async fn cold_gets_beside_an_open_count(fills: bool, gated: bool, fails: bool) {
+        if !TestSql::postgres_selected() {
+            return;
+        }
+        let hot = hot_with(|cfg| {
+            cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+            cfg.max_extent_bytes = (LEN / 4) as u64;
+            cfg.slice_bytes = cfg.max_extent_bytes;
+            if !fills {
+                cfg.cold_fill = config::ColdFill::Reread;
+            }
+        })
+        .await;
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
+        let keys = ["day", "fortnight", "slow", "gone", "fixed"];
+        let (hot, extents) = evicted(hot, gated, &keys).await;
+        let cat = &hot.bridge().catalog;
+        // Two ages of reuse: the open transaction has two statements.
+        hot.bridge().clock.advance_secs(90_000);
+        hot.get_ok("day").await;
+        hot.bridge().clock.advance_secs(WEEK_SECS);
+        hot.get_ok("fortnight").await;
+        let size = |key: &str| {
+            extents[key]
+                .iter()
+                .map(|x| x.cipher_size as i64)
+                .sum::<i64>()
+        };
+
+        let db = &cat.sql.inner;
+        db.fixture_script(HOLD_COUNTS).unwrap();
+        let flush: Rc<std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>> = Rc::default();
+        let spawner: velmora_bridge::ingress::Spawner = {
+            let flush = Rc::clone(&flush);
+            Rc::new(move |task| {
+                let last = flush.borrow_mut().replace(tokio::task::spawn_local(task));
+                assert!(last.is_none(), "one flush is due");
+            })
+        };
+        let get = |key: &'static str, background| {
+            let req = hot
+                .signer
+                .sign(
+                    hot.rig.now(),
+                    Method::Get,
+                    &path(BUCKET, key),
+                    &[],
+                    &[],
+                    Vec::new(),
+                )
+                .into_request();
+            let bridge = Rc::clone(&hot.rig.bridge);
+            async move {
+                let mut seen = Default::default();
+                let resp = bridge.handle_observed_with_background(req, &mut seen, background);
+                Resp::collect(resp.await).await
+            }
+        };
+        get("nothing", Some(spawner)).await.expect(404);
+        let flush = flush.borrow_mut().take().expect("a flush is due");
+        let open = "SELECT count(*) FROM counts_open WHERE is_called";
+        while db.fixture_query(open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+            assert!(!flush.is_finished(), "the counts are held open");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let started = hot.bridge().clock.now().0;
+        let slow = get("slow", None).await;
+        let gone = get("gone", None).await;
+        assert!(!flush.is_finished(), "the GETs ended before the counts");
+        slow.expect(200);
+        assert!(slow.stream_error.is_none(), "{:?}", slow.stream_error);
+        assert!(slow.body == Hot::body("slow"), "other bytes");
+        assert_eq!(extents["slow"].iter().all(|x| hot.has_cache(x)), fills);
+        let mut stamps = extents["slow"].iter().map(|x| hot.num(x, "last_read_at"));
+        assert!(
+            stamps.all(|at| at.is_some_and(|at| at >= started)),
+            "a read lost its stamp"
+        );
+        gone.expect(503);
+        let counts = cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap();
+        assert!(counts.iter().all(Option::is_none), "nothing is committed");
+
+        db.fixture_script(&format!("INSERT INTO count_gate VALUES ({fails})"))
+            .unwrap();
+        if fails {
+            // The first report of the doubt fails as the counts did.
+            let sql = format!("{open} AND last_value > 1");
+            while db.fixture_query(&sql, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            db.fixture_script("UPDATE count_gate SET fails = false")
+                .unwrap();
+        }
+        flush.await.unwrap();
+        let landed = |key| (!fails).then(|| size(key));
+        let keys = ["hotg_48h", "hotg_14d", hotctl::UNSURE_KEY];
+        assert_eq!(
+            cat.hot_ctl_load(&keys).await.unwrap(),
+            [landed("day"), landed("fortnight"), fails.then_some(1)]
+        );
+        assert_eq!(unsure_alerts(), usize::from(fails));
+        let held = writer_lock_holders(db).await;
+        assert_eq!(held, [[SqlValue::Int(0)]], "the writer lock is free");
+
+        hot.flush_counts().await;
+        let cat = &hot.bridge().catalog;
+        let read: i64 = size("slow") + landed("fortnight").unwrap_or(0);
+        assert_eq!(cat.hot_ctl_load(&["hotg_14d"]).await.unwrap(), [Some(read)]);
+
+        let mut hot = hot;
+        hot.cfg_mut().hot_ctl.mode = config::HotCtlMode::Fixed;
+        hot.get_ok("fixed").await;
+        assert_eq!(
+            velmora_bridge::testkit::take_hot_counters(),
+            hotctl::Counters::NONE
+        );
+    }
+
+    macro_rules! beside_an_open_count {
+    ($($name:ident: $fills:literal, $gated:literal, $fails:literal;)*) => {$(
+        #[tokio::test(flavor = "current_thread")]
+        async fn $name() {
+            tokio::task::LocalSet::new()
+                .run_until(cold_gets_beside_an_open_count($fills, $gated, $fails))
+                .await;
+        }
+    )*};
+}
+
+    beside_an_open_count! {
+        an_open_count_fails_no_filled_get_with_gate_permits: true, true, false;
+        an_open_count_fails_no_direct_get_with_gate_permits: false, true, false;
+        an_open_count_fails_no_filled_get_with_catalogue_permits: true, false, false;
+        an_open_count_fails_no_direct_get_with_catalogue_permits: false, false, false;
+        a_refused_count_fails_no_filled_get_and_is_reported: true, true, true;
+        a_refused_count_fails_no_direct_get_and_is_reported: false, false, true;
+        a_refused_count_fails_no_filled_get_with_catalogue_permits: true, false, true;
+        a_refused_count_fails_no_direct_get_with_gate_permits: false, true, true;
+    }
+}
+
+#[cfg(feature = "testkit-pg")]
+mod open_write {
+    use super::open_counts::{evicted, writer_lock_holders};
+    use super::*;
+
+    /// Keeps the catalogue write of the eviction cursor open, and with it the
+    /// writer lock, until a row in `write_gate` lets it commit.
+    const HOLD_WRITE: &str = "CREATE SEQUENCE write_open; CREATE TABLE write_gate (); \
+        CREATE FUNCTION hold_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            PERFORM nextval('write_open'); \
+            WHILE NOT EXISTS (SELECT FROM write_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+            RETURN NULL; END $$; \
+        CREATE TRIGGER hold_write AFTER INSERT OR UPDATE ON scan_cursors FOR EACH ROW \
+            WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write()";
+
+    /// Cold GETs while an unrelated catalogue write holds the writer lock.
+    /// They end before it does, so no time limit is involved: each serves its
+    /// bytes, or its own error, and everything it records is there.
+    async fn cold_gets_beside_an_open_write(fills: bool, gated: bool) {
+        if !TestSql::postgres_selected() {
+            return;
+        }
+        let hot = hot_with(|cfg| {
+            cfg.max_extent_bytes = (LEN / 4) as u64;
+            cfg.slice_bytes = cfg.max_extent_bytes;
+            if !fills {
+                cfg.cold_fill = config::ColdFill::Reread;
+            }
+        })
+        .await;
+        let keys = ["slow", "gone", "left", "repair"];
+        let (hot, extents) = evicted(hot, gated, &keys).await;
+        let cat = &hot.bridge().catalog;
+        let strike = ProviderFault::SessionFailed;
+        cat.provider_failed("p0", strike, hot.rig.now())
+            .await
+            .unwrap();
+
+        let db = &cat.sql.inner;
+        for x in &extents["repair"] {
+            // Its fill is stored as its safety copy.
+            let unproven = "UPDATE extents SET release_evidence = NULL WHERE id = ?1";
+            let id = [SqlValue::Text(x.id.as_str().into())];
+            db.fixture_exec(unproven, &id).await.unwrap();
+        }
+        db.fixture_script(HOLD_WRITE).unwrap();
+        let write = {
+            let bridge = Rc::clone(&hot.rig.bridge);
+            tokio::task::spawn_local(async move {
+                bridge.catalog.set_evict_cursor(&EvictCursor::Start).await
+            })
+        };
+        let open = "SELECT count(*) FROM write_open WHERE is_called";
+        while db.fixture_query(open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+            assert!(!write.is_finished(), "the write is held open");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let started = hot.rig.now().0;
+        // Each call outlasts a renewal, so a read renews its slot before the next.
+        let nntp = &hot.bridge().nntp;
+        nntp.slow(
+            &hot.bridge().clock,
+            i64::from(ports::READ_RENEW_SECS) * 1000,
+        );
+        hot.get_ok("slow").await;
+        hot.get_ok("repair").await;
+        hot.get("gone")
+            .await
+            .expect_error(503, "ServiceUnavailable");
+        for (key, cached, repaired) in [("slow", fills, false), ("repair", false, true)] {
+            for x in &extents[key] {
+                let bytes = |stored| Some(if stored { x.cipher_size as i64 } else { 0 });
+                let stamped = hot.num(x, "last_read_at") >= Some(started);
+                assert!(repaired || stamped, "{key}: no stamp");
+                assert_eq!(hot.num(x, "hot_cache_bytes"), bytes(cached), "{key}");
+                assert_eq!(hot.num(x, "hot_safety_bytes"), bytes(repaired), "{key}");
+                assert_eq!((hot.has_cache(x), hot.has_safety(x)), (cached, repaired));
+            }
+        }
+        let left = [
+            "SELECT count(*) FROM provider_permits WHERE lease_until > 0",
+            "SELECT count(*) FROM provider_health WHERE failures > 0",
+        ];
+        for sql in left {
+            let rows = db.fixture_query(sql, &[]).await.unwrap();
+            assert_eq!(rows, [[SqlValue::Int(0)]], "{sql}");
+        }
+
+        // A client that hangs up after the headers leaves its slots to expire.
+        let call = hot.signer.sign(
+            hot.rig.now(),
+            Method::Get,
+            &path(BUCKET, "left"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&hot.rig.bridge).handle(call.into_request()).await;
+        assert_eq!(resp.status, 200);
+        drop(resp);
+        hot.bridge().clock.advance_secs(ports::READ_PERMIT_SECS + 1);
+        hot.get_ok("left").await;
+
+        assert!(!write.is_finished(), "the GETs ended before the write");
+        db.fixture_script("INSERT INTO write_gate DEFAULT VALUES")
+            .unwrap();
+        write.await.unwrap().unwrap();
+        assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
+        assert_eq!(writer_lock_holders(db).await, [[SqlValue::Int(0)]]);
+    }
+
+    macro_rules! beside_an_open_write {
+        ($($name:ident: $fills:literal, $gated:literal;)*) => {$(
+            #[tokio::test(flavor = "current_thread")]
+            async fn $name() {
+                tokio::task::LocalSet::new()
+                    .run_until(cold_gets_beside_an_open_write($fills, $gated))
+                    .await;
+            }
+        )*};
+    }
+
+    beside_an_open_write! {
+        an_open_write_fails_no_filled_get_with_gate_permits: true, true;
+        an_open_write_fails_no_direct_get_with_gate_permits: false, true;
+        an_open_write_fails_no_filled_get_with_catalogue_permits: true, false;
+        an_open_write_fails_no_direct_get_with_catalogue_permits: false, false;
+    }
+}
+
+thread_local! {
+    static ALERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn alerts(prefix: &str) -> usize {
+    ALERTS.with_borrow(|lines| lines.iter().filter(|l| l.starts_with(prefix)).count())
+}
+
+fn unsure_alerts() -> usize {
+    alerts("hot-counters-unsure")
+}
+
+/// What a counter flush does when it reaches the catalogue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flush {
+    Lands,
+    FailsBeforeCommit,
+    LosesItsReply,
+}
+
+/// A shadow controller at #505's bounds, a baseline taken, and an object
+/// whose only extent was evicted. Other isolates count 200 MB an hour
+/// (`other`), so a lost cold read decides between hold and shrink.
+struct Counted {
+    hot: Hot,
+    extent: ExtentRow,
+    tasks: Rc<std::cell::RefCell<Vec<futures_util::future::LocalBoxFuture<'static, ()>>>>,
+    spawner: velmora_bridge::ingress::Spawner,
+    /// Waits of a second or more outside a GET: they move the clock at once.
+    slept: Rc<std::cell::RefCell<Vec<u32>>>,
+    in_get: Rc<std::cell::Cell<bool>>,
+}
+
+impl Counted {
+    async fn new() -> Self {
+        let mut hot = hot_with(|cfg| {
+            cfg.hot_ctl.mode = config::HotCtlMode::Shadow;
+            cfg.hot_ctl.min_reads = 200;
+            cfg.hot_ctl.max_bytes = Some(100 * GIB);
+            cfg.inflight_budget_bytes = 48 << 20;
+        })
+        .await;
+        let slept = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let in_get = Rc::new(std::cell::Cell::new(false));
+        {
+            let bridge = Rc::get_mut(&mut hot.rig.bridge).unwrap();
+            let (clock, slept, in_get) =
+                (bridge.clock.clone(), Rc::clone(&slept), Rc::clone(&in_get));
+            bridge.budget =
+                velmora_bridge::ingress::ByteBudget::new(bridge.cfg.inflight_budget_bytes)
+                    .with_sleeper(Rc::new(move |ms| {
+                        let (clock, slept) = (clock.clone(), Rc::clone(&slept));
+                        let real = ms < 1_000 || in_get.get();
+                        Box::pin(async move {
+                            if real {
+                                let ms = std::time::Duration::from_millis(u64::from(ms));
+                                return tokio::time::sleep(ms).await;
+                            }
+                            slept.borrow_mut().push(ms);
+                            clock.advance_ms(i64::from(ms));
+                            tokio::task::yield_now().await;
+                        })
+                    }));
+        }
+        velmora_bridge::trace::log_alerts(|line| ALERTS.with_borrow_mut(|a| a.push(line.into())));
+        let extent = hot.released("counted").await;
+        hot.bridge().evict_batch(0).await.unwrap();
+        hot.set_cap(100 * GIB);
+        let (baseline, _) = hot.dispatch_and_evict().await;
+        assert_eq!(baseline.hot_ctl.unwrap().reason, "hold_err");
+        let tasks = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spawner: velmora_bridge::ingress::Spawner = {
+            let tasks = Rc::clone(&tasks);
+            Rc::new(move |task| tasks.borrow_mut().push(task))
+        };
+        Self {
+            hot,
+            extent,
+            tasks,
+            spawner,
+            slept,
+            in_get,
+        }
+    }
+
+    async fn cold_read(&self) {
+        self.in_get.set(true);
+        self.hot.get_ok("counted").await;
+        self.in_get.set(false);
+    }
+
+    async fn other(&self) {
+        let mut other = hotctl::Counters {
+            hit: 194_000_000,
+            ..hotctl::Counters::NONE
+        };
+        other.miss[0] = 6_000_000;
+        let cat = &self.hot.bridge().catalog;
+        cat.hot_counters_add(&other).await.unwrap();
+    }
+
+    /// One GET as the Worker serves it: the bytes, and the flush it left
+    /// to run after the response, if any.
+    async fn get(&self) -> Option<futures_util::future::LocalBoxFuture<'static, ()>> {
+        self.in_get.set(true);
+        let hot = &self.hot;
+        let req = hot
+            .signer
+            .sign(
+                hot.rig.now(),
+                Method::Get,
+                &path(BUCKET, "counted"),
+                &[],
+                &[],
+                Vec::new(),
+            )
+            .into_request();
+        let resp = Rc::clone(&hot.rig.bridge)
+            .handle_observed_with_background(
+                req,
+                &mut Default::default(),
+                Some(Rc::clone(&self.spawner)),
+            )
+            .await;
+        let resp = Resp::collect(resp).await;
+        self.in_get.set(false);
+        resp.expect(200);
+        assert!(resp.stream_error.is_none(), "{:?}", resp.stream_error);
+        assert!(
+            resp.body == Hot::body("counted"),
+            "GET returned other bytes"
+        );
+        let mut tasks = self.tasks.borrow_mut();
+        assert!(tasks.len() <= 1, "one flush per GET");
+        tasks.pop()
+    }
+
+    async fn run(&self, flush: futures_util::future::LocalBoxFuture<'static, ()>, how: Flush) {
+        let sql = &self.hot.bridge().catalog.sql;
+        match how {
+            Flush::Lands => {}
+            Flush::FailsBeforeCommit => sql.fail_batches.set(1),
+            Flush::LosesItsReply => sql.lose_batch_matching.set(Some(COUNT_MISS)),
+        }
+        flush.await;
+        assert_eq!(sql.fail_batches.get(), 0);
+        assert_eq!(sql.lose_batch_matching.get(), None);
+    }
+
+    /// A cold read, then two GETs of it half an hour apart. Each request
+    /// first sends what is due: the first only the miss, the second only
+    /// the hit. `first` is what happens to the first.
+    async fn hour(&self, first: Flush) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        self.other().await;
+        self.cold_read().await;
+        let clock = &self.hot.bridge().clock;
+        for how in [first, Flush::Lands] {
+            let flush = self.get().await.expect("a flush is queued");
+            self.run(flush, how).await;
+            clock.advance_secs(1800);
+        }
+        self.stored().await
+    }
+
+    async fn stored(&self) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let cat = &self.hot.bridge().catalog;
+        (
+            cat.hot_ctl_load(&[hotctl::HIT_KEY]).await.unwrap(),
+            cat.hot_ctl_load(&hotctl::MISS_KEYS).await.unwrap(),
+        )
+    }
+
+    async fn decide(&self) -> (&'static str, &'static str, u64) {
+        let (hour, _) = self.hot.dispatch_and_evict().await;
+        let ctl = hour.hot_ctl.unwrap();
+        (ctl.reason, ctl.step, ctl.target)
+    }
+
+    /// The other isolates' `hours` and these GETs' `hits` and `misses`.
+    fn counted(&self, hours: i64, hits: i64, misses: i64) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let bytes = self.extent.cipher_size as i64;
+        let mut miss = vec![None; hotctl::MISS_KEYS.len()];
+        miss[0] = Some(hours * 6_000_000 + misses * bytes);
+        (vec![Some(hours * 194_000_000 + hits * bytes)], miss)
+    }
+}
+
+/// A first flush that lands, fails or may have landed, then an hour with
+/// every count. A failed flush is not sent again, and none lands twice.
+async fn first_flush_then_a_full_hour(first: Flush) {
+    let mut run = Counted::new().await;
+    let lost = i64::from(first == Flush::FailsBeforeCommit);
+    assert_eq!(run.hour(first).await, run.counted(1, 1, 1 - lost));
+    let reason = if first == Flush::Lands {
+        "hold"
+    } else {
+        "hold_unsure"
+    };
+    assert_eq!(run.decide().await, (reason, "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), usize::from(first != Flush::Lands));
+
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 2 - lost));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn counted_hours_hold_at_the_505_bounds() {
+    first_flush_then_a_full_hour(Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_failed_skips_its_sample_instead_of_shrinking() {
+    first_flush_then_a_full_hour(Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_lost_its_reply_skips_its_sample() {
+    first_flush_then_a_full_hour(Flush::LosesItsReply).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_flushes_keep_their_own_outcomes() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let sql = &run.hot.bridge().catalog.sql;
+    sql.fail_batches.set(1);
+    let ((), ()) = tokio::join!(first, async {
+        tokio::task::yield_now().await;
+        second.await
+    });
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_doubt_that_cannot_be_written_goes_with_the_next_request() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    // The flush and every write of its doubt fail.
+    sql.fail_batches.set(6);
+    first.await;
+    sql.fail_batches.set(0);
+    // A second later, not fifteen minutes: the doubt goes with this GET.
+    run.hot.bridge().clock.advance_secs(1);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(unsure_alerts(), 1);
+}
+
+/// The flush fails, and so do the first `failures - 1` writes of its
+/// doubt, and this isolate gets no more requests. Another records a hit.
+async fn a_doubt_with_no_later_request(failures: u32) -> Counted {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(failures);
+    first.await;
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 1);
+    let hit = hotctl::Counters {
+        hit: run.extent.cipher_size,
+        ..hotctl::Counters::NONE
+    };
+    run.hot
+        .bridge()
+        .catalog
+        .hot_counters_add(&hit)
+        .await
+        .unwrap();
+    // The hour is an hour, however long the report took.
+    let slept: u32 = run.slept.borrow().iter().sum();
+    run.hot.bridge().clock.advance_secs(3600 - slept / 1000);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    run
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_flush_with_no_later_request_holds() {
+    let run = a_doubt_with_no_later_request(1).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [] as [u32; 0]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_report_with_no_later_request_still_holds() {
+    let mut run = a_doubt_with_no_later_request(2).await;
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 0);
+
+    // The next hour has every count again and decides from it alone.
+    run.hot.set_cap(0);
+    run.hot.bridge().evict_batch(0).await.unwrap();
+    run.hot.set_cap(100 * GIB);
+    assert_eq!(run.hour(Flush::Lands).await, run.counted(2, 3, 1));
+    assert_eq!(run.decide().await, ("hold", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_that_loses_its_reply_is_written_again_without_credit() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(1);
+    sql.lose_batch_matching.set(Some(COUNT_MISS));
+    first.await;
+    assert_eq!(sql.lose_batch_matching.get(), None);
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(*run.slept.borrow(), [1_000]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_failures_share_one_bounded_report() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let clock = &run.hot.bridge().clock;
+    let first = run.get().await.expect("a flush is queued");
+    clock.advance_secs(1800);
+    let second = run.get().await.expect("a flush is queued");
+    let sql = &run.hot.bridge().catalog.sql;
+    // Both flushes and the first doubt fail.
+    sql.fail_batches.set(3);
+    let ((), ()) = tokio::join!(first, second);
+    assert_eq!(sql.fail_batches.get(), 0);
+    assert_eq!(unsure_alerts(), 2);
+    assert_eq!(*run.slept.borrow(), [1_000]);
+    clock.advance_secs(1800);
+    assert_eq!(run.stored().await, run.counted(1, 0, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sustained_outage_stops_reporting_and_the_next_request_reports() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(u32::MAX);
+    first.await;
+    // The flush, then its doubt five times over 15 s, and no more.
+    assert_eq!(u32::MAX - sql.fail_batches.get(), 6);
+    assert_eq!(*run.slept.borrow(), [1_000, 2_000, 4_000, 8_000]);
+    assert_eq!(alerts("hot-counters-doubt-unsent"), 1);
+    // The hour passes with the catalogue unable to write: nothing decided.
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_err", "hold", 100 * GIB));
+
+    // Back again. The next request on this isolate carries the doubt.
+    sql.fail_batches.set(0);
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.hot.bridge().clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(1, 1, 0));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_after_the_hour_skips_the_hour_it_lands_in() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let first = run.get().await.expect("a flush is queued");
+    sql.fail_batches.set(6);
+    first.await;
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(3600);
+    // The doubt has not landed: this hour decides from what reached it.
+    assert_eq!(run.decide().await, ("shrink", "shrink", 90 * GIB));
+    let next = run.get().await.expect("the doubt is sent at once");
+    next.await;
+    run.other().await;
+    clock.advance_secs(3600);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 90 * GIB));
+}
+
+/// Where a flush's background task stops while its isolate lives on.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    RetrySleep,
+    DoubtWrite,
+    CountsWrite,
+    /// Never polled again, and never dropped either.
+    StalledDoubtWrite,
+}
+
+/// A flush's task is dropped at `at`, and the catalogue is well again.
+/// Half an hour later a flush fails (`later`), and half an hour after that
+/// one lands. However the first ended, the hour must not shrink.
+async fn a_cancelled_flush_then(at: Cancel, later: Flush) {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    match at {
+        Cancel::RetrySleep => sql.fail_batches.set(2),
+        Cancel::DoubtWrite | Cancel::StalledDoubtWrite => {
+            sql.fail_batches.set(1);
+            sql.stall_batch_key.set(Some(hotctl::UNSURE_KEY));
+        }
+        Cancel::CountsWrite => sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0])),
+    }
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending(), "{at:?}");
+    assert_eq!(sql.stall_batch_key.get(), None, "{at:?}");
+    match at {
+        Cancel::StalledDoubtWrite => std::mem::forget(first),
+        _ => drop(first),
+    }
+    sql.selected_batch.release();
+    sql.fail_batches.set(0);
+
+    let clock = &run.hot.bridge().clock;
+    clock.advance_secs(1800);
+    let next = run.get().await.expect("a flush is queued");
+    run.run(next, later).await;
+    clock.advance_secs(1800);
+    let last = run.get().await.expect("a flush is queued");
+    run.run(last, Flush::Lands).await;
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1, "{at:?}");
+    assert_eq!(
+        run.decide().await,
+        ("hold_unsure", "hold", 100 * GIB),
+        "{at:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_wait_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_in_its_write_lets_a_later_failure_report() {
+    a_cancelled_flush_then(Cancel::DoubtWrite, Flush::FailsBeforeCommit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_dropped_before_it_landed_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::RetrySleep, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_stalled_in_its_write_is_sent_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::StalledDoubtWrite, Flush::Lands).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_dropped_in_its_write_is_reported_by_the_next_request() {
+    a_cancelled_flush_then(Cancel::CountsWrite, Flush::Lands).await;
+}
+
+/// A counts write is suspended, never dropped, while the isolate serves
+/// on. The next due flush carries its doubt; when it lands an hour late,
+/// it is credited once and the hour it lands in is skipped too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
+    let run = Counted::new().await;
+    run.other().await;
+    run.cold_read().await;
+    let sql = &run.hot.bridge().catalog.sql;
+    let mut first = run.get().await.expect("a flush is queued");
+    sql.stall_batch_key.set(Some(hotctl::MISS_KEYS[0]));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(sql.stall_batch_key.get(), None);
+    sql.selected_batch.release();
+    let clock = &run.hot.bridge().clock;
+    for _ in 0..2 {
+        clock.advance_secs(1800);
+        let next = run.get().await.expect("a flush is queued");
+        run.run(next, Flush::Lands).await;
+    }
+    assert_eq!(run.stored().await.1, run.counted(1, 0, 0).1);
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+
+    run.other().await;
+    first.await;
+    clock.advance_secs(3600);
+    assert_eq!(run.stored().await, run.counted(2, 2, 1));
+    assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
+    assert_eq!(alerts("hot-counters-late"), 1);
 }

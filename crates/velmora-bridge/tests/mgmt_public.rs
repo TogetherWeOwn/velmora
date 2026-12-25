@@ -119,7 +119,7 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
                             .await;
                         let what = format!("{method:?} {host}{target} edge={edge} forged={forged}");
                         assert!(
-                            (400..500).contains(&resp.status) || resp.status == 501,
+                            (400..=499).contains(&resp.status) || resp.status == 501,
                             "{what}: {} {}",
                             resp.status,
                             resp.text()
@@ -194,7 +194,7 @@ async fn a_signed_s3_request_with_the_marker_admits_no_key() {
             b"",
         )
         .await;
-    assert!((400..500).contains(&marked.status), "{}", marked.status);
+    assert!((400..=499).contains(&marked.status), "{}", marked.status);
     assert!(!marked.text().contains("hello"));
     let marked = rig
         .call(
@@ -206,6 +206,6 @@ async fn a_signed_s3_request_with_the_marker_admits_no_key() {
             b"",
         )
         .await;
-    assert!((400..500).contains(&marked.status), "{}", marked.status);
+    assert!((400..=499).contains(&marked.status), "{}", marked.status);
     assert!(!marked.text().contains("hello"));
 }

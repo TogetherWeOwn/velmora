@@ -331,8 +331,8 @@ pub(super) struct Authed {
     pub verified: VerifiedRequest,
     pub bucket: Option<Bucket>,
     /// Whether a replay of the recovery records is under way, as read
-    /// with the authority of a write ([`authenticate_write_observed`]).
-    /// `None`: not read ([`restore_gate_authed`] then asks).
+    /// with the authority. `None`: not read ([`restore_gate_authed`] then
+    /// asks).
     pub replaying: Option<bool>,
 }
 
@@ -620,26 +620,6 @@ where
     authenticate_read_observed(bridge, req, None, observed).await
 }
 
-/// [`authenticate_observed`] of a request that writes: the replay flag
-/// ([`Catalog::restore_pending`]) is read in the same catalogue statement
-/// as the authority and kept in [`Authed::replaying`], for
-/// [`restore_gate_authed`].
-pub(super) async fn authenticate_write_observed<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-    observed: &mut RequestObservation,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
-    authenticate_ask(bridge, req, None, true, observed).await
-}
-
 pub(super) struct ReadAsk {
     pub head: bool,
     pub max_len: u64,
@@ -660,26 +640,8 @@ where
     K: Kek,
     T: Clock,
 {
-    authenticate_ask(bridge, req, read, false, observed).await
-}
-
-async fn authenticate_ask<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-    read: Option<&mut ReadAsk>,
-    write: bool,
-    observed: &mut RequestObservation,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault, read, write).await;
+    let authed = authenticate_inner(bridge, req, &fault, read).await;
     match &authed {
         Ok(auth) => {
             observed.record_principal(&auth.verified.principal);
@@ -703,12 +665,26 @@ pub(super) fn noted(fault: &Cell<Option<Fault>>, error: BridgeError) -> S3Respon
     catalog_error(error)
 }
 
+/// `key`, unless its revocation is on record.
+async fn unless_revoked<B: BlobStore>(
+    safety: &B,
+    key: Option<AccessKeyRow>,
+    fault: &Cell<Option<Fault>>,
+) -> Result<Option<AccessKeyRow>, S3Response> {
+    let Some(row) = key else {
+        return Ok(None);
+    };
+    let revoked = revocation_recorded(safety, &row.access_key_id)
+        .await
+        .map_err(|e| noted_internal(fault, &e))?;
+    Ok((!revoked).then_some(row))
+}
+
 async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
     mut read: Option<&mut ReadAsk>,
-    write: bool,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -777,11 +753,10 @@ where
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
-        // revocation record is the authority then (one head per request,
-        // in this mode only). In this mode the key is read once and alone,
-        // its record checked, and only that row authenticates: the bucket
-        // and grant follow it in turn. Multipart refuses every request
-        // earlier.
+        // revocation record is the authority then (one head per request).
+        // In this mode the key is read once and alone, its record checked,
+        // and only that row authenticates: the bucket and grant follow it
+        // in turn. Multipart refuses every request earlier.
         let found = if bridge.cfg.maintenance == Maintenance::Restore {
             let key = bridge
                 .catalog
@@ -789,15 +764,7 @@ where
                 .await
                 .map_err(|e| noted(fault, e))?
                 .filter(|row| row.status == KeyStatus::Active);
-            let key = match key {
-                Some(row) => {
-                    let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
-                        .await
-                        .map_err(|e| noted_internal(fault, &e))?;
-                    (!revoked).then_some(row)
-                }
-                None => None,
-            };
+            let key = unless_revoked(&bridge.safety, key, fault).await?;
             let bucket = match &key {
                 Some(_) if !target.bucket.is_empty() => bridge
                     .catalog
@@ -814,7 +781,12 @@ where
                     .map_err(|e| noted(fault, e))?,
                 None => None,
             };
-            crate::ports::Authority { key, bucket, perm }
+            crate::ports::Authority {
+                key,
+                bucket,
+                perm,
+                replaying: true,
+            }
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
@@ -859,7 +831,7 @@ where
                         .is_ok()
                     },
                 );
-            match (read.as_deref_mut().filter(|_| signed), key) {
+            let mut found = match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -877,23 +849,19 @@ where
                     read.found = found.live;
                     found.authority
                 }
-                // A write reads the replay flag with its authority. It is
-                // judged only once the request is ([`restore_gate_authed`]).
-                _ if write => {
-                    let (found, flag) = bridge
-                        .catalog
-                        .write_authority(&authority.akid, &target.bucket)
-                        .await
-                        .map_err(|e| noted(fault, e))?;
-                    replaying = Some(flag);
-                    found
-                }
                 _ => bridge
                     .catalog
                     .authority(&authority.akid, &target.bucket)
                     .await
                     .map_err(|e| noted(fault, e))?,
+            };
+            // Closed for a replay, it is such a copy without maintenance too.
+            if found.replaying {
+                found.key = unless_revoked(&bridge.safety, found.key, fault).await?;
             }
+            // Judged only once the request is ([`restore_gate_authed`]).
+            replaying = Some(found.replaying);
+            found
         };
         let row = found
             .key

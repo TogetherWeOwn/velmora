@@ -15,6 +15,7 @@
 //! | `health` | provider load, failures and cooldown |
 //! | `intents` | slices of a multi-extent write: record, publish guard, fence, sweep |
 //! | `recovery` | tombstone-ordered delete, upload extent rows |
+//! | `replan` | the replacement plan of a scrub repair |
 //! | `replay` | recovery replay: extents, article plans, publication |
 //!
 //! An extent is in service while a live generation references it through
@@ -88,6 +89,7 @@ mod publish;
 mod read;
 mod reassign;
 mod recovery;
+mod replan;
 mod replay;
 mod scrub;
 #[cfg(feature = "tenancy-catalogue")]
@@ -130,6 +132,7 @@ use crate::ports::{
     UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
@@ -147,7 +150,7 @@ use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
 };
-use crate::types::{R2Copies, Resend, UploadState};
+use crate::types::{Resend, UploadState};
 
 const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 
@@ -159,7 +162,7 @@ const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 pub(crate) struct GuardRefused(());
 
 #[doc(hidden)]
-pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
+pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 7] {
     scrub::range_queries(dialect)
 }
 
@@ -531,12 +534,14 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
         auth::authority(self, akid, bucket).await
     }
-    async fn write_authority(
+    async fn part_authority(
         &self,
         akid: &str,
         bucket: &str,
-    ) -> Result<(crate::ports::Authority, bool)> {
-        auth::write_authority(self, akid, bucket).await
+        key: &str,
+        id: &crate::types::UploadId,
+    ) -> Result<(crate::ports::Authority, crate::ports::StatusRead)> {
+        auth::part_authority(self, akid, bucket, key, id).await
     }
     async fn read_lookup(
         &self,
@@ -639,19 +644,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         end: u64,
     ) -> Result<Vec<ExtentRow>> {
         let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed.into_iter().map(|(extent, _)| extent).collect())
+        Ok(placed.into_iter().map(|extent| extent.row).collect())
     }
     async fn extents_to_serve(
         &self,
         generation: &GenerationId,
         start: u64,
         end: u64,
-    ) -> Result<Vec<(ExtentRow, Option<R2Copies>)>> {
-        let placed = objects::extents_in(self, generation, start, end).await?;
-        Ok(placed
-            .into_iter()
-            .map(|(extent, copies)| (extent, Some(copies)))
-            .collect())
+    ) -> Result<Vec<crate::ports::ReadExtent>> {
+        objects::extents_in(self, generation, start, end).await
     }
     async fn commit_generation(
         &self,
@@ -1509,6 +1510,24 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<crate::types::ScrubCandidate>> {
         scrub::due(self, backbones, now, limit).await
     }
+    async fn scrub_losses_due(
+        &self,
+        backbone: &str,
+        counted: &[String],
+        now: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<crate::types::ScrubCandidate>> {
+        scrub::losses_due(self, backbone, counted, now, limit).await
+    }
+    async fn scrub_requeue(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        checks: &[crate::types::ScrubCheck],
+        next: UnixMs,
+    ) -> Result<bool> {
+        scrub::requeue(self, token, extent, checks, next).await
+    }
     async fn scrub_sample_page(
         &self,
         backbone: &str,
@@ -1542,6 +1561,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
         scrub::advance(self, token, extent, updates, verified).await
+    }
+    async fn scrub_advance_ok(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        verified: Option<(UnixMs, u32)>,
+        counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
+        scrub::advance_ok(self, token, extent, updates, verified, counted).await
     }
     async fn scrub_has_loss(&self, extent: &ExtentId, backbones: &[String]) -> Result<Vec<String>> {
         scrub::has_loss(self, extent, backbones).await
@@ -1577,6 +1606,37 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn scrub_drop_put_intent(&self, key: &str) -> Result<()> {
         scrub::drop_put_intent(self, key).await
+    }
+    async fn replan_facts(&self, extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        replan::facts(self, extent).await
+    }
+    async fn replan_save(
+        &self,
+        l: &Lease,
+        rev: u32,
+        texts: (&str, &str),
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::save(self, l, rev, texts, now).await
+    }
+    async fn replan_passes(
+        &self,
+        extent: &ExtentId,
+        plan: &PlanForm,
+        counting: &[String],
+    ) -> Result<u32> {
+        replan::passes(self, extent, plan, counting).await
+    }
+    async fn replan_cut_over(&self, l: &Lease, cut: &ReplanCut<'_>, now: UnixMs) -> Result<bool> {
+        replan::cut_over(self, l, cut, now).await
+    }
+    async fn replan_move(
+        &self,
+        extent: &ExtentId,
+        row: &ReplanMove<'_>,
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::move_row(self, extent, row, now).await
     }
     async fn scrub_repin_landed(&self, extent: &ExtentId, at: UnixMs) -> Result<bool> {
         scrub::repin_landed(self, extent, at).await
@@ -1617,11 +1677,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn hot_shape(&self) -> Result<crate::types::HotShape> {
         hotctl::shape(self).await
     }
-    async fn hot_ghost(&self, extent: &ExtentId, now: UnixMs) -> Result<()> {
-        hotctl::ghost(self, extent, now).await
-    }
-    async fn hot_counters_add(&self, hit_bytes: u64) -> Result<()> {
-        hotctl::add(self, hit_bytes).await
+    async fn hot_counters_add(&self, counters: &crate::hotctl::Counters) -> Result<()> {
+        hotctl::add(self, counters).await
     }
     async fn hot_ctl_load(&self, keys: &[&str]) -> Result<Vec<Option<i64>>> {
         hotctl::load(self, keys).await
@@ -1846,7 +1903,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 412, "background inventory entry count");
+        assert_eq!(statements.len(), 427, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
@@ -1858,6 +1915,7 @@ mod pg_manifest_tests {
 pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
     [
         outbox::pg_statements(),
+        replan::pg_statements(),
         replay::pg_statements(),
         gc::pg_statements(),
         gc_full::pg_statements(),

@@ -74,6 +74,30 @@ impl R2Blobs {
         self
     }
 
+    /// `false`: `only_if` did not hold, and what is under `key` stays.
+    async fn put_if(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        only_if: Conditional,
+    ) -> Result<bool> {
+        let expected = bytes.len() as u64;
+        record(self.tier, Operation::Put);
+        let stored = self
+            .bucket
+            .put(key, bytes)
+            .custom_metadata(custom_metadata(meta))
+            .sha256(meta.cipher_sha256.to_vec())
+            .only_if(only_if)
+            .execute()
+            .await
+            .map_err(blob_err("put"))?;
+        stored.map_or(Ok(false), |stored| {
+            receipt(&stored, expected).map(|()| true)
+        })
+    }
+
     fn record_read(&self, result: &Result<Option<Vec<u8>>>) {
         let op = match result {
             Ok(Some(bytes)) => Operation::ReadBytes(bytes.len() as u64),
@@ -82,6 +106,13 @@ impl R2Blobs {
         };
         record(self.tier, op);
     }
+}
+
+fn receipt(stored: &worker::Object, expected: u64) -> Result<()> {
+    if stored.size() != expected || stored.etag().is_empty() {
+        return Err(BridgeError::Blob("r2: invalid put receipt".into()));
+    }
+    Ok(())
 }
 
 /// `r2: <op> failed[: <class>][ (<code>)]`. Of R2's message only a class
@@ -414,10 +445,30 @@ impl BlobStore for R2Blobs {
             .await
             .map_err(blob_err("put"))?
             .ok_or_else(|| BridgeError::Blob("r2: put returned no object".into()))?;
-        if stored.size() != expected || stored.etag().is_empty() {
-            return Err(BridgeError::Blob("r2: invalid put receipt".into()));
-        }
-        Ok(())
+        receipt(&stored, expected)
+    }
+
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        record(self.tier, Operation::Head);
+        let object = self.bucket.head(key).await.map_err(blob_err("head"))?;
+        Ok(object.map(|o| o.etag()))
+    }
+
+    /// R2's own condition again (`etagMatches`, `If-Match`). R2 checks it
+    /// against what is committed, in the write that commits the object
+    /// (Cloudflare's R2 consistency model, conditional writes).
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        let only_if = Conditional {
+            etag_matches: Some(seen.to_string()),
+            ..Conditional::default()
+        };
+        self.put_if(key, bytes, meta, only_if).await
     }
 
     /// R2's own condition: the put runs only if no object has the key
@@ -427,20 +478,11 @@ impl BlobStore for R2Blobs {
     /// and left the first object as it was, and of ten concurrent puts
     /// exactly one stored, in every round.
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
-        record(self.tier, Operation::Put);
-        let stored = self
-            .bucket
-            .put(key, bytes)
-            .custom_metadata(custom_metadata(meta))
-            .sha256(meta.cipher_sha256.to_vec())
-            .only_if(Conditional {
-                etag_does_not_match: Some("*".to_string()),
-                ..Conditional::default()
-            })
-            .execute()
-            .await
-            .map_err(blob_err("put"))?;
-        Ok(stored.is_some())
+        let only_if = Conditional {
+            etag_does_not_match: Some("*".to_string()),
+            ..Conditional::default()
+        };
+        self.put_if(key, bytes, meta, only_if).await
     }
 
     async fn put_stream(
@@ -589,7 +631,7 @@ impl BlobStore for R2Blobs {
             record(self.tier, Operation::List);
             let page = req.execute().await.map_err(blob_err("list"))?;
             keys.extend(page.objects().iter().map(worker::Object::key));
-            cursor = next_cursor(page.truncated(), page.cursor())?;
+            cursor = next_cursor(&page)?;
             if cursor.is_none() {
                 break;
             }
@@ -625,7 +667,7 @@ impl BlobStore for R2Blobs {
                 size: o.size(),
                 md5: o.etag(),
             }));
-            cursor = next_cursor(page.truncated(), page.cursor())?;
+            cursor = next_cursor(&page)?;
             if cursor.is_none() {
                 break;
             }
@@ -634,7 +676,16 @@ impl BlobStore for R2Blobs {
     }
 }
 
-fn next_cursor(truncated: bool, cursor: Option<String>) -> Result<Option<String>> {
+/// Where the next page of a listing starts, or `None` when `page` ends it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one reader of the cursor; clippy refuses any other"
+)]
+fn next_cursor(page: &worker::Objects) -> Result<Option<String>> {
+    more_after(page.truncated(), page.cursor())
+}
+
+fn more_after(truncated: bool, cursor: Option<String>) -> Result<Option<String>> {
     match (truncated, cursor) {
         (false, _) => Ok(None),
         (true, Some(c)) if !c.is_empty() => Ok(Some(c)),
@@ -649,12 +700,12 @@ mod tests {
 
     #[test]
     fn only_a_complete_page_can_end_a_listing() -> Result<()> {
-        assert_eq!(next_cursor(true, Some("c1".into()))?.as_deref(), Some("c1"));
-        assert_eq!(next_cursor(false, None)?, None);
-        assert_eq!(next_cursor(false, Some("stale".into()))?, None);
+        assert_eq!(more_after(true, Some("c1".into()))?.as_deref(), Some("c1"));
+        assert_eq!(more_after(false, None)?, None);
+        assert_eq!(more_after(false, Some("stale".into()))?, None);
         for cursor in [None, Some(String::new())] {
             assert!(matches!(
-                next_cursor(true, cursor),
+                more_after(true, cursor),
                 Err(BridgeError::Blob(_))
             ));
         }

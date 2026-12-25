@@ -643,7 +643,7 @@ impl Rig {
             expect(
                 step,
                 &format!("POST /_admin/buckets {name} succeeds"),
-                (200..300).contains(&r.status),
+                (200..=299).contains(&r.status),
                 r.summary(),
             );
         }

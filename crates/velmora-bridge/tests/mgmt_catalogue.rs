@@ -444,6 +444,71 @@ async fn usage_counts_owned_buckets_on_both_sides_of_the_batch_boundary() {
     assert_eq!(usage["stored_bytes"], 52_428_800 + 257 * 2);
 }
 
+async fn assert_stored(cat: &Cat, when: &str, objects: u64, bytes: u64) {
+    let usage = get(cat, "/usage").await;
+    assert_eq!(usage.status, 200, "{when}");
+    let mut answers = vec![("usage", body(&usage))];
+    for sub in ["/usage/buckets", "/buckets", "/buckets?name=photos"] {
+        let page = get(cat, sub).await;
+        assert_eq!(page.status, 200, "{when}: {sub}");
+        let page = body(&page);
+        let row = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["bucket"] == "photos" || row["name"] == "photos")
+            .unwrap();
+        answers.push((sub, row.clone()));
+    }
+    let one = get(cat, &format!("/buckets/{BUCKET}")).await;
+    assert_eq!(one.status, 200, "{when}");
+    answers.push(("bucket", body(&one)));
+    for (name, answer) in answers {
+        assert_eq!(
+            (&answer["object_count"], &answer["stored_bytes"]),
+            (&json!(objects), &json!(bytes)),
+            "{when}: {name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stored_totals_are_right_whether_or_not_the_counters_are_on() {
+    let cat = SqlCatalog::new(TestSql::with_schema_unarmed().unwrap());
+    tenant(&cat, TENANT, "workspace-a").await;
+    tenant(&cat, OTHER_T, "workspace-b").await;
+    bucket(&cat, TENANT, BUCKET, "photos").await;
+    bucket(&cat, TENANT, EMPTY_B, "unused").await;
+    bucket(&cat, OTHER_T, OTHER_B, "gone").await;
+    object(&cat, OTHER_B, "private", 1_000).await;
+    assert_stored(&cat, "empty, never counted", 0, 0).await;
+
+    object(&cat, BUCKET, "a", 20).await;
+    object(&cat, BUCKET, "b", 3).await;
+    assert_stored(&cat, "never counted", 2, 23).await;
+
+    assert!(cat
+        .usage_recount_start(NOW, false, false, false)
+        .await
+        .unwrap());
+    cat.usage_recount_step(1, NOW).await.unwrap();
+    object(&cat, BUCKET, "c", 100).await;
+    assert!(cat.usage_recounts().await.unwrap().0.running);
+    assert_stored(&cat, "first recount running", 3, 123).await;
+    while cat.usage_recounts().await.unwrap().0.running {
+        cat.usage_recount_step(1, NOW).await.unwrap();
+    }
+    assert_stored(&cat, "counters on", 3, 123).await;
+
+    cat.usage_off().await.unwrap();
+    object(&cat, BUCKET, "d", 1_000).await;
+    assert_stored(&cat, "counters off again", 4, 1_123).await;
+    cat.sql
+        .fixture_script("DELETE FROM objects; UPDATE generations SET state = 'superseded';")
+        .unwrap();
+    assert_stored(&cat, "emptied, counters off", 0, 0).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn management_dispatch_preserves_gate_checks_on_real_handlers() {
     let cat = fixture().await;
@@ -958,6 +1023,25 @@ async fn values_above_the_wire_integer_limit_are_not_returned() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_failed_measurement_does_not_stop_a_delete() {
+    let cat = fixture().await;
+    bucket(&cat, TENANT, EMPTY_B, "unused").await;
+    cat.sql
+        .fixture_script(
+            "INSERT INTO usage_buckets(kind, bucket_id, live_objects, live_bytes) \
+             VALUES (1, 'b_0000000000000004', 0, 0); \
+             UPDATE usage_buckets SET live_bytes = -1;",
+        )
+        .unwrap();
+    for (id, status, code) in [(BUCKET, 409, "bucket_not_empty"), (EMPTY_B, 204, "")] {
+        let read = get(&cat, &format!("/buckets/{id}")).await;
+        assert_eq!((read.status, read.code), (503, "service_unavailable"));
+        let deleted = delete(&cat, id, CONF, Some(id)).await;
+        assert_eq!((deleted.status, deleted.code), (status, code));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn delete_refuses_an_empty_bucket_with_retained_history() {
     let cat = fixture().await;
     cat.sql
@@ -1345,6 +1429,8 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     let settled = midnight + SETTLE_MS;
     struct MeterFixture {
         today: i64,
+        downloaded_bytes: u64,
+        requests: u64,
         ledger_clock: Cell<UnixMs>,
         late_bytes: Cell<u64>,
     }
@@ -1367,9 +1453,9 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
             let rows = if tenant == TENANT && (first..=last).contains(&day) {
                 vec![TrafficDay {
                     day,
-                    downloaded_bytes: 23,
+                    downloaded_bytes: self.downloaded_bytes,
                     late_downloaded_bytes: self.late_bytes.get(),
-                    requests: 2,
+                    requests: self.requests,
                     under_review: self.late_bytes.get() != 0,
                 }]
             } else {
@@ -1389,6 +1475,8 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     let safety = MemBlobStore::new();
     let meter = MeterFixture {
         today: dec1,
+        downloaded_bytes: 23,
+        requests: 2,
         ledger_clock: Cell::new(UnixMs(settled - 1)),
         late_bytes: Cell::new(0),
     };
@@ -1426,21 +1514,74 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     meter.ledger_clock.set(UnixMs(settled));
     let ready = body(&read(TENANT, page, settled, STD).await);
     assert_eq!(ready["next"], "d2026-11-30");
-    assert_eq!(
-        ready["items"][0],
+    let closed = |day, downloaded, requests| {
         json!({
-            "day": "2026-11-29", "status": "final", "peak_stored_bytes": 0,
-            "uploaded_bytes": 0, "downloaded_bytes": 0, "requests_approx": 0
+            "day": day, "status": "final",
+            "peak_stored_bytes": 0, "peak_stored_bytes_measured": false,
+            "uploaded_bytes": 0, "uploaded_bytes_measured": false,
+            "downloaded_bytes": downloaded, "requests_approx": requests
         })
+    };
+    assert_eq!(
+        ready["items"],
+        json!([closed("2026-11-29", 0, 0), closed("2026-11-30", 23, 2)])
     );
-    assert_eq!(ready["items"][1]["status"], "final");
-    assert_eq!(ready["items"][1]["downloaded_bytes"], 23);
-    assert_eq!(ready["items"][1]["requests_approx"], 2);
-
-    let other = body(&read(OTHER_T, page, settled, STD).await);
-    assert_eq!(other["items"][1]["status"], "final");
-    assert_eq!(other["items"][1]["downloaded_bytes"], 0);
-    assert_eq!(other["items"][1]["requests_approx"], 0);
+    let example = examples::EXAMPLES
+        .iter()
+        .find(|e| e.call == "usage_days")
+        .unwrap();
+    let example_meter = MeterFixture {
+        today: day_index(Day::parse("2026-11-22").unwrap()),
+        downloaded_bytes: 0,
+        requests: 310,
+        ledger_clock: Cell::new(UnixMs(settled)),
+        late_bytes: Cell::new(0),
+    };
+    let replayed = gate::serve(
+        &gate::Plane {
+            meter: Some(&example_meter),
+            ..self::plane(&cat, &safety)
+        },
+        &config(),
+        request(
+            example.method,
+            example.path,
+            STD,
+            example.acting,
+            example.idempotency_key,
+            example.request,
+        ),
+        UnixMs(settled),
+        &TestKek::new(),
+        |_| {},
+        |_| {},
+    )
+    .await
+    .answer;
+    assert_eq!(replayed.status, example.status);
+    assert_eq!(
+        body(&replayed),
+        serde_json::from_str::<Value>(example.answer.unwrap()).unwrap()
+    );
+    let idle = json!([closed("2026-11-29", 0, 0), closed("2026-11-30", 0, 0)]);
+    let empty = "t_0000000000000003";
+    tenant(&cat, empty, "workspace-empty").await;
+    for (id, stored) in [(OTHER_T, 123), (empty, 0)] {
+        assert_eq!(
+            body(&read(id, "", settled, STD).await)["stored_bytes"],
+            stored
+        );
+        assert_eq!(body(&read(id, page, settled, STD).await)["items"], idle);
+    }
+    let since_2025 = "/days?after_day=2025-11-20&limit=1000";
+    let history = body(&read(TENANT, since_2025, settled, STD).await);
+    let days = history["items"].as_array().unwrap();
+    assert_eq!(days.first().unwrap()["day"], "2025-11-21");
+    assert_eq!(days.last().unwrap()["day"], "2026-12-01");
+    for day in days {
+        assert_eq!(day["peak_stored_bytes_measured"], false, "{day}");
+        assert_eq!(day["uploaded_bytes_measured"], false, "{day}");
+    }
     let today = body(&read(TENANT, "/days?after=d2026-11-30", settled, STD).await);
     assert_eq!(today["items"][0]["day"], "2026-12-01");
     assert_eq!(today["items"][0]["status"], "provisional");
@@ -1462,6 +1603,7 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     assert_eq!(flagged["items"][1]["downloaded_bytes"], 23);
     let november = body(&read(TENANT, "", midnight - 1, STD).await);
     assert_eq!(november["storage_limit_bytes"], 1_u64 << 40);
+    assert_eq!(november["stored_bytes"], 52_428_800);
     assert_eq!(november["downloads"]["used_bytes"], 42);
     let december = body(&read(TENANT, "", settled, STD).await);
     assert_eq!(december["downloads"]["period_start_ms"], midnight);

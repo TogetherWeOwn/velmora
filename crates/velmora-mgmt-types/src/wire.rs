@@ -815,13 +815,19 @@ pub enum DayStatus {
     UnderReview,
 }
 
-/// One UTC day of usage. The open day can be provisional.
+/// One UTC day of usage. The open day can be provisional. If a `_measured`
+/// flag is `false`, the number it names is a placeholder. An omitted flag
+/// means measurement availability is unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageDay {
     pub day: Day,
     pub status: DayStatus,
     pub peak_stored_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_stored_bytes_measured: Option<bool>,
     pub uploaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded_bytes_measured: Option<bool>,
     pub downloaded_bytes: u64,
     pub requests_approx: u64,
 }

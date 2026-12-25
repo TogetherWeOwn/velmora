@@ -447,6 +447,8 @@ pub const DEFAULT_SCRUB_CONFIRM_SECS: u32 = 3600;
 /// under the 300 s between cron runs, so runs never overlap.
 pub const DEFAULT_SCRUB_RUN_SECS: u32 = 240;
 pub const DEFAULT_SCRUB_REPAIRS_PER_RUN: u32 = 8;
+/// The most rows one call of `POST /_admin/replan` may name.
+pub const MAX_SCRUB_REPLAN_ROWS: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScrubConfig {
@@ -459,6 +461,13 @@ pub struct ScrubConfig {
     pub confirm_secs: u32,
     pub run_secs: u32,
     pub repairs_per_run: u32,
+    /// `SCRUB_REPLAN`: a repair that no provider can post gets a fresh
+    /// article plan ([`crate::replan`]).
+    pub replan: bool,
+    /// `SCRUB_REPLAN_RECOVERY`: how many dead rows an operator may arm for
+    /// that in one call; 0: none. A row armed before goes on only while
+    /// this is above 0 or `replan` is on.
+    pub replan_recovery: u32,
 }
 
 impl Default for ScrubConfig {
@@ -473,6 +482,8 @@ impl Default for ScrubConfig {
             confirm_secs: DEFAULT_SCRUB_CONFIRM_SECS,
             run_secs: DEFAULT_SCRUB_RUN_SECS,
             repairs_per_run: DEFAULT_SCRUB_REPAIRS_PER_RUN,
+            replan: false,
+            replan_recovery: 0,
         }
     }
 }
@@ -483,6 +494,11 @@ impl ScrubConfig {
             None | Some("") | Some("off") => false,
             Some("on") => true,
             Some(_) => return Err(ConfigError::Invalid("SCRUB".into())),
+        };
+        let replan = match get("SCRUB_REPLAN").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err(ConfigError::Invalid("SCRUB_REPLAN".into())),
         };
         let d = ScrubConfig::default();
         Ok(ScrubConfig {
@@ -528,6 +544,13 @@ impl ScrubConfig {
                 "SCRUB_REPAIRS_PER_RUN",
                 d.repairs_per_run,
                 (0, 10_000),
+            )?,
+            replan,
+            replan_recovery: number_or(
+                get,
+                "SCRUB_REPLAN_RECOVERY",
+                d.replan_recovery,
+                (0, MAX_SCRUB_REPLAN_ROWS),
             )?,
         })
     }
