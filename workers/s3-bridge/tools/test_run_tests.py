@@ -63,6 +63,28 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.run_on({"test_x.py": "import no_such_module"})[0].returncode, 1)
         self.assertEqual(self.run_on({})[0].returncode, 1)
 
+    def test_setup_class_and_module_skips_pass(self):
+        done, _ = self.run_on({
+            "test_class.py": (
+                "import unittest\n"
+                "class Skipped(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls): raise unittest.SkipTest('needs fixture')\n"
+                "    def test_a(self): self.fail('must not run')\n"
+                "    def test_b(self): self.fail('must not run')\n"
+                "class Kept(unittest.TestCase):\n"
+                "    def test_c(self): self.assertEqual(1, 1)\n"
+            ),
+            "test_mod.py": (
+                "import unittest\n"
+                "def setUpModule(): raise unittest.SkipTest('needs module fixture')\n"
+                "class Skipped(unittest.TestCase):\n"
+                "    def test_a(self): self.fail('must not run')\n"
+            ),
+        })
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ran 4 of 4 tests, 2 skipped, 0 groups failed", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

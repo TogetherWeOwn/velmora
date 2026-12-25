@@ -9,16 +9,19 @@ import os
 import sys
 import unittest
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from unittest import util
 
 
 class Result(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ran = []
+        self.seen = set()
 
     def startTest(self, test):
         super().startTest(test)
         self.ran.append(test.id())
+        self.seen.add(id(test))
 
 
 def cases(suite):
@@ -46,9 +49,18 @@ def units(tests):
 
 
 def run(number):
+    unit = UNITS[number]
     out = io.StringIO()
-    result = unittest.TextTestRunner(out, resultclass=Result).run(unittest.TestSuite(UNITS[number]))
-    return result.ran, len(result.skipped), result.wasSuccessful(), out.getvalue()
+    result = unittest.TextTestRunner(out, resultclass=Result).run(unittest.TestSuite(unit))
+    skipped_fixtures = {test.id() for test, _ in result.skipped}
+    ran = list(result.ran)
+    for test in unit:
+        if id(test) not in result.seen and (
+            f"setUpModule ({test.__class__.__module__})" in skipped_fixtures
+            or f"setUpClass ({util.strclass(test.__class__)})" in skipped_fixtures
+        ):
+            ran.append(test.id())
+    return ran, len(result.skipped), result.wasSuccessful(), out.getvalue()
 
 
 def main(directory):
