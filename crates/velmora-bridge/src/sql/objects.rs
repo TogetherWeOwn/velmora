@@ -674,33 +674,30 @@ pub(super) async fn delete_view<S: Sql>(
         .await?;
     let bad = || BridgeError::Sql("row decode: delete view".into());
     let mut rows = rows.into_iter();
-    let (Some(row), None) = (rows.next(), rows.next()) else {
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
         return Err(bad());
     };
-    let [status, replaying, live, floor, newest]: [SqlValue; 5] =
-        row.try_into().map_err(|_| bad())?;
-    let id = |value: SqlValue| match value {
-        SqlValue::Text(id) => Ok(Some(GenerationId::new(id))),
-        SqlValue::Null => Ok(None),
-        _ => Err(bad()),
-    };
-    let versioning = match status {
-        SqlValue::Text(status) => super::versioning::status_text(Some(status))?,
-        SqlValue::Null => None,
-        _ => return Err(bad()),
-    };
-    let SqlValue::Int(replaying) = replaying else {
+    if row.len() != GENERATION_WIDTH + 4 {
         return Err(bad());
-    };
-    let live = id(live)?;
-    let floor = id(floor)?;
+    }
+    let mut fields = Cols::new(row.split_off(GENERATION_WIDTH));
+    let versioning = super::versioning::status_text(fields.opt_text()?)?;
+    let replaying = fields.num::<i64>()? != 0;
+    if replaying {
+        return Ok(DeleteView {
+            versioning,
+            replaying,
+            ..DeleteView::default()
+        });
+    }
+    let live = (row[0] != SqlValue::Null).then(|| generation_row(row).map(|g| g.id));
+    let floor = fields.opt_text()?.map(GenerationId::new);
     Ok(DeleteView {
         versioning,
-        replaying: replaying != 0,
-        // As the default reads it: the floor only when nothing is live.
+        replaying,
         unpublished_floor: if live.is_some() { None } else { floor },
         live,
-        newest: id(newest)?,
+        newest: fields.opt_text()?.map(GenerationId::new),
     })
 }
 
@@ -1410,25 +1407,21 @@ macro_rules! newest_id_versions {
 }
 const NEWEST_ID_VERSIONS: &str = newest_id_versions!();
 
-/// [`delete_view`] in one statement: the bucket's versioning status
-/// (`$status`), the replay flag (`REPLAY_ACTIVE` of `super::replay`),
-/// the live generation's id ([`LIVE_GENERATION`]), the unpublished floor
-/// ([`UNPUBLISHED_FLOOR`]) and the newest id (`$newest`).
 macro_rules! delete_view {
     ($status:expr, $newest:expr) => {
         concat!(
             "SELECT ",
+            generation_cols!(),
+            ", ",
             $status,
-            ", (SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
-                  + (SELECT COUNT(*) FROM rollback_stamp \
-                     WHERE id = 1 AND rolled_back_at IS NOT NULL), \
-             (SELECT o.generation_id FROM objects o JOIN generations g \
-               ON g.id = o.generation_id AND g.bucket_id = o.bucket_id \
-               WHERE o.bucket_id = ?1 AND o.key = ?2), \
-             (SELECT floor_id FROM key_floors \
+            ", ",
+            super::replay::replay_active!(),
+            ", (SELECT floor_id FROM key_floors \
                WHERE bucket_id = ?1 AND key = ?2 AND unpublished <> 0), (",
             $newest,
-            ")"
+            ") FROM (SELECT 1) seed \
+             LEFT JOIN objects o ON o.bucket_id = ?1 AND o.key = ?2 \
+             LEFT JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id"
         )
     };
 }

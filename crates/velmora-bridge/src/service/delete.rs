@@ -134,16 +134,26 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     } else {
         None
     };
-    // One read for the versioning status and what the first attempt of a
-    // plain delete decides on.
-    let view = bridge
-        .catalog
-        .delete_view(&bucket.id, key)
-        .await
-        .map_err(catalog_error)?;
-    let status = view.versioning;
+    let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket);
+    let (status, first) = if !versions {
+        (None, None)
+    } else if version.is_none() && matches!(condition, Ok(None)) {
+        let view = bridge
+            .catalog
+            .delete_view(&bucket.id, key)
+            .await
+            .map_err(catalog_error)?;
+        (view.versioning, Some(view))
+    } else {
+        let status = bridge
+            .catalog
+            .bucket_versioning(&bucket.id)
+            .await
+            .map_err(catalog_error)?;
+        (status, None)
+    };
+    let condition = condition?;
     if status.is_some() || version.is_some() {
-        let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
         if condition.is_some() {
             return Err(S3Response::not_implemented());
         }
@@ -165,8 +175,8 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         }
         return Ok(response);
     }
-    match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
-        None => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, Some(view))
+    match condition {
+        None => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, first)
             .await
             .map_err(|e| e.response())?,
         Some(Precondition::Absent) => return Err(S3Response::not_implemented()),
@@ -386,9 +396,6 @@ async fn delete_key_once<
     view: Option<DeleteView>,
 ) -> Result<bool, DeleteError> {
     let failed = DeleteError::from;
-    // The gate, the live generation's id (not its extents: those of a
-    // large object are many rows), the floor and the newest id, in one
-    // read.
     let view = match view {
         Some(view) => view,
         None => bridge
@@ -400,7 +407,7 @@ async fn delete_key_once<
     if view.replaying {
         return Err(DeleteError::Refused);
     }
-    let seen = match view.live {
+    let seen = match view.live.transpose().map_err(failed)? {
         Some(live) => live,
         // Nothing live. A write that was not published may still have
         // its record (its batch failed, or the record could not be

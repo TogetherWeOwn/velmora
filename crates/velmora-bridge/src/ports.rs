@@ -724,14 +724,14 @@ pub struct KeyHead {
 
 /// What a DeleteObject reads of one key before it records its tombstone
 /// ([`Catalog::delete_view`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct DeleteView {
     /// [`Catalog::bucket_versioning`] of the bucket.
     pub versioning: Option<VersioningStatus>,
     /// [`Catalog::restore_pending`].
     pub replaying: bool,
-    /// The id of the live generation ([`Catalog::live_generation`]).
-    pub live: Option<GenerationId>,
+    /// Only a plain delete consumes the decode result, after the replay gate.
+    pub live: Option<Result<GenerationId>>,
     /// [`Catalog::unpublished_floor`] of the key.
     pub unpublished_floor: Option<GenerationId>,
     /// [`Catalog::newest_id`] of the key.
@@ -1454,7 +1454,14 @@ pub trait Catalog {
         if view.replaying {
             return Ok(view);
         }
-        view.live = self.live_generation(bucket, key).await?.map(|g| g.id);
+        view.live = self
+            .live_generation(bucket, key)
+            .await
+            .map(|row| row.map(|g| g.id))
+            .transpose();
+        if matches!(view.live, Some(Err(_))) {
+            return Ok(view);
+        }
         if view.live.is_none() {
             view.unpublished_floor = self.unpublished_floor(bucket, key).await?;
             if view.unpublished_floor.is_none() {
