@@ -23,12 +23,13 @@ use super::common::{
     authenticate_read_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
     ReadAsk,
 };
+use crate::articles::{article_spans, articles_for_plain_range};
 use crate::config::{ColdFill, Maintenance, COLD_FILL_REREAD_MS, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
 use crate::fetch::{
     cold_poll_ms, cold_read_bytes, cold_rebuild_most, cold_step_bytes, ColdFetch, ColdReader,
-    FillStore, FillWrite, COLD_WAIT_MS,
+    FillStore, FillWrite, RangeRead, COLD_WAIT_MS,
 };
 use crate::hotctl::Counters;
 use crate::ingress::{ByteBudget, Charge, ColdReadTurn, Sleeper, Spawner};
@@ -346,10 +347,7 @@ where
     K: Kek,
     T: Clock,
 {
-    if bridge.cfg.cold_fill == ColdFill::Always
-        || extent.safety_state != SafetyState::Released
-        || bridge.unreleasable_now(extent)
-    {
+    if always_fills(bridge, extent) {
         return true;
     }
     let stamp = bounded(
@@ -358,12 +356,27 @@ where
         bridge.catalog.last_read_at(&extent.id),
     );
     match stamp.await {
-        Some(Ok(Some(at))) => {
-            !small_creation_seed(extent, at) && bridge.clock.now().within(at, COLD_FILL_REREAD_MS)
-        }
-        Some(Ok(None)) => false,
+        Some(Ok(at)) => reread(extent, at, bridge.clock.now()),
         Some(Err(_)) | None => true,
     }
+}
+
+fn always_fills<C, B, N, J, K, T>(bridge: &Bridge<C, B, N, J, K, T>, extent: &ExtentRow) -> bool
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    bridge.cfg.cold_fill == ColdFill::Always
+        || extent.safety_state != SafetyState::Released
+        || bridge.unreleasable_now(extent)
+}
+
+fn reread(extent: &ExtentRow, at: Option<UnixMs>, now: UnixMs) -> bool {
+    at.is_some_and(|at| !small_creation_seed(extent, at) && now.within(at, COLD_FILL_REREAD_MS))
 }
 
 const ADMIT_WAIT_MS: u32 = 2_000;
@@ -398,6 +411,8 @@ struct Piece {
     read_at: Option<UnixMs>,
     off: u64,
     len: u64,
+    /// No other piece of the range follows.
+    last: bool,
 }
 
 enum ReadFail {
@@ -546,6 +561,7 @@ fn pieces(extents: Vec<ReadExtent>, start: u64, len: u64) -> Option<Vec<Piece>> 
             out.push(Piece {
                 off: from - expect,
                 len: to - from,
+                last: to == end,
                 extent,
                 copies,
                 read_at,
@@ -2144,8 +2160,29 @@ where
         }
     }
 
+    /// The articles to read first for `piece`: those that hold it, when they
+    /// are not all of the extent's and no known read makes this one fill the
+    /// cache. Only for the last piece: a next one would else be read sooner,
+    /// maybe before a fresh article of it can be seen.
+    fn articles_first(&self, piece: &Piece) -> Option<core::ops::Range<usize>> {
+        let (bridge, extent) = (self.bridge, &piece.extent);
+        if self.fill_always
+            || !piece.last
+            || piece.copies.is_none()
+            || always_fills(bridge, extent)
+            || reread(extent, piece.read_at, bridge.clock.now())
+        {
+            return None;
+        }
+        let holding = articles_for_plain_range(extent.plain_size, piece.off, piece.len);
+        let holding = holding.start as usize..holding.end as usize;
+        (!holding.is_empty() && holding.len() < article_spans(extent.cipher_size).len())
+            .then_some(holding)
+    }
+
     /// Serves `piece` from a verified cold read without writing it to R2:
-    /// the reader checked `cipher` against the extent's SHA-256, and
+    /// the reader checked the extent's SHA-256, or in a partial read only
+    /// that of each article holding `piece`. Either way,
     /// `open` authenticates every chunk served, as on a readback. The
     /// working charge `work` covers the ciphertext until it is swapped for
     /// the plaintext. Then the miss is recorded, as before a fill, and the
@@ -2256,6 +2293,7 @@ where
                 }
             }
         }
+        let mut first = self.articles_first(piece);
         let mut rebuild = 0u64;
         let mut wait_stage = Stage::Budget;
         let mut retry_deadline = None;
@@ -2340,11 +2378,26 @@ where
             if rebuild > 0 {
                 reader.fund(work.split_off(rebuild));
             }
-            let fetching = Spent::time(
-                &bridge.clock,
-                &self.spent.read,
-                reader.fetch_at(extent, first_eligible_at),
-            );
+            // The answer of this try only: one that failed may not hold later.
+            let admitted = Cell::new(None);
+            // Only until something was asked for: a later try would spend
+            // more of the time all tries share.
+            let articles = first.take();
+            let fetch = async {
+                let Some(articles) = articles.clone() else {
+                    let read = reader.fetch_at(extent, first_eligible_at).await?;
+                    return Ok(RangeRead::Whole(read));
+                };
+                let fills = async {
+                    let fills = admit_fill(bridge, extent).await;
+                    admitted.set(Some(fills));
+                    fills
+                };
+                reader
+                    .fetch_range(extent, articles, first_eligible_at, fills.boxed_local())
+                    .await
+            };
+            let fetching = Spent::time(&bridge.clock, &self.spent.read, fetch);
             if attempt > 0 {
                 download::provider_retry();
             }
@@ -2357,13 +2410,28 @@ where
             };
             let shortfall = reader.settle();
             rebuild = rebuild.max(shortfall);
+            let read = match read {
+                Ok(RangeRead::Part(cipher)) => {
+                    return self.serve_unfilled(bucket, piece, span, cipher, work).await;
+                }
+                Ok(RangeRead::Unasked) => {
+                    first = articles;
+                    Ok(ColdFetch::Busy)
+                }
+                Ok(RangeRead::Whole(read)) => Ok(read),
+                Err(error) => Err(error),
+            };
             wait_stage = match read {
                 Ok(ColdFetch::Filled(cipher)) => {
                     // Decided while the working charge still covers the
                     // ciphertext, and outside the fill's deadline.
                     // Through `wait`: the open connections never outlive
                     // their permits while the catalogue answers.
-                    if !(self.fill_always || self.wait(admit_fill(bridge, extent)).await) {
+                    let fills = match admitted.get() {
+                        Some(fills) => fills,
+                        None => self.fill_always || self.wait(admit_fill(bridge, extent)).await,
+                    };
+                    if !fills {
                         return self.serve_unfilled(bucket, piece, span, cipher, work).await;
                     }
                     // Another operation can overcommit with live input.
