@@ -1386,7 +1386,11 @@ fn record_names_the_operation_and_hashes_the_bucket() {
         ("GET", "/b?list-type=%32", "ListObjectsV2"),
         ("GET", "/b?%6cist-type=2", "ListObjectsV2"),
         ("GET", "/b?list-type=2&list-type=2", "ListObjects"),
-        ("GET", "/_fanout/sub?x=1", "FanoutSubrange"),
+        ("GET", "/_fanout", "FanoutSubrange"),
+        ("GET", "/_fanout?uploads", "FanoutSubrange"),
+        ("OPTIONS", "/_fanout?x=1", "FanoutSubrange"),
+        ("GET", "/_fanout/", "ListObjects"),
+        ("GET", "/_fanout/sub?x=1", "GetObject"),
         ("GET", "/b", "ListObjects"),
         ("PUT", "/b/k", "PutObject"),
         ("HEAD", "/b/k", "HeadObject"),
@@ -1417,6 +1421,26 @@ fn record_names_the_operation_and_hashes_the_bucket() {
         record_json("PUT", "/b/k?partNumber=1&uploadId=x", "-", 200, &copy)["op"],
         "UploadPartCopy"
     );
+}
+
+/// The vectors `workers/s3-bridge/test/entry.test.mjs` runs on `entry.mjs`.
+#[test]
+fn ray_id_reads_the_same_values_as_the_entry_module() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../workers/s3-bridge/test/ray-ids.json")).unwrap();
+    assert!(vectors.iter().any(|v| v["id"].is_string()));
+    for v in &vectors {
+        let value = v["cfRay"].as_str().unwrap();
+        assert_eq!(velmora_bridge::ray_id(value), v["id"].as_str(), "{value:?}");
+    }
+    let answer = ingress::Answer {
+        colo: "CDG",
+        ..Default::default()
+    };
+    let id = velmora_bridge::ray_id("a634c543b84792ce-CDG").unwrap();
+    let r = record_json("GET", "/b/k", id, 200, &answer);
+    assert_eq!(r["requestId"], "a634c543b84792ce");
+    assert_eq!(r["cfRay"], "a634c543b84792ce-CDG");
 }
 
 #[test]

@@ -3203,6 +3203,8 @@ request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
 error repeats it in `<RequestId>` and `<HostId>`. A request through a service
 binding has no ray ID and gets an ID ending in `-local`. A client that quotes
 the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+A request whose `cf-ray` header has the suffix gets the ID without it; any other
+value than these two forms is no ray ID, and the request gets a `-local` ID.
 
 The fetch handler writes one JSON record per answered request
 (`src/request_log.rs`, built by `ingress::record`):
@@ -3218,7 +3220,8 @@ The fetch handler writes one JSON record per answered request
 | `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
-| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `bytesIn`               | the request's `Content-Length`; 0 when unknown                                         |
+| `bytesOut`              | the size of a buffered body, or the `Content-Length` of a streamed one (0 when unknown); 0 for HEAD |
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 
