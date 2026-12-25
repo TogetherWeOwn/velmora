@@ -1597,6 +1597,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let drill = self.drill;
         let mut failing = None;
         let mut tries = 0;
+        let mut rounds_lost = 0;
         loop {
             // A drill opens several connections on one account at once,
             // and an account that refuses the login would refuse each of
@@ -1655,8 +1656,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
             }
-            if !asked.is_empty() && !self.sessions.is_empty() && self.renew_all(order, full).await {
-                return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
+            if !asked.is_empty() && !self.sessions.is_empty() {
+                let held = self.sessions.len();
+                if self.renew_all(order, full).await {
+                    return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
+                }
+                rounds_lost += u32::from(self.sessions.len() < held);
             }
             let began = self.clock.now();
             let holder = self.holder.clone();
@@ -1731,7 +1736,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             }
             // Another round could end these sessions too, and so on for as
             // long as the catalogue is this slow: read with what there is.
-            if hung_up {
+            // One round of slow renewals may be a single stall.
+            if hung_up || rounds_lost > 1 && !self.sessions.is_empty() {
                 return Ok(());
             }
         }
