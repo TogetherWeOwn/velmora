@@ -1098,6 +1098,32 @@ struct Board {
     /// While set, only these articles are given out. The first one that is
     /// not intact clears it, and the sockets go on with all the others.
     first: Option<core::ops::Range<usize>>,
+    /// Sockets that log in before they take one of these.
+    logins: usize,
+}
+
+/// Held by a socket while it logs in without an article.
+struct EarlyLogin<'b>(&'b core::cell::RefCell<Board>);
+
+impl<'b> EarlyLogin<'b> {
+    fn begin(board: &'b core::cell::RefCell<Board>) -> Option<Self> {
+        let mut b = board.borrow_mut();
+        b.first.as_ref()?;
+        b.logins += 1;
+        Some(EarlyLogin(board))
+    }
+}
+
+impl Drop for EarlyLogin<'_> {
+    fn drop(&mut self) {
+        let mut b = self.0.borrow_mut();
+        b.logins -= 1;
+        let woken = b.turned();
+        drop(b);
+        for socket in woken {
+            socket.wake();
+        }
+    }
 }
 
 impl Board {
@@ -1113,6 +1139,7 @@ impl Board {
             turn: 0,
             waiting: Vec::new(),
             first: None,
+            logins: 0,
         }
     }
 
@@ -1122,13 +1149,19 @@ impl Board {
         self.first.clone().is_some_and(here)
     }
 
+    /// Whether a socket reads, or logs in to read.
     fn reading(&self) -> bool {
-        self.taken.iter().any(|taken| *taken)
+        self.logins > 0 || self.taken.iter().any(|taken| *taken)
     }
 
     #[must_use]
     fn give_back(&mut self, article: usize) -> Vec<core::task::Waker> {
         self.taken[article] = false;
+        self.turned()
+    }
+
+    #[must_use]
+    fn turned(&mut self) -> Vec<core::task::Waker> {
         self.turn += 1;
         core::mem::take(&mut self.waiting)
     }
@@ -1800,12 +1833,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 ProviderSession::close_all(other).await;
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
-                    let provider = index(session);
+                    let provider = index(session).filter(|&i| out[i].is_none());
+                    // Counted here, before any socket looks for the others.
+                    let login = provider.and_then(|_| EarlyLogin::begin(board));
                     async move {
-                        let Some(provider) = provider.filter(|&i| out[i].is_none()) else {
+                        let Some(provider) = provider else {
                             return Ok(Pace::default());
                         };
-                        read_shared(session, provider, plan, board, stats, |a| {
+                        read_shared(session, provider, plan, board, stats, login, |a| {
                             offered[provider * plan.len() + a]
                         })
                         .await
@@ -2326,14 +2361,14 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
     plan: &[ArticleRow],
     board: &core::cell::RefCell<Board>,
     stats: &core::cell::RefCell<ColdStats>,
+    login: Option<EarlyLogin<'_>>,
     wanted: impl Fn(usize) -> bool,
 ) -> core::result::Result<Pace, Stop> {
     let mut wire = Vec::new();
     let mut reconnects = core::mem::take(&mut session.broke_early);
     let mut pace = Pace::default();
     // Once one of these is lost, no socket is to wait for more than that.
-    let early = board.borrow().first.is_some();
-    if early {
+    if let Some(login) = login {
         // Tried as often as with an article in hand: one failure is no strike.
         let health = session.health.filter(|health| health.is_ok());
         loop {
@@ -2347,6 +2382,8 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
             }
         }
         session.health = health;
+        session.keep(None).await?;
+        drop(login);
     }
     loop {
         let Some(article) = board.borrow_mut().take(provider, &wanted) else {

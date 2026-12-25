@@ -2566,3 +2566,68 @@ async fn a_login_a_range_read_did_not_need_is_no_strike_unless_the_provider_is_d
         assert_eq!(load.cooldown_until > now, cools, "{conns} {fails}");
     }
 }
+
+/// The first provider's connections have the range when the second one still
+/// logs in, for longer than a slot lasts. No one else may take their slots.
+#[tokio::test]
+async fn a_range_read_keeps_the_slots_of_its_open_connections_until_it_ends() {
+    let clock = Rc::new(RefCell::new(None::<testkit::FixedClock>));
+    let moved = Rc::new(tokio::sync::Notify::new());
+    let sleeper: Sleeper = {
+        let (clock, moved) = (Rc::clone(&clock), Rc::clone(&moved));
+        Rc::new(move |ms| {
+            let (clock, moved) = (clock.borrow().clone(), Rc::clone(&moved));
+            Box::pin(async move {
+                let Some(clock) = clock else {
+                    return std::future::pending().await;
+                };
+                let end = clock.now().plus_ms(i64::from(ms));
+                while clock.now() < end {
+                    moved.notified().await;
+                }
+            })
+        })
+    };
+    let read = deferred_with(TEN, false, true, Some(Rc::clone(&sleeper)), |cfg| {
+        cfg.cold_sockets = 4;
+        for p in &mut cfg.providers {
+            (p.pool, p.pool_max_conns) = (None, None);
+        }
+    })
+    .await;
+    let bridge = &read.cold.svc.bridge;
+    *clock.borrow_mut() = Some(bridge.clock.clone());
+    // Each of its two connections logs in at the third try, after 57 s.
+    before_login(move |id| (id == "p1").then(|| sleeper(19_000)));
+    read.cold.nntp.servers[1].drop_next_logins(4).await;
+    let time = async {
+        while read.asked.borrow().is_empty() || bridge.nntp.dials_to("p1") < 2 {
+            tokio::task::yield_now().await;
+        }
+        for second in 0..57 {
+            let mut turns = 0;
+            while turns < 50 || !bridge.nntp.idle() {
+                tokio::task::yield_now().await;
+                turns += 1;
+            }
+            for p in bridge.cfg.providers.iter().filter(|_| second < 50) {
+                let now = bridge.clock.now();
+                let slot = bridge
+                    .catalog
+                    .acquire_permit(p, PermitClass::Read, "other", now);
+                assert!(slot.await.unwrap().is_none(), "{} at {second} s", p.id);
+            }
+            bridge.clock.advance_secs(1);
+            moved.notify_waiters();
+        }
+        // Only the end of a login can end the read now, no timer.
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        () = read.expect(5 * ARTICLE, 4_096) => {}
+        () = time => unreachable!(),
+        () = tokio::time::sleep(WAIT_TIMEOUT) => panic!("the read did not end"),
+    }
+    assert_eq!(bridge.nntp.dials_to("p1"), 6);
+}

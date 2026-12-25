@@ -99,6 +99,7 @@ struct Slow {
     clock: FixedClock,
     ms: i64,
     calls: Vec<(&'static str, UnixMs)>,
+    ended: usize,
     budget: Option<usize>,
 }
 
@@ -109,7 +110,8 @@ fn begin(slow: &RefCell<Option<Slow>>, what: &'static str) {
 }
 
 fn end(slow: &RefCell<Option<Slow>>) {
-    if let Some(slow) = slow.borrow().as_ref() {
+    if let Some(slow) = slow.borrow_mut().as_mut() {
+        slow.ended += 1;
         if slow.budget.is_none_or(|n| slow.calls.len() <= n) {
             slow.clock.advance_ms(slow.ms);
         }
@@ -122,6 +124,7 @@ impl TcpConnector {
             clock: clock.clone(),
             ms,
             calls: Vec::new(),
+            ended: 0,
             budget: None,
         });
     }
@@ -139,6 +142,11 @@ impl TcpConnector {
     pub fn calls(&self) -> Vec<(&'static str, UnixMs)> {
         let slow = self.slow.borrow();
         slow.as_ref().map(|s| s.calls.clone()).unwrap_or_default()
+    }
+    /// Whether every call that began has ended.
+    pub fn idle(&self) -> bool {
+        let slow = self.slow.borrow();
+        slow.as_ref().is_none_or(|s| s.calls.len() == s.ended)
     }
     pub fn peak(&self) -> u32 {
         self.peak.get()
