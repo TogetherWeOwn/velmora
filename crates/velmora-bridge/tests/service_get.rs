@@ -2044,8 +2044,8 @@ async fn a_connection_whose_renewal_is_too_slow_once_is_replaced() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_read_goes_on_when_the_replacements_are_lost_too() {
-    read_with_slow_renewals(4).await;
+async fn a_read_outlasts_half_a_minute_of_slow_renewals() {
+    read_with_slow_renewals(12).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2325,7 +2325,8 @@ async fn read_with_slow_renewals(slow: u32) {
         if slow == u32::MAX {
             assert!(answer.stream_error.is_some());
             assert!(answer.body == parts[0]);
-            assert!(took <= i64::from(COLD_WAIT_MS), "{took} ms");
+            let last_tries = 4 * READ_RENEW_SECS * 1000;
+            assert!(took <= i64::from(COLD_WAIT_MS + last_tries), "{took} ms");
         } else {
             assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
             assert!(answer.body == parts.concat());
