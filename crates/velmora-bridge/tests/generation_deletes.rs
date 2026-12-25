@@ -7,7 +7,9 @@ use std::rc::Rc;
 use base64::Engine as _;
 use intent_support::*;
 use service_support::*;
+use velmora::rng::SystemRng;
 use velmora_bridge::config::{BridgeConfig, GcMode, Maintenance, FULL_GC_GRACE_MS};
+use velmora_bridge::crypto::{open_manifest, seal_manifest};
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::recovery::{read_tombstone_record, TombstoneRecord};
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
@@ -1320,4 +1322,144 @@ async fn an_empty_file_moves_through_one_empty_part() {
     let before = live(&rig);
     rebuild(&rig).await;
     assert_eq!(live(&rig), before);
+}
+
+/// Not one that storage mints: the console names it to have nothing deleted.
+const NO_GENERATION: &str = "g_00000000000000000000000000000";
+const PROBE: &str = "upload-check-3f2b8c1e-5d47-4a90-9c6e-0b7a1f2d4e58";
+
+/// Sends what the console (kofra-web 5b39608, `confirmStored`) sends to ask
+/// whether the file of an upload is in its place, header by header.
+async fn confirm(s: &Scene) -> Resp {
+    let xml = format!(
+        "<Delete><Quiet>false</Quiet>{}</Delete>",
+        moved(PROBE, NO_GENERATION, (BUCKET, TO, &s.upload))
+    );
+    let checksum = base64::engine::general_purpose::STANDARD.encode(sha256(xml.as_bytes()));
+    let headers = [
+        ("content-type", "application/xml"),
+        ("x-amz-checksum-sha256", checksum.as_str()),
+    ];
+    let (rig, target) = (&s.rig, format!("/{BUCKET}"));
+    let body = xml.into_bytes();
+    let query = [("delete", "")];
+    let req = s
+        .signer
+        .sign(rig.now(), Method::Post, &target, &query, &headers, body);
+    rig.send(req).await
+}
+
+/// The bytes and the generation of `key`, as a client reads them.
+async fn read(s: &Scene, key: &str) -> Option<(Vec<u8>, String)> {
+    let resp = get(&s.rig, &s.signer, key).await;
+    let generation = resp.header("x-kofra-generation").map(str::to_owned);
+    (resp.status == 200).then(|| (resp.body.clone(), generation.unwrap()))
+}
+
+/// Asks twice, and nothing may change by it.
+async fn confirmed(s: &Scene, what: &str) -> String {
+    let all = || async { (read(s, FROM).await, read(s, TO).await, read(s, PROBE).await) };
+    let (before, files) = (footprint(&s.rig), all().await);
+    let answer = outcome(&confirm(s).await);
+    assert_eq!(outcome(&confirm(s).await), answer, "{what}: asked again");
+    assert!(all().await == files, "{what}: a file changed, {answer}");
+    assert_eq!(footprint(&s.rig), before, "{what}: {answer}");
+    assert_eq!(unrecorded(&s.rig), 0, "{what}: {answer}");
+    answer
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_is_confirmed_only_while_its_own_file_is_in_place() {
+    let s = copied(BUCKET).await;
+    let stored = read(&s, TO).await.expect("the upload stored its file");
+    assert_eq!(stored.0, small(1));
+    assert_eq!(confirmed(&s, "intact").await, "NoSuchKey");
+    rebuild(&s.rig).await;
+    // The file is there, but a rebuilt catalogue does not know the upload.
+    assert_eq!(confirmed(&s, "rebuilt").await, "DestinationChanged");
+    assert_eq!(read(&s, TO).await, Some(stored));
+
+    for what in CHANGES {
+        let s = copied(BUCKET).await;
+        let (bytes, generation) = read(&s, TO).await.unwrap();
+        change(&s, BUCKET, TO, what).await;
+        let now = read(&s, TO).await;
+        assert_eq!(now.is_none(), what == Change::Deleted, "{what:?}");
+        if let Some((other, id)) = &now {
+            assert_eq!(*other != bytes, what == Change::Replaced, "{what:?}");
+            assert_ne!(*id, generation, "{what:?}");
+        }
+        let at = format!("{what:?}");
+        assert_eq!(confirmed(&s, &at).await, "DestinationChanged", "{at}");
+        rebuild(&s.rig).await;
+        assert_eq!(read(&s, TO).await, now, "{at}: rebuilt");
+    }
+}
+
+/// A file at the key of the question, under the very id it names, brought
+/// into the catalogue by a rebuild from its recovery record.
+async fn collided() -> Scene {
+    let mut s = copied(BUCKET).await;
+    let rig = &s.rig;
+    put_at(rig, &s.signer, BUCKET, PROBE, &small(7)).await;
+    let minted = generation(rig, &s.signer, BUCKET, PROBE).await;
+    let layout = &rig.bridge.cfg.records;
+    let name = |id: &str| layout.generation_key(&GenerationId::parse(id).unwrap());
+    let (safety, kek) = (&rig.bridge.safety.inner, &rig.bridge.kek);
+    let blob = safety.stored(&name(&minted)).unwrap();
+    let plain = open_manifest(kek, &name(&minted), &blob.bytes).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    record["generation"]["id"] = NO_GENERATION.into();
+    let plain = serde_json::to_vec(&record).unwrap();
+    let sealed = seal_manifest(kek, &name(NO_GENERATION), &plain, &mut SystemRng).unwrap();
+    let cipher_sha256 = sha256(&sealed);
+    let meta = BlobMeta {
+        bucket: &blob.bucket,
+        extent: &blob.extent,
+        cipher_sha256: &cipher_sha256,
+    };
+    safety.lose(&name(&minted));
+    safety
+        .put(&name(NO_GENERATION), sealed, &meta)
+        .await
+        .unwrap();
+    rebuild(rig).await;
+    s.upload = copied_to(rig, &s.signer, BUCKET, TO, &small(1)).await;
+    let file = (small(7), NO_GENERATION.to_owned());
+    assert_eq!(read(&s, PROBE).await, Some(file));
+    s
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn asking_for_an_upload_never_deletes_a_file_even_under_the_id_it_names() {
+    let file = Some((small(7), NO_GENERATION.to_owned()));
+    let s = collided().await;
+    assert_eq!(confirmed(&s, "intact").await, "PreconditionFailed");
+    for entry in [held(PROBE, NO_GENERATION), held(FROM, NO_GENERATION)] {
+        let answer = delete(&s.rig, &s.signer, &entry).await;
+        assert_eq!(outcome(&answer), "PreconditionFailed", "{entry}");
+    }
+    rebuild(&s.rig).await;
+    assert_eq!(read(&s, PROBE).await, file, "rebuilt");
+    assert_eq!(confirmed(&s, "rebuilt").await, "DestinationChanged");
+
+    // The copy is judged first, also here.
+    for what in CHANGES {
+        let s = collided().await;
+        change(&s, BUCKET, TO, what).await;
+        let answer = confirmed(&s, &format!("{what:?}")).await;
+        assert_eq!(answer, "DestinationChanged", "{what:?}");
+        assert_eq!(read(&s, PROBE).await, file, "{what:?}");
+    }
+
+    // A delete by the key alone takes such a file as any other.
+    remove(&s.rig, &s.signer, BUCKET, PROBE).await;
+    assert_eq!(read(&s, PROBE).await, None);
+    rebuild(&s.rig).await;
+    assert_eq!(read(&s, PROBE).await, None);
+
+    // The key taken by an ordinary file.
+    let s = copied(BUCKET).await;
+    put_at(&s.rig, &s.signer, BUCKET, PROBE, &small(7)).await;
+    assert_eq!(confirmed(&s, "taken").await, "PreconditionFailed");
 }
