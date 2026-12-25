@@ -1,0 +1,81 @@
+name: agent-check
+run-name: agent-check ${{ inputs.check }} ${{ inputs.request }}
+
+# Runs one named check on a published branch commit before a pull request exists. It never replaces CI or Check.
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: Named check in .github/agent-check.sh
+        type: choice
+        options: [fmt]
+        required: true
+      sha:
+        description: Full commit the branch must point at when dispatched
+        type: string
+        required: true
+      request:
+        description: Request id, shown in the run name
+        type: string
+        required: true
+      start_by:
+        description: Unix time after which the job must do nothing
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-check-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  agent-check:
+    name: agent-check
+    if: >-
+      toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-velmora[bot]"]'), github.actor)
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-velmora[bot]"]'), github.triggering_actor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Admit
+        id: admit
+        shell: bash
+        env:
+          LC_ALL: C
+          SHA: ${{ inputs.sha }}
+          REQUEST: ${{ inputs.request }}
+          START_BY: ${{ inputs.start_by }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ || ! "$REQUEST" =~ ^[A-Za-z0-9._:-]{1,128}$ || ! "$START_BY" =~ ^[1-9][0-9]{9}$ ]]; then
+            echo "::error::Malformed sha, request or start_by. Nothing ran."
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" == "$SHA" ]] && (( $(date +%s) <= START_BY )); then
+            echo run=true >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Too late, or the branch moved. Nothing ran."
+          fi
+
+      - name: Checkout
+        if: steps.admit.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        if: steps.admit.outputs.run == 'true'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt
+          rustup default stable
+
+      - name: Run check
+        if: steps.admit.outputs.run == 'true'
+        shell: bash
+        env:
+          CHECK: ${{ inputs.check }}
+        run: bash .github/agent-check.sh "$CHECK"
