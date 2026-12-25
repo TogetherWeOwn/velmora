@@ -77,9 +77,10 @@ struct PlanMetrics {
     scan_rows: u64,
     rows_removed: u64,
     exec_ms: f64,
+    nodes: Vec<String>,
 }
 
-fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64) {
+fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64, nodes: &mut Vec<String>) {
     let loops = node
         .get("Actual Loops")
         .and_then(Value::as_u64)
@@ -99,7 +100,16 @@ fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64) {
             .get("Actual Rows")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        *scan_rows = scan_rows.saturating_add((rows * loops as f64).round() as u64);
+        let total = (rows * loops as f64).round() as u64;
+        *scan_rows = scan_rows.saturating_add(total);
+        let target = node
+            .get("Index Name")
+            .or_else(|| node.get("Relation Name"))
+            .or_else(|| node.get("CTE Name"))
+            .or_else(|| node.get("Function Name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        nodes.push(format!("{kind}({target})={total}"));
     }
     for key in [
         "Rows Removed by Filter",
@@ -112,7 +122,7 @@ fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64) {
     }
     if let Some(children) = node.get("Plans").and_then(Value::as_array) {
         for child in children {
-            walk_plan(child, scan_rows, rows_removed);
+            walk_plan(child, scan_rows, rows_removed, nodes);
         }
     }
 }
@@ -147,12 +157,14 @@ async fn explain_metrics(
         .unwrap_or(0.0);
     let mut scan_rows = 0;
     let mut rows_removed = 0;
-    walk_plan(plan, &mut scan_rows, &mut rows_removed);
+    let mut nodes = Vec::new();
+    walk_plan(plan, &mut scan_rows, &mut rows_removed, &mut nodes);
     Ok(PlanMetrics {
         shared_buffers: hit.saturating_add(read),
         scan_rows,
         rows_removed,
         exec_ms,
+        nodes,
     })
 }
 
@@ -424,7 +436,15 @@ fn generation_row(u: &StagedUpload) -> GenerationRow {
     }
 }
 
+fn assert_no_generation_index(label: &str, m: &PlanMetrics) {
+    assert!(
+        !m.nodes.iter().any(|s| s.contains("extents_by_generation")),
+        "{label}: used extents_by_generation ({m:?})"
+    );
+}
+
 fn assert_guard_linear(label: &str, m: &PlanMetrics, n: u64) {
+    assert_no_generation_index(label, m);
     assert!(
         m.scan_rows <= 3 * n,
         "{label}: guard scanned {} rows (limit {}, {m:?})",
@@ -529,6 +549,7 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
     for (tag, probe) in [("upload 1", first), ("upload 7", last)] {
         assert_eq!(probe.adopt.len(), 1, "{tag}: expected 1 adopt statement");
         let adopt = &probe.adopt[0];
+        assert_no_generation_index(tag, adopt);
         assert!(
             adopt.scan_rows <= 8 * n,
             "{tag}: adopt scanned {} rows ({adopt:?})",
@@ -549,6 +570,7 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
             .references
             .as_ref()
             .expect("ADOPTED_REFERENCES_PG not probed");
+        assert_no_generation_index(tag, refs);
         assert!(
             refs.scan_rows <= 4 * n,
             "{tag}: references scanned {} rows ({refs:?})",
@@ -572,6 +594,7 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
         assert_guard_linear(tag, guard, n);
 
         let post = probe.post.as_ref().expect("POST_ADOPTED not probed");
+        assert_no_generation_index(tag, post);
         assert!(
             post.scan_rows <= 2 * n,
             "{tag}: post scanned {} rows ({post:?})",
@@ -609,43 +632,7 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
         g1.shared_buffers
     );
     assert!(g1.exec_ms >= 0.0 && g7.exec_ms >= 0.0);
-}
-
-#[tokio::test]
-async fn complete_upload_parts_stays_linear_after_analyze() {
-    if !TestSql::postgres_selected() {
-        return;
-    }
-    let db = TestSql::with_schema().unwrap();
-    let client = db.postgres().unwrap().client().await.unwrap();
-    init_bucket(&client).await;
-
-    let cat = SqlCatalog::new(ProbingSql {
-        db,
-        probe_next: Cell::new(false),
-        probes: RefCell::new(Vec::new()),
-    });
-
-    for idx in 1..=2u32 {
-        let u = stage_upload(&client, idx, 500).await;
-        let target = UploadTarget {
-            bucket: &u.bucket,
-            key: &u.key,
-            id: &u.upload_id,
-        };
-        let commit = CompleteUpload {
-            headers_sent: false,
-            generation: generation_row(&u),
-            placements: u.placements,
-            now: u.created.plus_ms(5),
-        };
-        let record = Recorded::for_test(&u.gen_id);
-        let outcome = cat
-            .complete_upload(&target, 500, &DIGEST, &commit, None, record)
-            .await
-            .unwrap();
-        assert!(matches!(outcome, PublishOutcome::Applied));
-    }
+    drop(probes);
 
     client
         .batch_execute(
@@ -654,29 +641,29 @@ async fn complete_upload_parts_stays_linear_after_analyze() {
         .await
         .unwrap();
 
-    let n = 1_000u32;
-    let u = stage_upload(&client, 3, n).await;
+    let parts_n = 1_000u32;
+    let u8 = stage_upload(&client, UPLOADS + 1, parts_n).await;
     let target = UploadTarget {
-        bucket: &u.bucket,
-        key: &u.key,
-        id: &u.upload_id,
+        bucket: &u8.bucket,
+        key: &u8.key,
+        id: &u8.upload_id,
     };
     let commit = CompleteUploadParts {
         headers_sent: false,
-        generation: generation_row(&u),
-        parts: u.part_placements,
-        now: u.created.plus_ms(5),
+        generation: generation_row(&u8),
+        parts: u8.part_placements,
+        now: u8.created.plus_ms(5),
     };
-    let record = Recorded::for_test(&u.gen_id);
+    let record = Recorded::for_test(&u8.gen_id);
     cat.sql.probe_next.set(true);
     let outcome = cat
-        .complete_upload_parts(&target, u64::from(n), &DIGEST, &commit, None, record)
+        .complete_upload_parts(&target, u64::from(parts_n), &DIGEST, &commit, None, record)
         .await
         .unwrap();
     assert!(matches!(outcome, PublishOutcome::Applied));
 
     let probes = cat.sql.probes.borrow();
-    let probe = probes[0]
+    let probe = probes[2]
         .as_ref()
         .unwrap_or_else(|e| panic!("complete_upload_parts probe failed: {e}"));
     assert_eq!(
@@ -685,6 +672,7 @@ async fn complete_upload_parts_stays_linear_after_analyze() {
         "1000 parts split into 4 chunks of 256"
     );
     for (chunk_idx, adopt) in probe.adopt.iter().enumerate() {
+        assert_no_generation_index("complete_upload_parts", adopt);
         assert!(
             adopt.scan_rows <= 12 * 256,
             "chunk {chunk_idx}: scanned {} rows ({adopt:?})",
@@ -695,10 +683,15 @@ async fn complete_upload_parts_stays_linear_after_analyze() {
             "chunk {chunk_idx}: rejected {} rows ({adopt:?})",
             adopt.rows_removed
         );
+        assert!(
+            adopt.shared_buffers <= 60 * 256,
+            "chunk {chunk_idx}: read {} buffers ({adopt:?})",
+            adopt.shared_buffers
+        );
     }
     let guard = probe
         .guard
         .as_ref()
         .expect("GUARD_ADOPTED_LAYOUT_PG not probed");
-    assert_guard_linear("complete_upload_parts", guard, u64::from(n));
+    assert_guard_linear("complete_upload_parts", guard, u64::from(parts_n));
 }

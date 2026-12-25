@@ -63,31 +63,31 @@ macro_rules! placed_pg {
     };
 }
 
+// Filter generation_id IS NULL outside the LATERAL OFFSET 0 fence so
+// PostgreSQL cannot switch from extents_pkey to extents_by_generation.
 macro_rules! adopt_pg {
-    ($input:expr) => {
+    ($input:expr, $filter:expr) => {
         concat!(
             $input,
-            "UPDATE extents SET generation_id = ?1, seq = m.seq, plain_offset = m.off, \
-               state = 'committed' FROM m \
-              WHERE extents.id = m.extent_id AND extents.bucket_id = ?3 \
-                AND extents.state = 'staged' AND extents.generation_id IS NULL"
+            ", staged AS MATERIALIZED (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+              CROSS JOIN LATERAL (SELECT ctid, bucket_id, state, generation_id FROM extents \
+                WHERE id = m.extent_id OFFSET 0) e \
+              WHERE e.bucket_id = ?3 AND e.state = 'staged' AND e.generation_id IS NULL",
+            $filter,
+            ") UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, \
+               state = 'committed' FROM staged s \
+              WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
         )
     };
 }
 
-// Resolve each extent by primary key and update that tuple in this
-// statement. The replay guard excludes catalogue writers during the
-// restore. This avoids scanning or hashing the whole extent table
-// once per recovery placement chunk.
-const ADOPT_RECORD_PG: &str = concat!(
+const ADOPT_RECORD_PG: &str = adopt_pg!(placed_pg!(), "");
+const ADOPT_UPLOAD_PG: &str = adopt_pg!(
     placed_pg!(),
-    " , staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
-      CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
-        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL OFFSET 0) e) \
-      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
-      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
+    " AND EXISTS (SELECT 1 FROM (SELECT upload_id FROM upload_parts WHERE extent_id = m.extent_id \
+       UNION ALL SELECT upload_id FROM upload_part_extents WHERE extent_id = m.extent_id \
+       OFFSET 0) o WHERE o.upload_id = ?4)"
 );
-const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!());
 
 // Each selected part contributes its first extent and its later pieces.
 // The first id ties the statement to the exact part validated by Complete.
@@ -131,7 +131,8 @@ const ADOPT_PARTS_PG: &str = adopt_pg!(
      m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
                p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
                   ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
-           FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents WHERE id = p.extent_id OFFSET 0) e) "
+           FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents WHERE id = p.extent_id OFFSET 0) e)",
+    ""
 );
 
 pub(super) fn adopt_parts_in(

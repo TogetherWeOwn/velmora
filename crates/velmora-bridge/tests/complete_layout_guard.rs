@@ -817,3 +817,81 @@ async fn guard_adopted_layout_matches_model_and_old_query_on_random_layouts() {
         "expected >=80 invalid layouts, saw {invalid_seen}"
     );
 }
+
+#[tokio::test]
+async fn guard_adopted_layout_refuses_negative_seq_null_offset_and_offset_drift() {
+    let prod_sql = capture_production_guard_sql().await;
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let bucket = BucketId::mint([0xb4; 8]);
+    insert_bucket(&db, &bucket, "strict").await;
+
+    let blob_row = |eid: &str, gen_id: &str, seq: i64, e_off: SqlValue| -> Stmt {
+        (
+            "INSERT INTO extents(id, bucket_id, generation_id, state, seq, plain_offset, \
+               plain_size, cipher_size, media_header, key_mode, wrapped_file_key, plain_md5, \
+               plain_sha256, cipher_sha256, safety_state, article_count, plan_rev, created_at) \
+             VALUES (?1, ?2, ?3, 'committed', ?4, ?5, 100, 164, ?6, 1, ?7, ?8, ?9, ?10, \
+               'held', NULL, 0, 0)",
+            vec![
+                text(eid),
+                text(bucket.as_str()),
+                text(gen_id),
+                SqlValue::Int(seq),
+                e_off,
+                SqlValue::Blob(vec![0xaa; 48]),
+                SqlValue::Blob(vec![0xbb; 73]),
+                SqlValue::Blob(vec![0xcc; 16]),
+                SqlValue::Blob(vec![0xdd; 32]),
+                SqlValue::Blob(vec![0xee; 32]),
+            ],
+        )
+    };
+    let gen_row = |gen_id: &str, key: &str, size: i64, cnt: i64| -> Stmt {
+        (
+            "INSERT INTO generations(id, bucket_id, key, state, size, etag, content_json, \
+               user_meta_json, extent_count, created_at) \
+             VALUES (?1, ?2, ?3, 'live', ?4, '\"e\"', '{}', '{}', ?5, 0)",
+            vec![
+                text(gen_id),
+                text(bucket.as_str()),
+                text(key),
+                SqlValue::Int(size),
+                SqlValue::Int(cnt),
+            ],
+        )
+    };
+    let ge_row = |gen_id: &str, seq: i64, eid: &str, off: i64| -> Stmt {
+        (
+            "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
+             VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                text(gen_id),
+                SqlValue::Int(seq),
+                text(eid),
+                SqlValue::Int(off),
+            ],
+        )
+    };
+
+    db.fixture_batch(vec![
+        gen_row("g_neg", "neg", 200, 2),
+        blob_row("x_neg_0", "g_neg", -1, SqlValue::Int(0)),
+        blob_row("x_neg_1", "g_neg", 1, SqlValue::Int(100)),
+        gen_row("g_null", "null", 100, 1),
+        blob_row("x_null_0", "g_null", 0, SqlValue::Null),
+        ge_row("g_null", 0, "x_null_0", 0),
+        gen_row("g_drift", "drift", 100, 1),
+        blob_row("x_drift_0", "g_drift", 0, SqlValue::Int(0)),
+        (
+            "DELETE FROM generation_extents WHERE generation_id = 'g_drift'",
+            vec![],
+        ),
+        ge_row("g_drift", 0, "x_drift_0", 5),
+    ])
+    .await
+    .unwrap();
+
+    assert!(!probe_guard(&db, prod_sql, "g_neg", 2, 200).await);
+    assert!(!probe_guard(&db, prod_sql, "g_null", 1, 100).await);
+    assert!(!probe_guard(&db, prod_sql, "g_drift", 1, 100).await);
+}
