@@ -5,8 +5,8 @@ server, for [#494](https://github.com/TogetherWeOwn/velmora/issues/494). No live
 service, member data or real key was used.
 
 Every file that finished posting came back with the right bytes, given the right
-keys. No interrupted download left a short file that looked complete. Two gaps
-remain open: #546 and #547. A third, #548, was fixed afterwards.
+keys. No interrupted download left a short file that looked complete. One gap
+remains open: #547. Two others, #546 and #548, were fixed afterwards.
 
 ## Repeat it
 
@@ -14,8 +14,8 @@ remain open: #546 and #547. A third, #548, was fixed afterwards.
 cargo test -p velmora-recover --features recovery-cli --test interruption_494
 ```
 
-14 tests pass and 2 are ignored. The ignored ones assert the right result for the
-open gaps, and each fails today:
+19 tests pass and 1 is ignored. The ignored one asserts the right result for the
+open gap, and fails today:
 
 ```sh
 cargo test -p velmora-recover --features recovery-cli --test interruption_494 -- --ignored
@@ -31,7 +31,7 @@ owner key, a read-only key and a revoked key may do in each bucket.
 | --- | --- | --- |
 | 1. Source fails before archiving finishes | Posting stops after two articles, then the catalogue is lost | All current files return. Posting resumes and posts no article twice. |
 | 1 | Protected copies lost before any post | Reads answer 503. The replay names every current file. The kit lists each as not recoverable. |
-| 1 | Protected copy lost partway through posting | Reads stop with an error after the first whole extent. **The replay reports no damage (#546).** |
+| 1 | Protected copy lost partway through posting | Reads stop with an error after the first whole extent. The replay ends with unchecked extents, and the check after it names the file. It reported no damage until #546 was fixed. |
 | 1 | Protected copy of an overwrite lost, older file archived | The older file is served after the replay, and the replay names the lost write. |
 | 2. Protected copy lost | Every copy lost after posting, before verification | Nothing changes for clients. Files also return from the records alone, and from the kit alone. |
 | 3. Download stops partway | Service read: connection dropped once | The retry returns the exact file. |

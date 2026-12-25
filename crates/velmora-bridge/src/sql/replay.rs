@@ -18,16 +18,20 @@
 //! published, which is what makes "already present" a safe reason to
 //! skip a manifest.
 
-use super::objects::{clear_floor, ms, opt, retire_live_in, text, uint};
+use super::objects::{
+    clear_floor, extent_cols, extent_row, ms, opt, retire_live_in, text, uint, Cols,
+};
 use super::uploads::{guarded, int};
 use super::SqlCatalog;
 use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    RecordRef, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::stamp::StampRow;
 use crate::types::{
-    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, GenerationId, GenerationRow,
-    GenerationState, Result, SafetyState, UnixMs,
+    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, ExtentRow, GenerationId,
+    GenerationRow, GenerationState, Result, SafetyState, UnixMs,
 };
 
 type Stmt = (&'static str, Vec<SqlValue>);
@@ -445,6 +449,45 @@ pub(super) async fn replay_damaged<S: Sql>(
 
 pub(super) async fn replay_unchecked<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
     count(c, COUNT_UNCHECKED).await
+}
+
+pub(super) async fn replay_unchecked_page<S: Sql>(
+    c: &SqlCatalog<S>,
+    after: &str,
+    limit: u32,
+) -> Result<Vec<ExtentRow>> {
+    let page = [text(after), SqlValue::Int(i64::from(limit))];
+    let rows = c.sql.query(LIST_UNCHECKED, &page).await?;
+    rows.into_iter().map(extent_row).collect()
+}
+
+pub(super) async fn extent_files<S: Sql>(
+    c: &SqlCatalog<S>,
+    extent: &ExtentId,
+    limit: u32,
+) -> Result<(u64, Vec<RecordRef>)> {
+    let asked = [text(extent.as_str()), SqlValue::Int(i64::from(limit))];
+    let mut total = 0;
+    let mut files = Vec::new();
+    for row in c.sql.query(EXTENT_FILES, &asked).await? {
+        let mut cols = Cols::new(row);
+        files.push(RecordRef {
+            id: cols.text()?,
+            bucket: cols.text()?,
+            key: cols.text()?,
+        });
+        total = cols.num()?;
+    }
+    Ok((total, files))
+}
+
+pub(super) async fn replay_ended<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UnixMs>> {
+    let rows = c.sql.query(REPLAY_STATE, &[]).await?;
+    match rows.first().map(Vec::as_slice) {
+        None | Some([_, SqlValue::Int(0), _]) => Ok(None),
+        Some([SqlValue::Int(mark), SqlValue::Int(1), _]) => Ok(Some(UnixMs(*mark))),
+        _ => Err(BridgeError::Sql("row decode: restore mark".into())),
+    }
 }
 
 async fn count<S: Sql>(c: &SqlCatalog<S>, sql: &str) -> Result<u64> {
@@ -1280,11 +1323,27 @@ const LIST_DAMAGED: &str = concat!(
 
 /// Whether an extent has a plan makes no difference: without one it is
 /// damage, which `damaged!` finds for current objects only.
-const COUNT_UNCHECKED: &str = "SELECT COUNT(*) FROM extents e \
-     WHERE e.safety_state = 'deleted' \
-       AND EXISTS (SELECT 1 FROM generation_extents ge \
-         JOIN generations g ON g.id = ge.generation_id \
-         WHERE ge.extent_id = e.id AND g.state = 'live')";
+macro_rules! unchecked {
+    () => {
+        " FROM extents e WHERE e.safety_state = 'deleted' \
+           AND EXISTS (SELECT 1 FROM generation_extents ge \
+             JOIN generations g ON g.id = ge.generation_id \
+             WHERE ge.extent_id = e.id AND g.state = 'live')"
+    };
+}
+const COUNT_UNCHECKED: &str = concat!("SELECT COUNT(*)", unchecked!());
+const LIST_UNCHECKED: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id > ?1 ORDER BY e.id LIMIT ?2"
+);
+
+const EXTENT_FILES: &str = "SELECT g.id, b.name, g.key, COUNT(*) OVER () \
+     FROM generation_extents ge JOIN generations g ON g.id = ge.generation_id \
+       JOIN buckets b ON b.id = g.bucket_id \
+     WHERE ge.extent_id = ?1 AND g.state = 'live' \
+     GROUP BY g.id, b.name, g.key ORDER BY b.name, g.key, g.id LIMIT ?2";
 
 const UNREAD_PLAN_SIZES: &str = "SELECT e.id, length(e.plan) FROM json_each(?1) j \
                    CROSS JOIN extents e ON e.id = json_extract(j.value,'$[0]') \
@@ -1576,6 +1635,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),
         (COUNT_UNCHECKED.to_owned(), vec![]),
+        (LIST_UNCHECKED.to_owned(), vec![T, I]),
+        (EXTENT_FILES.to_owned(), vec![T, I]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
         (COUNT_MATCHED_PLACEMENTS_PG.to_owned(), vec![T, T]),

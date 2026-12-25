@@ -1762,6 +1762,19 @@ impl Catalog for MemCatalog {
     async fn replay_unchecked(&self) -> Result<u64> {
         unused()
     }
+    async fn replay_unchecked_page(&self, _: &str, _: u32) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
+    async fn extent_files(
+        &self,
+        _: &ExtentId,
+        _: u32,
+    ) -> Result<(u64, Vec<velmora_bridge::replay::RecordRef>)> {
+        unused()
+    }
+    async fn replay_ended(&self) -> Result<Option<UnixMs>> {
+        unused()
+    }
     async fn replay_publish(
         &self,
         _: UnixMs,
