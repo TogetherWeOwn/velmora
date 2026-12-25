@@ -6,6 +6,7 @@ pub mod extent;
 pub mod keys;
 #[cfg(feature = "recovery-cli")]
 pub mod kit;
+pub mod measure;
 pub mod nzb;
 mod object_hash;
 pub mod resume;
