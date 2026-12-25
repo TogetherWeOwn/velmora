@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use service_support::*;
 use velmora::rng::SystemRng;
 use velmora_bridge::crypto::{seal_extent, unwrap_bdk};
+use velmora_bridge::fetch::COLD_WAIT_MS;
 use velmora_bridge::ingress::{
     ByteBudget, Charge, Sleeper, Spawner, CHARGE_POLL_MS, CHARGE_WAIT_MS,
 };
@@ -2033,6 +2034,21 @@ async fn a_connection_that_outlived_its_slot_does_not_wait_for_a_renewal() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_read_ends_when_every_renewal_is_too_slow() {
+    read_with_slow_renewals(u32::MAX).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_is_too_slow_once_is_replaced() {
+    read_with_slow_renewals(1).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_goes_on_when_the_replacements_are_lost_too() {
+    read_with_slow_renewals(4).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_unfilled_piece_read_ahead_ends_its_connections() {
     read_ahead_ends_its_connections(false).await;
 }
@@ -2119,6 +2135,8 @@ fn short_idle_sleeper() -> Sleeper {
     })
 }
 
+const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
+
 const COOL_P1: &str =
     "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
      VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
@@ -2148,7 +2166,6 @@ enum Renewal {
 /// given up: then the first request for one fails.
 async fn idle_through_a_goodbye(renewal: Renewal) {
     const TAKE: &str = "UPDATE provider_permits SET token = token + 1";
-    const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
     const IDLE_MS: u32 = (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
     let local = tokio::task::LocalSet::new();
     let test = async {
@@ -2246,6 +2263,84 @@ async fn idle_through_a_goodbye(renewal: Renewal) {
         assert!(answer.body == parts.concat());
         assert_eq!(rig.bridge.nntp.live(), 0);
         assert_eq!(rig.bridge.budget.in_use(), 0);
+    };
+    local.run_until(test).await;
+}
+
+/// The second extent takes more connections than the first left open. From
+/// then on, the first `slow` renewals get no answer in the time they have.
+async fn read_with_slow_renewals(slow: u32) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let weak: Rc<RefCell<Weak<TestBridge<TcpConnector>>>> = Rc::default();
+        let given_up = Rc::new(Cell::new(0));
+        let timers = timed_sleeper(|_| 60_000);
+        let (bridge, count) = (Rc::clone(&weak), Rc::clone(&given_up));
+        let sleeper: Sleeper = Rc::new(move |ms| {
+            let hangs = bridge.borrow().upgrade().filter(|bridge| {
+                let hangs = bridge.catalog.sql.hang_exec_matching.get().is_some();
+                hangs && ms == READ_RENEW_SECS * 1000
+            });
+            let Some(bridge) = hangs else {
+                return timers(ms);
+            };
+            let (count, end) = (Rc::clone(&count), bridge.clock.now().plus_ms(ms.into()));
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                bridge.clock.set(bridge.clock.now().max(end));
+                count.set(count.get() + 1);
+                if count.get() == slow {
+                    bridge.catalog.sql.hang_exec_matching.set(None);
+                }
+            })
+        });
+        let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
+        let parts = [pattern(137, 300_000), pattern(138, 2_500_000)];
+        for extent in cold_parts(&cold, "slow", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let bridge = Rc::downgrade(&rig.bridge);
+        let slow_from = Rc::new(Cell::new(None));
+        let began = Rc::clone(&slow_from);
+        rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+            let bridge = bridge.upgrade().unwrap();
+            if began.get().is_some() {
+                return;
+            }
+            assert_eq!(bridge.nntp.live(), 1, "the first extent is one article");
+            bridge.clock.advance_secs(READ_RENEW_SECS);
+            bridge.catalog.sql.hang_exec_matching.set(Some(RENEW));
+            began.set(Some(bridge.clock.now()));
+        })));
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            get(rig, &cold.signer, "slow", &[]),
+        );
+        let answer = read.await.expect("the read ends");
+        answer.expect(200);
+        let took = rig.now().0 - slow_from.get().unwrap().0;
+        if slow == u32::MAX {
+            assert!(answer.stream_error.is_some());
+            assert!(answer.body == parts[0]);
+            assert!(took <= i64::from(COLD_WAIT_MS), "{took} ms");
+        } else {
+            assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
+            assert!(answer.body == parts.concat());
+            assert_eq!(given_up.get(), slow);
+        }
+        eventually("nothing is held", || {
+            rig.bridge.nntp.live() == 0 && rig.bridge.budget.in_use() == 0
+        })
+        .await;
+        assert_eq!(free_slots(rig).await, 4);
+
+        rig.bridge.catalog.sql.hang_exec_matching.set(None);
+        let answer = get(rig, &cold.signer, "slow", &[]).await;
+        answer.expect(200);
+        assert!(answer.body == parts.concat());
     };
     local.run_until(test).await;
 }
