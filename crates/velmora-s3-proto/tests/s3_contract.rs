@@ -1186,6 +1186,39 @@ fn condition_precedence_and_range_validation_precede_cold_state() {
 }
 
 #[test]
+fn a_condition_takes_etags_without_quotes() {
+    let m = ObjectMetadata::new("g".into(), 3, "\"abc-2\"".into(), NOW, vec![], None).unwrap();
+    let read = |if_match: &str| {
+        let c = Conditions {
+            if_match: Some(if_match.into()),
+            ..Default::default()
+        };
+        plan_read(&m, false, &c, None, false).map(|plan| plan.status)
+    };
+    for held in [
+        "abc-2",
+        " abc-2 ",
+        "other, abc-2",
+        "abc-2 , other",
+        "\"other\", abc-2",
+    ] {
+        assert_eq!(read(held), Ok(200), "{held}");
+    }
+    for refused in ["other", "abc", "W/abc-2"] {
+        assert_eq!(
+            read(refused),
+            Err(ErrorCode::PreconditionFailed),
+            "{refused}"
+        );
+    }
+    for bad in [
+        "", ",", "abc-2,", ", abc-2", "\"abc-2", "abc-2\"", "a b", "W/",
+    ] {
+        assert_eq!(read(bad), Err(ErrorCode::InvalidRequest), "{bad}");
+    }
+}
+
+#[test]
 fn range_goldens_and_head_are_bodyless() {
     let m = metadata(None);
     for (value, start, end) in [

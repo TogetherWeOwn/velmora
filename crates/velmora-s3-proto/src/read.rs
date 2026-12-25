@@ -254,16 +254,25 @@ fn matches_tag(list: &str, etag: &str, weak: bool) -> Result<bool> {
     loop {
         let is_weak = rest.starts_with("W/");
         let tag = if is_weak { &rest[2..] } else { rest };
-        if !tag.starts_with('"') {
-            return Err(ErrorCode::InvalidRequest);
-        }
-        let end = tag[1..].find('"').ok_or(ErrorCode::InvalidRequest)? + 2;
-        let current = &tag[..end];
-        if !valid_tag(current) {
+        let (opaque, after) = match tag.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').ok_or(ErrorCode::InvalidRequest)?,
+            // The AWS SDK for Java v1 hands out ETags without their quotes
+            // and sends them back that way, as Hadoop S3A does on a GET.
+            None => {
+                let (bare, after) = tag.split_at(tag.find(',').unwrap_or(tag.len()));
+                let bare = bare.trim_end();
+                if bare.is_empty() {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                (bare, after)
+            }
+        };
+        let current = format!("\"{opaque}\"");
+        if !valid_tag(&current) {
             return Err(ErrorCode::InvalidRequest);
         }
         found |= (weak || !is_weak) && current == etag;
-        rest = tag[end..].trim_start();
+        rest = after.trim_start();
         if rest.is_empty() {
             break;
         }
