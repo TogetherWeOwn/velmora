@@ -658,10 +658,15 @@ older Worker cannot enforce it on a direct replay call.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
-     record, so it takes longer; it is always correct. A copy older than
-     `SAFETY_MIN_AGE_SECS` is likely to need it, and with the shipped 0 a
-     copy of any age can, because a copy may be released minutes after
-     its post.
+     record, so it takes longer; it is always correct. A database copy
+     older than `SAFETY_MIN_AGE_SECS` is likely to need it. Production
+     ships `2592000` (30 days) now, for a temporary hold (#559), and
+     development `0`. A younger database copy can need it too, whatever
+     the age is: a safety copy can be released and deleted soon after the
+     restore point, because its articles were posted long before that, or
+     because the age was shorter then. With `0` that can be minutes after
+     its post. A released copy that is still in the store, as under
+     `EVICTION=paused`, is not counted.
    - Set `REPLAY_READ_AHEAD = "on"` on the restore Worker to enable
      bounded parallel reads and steps of up to 250 records and 1,000
      extents. Unset or `"off"` retains sequential reads and the 50-record,
@@ -2038,8 +2043,11 @@ second round of `STAT`, its job and its writes are not made.
   before the minimum age was over. If there is no provider slot or
   the extra check runs out of reconnects, the row goes to the release
   stage, which asks every backbone.
-- Production ships with the switch off and a minimum age of `0`: a
-  passing verify round can schedule the release job without an added
+- Production ships with the switch off and a minimum age of `2592000`
+  (30 days) now, for a temporary hold (#559): a passing verify round
+  hands off to the release job, which releases nothing before that age is
+  over. Development ships with the switch on and `0`. With the switch off
+  and `0`, a passing round can schedule the release job without an added
   wait. With the switch on and a positive minimum age, a passing round
   that finishes before `SAFETY_MIN_AGE_SECS` has elapsed since the newest
   post hands off to the release job. A repost restarts that minimum age.
@@ -2591,14 +2599,19 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
-**Holding every safety copy.** The normal minimum age is `0`. A copy is then released minutes after its extent passed verify, and eviction can delete it. A longer age in `wrangler.toml`, such as 30 days, is a hold for a time, and step 5 takes it back. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings:
+**Holding every safety copy.** Production ships with a minimum age of `2592000` (30 days) now, `SAFETY_MIN_AGE_SECS` in the `[vars]` of `wrangler.toml`. That is a temporary hold (#559): the age was `0` before it and can change again. With an age above `0` no copy is released before its newest article is that old. Development (`[env.dev]`) ships with `0`. With an age of `0` a copy can be released minutes after its extent passed verify, and eviction can then delete it. A longer age does not make a released copy `held` again. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings, and `wrangler.toml` has only the first:
 
 | Setting | What it keeps | What it does not keep |
 |---|---|---|
 | `SAFETY_MIN_AGE_SECS` above `0` | A copy stays `held` until its newest article is that old. | A copy that is released already, or whose newest article is older than the age. Such a copy is released by the usual rules. |
 | `EVICTION=paused` | The bytes of every copy, `held` or `released`. | The state. A copy is still released, and `undo` then answers `released`. |
 
-1. Set `SAFETY_MIN_AGE_SECS` in `wrangler.toml` to more than the work and its check will take, for example `2592000` (30 days). The deploy workflow has no variable for it, so this is a commit. Set the variable `VELMORA_EVICTION` to `paused`. Deploy both.
+1. Before you change anything, record for step 5: `SAFETY_MIN_AGE_SECS` in `wrangler.toml`, the variable `VELMORA_EVICTION` (`on`, `paused`, or unset, which is `on`), and both settings as they are deployed. Read those with `wrangler versions view <id> --json`, for every version that takes traffic. A version without `EVICTION` has eviction on. When the file and the variable do not agree with what is deployed, or a value cannot be read, change nothing and report it. Then change only what the hold still needs, and record each change:
+
+   - *The age.* It counts from the newest article of an extent. So it must be more than the time since that article was posted and the time that the work and its check will take, together. If the age that is deployed is long enough, leave it. If not, raise it. The deploy workflow has no variable for it, so this is a commit. That commit must also change the age that the test `config_loads_from_documented_vars` expects (`crates/velmora-bridge/tests/contract.rs`), or CI refuses it.
+   - *The pause.* Set `VELMORA_EVICTION` to `paused`. If it is `paused` already, leave it: that pause belongs to something else, such as another hold or the durability fence (above).
+
+   Deploy what you changed.
 2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before. Then check that the hold is on. The file and the variable do not prove what is deployed: `wrangler versions view <id> --json` must show both settings for every version that takes traffic.
 3. Do the work and check its result in full.
 4. When it takes longer, raise the age and deploy at least 16 minutes before the first row is due, and check it as in step 2. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
@@ -2609,7 +2622,12 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
    It is the first date of all rows, uploads that have nothing to do with the work included. For the rows of the work alone, add `AND extent_id IN (...)`. A deploy moves no date: a row keeps its old `next_at` until that is due, and its job then finds the longer age and puts the row off. So an old date after the deploy does not mean that the longer age is not on.
 
-5. To end the hold, set the age back (after plans were replaced, only as "Ending the hold after a replacement" says, below), set `VELMORA_EVICTION` to `on`, and deploy. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+5. To end the hold, put back only what this work changed, and after plans were replaced only as "Ending the hold after a replacement" says, below. First read the settings as in step 1. Put nothing back, keep the hold and report it when the record of step 1 is missing, when the settings are not the ones this work left, or when Engineering has not confirmed that no other work needs the longer age or the pause. Otherwise:
+
+   - *The age.* If this work raised it, set it back to the recorded one. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+   - *The pause.* If this work set it, set `VELMORA_EVICTION` back to the recorded value, `on` or unset. If it was `paused` before, leave it `paused`.
+
+   Deploy what you changed, and check what is deployed as in step 1. The 30 days that production ships now are a hold of their own (#559), and this step does not end that one.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
