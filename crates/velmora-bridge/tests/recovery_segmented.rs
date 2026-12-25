@@ -289,6 +289,10 @@ async fn default_replay_preserves_main_reports_and_catalogue_bytes() {
     }
     assert_eq!(reports.iter().map(|step| step.extents).sum::<u32>(), 255);
     assert_eq!(rig.bridge.safety.most_reading.get(), 1);
+    // No pinned copy is stored here. The digest below is older than this
+    // count, so it still shows that nothing else in the reports changed.
+    let unchecked = reports.last_mut().unwrap().unchecked_total.take();
+    assert_eq!(unchecked, Some(255));
     let report_bytes = serde_json::to_vec(&reports).unwrap();
     let catalogue_bytes = golden_replay_rows(&rig);
     assert_eq!(
