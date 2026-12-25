@@ -1142,10 +1142,8 @@ impl Board {
     }
 
     fn take(&mut self, provider: usize, wanted: impl Fn(usize) -> bool) -> Option<usize> {
-        let now = |b: &Board, a: usize| b.first.as_ref().is_none_or(|first| first.contains(&a));
-        let free =
-            |b: &Board, a: usize| !b.taken[a] && b.open(a, provider) && wanted(a) && now(b, a);
-        let all = 0..self.have.len();
+        let free = |b: &Board, a: usize| !b.taken[a] && b.open(a, provider) && wanted(a);
+        let all = self.first.clone().unwrap_or(0..self.have.len());
         let next = all
             .clone()
             .find(|&a| free(self, a) && self.asks(a, provider) == 0)
