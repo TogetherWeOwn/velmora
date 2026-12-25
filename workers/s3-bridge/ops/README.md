@@ -828,8 +828,7 @@ fails the job before the deploy). Step 2 in production:
    environment.
 5. Run the job `deploy (production)` of that push run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
-   same commit with the toolchain of that day, which is not the bundle
-   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   same commit instead of deploying the one that this run archived. (A `workflow_dispatch` of `Deploy production` deploys the
    tip of `main` from a fresh build.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,

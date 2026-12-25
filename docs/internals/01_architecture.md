@@ -56,7 +56,10 @@ which outranks `rust-toolchain.toml`.
 `rust-toolchain.toml` names the one release that CI, previews and the production deploy
 build with, and rustup uses it in every checkout. Move to a new release in a pull request
 that changes that line and fixes what the new Clippy finds. `workflow-policy.test.cjs`
-fails a workflow that selects any other release.
+fails a workflow or action that has a `rustup` command other than the pinned install or
+one for a minimum version, a `+stable`, `+beta` or `+nightly` argument,
+`RUSTUP_TOOLCHAIN`, or a `rust-toolchain` action. It misses other ways to select a
+release, such as `cargo +1.100.1` or a container image.
 
 ## Production
 
