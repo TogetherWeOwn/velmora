@@ -698,12 +698,14 @@ async fn mint_rechecks_tenant_state_and_ignores_disabled_internal_keys() {
 #[cfg(feature = "testkit-pg")]
 #[tokio::test]
 async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
+    use std::cell::Cell;
     use std::time::Duration;
 
-    let rig = rig_with_selected(NoNntp, config_with_customer());
-    let Some(pg) = rig.bridge.catalog.sql.inner.postgres() else {
+    let mut rig = rig_with_selected(NoNntp, config_with_customer());
+    let Some(pg) = Rc::get_mut(&mut rig.bridge).unwrap().catalog.sql.inner.postgres_mut() else {
         return;
     };
+    pg.disable_lock_timeout_for_test();
     let holder = pg.client().await.unwrap();
     let key = pg.lock_key();
     let high = (key as u64 >> 32) as u32;
@@ -718,36 +720,59 @@ async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
             .query_one("SELECT pg_advisory_lock($1)", &[&key])
             .await
             .unwrap();
+        let finished = Cell::new(0u8);
+        let run = || async {
+            let served = issue(&rig, &owner, &bucket, "key").await;
+            finished.set(finished.get() + 1);
+            served
+        };
         let release = async {
-            let waiting = tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let waiters: i64 = holder
-                        .query_one(
-                            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+            let mut waited = false;
+            let mut keys_before_unlock = 0i64;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while finished.get() == 0 && tokio::time::Instant::now() < deadline {
+                let waiters: i64 = holder
+                    .query_one(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
                          AND classid = $1 AND objid = $2 AND objsubid = 1 AND NOT granted",
-                            &[&high, &low],
+                        &[&high, &low],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiters == 2 {
+                    if round == 1 {
+                        tokio::time::sleep(Duration::from_millis(2200)).await;
+                    }
+                    keys_before_unlock = holder
+                        .query_one(
+                            "SELECT count(*) FROM access_keys WHERE principal = $1",
+                            &[&owner],
                         )
                         .await
                         .unwrap()
                         .get(0);
-                    if waiters == 2 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    waited = true;
+                    break;
                 }
-            })
-            .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             holder
                 .query_one("SELECT pg_advisory_unlock($1)", &[&key])
                 .await
                 .unwrap();
-            waiting.expect("both first mints must wait on the writer lock");
+            assert!(
+                waited,
+                "round {round}: both first mints must wait on the writer lock \
+                 (finished early: {})",
+                finished.get()
+            );
+            assert_eq!(
+                keys_before_unlock, 0,
+                "round {round}: a key was minted before the writer lock was released"
+            );
         };
-        let (first, second, ()) = tokio::join!(
-            issue(&rig, &owner, &bucket, "key"),
-            issue(&rig, &owner, &bucket, "key"),
-            release,
-        );
+        let (first, second, ()) = tokio::join!(run(), run(), release);
         let first = link(&first);
         let second = link(&second);
         assert!(first == second, "both requests must use the winning key");
