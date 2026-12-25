@@ -12,8 +12,7 @@ make check          # the whole workspace: fmt, clippy, cargo check, tests, carg
 
 Tools:
 
-- Rust stable with rustfmt and clippy.
-- The `wasm32-unknown-unknown` target for the Worker crates.
+- rustup. `rust-toolchain.toml` gives it the Rust release, rustfmt, clippy and the `wasm32-unknown-unknown` target.
 - Rust 1.89 and 1.91 for the MSRV checks.
 - Node 24 for the Workers' own tests and Wrangler.
 - Python 3 for the deploy and tool tests.
