@@ -92,20 +92,22 @@ const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!())
 // Each selected part contributes its first extent and its later pieces.
 // The first id ties the statement to the exact part validated by Complete.
 // The upload revision guard runs before this statement in the same batch.
+// `CROSS JOIN` makes each selected part seek its rows. Else SQLite reads the
+// whole upload for every chunk.
 macro_rules! placed_parts {
     ($selected:literal) => {
         concat!(
             "WITH selected(number, first_id, seq, off) AS (", $selected, "), ",
             "parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
-                JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
+                CROSS JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
                                    AND p.extent_id = s.first_id), \
              pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
                  UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
-                     JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
+                     CROSS JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
              m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
                      p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
                         ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
-                     FROM pieces p JOIN extents e ON e.id = p.extent_id) "
+                     FROM pieces p CROSS JOIN extents e ON e.id = p.extent_id) "
         )
     };
 }
