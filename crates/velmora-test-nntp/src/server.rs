@@ -370,6 +370,8 @@ async fn handle_connection(
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Else each reply sent in two writes waits 40 ms for a delayed ACK.
+    let _ = stream.set_nodelay(true);
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader);
     let mut authed: Option<String> = None;

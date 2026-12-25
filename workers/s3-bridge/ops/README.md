@@ -4330,9 +4330,9 @@ it as a durability fault, not as a drill result.
 
 ### Checks CI omits
 
-CI's worker build runs `python3 -I -m unittest discover` in `tools`,
-`ops` and `ops/canary` with no PostgreSQL and no boundary records. It
-skips every class that needs them: `Catalogue` and `Histories` in
+CI runs `python3 -I tools/run_tests.py` on `tools` and `ops/canary`
+(worker build) and on `ops` (bridge native tests) with no PostgreSQL
+and no boundary records. It skips every class that needs them: `Catalogue` and `Histories` in
 `test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
 `LedgerLinkTest` in `test_dr_drill.py`, and `test_pg_inventory_boundary.py`.
 It never runs `segment_boundary.sh`. Run them before a change to

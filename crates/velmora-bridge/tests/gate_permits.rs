@@ -432,8 +432,8 @@ impl Lcg {
     }
 }
 
-#[tokio::test]
-async fn memory_and_slot_rows_decide_alike() {
+#[tokio::main(flavor = "current_thread")]
+async fn memory_and_slot_rows(seed: u64) {
     let providers = [
         provider("plain", 3),
         provider("one", 1),
@@ -445,62 +445,69 @@ async fn memory_and_slot_rows_decide_alike() {
         with_ips(pooled("pool-c", 2, "bundle", 4), 2),
         pooled("solo", 2, "alone", 1),
     ];
-    for seed in 1..=6u64 {
-        let rows = SqlCatalog::new(TestSql::with_schema().unwrap());
-        rows.seed_permits(&providers).await.unwrap();
-        let mut core = Core::new(UnixMs(T0));
-        let mut rng = Lcg(seed);
-        let mut now = T0;
-        let mut held: Vec<(Permit, GatePermit)> = Vec::new();
-        let (mut granted, mut refused) = (0, 0);
-        for step in 0..4000 {
-            match rng.next(10) {
-                0..=4 => {
-                    let p = &providers[rng.next(providers.len() as u64) as usize];
-                    let class = if rng.next(3) == 0 { READ } else { JOB };
-                    let holder = format!("h{}", rng.next(4));
-                    let a = rows
-                        .acquire_permit(p, class, &holder, UnixMs(now))
-                        .await
-                        .unwrap();
-                    let b = core.acquire(
-                        &GateProvider::from(p),
-                        &[],
-                        class == JOB,
-                        (&holder, 1),
-                        UnixMs(now),
-                        Warm::Done,
-                    );
-                    assert_eq!(
-                        a.as_ref().map(|a| a.slot),
-                        b.as_ref().map(|b| b.slot),
-                        "seed {seed} step {step}: {} {class:?} {holder}",
-                        p.id
-                    );
-                    match (a, b) {
-                        (Some(a), Some(b)) => {
-                            granted += 1;
-                            held.push((a, b));
-                        }
-                        _ => refused += 1,
+    let rows = SqlCatalog::new(TestSql::with_schema().unwrap());
+    rows.seed_permits(&providers).await.unwrap();
+    let mut core = Core::new(UnixMs(T0));
+    let mut rng = Lcg(seed);
+    let mut now = T0;
+    let mut held: Vec<(Permit, GatePermit)> = Vec::new();
+    let (mut granted, mut refused) = (0, 0);
+    for step in 0..4000 {
+        match rng.next(10) {
+            0..=4 => {
+                let p = &providers[rng.next(providers.len() as u64) as usize];
+                let class = if rng.next(3) == 0 { READ } else { JOB };
+                let holder = format!("h{}", rng.next(4));
+                let a = rows
+                    .acquire_permit(p, class, &holder, UnixMs(now))
+                    .await
+                    .unwrap();
+                let b = core.acquire(
+                    &GateProvider::from(p),
+                    &[],
+                    class == JOB,
+                    (&holder, 1),
+                    UnixMs(now),
+                    Warm::Done,
+                );
+                assert_eq!(
+                    a.as_ref().map(|a| a.slot),
+                    b.as_ref().map(|b| b.slot),
+                    "seed {seed} step {step}: {} {class:?} {holder}",
+                    p.id
+                );
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        granted += 1;
+                        held.push((a, b));
                     }
+                    _ => refused += 1,
                 }
-                5..=6 if !held.is_empty() => {
-                    let (a, b) = &held[rng.next(held.len() as u64) as usize];
-                    let x = rows.renew_permit(a, UnixMs(now)).await.unwrap();
-                    let y = core.renew(b, 1, UnixMs(now));
-                    assert_eq!(x, y, "seed {seed} step {step}: renew {}", a.provider);
-                }
-                7 if !held.is_empty() => {
-                    let (a, b) = held.swap_remove(rng.next(held.len() as u64) as usize);
-                    rows.release_permit(&a).await.unwrap();
-                    core.release(&b, 1);
-                }
-                _ => now += rng.next(30_000) as i64,
             }
+            5..=6 if !held.is_empty() => {
+                let (a, b) = &held[rng.next(held.len() as u64) as usize];
+                let x = rows.renew_permit(a, UnixMs(now)).await.unwrap();
+                let y = core.renew(b, 1, UnixMs(now));
+                assert_eq!(x, y, "seed {seed} step {step}: renew {}", a.provider);
+            }
+            7 if !held.is_empty() => {
+                let (a, b) = held.swap_remove(rng.next(held.len() as u64) as usize);
+                rows.release_permit(&a).await.unwrap();
+                core.release(&b, 1);
+            }
+            _ => now += rng.next(30_000) as i64,
         }
-        assert!(granted > 300 && refused > 300, "{granted} / {refused}");
     }
+    assert!(granted > 300 && refused > 300, "{granted} / {refused}");
+}
+
+#[test]
+fn memory_and_slot_rows_decide_alike() {
+    std::thread::scope(|scope| {
+        for seed in 1..=6 {
+            scope.spawn(move || memory_and_slot_rows(seed));
+        }
+    });
 }
 
 #[tokio::test]
@@ -2071,11 +2078,11 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     w.opens.set(0);
 
     w.stall.set(true);
-    let mut release = Box::pin(c.release_permit(&first));
+    let mut release = std::pin::pin!(c.release_permit(&first));
     for _ in 0..4 {
         assert!(step(release.as_mut()).is_pending());
     }
-    let mut one = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut one = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(one.as_mut()).is_pending());
     }
@@ -2087,7 +2094,7 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!(w.sessions(name), 0);
     w.stall.set(true);
     assert!(step(one.as_mut()).is_pending());
-    let mut two = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut two = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(two.as_mut()).is_pending());
         assert!(step(one.as_mut()).is_pending());
@@ -2150,7 +2157,7 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     let name = "permits:all:0";
     let a = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     w.late.set(true);
-    let mut more = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut more = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(more.as_mut()).is_pending());
     }

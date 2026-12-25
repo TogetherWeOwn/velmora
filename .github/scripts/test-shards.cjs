@@ -5,18 +5,19 @@ const { execFileSync } = require("node:child_process");
 // Seconds a test file adds to its job, compile and run, from CI runs of 2026-12-23 and 24.
 // They only balance the shards: a file with no entry, or a wrong one, still runs in one shard.
 const native = {
-  scrub: 150, recovery: 90, hot_tier: 64, sliced_parts: 45, recovery_copy: 45,
-  recovery_segment_boundary: 42, delete_objects_batch: 37, conditional_writes: 33, intent_sweep: 31,
-  slice: 25, sliced_put: 24, gate_permits: 16, gc_orphans: 14, recovery_segmented: 13,
-  nntp_verify_light: 13, jobs: 12, nntp_release_invariant: 12, rs_parity: 11, service_get: 11,
+  // Measured again on 2026-12-25.
+  recovery_copy: 44, scrub: 42, recovery: 30, sliced_put: 23, sliced_parts: 20, slice: 16, intent_sweep: 14,
+  conditional_writes: 13, hot_tier: 12, service_get: 12, gate_permits: 10, delete_objects_batch: 9,
+  admin: 8, gc_orphans: 8, interruption_494: 8, jobs: 8, multipart: 8, nntp_verify_light: 8, sql_outbox: 8,
+  nntp_parity_read: 7, recovery_segmented: 7, rs_parity: 7, nntp_post_parallel: 6, recovery_segment_boundary: 6,
 };
 const postgres = {
-  scrub: 365, pg_transport_diff: 330, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
-  recovery: 54, delete_objects_batch: 53, jobs: 50, intent_sweep: 42,
-  pg_usage_counters: 55, recovery_copy: 36, pg_w1_transport: 34, recovery_segment_boundary: 32,
-  recovery_segmented: 31, sql_permits: 27, sql_read: 25, service_list: 25, sliced_parts: 22,
-  gc_orphans: 20, sliced_put: 19, slice: 16, sql_publish: 16, pg_single_sync: 14, usage: 14,
-  service_get: 13, sql_outbox: 10, nntp_verify_light: 10,
+  // Measured again on 2026-12-25.
+  scrub: 210, hot_tier: 105, gate_permits: 58, jobs: 47, recovery: 45, sliced_parts: 31, recovery_copy: 31,
+  intent_sweep: 29, service_list: 26, pg_usage_counters: 25, recovery_segmented: 24, sliced_put: 23,
+  sql_objects: 22, recovery_segment_boundary: 20, pg_transport_diff: 20, slice: 17, service_get: 16,
+  delete_objects_batch: 13, sql_publish: 11, sql_read: 11, conditional_writes: 11, pg_w1_transport: 10,
+  sql_permits: 10, sql_outbox: 9, nntp_verify_light: 8, multipart: 8, pg_single_sync: 7, gc_orphans: 7,
 };
 const UNLISTED = 4;
 
