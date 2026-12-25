@@ -156,7 +156,7 @@ async fn the_upload_of_a_key_that_may_be_limited_is_not_read_with_its_authority(
     let id = UploadId::new(create_upload(&rig, &signer, "k").await);
     let catalog = &rig.bridge.catalog;
 
-    let (authority, _, status) = catalog
+    let (authority, status) = catalog
         .part_authority(&signer.akid, BUCKET, "k", &id)
         .await
         .unwrap();
@@ -173,7 +173,7 @@ async fn the_upload_of_a_key_that_may_be_limited_is_not_read_with_its_authority(
         )
         .await
         .unwrap();
-    let (authority, _, status) = catalog
+    let (authority, status) = catalog
         .part_authority(&signer.akid, BUCKET, "k", &id)
         .await
         .unwrap();
