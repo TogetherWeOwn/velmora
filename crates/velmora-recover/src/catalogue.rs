@@ -67,6 +67,9 @@ pub struct ObjectResult {
     pub extents: usize,
     /// Extents found verified in the destination and not fetched again.
     pub reused_extents: usize,
+    /// The whole file was already in the destination, so nothing was written.
+    /// An object without extents shows this in no other field.
+    pub already_restored: bool,
 }
 
 impl Catalogue {
@@ -220,7 +223,13 @@ impl Catalogue {
             }
         }
         let unmapped = out.is_unmapped();
-        Ok(result(object, &checksums, out.finish()?, unmapped, reused))
+        let already_restored = out.already_restored();
+        Ok(ObjectResult {
+            unmapped,
+            reused_extents: reused,
+            already_restored,
+            ..result(object, &checksums, out.finish()?)
+        })
     }
 
     pub async fn check(
@@ -240,7 +249,7 @@ impl Catalogue {
         let md5 = hash
             .finish(checksums.md5)
             .ok_or("whole-object integrity check failed")?;
-        Ok(result(object, &checksums, md5, false, 0))
+        Ok(result(object, &checksums, md5))
     }
 }
 
@@ -292,13 +301,7 @@ fn stored_checksum(input: &str) -> Option<StoredChecksum> {
     }
 }
 
-fn result(
-    object: &Object,
-    checksums: &SelectedChecksums,
-    md5: [u8; 16],
-    unmapped: bool,
-    reused_extents: usize,
-) -> ObjectResult {
+fn result(object: &Object, checksums: &SelectedChecksums, md5: [u8; 16]) -> ObjectResult {
     ObjectResult {
         md5: hex(&md5),
         md5_status: if checksums.md5.is_some() {
@@ -311,9 +314,10 @@ fn result(
             .filter(|expected| *expected != md5)
             .map(|_| "source MD5 differs; object may have been overwritten since the annotation"),
         checksum_warning: checksums.warning,
-        unmapped,
+        unmapped: false,
         extents: object.extents.len(),
-        reused_extents,
+        reused_extents: 0,
+        already_restored: false,
     }
 }
 
