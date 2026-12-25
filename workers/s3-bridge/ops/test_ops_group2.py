@@ -86,7 +86,7 @@ class Group2StandIn:
         self.keys: dict[str, dict] = {}
         self.next_key = 1
         self.fail_ro_mint = False
-        self.s3_secret = secrets.token_hex(20)
+        self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
         self.minted_secret = secrets.token_hex(20)
         self.replan_outcome = "ready"
         self.replan_step = "live"
@@ -509,7 +509,7 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_observe_usage_analytics_wasm_cx_and_recovery_site(self) -> None:
-        s3_creds = _write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.s3_secret}\n")
+        s3_creds = _write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
         rc, _ = _run_cli("ops_observe.py", ["usage-off", "--base-url", self.url, "--token-file", str(self.tok)])
         self.assertEqual(rc, 0)
         rc, _ = _run_cli("ops_observe.py", ["usage-recount", "--base-url", self.url, "--token-file", str(self.tok)])
@@ -531,7 +531,7 @@ class Group2OpsTest(unittest.TestCase):
         rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", "/probe/t1", "--s3-creds-file", str(s3_creds)])
         self.assertEqual(rc, 0)
         self.assertEqual(rep["actions"][0]["data"]["hops"]["commit"], 3.1)
-        self.assertNotIn(self.state.s3_secret, json.dumps(rep))
+        self.assertNotIn(self.state.sigv4_seed, json.dumps(rep))
 
         wasm_path = self.tmp / "unstripped.wasm"
         wasm_path.write_bytes(_build_named_wasm({42: "velmora_bridge::service::get::serve_cold"}))
