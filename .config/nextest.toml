@@ -1,2 +1,13 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Measures wall-clock trigger overhead and relies on cached plans not being
+# invalidated by concurrent CREATE/DROP SCHEMA calls on the same server.
+[[profile.default.overrides]]
+filter = 'binary_id(=velmora-bridge::pg_usage_counters) and test(=bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_session)'
+threads-required = "num-test-threads"
+
+# Uses 4 worker threads to measure PostgreSQL throughput ratios across modes.
+[[profile.default.overrides]]
+filter = 'binary_id(=velmora-bridge::pg_w1_transport) and test(=single_sync_writes_do_not_hold_w1_across_proxy_waits)'
+threads-required = "num-test-threads"
