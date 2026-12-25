@@ -253,6 +253,7 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
       FEATURES: --features velmora-recover/recovery-cli
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,8 +273,9 @@ jobs:
           prefix-key: v1-rust
           # Shard 1 builds the library tests of every crate, so it has every dependency.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - if: matrix.shard == 1
-        run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
+          # A new stable Rust brings new lints. Clippy runs last, so that when it
+          # fails on main the cache is still whole and pull requests get it.
+          cache-on-failure: true
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
       - &restore-nextest
@@ -306,6 +308,8 @@ jobs:
       - name: Test benchmark and drill fixtures
         if: matrix.shard == 1 && needs.changes.outputs.bench == 'true'
         run: bash bench/test-ci.sh
+      - if: matrix.shard == 1
+        run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
 
   rust-test-features:
     name: rust test (native, engine feature sets)
@@ -395,6 +399,9 @@ jobs:
         run: |
           rustup toolchain install 1.91 --profile minimal --no-self-update --component clippy --target wasm32-unknown-unknown
           rustup default 1.91
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install pinned Wasm C toolchain
         run: |
           sudo apt-get update
@@ -523,6 +530,7 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -541,6 +549,7 @@ jobs:
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          cache-on-failure: true # As in rust-test.
       - *restore-nextest
       - *install-nextest
       - *save-nextest
@@ -572,9 +581,12 @@ jobs:
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: velmora_test
+          # The tests never crash the server, so nothing waits for a disk.
+          POSTGRES_INITDB_ARGS: -c fsync=off -c full_page_writes=off -c synchronous_commit=off
         ports:
           - 5432/tcp
         options: >-
+          --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U postgres -d velmora_test"
           --health-interval 2s
           --health-timeout 5s
@@ -669,19 +681,7 @@ jobs:
               --test sql_hot --test multipart --test conditional_writes --test usage
     env:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    services:
-      postgres:
-        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: velmora_test
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd "pg_isready -U postgres -d velmora_test"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
+    services: *postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -768,20 +768,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
+          cache-on-failure: true # As in rust-test.
       - name: Test the entry module (entry.mjs)
         working-directory: workers/s3-bridge
         run: node --test test/*.test.mjs
       - name: Install pinned wrangler (npm ci)
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test the tools and ops scripts
-        working-directory: workers/s3-bridge
-        run: |
-          set -euo pipefail
-          for dir in tools ops ops/canary; do
-            python3 -I -m unittest discover -s "$dir" -p 'test_*.py'
-          done
       - name: Build the Worker bundle
         working-directory: workers/s3-bridge
         run: bash bundle.sh
@@ -855,6 +848,14 @@ jobs:
           path: ${{ runner.temp }}/size.json
           if-no-files-found: error
           retention-days: 90
+      - name: Test the tools and ops scripts
+        working-directory: workers/s3-bridge
+        run: |
+          set -euo pipefail
+          for dir in tools ops ops/canary; do
+            python3 -I tools/run_tests.py "$dir"
+          done
+      - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
 
   worker-e2e:
     name: worker e2e (wrangler dev, ${{ matrix.leg }})

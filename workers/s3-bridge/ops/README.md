@@ -4330,7 +4330,7 @@ it as a durability fault, not as a drill result.
 
 ### Checks CI omits
 
-CI's worker build runs `python3 -I -m unittest discover` in `tools`,
+CI's worker build runs `python3 -I tools/run_tests.py` on `tools`,
 `ops` and `ops/canary` with no PostgreSQL and no boundary records. It
 skips every class that needs them: `Catalogue` and `Histories` in
 `test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
