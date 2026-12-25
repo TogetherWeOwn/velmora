@@ -210,11 +210,8 @@ async fn rebuild(rig: &Rig) {
 async fn replay(rig: &Rig) {
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     while let Some(at) = cursor {
-        let mut step = rig
-            .bridge
-            .replay_step_within(at, ReplayLimits::default())
-            .await
-            .unwrap();
+        let step = rig.bridge.replay_step_within(at, ReplayLimits::default());
+        let mut step = rig.in_replay(step).await.unwrap();
         assert!(step.unreadable.is_empty(), "{step:?}");
         cursor = step.next.take();
     }
