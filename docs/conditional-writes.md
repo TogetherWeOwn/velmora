@@ -194,7 +194,9 @@ one stores a *held* record first, under the name of the tombstone
 1. the batch deletes the object, marks the key (`key_floors.unpublished`)
    and keeps the id of the tombstone it owes (`generations.deleted_by`);
 2. the held record is replaced by the tombstone, on the condition that it
-   is still the held one (a compare-and-swap of the store);
+   is still the held one (a compare-and-swap of the store). R2 allows
+   one put a second of one name, so a swap it refuses is tried again
+   after 1.1 s, three times at most;
 3. the mark is taken away, and the key is answered `Deleted`.
 
 A replay that meets a held record ends it before it goes on, by the same

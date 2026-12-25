@@ -23,7 +23,10 @@ use crate::types::{
 /// hold a delete to it names one.
 pub(super) const GENERATION_HEADER: &str = "x-kofra-generation";
 
-const RECORD_ATTEMPTS: u32 = 3;
+const RECORD_ATTEMPTS: u32 = 4;
+/// R2 may refuse a second put of a name within a second, and the held
+/// record of a delete was put just before.
+const RECORD_PAUSE_MS: u32 = 1_100;
 const LOOKUPS: usize = 6;
 
 /// What a key of a DeleteObjects is held to.
@@ -242,14 +245,17 @@ async fn record<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
 ) -> Result<(), DeleteError> {
     let catalog = &bridge.catalog;
     let mut owed = tombstone.clone();
-    let mut failed = DeleteError::Internal;
+    let mut failed = None;
     for _ in 0..RECORD_ATTEMPTS {
+        if let (Some(_), Some(sleep)) = (&failed, bridge.budget.sleeper()) {
+            sleep(RECORD_PAUSE_MS).await;
+        }
         match decide_tombstone(&bridge.safety, &bridge.kek, &owed, true).await {
             Ok(true) => {
                 let settled = catalog.settle_floor(&delete.bucket, &delete.key, &owed);
                 match settled.await {
                     Ok(()) => return Ok(()),
-                    Err(error) => failed = error.into(),
+                    Err(error) => failed = Some(error.into()),
                 }
             }
             Ok(false) => {
@@ -266,9 +272,10 @@ async fn record<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
                 if catalog.owe_tombstone(delete, &owed, &next).await? {
                     owed = next;
                 }
+                failed = None;
             }
-            Err(error) => failed = error.into(),
+            Err(error) => failed = Some(error.into()),
         }
     }
-    Err(failed)
+    Err(failed.unwrap_or(DeleteError::Internal))
 }
