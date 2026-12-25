@@ -3285,6 +3285,14 @@ per version, mode 0600, outside any repository. `ops/kek-restore.sh` sets
 each one as a Worker secret through stdin. Nothing else can replace a lost
 KEK.
 
+A ListObjectsV2 continuation token is signed with the active version
+(`VELMORA_KEK_ACTIVE`). A Worker accepts a token of any version it holds, so
+keep the earlier secrets after a rotation: a listing that began before it
+then goes on. A Worker cannot check a token of a version above its own
+active one. While a rotation, or its rollback, splits traffic between two
+Worker versions, a listing can still stop with `400 InvalidArgument`, and
+the client has to start it again.
+
 ## Naming a wasm frame
 
 The deployed wasm has no `name` section (bundle.sh drops it to keep the
