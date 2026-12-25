@@ -2709,7 +2709,7 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 
 1. Read the deployed settings. Choose among the versions they list, which take traffic already:
    - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
-   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy; the one with the longest age. When more than one is paused, take the paused one that also has the recorded age, if there is one: under the other, copies that are due become `released`, and `undo` no longer works for them. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
+   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy (of several, the one that also has the recorded age, if there is one: under the others, copies that are due become `released`, and `undo` no longer works for them); the one with the longest age. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
 2. Give it all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
 
    ```sh
