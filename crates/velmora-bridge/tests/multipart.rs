@@ -2486,6 +2486,36 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     }
 }
 
+/// Issue #412: `large` takes the completion that writes a segmented
+/// record and answers after its headers.
+#[tokio::test]
+async fn a_complete_of_a_part_whose_bytes_are_gone_publishes_nothing() {
+    for (large, refusal) in [(false, "400 InvalidPart"), (true, "200 InvalidPart")] {
+        let mut cfg = config("off");
+        cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+        cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+        let rig = Rig::with_config(cfg).await;
+        let id = rig.create("alpha", KEY).await;
+        let first = test_bytes(1, 5 * MIB);
+        let one = rig.part("alpha", KEY, &id, 1, &first).await;
+        let two = rig.part("alpha", KEY, &id, 2, b"two").await;
+        let sql = &rig.bridge.catalog.sql;
+        let lose = "UPDATE extents SET safety_state = 'deleted' WHERE id = \
+                    (SELECT extent_id FROM upload_parts WHERE part_number = 2)";
+        assert_ne!(sql.db.fixture_exec(lose, &[]).await.unwrap(), 0);
+
+        sql.simulate_large_upload.set(large);
+        let both = [(1, one.as_str()), (2, two.as_str())];
+        let refused = rig.complete("alpha", KEY, &id, &both).await;
+        assert_eq!(refused.outcome(), refusal, "{}", refused.body);
+        assert!(rig.object(&rig.alpha, KEY).await.is_none(), "{large}");
+
+        let whole = rig.complete("alpha", KEY, &id, &both[..1]).await;
+        assert_eq!(whole.outcome(), "200", "{}", whole.body);
+        assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == first);
+    }
+}
+
 #[tokio::test]
 async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
     let mut cfg = config("off");

@@ -1403,7 +1403,9 @@ fn place(
     let mut starts = Vec::with_capacity(parts.len());
     for part in parts {
         let rows = by_part.remove(&part.number)?;
-        if rows.first().map(|e| &e.id) != Some(&part.first) {
+        if rows.first().map(|e| &e.id) != Some(&part.first)
+            || rows.iter().any(|e| e.safety_state == SafetyState::Deleted)
+        {
             return None;
         }
         let start = offset;

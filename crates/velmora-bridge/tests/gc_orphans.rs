@@ -438,8 +438,7 @@ impl T {
             let limits = ReplayLimits::default();
             let mut step = self
                 .rig
-                .bridge
-                .replay_step_within(at, limits)
+                .in_replay(self.rig.bridge.replay_step_within(at, limits))
                 .await
                 .unwrap();
             cursor = step.next.take();
@@ -922,8 +921,8 @@ fn operator_abort(upload: &str, now: UnixMs) -> String {
     )
 }
 
-async fn replay_held_counts(t: &T) -> (u64, u64, Vec<String>) {
-    let mut body = json!({ "since_ms": 0 });
+async fn replay_held_counts(t: &T, since: i64) -> (u64, u64, Vec<String>) {
+    let mut body = json!({ "since_ms": since });
     let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());
     loop {
         let (status, report) = t.restore_call(&body).await;
@@ -972,10 +971,10 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
     t.time_travel("before");
     t.rig.bridge.safety.delete(&open[0]).await.unwrap();
     t.maintenance(Maintenance::Restore);
-    assert_eq!(replay_held_counts(&t).await, (6, 1, open.clone()));
+    assert_eq!(replay_held_counts(&t, 0).await, (6, 1, open.clone()));
 
     t.sql(&operator_abort(&o, t.now()));
-    assert_eq!(replay_held_counts(&t).await, (7, 0, Vec::new()));
+    assert_eq!(replay_held_counts(&t, 0).await, (7, 0, Vec::new()));
     let rows = "SELECT COUNT(*) FROM gc";
     let queued = t.count(rows);
     t.sql(&operator_abort(&o, t.now()));
@@ -985,13 +984,93 @@ async fn a_restore_from_before_a_collection_counts_the_collected_parts_apart() {
         "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) \
          SELECT bucket_id, 'b', 'g_0', 1 FROM uploads WHERE key = 'b'",
     );
-    let (dropped, missing, _) = replay_held_counts(&t).await;
+    let (dropped, missing, _) = replay_held_counts(&t, 0).await;
     assert_eq!((dropped, missing), (1, 6));
 
     t.maintenance(Maintenance::Off);
     let r = t.rig.send(t.complete_req("o", &o, &[(1, &etag)])).await;
     assert_eq!(r.status, 404, "{}", r.text());
     assert_eq!(r.values("Code"), ["NoSuchUpload"]);
+}
+
+/// Issue #412. The record of a failed Complete names the parts of an
+/// upload that is open at the restore point, and the key has an older
+/// object: the replay leaves the record unpublished and the parts staged.
+#[tokio::test(flavor = "current_thread")]
+async fn parts_collected_after_the_restore_point_are_missing_and_not_completed() {
+    let mut t = setup().await;
+    t.put("k", b"old").await;
+    let before = t.blobs();
+    let (k, first) = (t.create("k").await, pattern(1, 10_000));
+    let one = t.part("k", &k, 1, &first).await;
+    let parts = [(1, one.as_str())];
+    let lost: Vec<String> = t.blobs().difference(&before).cloned().collect();
+    assert_eq!(lost.len(), 3);
+    let (o, body) = (t.create("o").await, pattern(3, 10_000));
+    let intact = t.part("o", &o, 1, &body).await;
+    let point = t.now().0;
+    t.bookmark("point");
+
+    t.advance(HOUR);
+    t.complete_lost("k", &k, &parts).await;
+    t.abort("k", &k).await;
+    t.put("k", b"later").await;
+    t.advance(ORPHAN_GRACE_MS);
+    t.wake();
+    t.pass().await;
+    let left = t.blobs();
+    assert!(lost.iter().all(|blob| !left.contains(blob)));
+
+    t.time_travel("point");
+    t.maintenance(Maintenance::Restore);
+    let marked = "SELECT COUNT(*) FROM extents WHERE state = 'staged' AND safety_state = 'deleted'";
+    for since in [point, 0] {
+        let counts = replay_held_counts(&t, since).await;
+        assert_eq!(t.count(marked), 3);
+        assert_eq!(counts, (0, 3, lost.clone()), "{since}");
+    }
+    t.maintenance(Maintenance::Off);
+
+    let records = t.records();
+    t.rig.bridge.safety.fail_record_deletes.set(1000);
+    let r = t.rig.send(t.complete_req("k", &k, &parts)).await;
+    t.rig.bridge.safety.fail_record_deletes.set(0);
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(r.values("Code"), ["InvalidPart"]);
+    assert_eq!(t.records(), records);
+    assert_eq!(t.count(MARKS), 0);
+    assert!(t.get("k").await == b"later");
+
+    t.complete("o", &o, &[(1, &intact)]).await;
+    assert!(t.get("o").await == body);
+
+    assert_eq!(t.part("k", &k, 1, &first).await, one);
+    t.complete("k", &k, &parts).await;
+    assert!(t.get("k").await == first);
+}
+
+/// The same history on a key without an older object: the replay adopts
+/// the parts into the record's own generation, so no upload can.
+#[tokio::test(flavor = "current_thread")]
+async fn collected_parts_that_a_replay_published_are_not_completed() {
+    let mut t = setup().await;
+    let k = t.create("k").await;
+    let one = t.part("k", &k, 1, &pattern(1, 10_000)).await;
+    t.bookmark("point");
+    t.complete_lost("k", &k, &[(1, &one)]).await;
+    t.abort("k", &k).await;
+    t.put("k", b"later").await;
+    t.advance(ORPHAN_GRACE_MS);
+    t.wake();
+    t.pass().await;
+    assert_eq!(t.blobs().len(), 1);
+
+    t.time_travel("point");
+    t.replay_in_place().await;
+    let r = t.rig.send(t.complete_req("k", &k, &[(1, &one)])).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(r.values("Code"), ["InvalidPart"]);
+    assert!(t.get("k").await == b"later");
 }
 
 #[tokio::test(flavor = "current_thread")]

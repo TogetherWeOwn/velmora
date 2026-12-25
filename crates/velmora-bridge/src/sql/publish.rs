@@ -53,8 +53,16 @@ macro_rules! upload_source {
     };
 }
 
+// A Complete posts what it adopts from the pinned copy. A replay leaves a
+// part `deleted` when that copy is gone, also while its upload is open.
+macro_rules! has_copy {
+    () => {
+        " AND extents.safety_state <> 'deleted'"
+    };
+}
+
 /// A Complete adopts an extent only if a part of upload `?4` names it.
-const ADOPT_UPLOAD: &str = concat!(adopt!(placed!()), upload_source!());
+const ADOPT_UPLOAD: &str = concat!(adopt!(placed!()), upload_source!(), has_copy!());
 
 macro_rules! placed_pg {
     () => {
@@ -96,7 +104,9 @@ const ADOPT_UPLOAD_PG: &str = concat!(
       staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
       JOIN owned o ON o.extent_id = m.extent_id \
       CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
-        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL OFFSET 0) e \
+        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL",
+    has_copy!(),
+    " OFFSET 0) e \
       ORDER BY m.seq) \
       UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
       FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
@@ -123,15 +133,18 @@ macro_rules! placed_parts {
     };
 }
 
-const ADOPT_PARTS: &str = adopt!(placed_parts!(
-    "SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), \
+const ADOPT_PARTS: &str = concat!(
+    adopt!(placed_parts!(
+        "SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), \
             json_extract(value,'$[2]'), json_extract(value,'$[3]') FROM json_each(?2)"
-));
+    )),
+    has_copy!()
+);
 
 // Each lookup is constrained by a primary key or its prefix. Keep the
 // lateral queries separate so PostgreSQL cannot replace the bounded
 // probes with scans of the whole upload or extent catalogue per chunk.
-const ADOPT_PARTS_PG: &str = adopt_pg!(
+const ADOPT_PARTS_PG: &str = concat!(adopt_pg!(
     "WITH selected(number, first_id, seq, off) AS (SELECT (j->>0)::bigint, j->>1, \
                 (j->>2)::bigint, (j->>3)::bigint FROM jsonb_array_elements(?2::jsonb) j), \
      parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
@@ -145,7 +158,7 @@ const ADOPT_PARTS_PG: &str = adopt_pg!(
                p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
                   ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
            FROM pieces p CROSS JOIN LATERAL (SELECT plain_size FROM extents WHERE id = p.extent_id OFFSET 0) e) "
-);
+), has_copy!());
 
 pub(super) fn adopt_parts_in(
     dialect: Dialect,

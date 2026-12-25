@@ -207,6 +207,10 @@ impl ReplayCursor {
         }
     }
 
+    fn run(&self) -> UnixMs {
+        UnixMs(self.run_ms)
+    }
+
     pub fn follows(&self, progress: &RestoreProgress) -> bool {
         let reached = match &progress.reached {
             Some(mark) => mark.clone(),
@@ -296,7 +300,8 @@ pub struct ReplayReport {
     /// Of those, the ones whose pinned copy is gone: the catalogue is
     /// older than their release, and this replay did not reach their
     /// records. A replay from 0 repairs them. `held_missing` holds the
-    /// first extent ids of each call.
+    /// first extent ids of each call. The last call adds what no replay
+    /// repairs: the lost parts of open uploads ([`Catalog::lost_parts`]).
     pub held_missing_total: u32,
     pub held_missing: Vec<String>,
     /// Of those whose copy is gone, the parts that left their upload and
@@ -877,7 +882,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     safety_present,
                 });
             }
-            for extent in self.catalog.replay_extents(&bucket, &chunk, now).await? {
+            let run = cursor.run();
+            for extent in self
+                .catalog
+                .replay_extents(run, &bucket, &chunk, now)
+                .await?
+            {
                 let named = Layout::all().iter().any(|l| {
                     let name = l.article_key(&extent);
                     report.unreadable.contains(&name)
@@ -909,7 +919,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 };
                 match self
                     .catalog
-                    .replay_publish(&generation, &placements, now)
+                    .replay_publish(cursor.run(), &generation, &placements, now)
                     .await?
                 {
                     ReplayPublish::Published => report.published += 1,
@@ -919,11 +929,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         // on the key from now on sorts after the record,
                         // also if its data is found again.
                         self.catalog
-                            .raise_floor(
+                            .replay_floor(
+                                cursor.run(),
                                 &generation.bucket_id,
                                 &generation.key,
                                 &generation.id,
-                                true,
                             )
                             .await?;
                         report.damaged_unpublished.push(RecordRef {
@@ -990,7 +1000,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 let (bucket, id) = (BucketId::new(t.bucket_id), GenerationId::new(t.id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(&bucket, &t.key, &id, now)
+                    .replay_tombstone(cursor.run(), &bucket, &t.key, &id, now)
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1027,7 +1037,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             if !below {
                 match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
                     Ok(Some(change)) => {
-                        if self.catalog.replay_owner_change(&change).await? {
+                        if self
+                            .catalog
+                            .replay_owner_change(cursor.run(), &change)
+                            .await?
+                        {
                             report.owner_changes += 1;
                         }
                     }
@@ -1195,6 +1209,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         if ids.len() as u64 == u64::from(limit) {
             return Ok(Some(cursor));
         }
+        // A record whose generation was not published can have marked the
+        // parts of an open upload `deleted`: no page above holds those.
+        let (lost, parts) = self.catalog.lost_parts(HELD_MISSING_LISTED as u32).await?;
+        report.held_missing_total += lost;
+        let room = HELD_MISSING_LISTED - report.held_missing.len();
+        let parts = parts.iter().take(room).map(|id| id.as_str().to_owned());
+        report.held_missing.extend(parts);
         let (total, ids) = self.catalog.replay_damaged(DAMAGED_LISTED).await?;
         report.damaged_total = total;
         report.damaged = ids.iter().map(|id| id.as_str().to_owned()).collect();
