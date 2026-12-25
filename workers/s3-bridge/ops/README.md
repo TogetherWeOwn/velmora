@@ -109,8 +109,11 @@ Limits to know:
   copy) is assumed posted: the record is written before the first POST,
   so a replay cannot tell an extent that was fully posted from one whose
   posting never finished and whose pinned copy was then lost. Such an
-  extent is counted in `safety_missing`, not in `damaged`; a read of it
-  fails loudly.
+  extent is not in `damaged`; a read of it fails loudly. The last answer
+  of every replay counts all of them in `unchecked_total`, kept versions
+  and those of earlier replays included, and the replay script then ends
+  with status 4, never 0. `safety_missing` counts only the ones whose
+  records one call read: a zero there proves nothing.
 - An article plan record that does not open is listed under
   `unreadable` and its extent is restored without a plan.
 - A packed plan in the catalogue that cannot be read is replaced by the
@@ -617,14 +620,16 @@ older Worker cannot enforce it on a direct replay call.
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
         records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0: a `409` with
+        step 4 must end with exit status 0, or with 4 and every
+        unchecked extent accounted for (see step 4): a `409` with
         `tenant_conflicts`, or any damage, stops the procedure with
         maintenance on. One exception: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
         `held_missing_total`, `damaged_total` and `other_bucket_total`
         are 0 and the only list that is not empty is
         `damaged_unpublished`, go on after resolving
-        every entry as that list's notes say (above): the write was
+        every entry as that list's notes say (above), and every
+        unchecked extent as after status 4: the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
         writes left. Record each entry and its resolution. An entry
@@ -654,7 +659,16 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. Exit status 4 means that no damage was found,
+   but `unchecked_total` extents in service have no pinned copy, and a
+   replay cannot tell whether their articles were ever posted. A file
+   among them may be lost. Keep maintenance on until each of them has
+   been read back whole from Usenet; a GET that the cache answers proves
+   nothing. After most restores of records this is the usual end, because
+   a copy is released once its articles are verified. Running the replay
+   again, also from a later restore point, does not clear it. The same
+   holds after status 2 or 3 while `unchecked_total` is above 0: those
+   statuses take the place of 4, and the script still prints the number.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
@@ -4008,7 +4022,10 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
    again and replays from the restore point: the same calls, sums and
-   exit status as `catalog-replay.sh`. The log and `state.json` hold
+   exit status as `catalog-replay.sh`, except that it never ends with 4.
+   The drill reaches no Usenet provider, so it proves the catalogue only:
+   `replay_unchecked` in `state.json` is the number of extents it says
+   nothing about. The log and `state.json` hold
    counts only; the ids an answer lists (never a bucket or object name)
    go to `replay-evidence.jsonl` (see above). The
    restored branch has the source branch's (rotated) passwords, so the

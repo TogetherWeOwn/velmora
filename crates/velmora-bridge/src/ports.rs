@@ -2021,6 +2021,9 @@ pub trait Catalog {
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
+    /// The number of extents of live generations, kept versions too, whose
+    /// pinned copy is gone without evidence that their articles were read.
+    async fn replay_unchecked(&self) -> Result<u64>;
     /// Publishes the generation over the extents `replay_extents` left.
     /// A generation with an extent that has no copy anywhere is not
     /// published on a key that has an older generation.
