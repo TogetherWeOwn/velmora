@@ -53,7 +53,7 @@ use crate::config::{BridgeConfig, Maintenance};
 use velmora::media::HEADER_SIZE;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, DataKey, WrappedKey};
+use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
 use crate::ingress::{
     body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
     upload_part_lengths, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -1260,7 +1260,7 @@ async fn copy_streamed<C, B, N, J, K, T>(
     bucket: &Bucket,
     source: &CopySource,
     extent: &ExtentId,
-    bdk: DataKey,
+    bdk: crate::crypto::DataKey,
     observed: &mut RequestObservation,
 ) -> Outcome<Option<StoredPart>>
 where
@@ -1316,7 +1316,7 @@ async fn copy_whole<C, B, N, J, K, T>(
     bucket: &Bucket,
     source: CopySource,
     extent: &ExtentId,
-    bdk: &DataKey,
+    bdk: &crate::crypto::DataKey,
     observed: &mut RequestObservation,
 ) -> Outcome<StoredPart>
 where
