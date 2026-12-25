@@ -292,11 +292,11 @@ where
     if generation.extent_count > SINGLE_RECORD_EXTENTS {
         return Err(source_too_large());
     }
-    // Every extent, by the range of the whole object. An empty object's
-    // one empty extent begins at 0, where a range of one byte looks.
+    // Every extent, by a range that ends one past the object: an empty
+    // object, or an empty last part, has an extent that begins at the end.
     let extents = bridge
         .catalog
-        .extents_in(&generation.id, 0, generation.size.max(1))
+        .extents_in(&generation.id, 0, generation.size.saturating_add(1))
         .await
         .map_err(|e| noted(fault, e))?;
     if u32::try_from(extents.len()).ok() != Some(generation.extent_count) {
