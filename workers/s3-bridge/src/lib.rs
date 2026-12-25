@@ -748,6 +748,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
                     "dispatch: the catalogue is behind its rollback stamp; writes are refused until a replay has ended"
                 );
             }
+            if report.write_fence {
+                console_error!(
+                    "dispatch: the write fence stands; writes are refused until it is lifted"
+                );
+            }
             if report.stamp_failed {
                 console_error!("dispatch: the rollback stamp was not raised");
             }

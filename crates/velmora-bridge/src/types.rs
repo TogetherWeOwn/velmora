@@ -1725,6 +1725,7 @@ pub struct DispatchReport {
     pub redrive_failed: bool,
     pub evict_failed: bool,
     pub rolled_back: bool,
+    pub write_fence: bool,
     pub stamp_failed: bool,
     pub sweeps_enqueued: u32,
     pub sweep_failed: bool,

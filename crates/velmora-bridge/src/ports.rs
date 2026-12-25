@@ -1968,6 +1968,25 @@ pub trait Catalog {
         now: UnixMs,
         catalogue: &str,
     ) -> Result<bool>;
+    /// The mark of the write fence ([`crate::stamp`]), if one stands and
+    /// no replay was started since it was raised.
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        Ok(None)
+    }
+    /// Raises the write fence, under the lock that every other write
+    /// takes: each of them has committed before, or finds the fence.
+    /// Answers with its mark, which no fence before it had. `Lost` = a
+    /// fence stands, a rollback is recorded or a replay has not ended.
+    async fn raise_write_fence(&self, _now: UnixMs, _catalogue: &str) -> Result<Guard<UnixMs>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
+    /// Lifts the fence with this mark. `Applied` = this call took it
+    /// down, so it stood from its raise until now. `Lost` = it does not
+    /// stand, and nothing changed. A fence that was lifted before is
+    /// `Lost` too, whoever did it: a write can have committed since.
+    async fn lift_write_fence(&self, _mark: UnixMs) -> Result<Guard<()>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
     /// The replay with the mark `run`: its restore point and how far it
     /// has come. `None` = `run` is not the replay that was started last.
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>>;

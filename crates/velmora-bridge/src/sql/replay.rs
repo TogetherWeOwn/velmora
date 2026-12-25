@@ -19,9 +19,9 @@
 //! skip a manifest.
 
 use super::objects::{clear_floor, ms, opt, retire_live_in, text, uint};
-use super::uploads::int;
+use super::uploads::{guarded, int};
 use super::SqlCatalog;
-use crate::ports::{Sql, SqlLimits, SqlValue};
+use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::stamp::StampRow;
@@ -630,6 +630,62 @@ pub(super) async fn restore_pending<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
         Some([SqlValue::Int(n)]) => Ok(*n != 0),
         _ => Err(BridgeError::Sql("row decode: restore state".into())),
     }
+}
+
+pub(super) async fn write_fence<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UnixMs>> {
+    let rows = c.sql.query(READ_WRITE_FENCE, &[]).await?;
+    fence_mark(&rows)
+}
+
+fn fence_mark(rows: &[crate::ports::Row]) -> Result<Option<UnixMs>> {
+    match rows.first().map(Vec::as_slice) {
+        None => Ok(None),
+        Some([SqlValue::Int(mark)]) => Ok(Some(UnixMs(*mark))),
+        Some(_) => Err(BridgeError::Sql("row decode: write fence".into())),
+    }
+}
+
+pub(super) async fn raise_write_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+    now: UnixMs,
+    catalogue: &str,
+) -> Result<Guard<UnixMs>> {
+    let last = fence_mark(&c.sql.query(LAST_WRITE_FENCE, &[]).await?)?;
+    let mark = last.map_or(now.0, |last| now.0.max(last.0.abs().saturating_add(1)));
+    let raised = guarded(
+        c,
+        vec![
+            guard_no_replay(),
+            (GUARD_NEW_WRITE_FENCE, vec![SqlValue::Int(mark)]),
+            (MARK_WRITE_FENCE, vec![SqlValue::Int(mark), text(catalogue)]),
+            (RECORD_WRITE_FENCE, vec![SqlValue::Int(mark)]),
+        ],
+    )
+    .await?;
+    Ok(match raised {
+        Guard::Applied(()) => Guard::Applied(UnixMs(mark)),
+        Guard::Lost => Guard::Lost,
+    })
+}
+
+/// `Applied` only for the call whose own batch takes the fence down. The
+/// catalogue does not say who lifted a fence that is down, or when, and
+/// a write can have committed since. So a call that comes second is
+/// `Lost`, also when it is the first one sent again.
+pub(super) async fn lift_write_fence<S: Sql>(c: &SqlCatalog<S>, mark: UnixMs) -> Result<Guard<()>> {
+    // No fence has such a mark, and not all of them can be bound.
+    if !(1..=MAX_SQL_INT).contains(&mark.0) {
+        return Ok(Guard::Lost);
+    }
+    guarded(
+        c,
+        vec![
+            (GUARD_WRITE_FENCE, vec![ms(mark)]),
+            (CLEAR_WRITE_FENCE, Vec::new()),
+            (RETIRE_WRITE_FENCE, Vec::new()),
+        ],
+    )
+    .await
 }
 
 pub(super) async fn capture_quota_replay_fence<S: Sql>(
@@ -1332,6 +1388,48 @@ const GUARD_NO_REPLAY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
            OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
 
+/// The write fence ([`crate::stamp`]) is the mark of a rollback, so that
+/// [`GUARD_NO_REPLAY`] refuses under it, also in a Worker that knows no
+/// fence. The same value in `meta` says that a fence and not a rollback
+/// set it.
+macro_rules! write_fence {
+    ($and:literal) => {
+        concat!(
+            "SELECT s.rolled_back_at FROM rollback_stamp s \
+               JOIN meta m ON m.k = 'write_fence' AND m.v = s.rolled_back_at \
+              WHERE s.id = 1 AND NOT EXISTS \
+                (SELECT 1 FROM restore_state WHERE state <> 'complete')",
+            $and
+        )
+    };
+}
+const READ_WRITE_FENCE: &str = write_fence!("");
+
+const GUARD_WRITE_FENCE: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (",
+    write_fence!(" AND s.rolled_back_at = ?1"),
+    ")"
+);
+
+const LAST_WRITE_FENCE: &str = "SELECT v FROM meta WHERE k = 'write_fence'";
+
+const GUARD_NEW_WRITE_FENCE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
+           (SELECT 1 FROM meta WHERE k = 'write_fence' AND abs(v) >= ?1)";
+
+const MARK_WRITE_FENCE: &str =
+    "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+                     VALUES (1, 0, ?2, ?1) \
+                     ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at";
+
+const RECORD_WRITE_FENCE: &str = "INSERT INTO meta(k, v) VALUES ('write_fence', ?1) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+
+const CLEAR_WRITE_FENCE: &str = "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1";
+
+/// The mark of a lifted fence stays, below zero: the next one is above
+/// it, and no rollback recorded later is taken for this fence.
+const RETIRE_WRITE_FENCE: &str = "UPDATE meta SET v = -v WHERE k = 'write_fence'";
+
 const REPLAY_PROGRESS: &str =
     "SELECT since_ms, reached_phase, reached_after, reached_extent, state = 'complete' \
              FROM restore_state WHERE id = 1 AND started_at = ?1";
@@ -1452,6 +1550,14 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (MARK_ROLLBACK.to_owned(), vec![I, I]),
         (REPLAY_ACTIVE.to_owned(), vec![]),
         (GUARD_NO_REPLAY.to_owned(), vec![]),
+        (READ_WRITE_FENCE.to_owned(), vec![]),
+        (GUARD_WRITE_FENCE.to_owned(), vec![I]),
+        (LAST_WRITE_FENCE.to_owned(), vec![]),
+        (GUARD_NEW_WRITE_FENCE.to_owned(), vec![I]),
+        (MARK_WRITE_FENCE.to_owned(), vec![I, T]),
+        (RECORD_WRITE_FENCE.to_owned(), vec![I]),
+        (CLEAR_WRITE_FENCE.to_owned(), vec![]),
+        (RETIRE_WRITE_FENCE.to_owned(), vec![]),
         (REPLAY_PROGRESS.to_owned(), vec![I]),
         (ADVANCE_REPLAY_PROGRESS.to_owned(), vec![I, I, T, I]),
         (COUNT_REPLAY_EXTENTS.to_owned(), vec![T]),

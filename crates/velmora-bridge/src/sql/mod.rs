@@ -1305,6 +1305,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        replay::write_fence(self).await
+    }
+    async fn raise_write_fence(&self, now: UnixMs, catalogue: &str) -> Result<Guard<UnixMs>> {
+        replay::raise_write_fence(self, now, catalogue).await
+    }
+    async fn lift_write_fence(&self, mark: UnixMs) -> Result<Guard<()>> {
+        replay::lift_write_fence(self, mark).await
+    }
 
     async fn capture_quota_replay_fence(
         &self,
@@ -1903,7 +1912,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 427, "background inventory entry count");
+        assert_eq!(statements.len(), 435, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
