@@ -9,7 +9,10 @@ use postgres_native_tls::MakeTlsConnector;
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Handle, Id, Runtime};
 use tokio::task::JoinHandle;
-use tokio_postgres::{config::SslMode, Client, Config, NoTls};
+use tokio_postgres::{
+    config::{Host, SslMode},
+    Client, Config, NoTls,
+};
 
 use crate::pg::{PgConfig, PgConnect, PgConnection, PgSql, ProbeOutcome, WriteTx};
 use crate::ports::{Row, Sql, SqlValue};
@@ -132,6 +135,9 @@ static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 pub const URL_VAR: &str = "VELMORA_TEST_PG_URL";
 
+/// Optional: the server of [`URL_VAR`] by its Unix socket, which answers sooner.
+pub const SOCKET_URL_VAR: &str = "VELMORA_TEST_PG_SOCKET_URL";
+
 pub const WRITE_TX_VAR: &str = "VELMORA_TEST_PG_WRITE_TX";
 
 pub const DIFFERENTIAL_VAR: &str = "VELMORA_TEST_PG_DIFFERENTIAL";
@@ -160,12 +166,17 @@ fn pg_error(context: &str, error: tokio_postgres::Error) -> BridgeError {
 fn prepare_config(config: &Config) -> Result<Config> {
     let mut config = config.clone();
     if config.get_ssl_mode() == SslMode::Disable {
-        let loopback = matches!(config.get_hosts(),
-            [tokio_postgres::config::Host::Tcp(host)]
-                if host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-        if !loopback || !config.get_hostaddrs().is_empty() {
+        let local = match config.get_hosts() {
+            [Host::Tcp(host)] => host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            [Host::Unix(_)] => true,
+            _ => false,
+        };
+        if !local || !config.get_hostaddrs().is_empty() {
             return Err(BridgeError::Sql(
-                "pg testkit: cleartext requires a single numeric loopback host without hostaddr"
+                "pg testkit: cleartext requires a single numeric loopback host or socket directory \
+                 without hostaddr"
                     .into(),
             ));
         }
@@ -363,11 +374,15 @@ impl TestPostgres {
     fn through(last: &str, armed: bool, _record: bool, catalog_write_tx: WriteTx) -> Result<Self> {
         let script = schema_script(last)?;
         let fixture_write_tx = write_tx();
-        let url = std::env::var(URL_VAR)
-            .map_err(|_| BridgeError::Sql(format!("pg testkit: {URL_VAR} must be UTF-8")))?;
+        let var = match std::env::var_os(SOCKET_URL_VAR) {
+            Some(_) => SOCKET_URL_VAR,
+            None => URL_VAR,
+        };
+        let url = std::env::var(var)
+            .map_err(|_| BridgeError::Sql(format!("pg testkit: {var} must be UTF-8")))?;
         let base: Config = url
             .parse()
-            .map_err(|_| BridgeError::Sql(format!("pg testkit: invalid {URL_VAR}")))?;
+            .map_err(|_| BridgeError::Sql(format!("pg testkit: invalid {var}")))?;
         let serial = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -698,15 +713,23 @@ mod tests {
     }
 
     #[test]
-    fn cleartext_requires_a_single_numeric_loopback_without_hostaddr() {
+    fn cleartext_requires_a_single_local_host_without_hostaddr() {
         for input in [
             "host=192.0.2.1 sslmode=disable",
             "host=localhost sslmode=disable",
             "host=127.0.0.1,127.0.0.2 sslmode=disable",
             "host=127.0.0.1 hostaddr=127.0.0.1 sslmode=disable",
+            "host=/run/postgresql,192.0.2.1 sslmode=disable",
         ] {
             let config = input.parse::<Config>().unwrap();
             assert!(prepare_config(&config).is_err(), "accepted {input}");
+        }
+        for input in [
+            "host=127.0.0.1 sslmode=disable",
+            "host=/run/postgresql sslmode=disable",
+        ] {
+            let config = input.parse::<Config>().unwrap();
+            assert!(prepare_config(&config).is_ok(), "refused {input}");
         }
     }
 
