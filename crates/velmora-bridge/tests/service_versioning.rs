@@ -1027,6 +1027,12 @@ fn enable_before_newest_id(rig: &Rig, bucket: &Bucket) {
     enable_before(rig, bucket, "UNION ALL SELECT max(id) FROM generations");
 }
 
+/// A DeleteObject without a condition reads the newest id with the status,
+/// so the change has to land before its first write.
+fn enable_before_tombstone(rig: &Rig, bucket: &Bucket) {
+    enable_before(rig, bucket, "INSERT INTO key_floors");
+}
+
 fn enable_before(rig: &Rig, bucket: &Bucket, read: &'static str) {
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         read,
@@ -1313,7 +1319,7 @@ async fn a_refused_unversioned_delete_keeps_its_record() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     let resp = delete(&rig, &signer, "k", &[]).await;
     assert_eq!(resp.code(), "SlowDown");
     assert_eq!(rig.count("bucket_versioning"), 1);
@@ -1400,7 +1406,7 @@ async fn replaying_the_same_records_twice_lists_the_same() {
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
     put(&rig, &signer, "j", b"jay").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     assert_eq!(delete(&rig, &signer, "k", &[]).await.code(), "SlowDown");
     let j_marker = delete(&rig, &signer, "j", &[]).await;
     j_marker.expect(204);
