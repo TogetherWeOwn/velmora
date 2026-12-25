@@ -64,14 +64,15 @@ pub enum MultipartChecksum {
     None,
     Full(ChecksumAlgorithm),
     CompositeSha256,
-    OptionalCompositeSha256,
+    /// A part may name a checksum, of any algorithm.
+    Optional,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartEvidence {
     pub number: u16,
     pub etag: String,
-    pub checksum: Option<Vec<u8>>,
+    pub checksum: Option<(ChecksumAlgorithm, Vec<u8>)>,
 }
 
 // Provenance: carved from TogetherWeOwn/qerith at commit fc09396c,

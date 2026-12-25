@@ -219,6 +219,7 @@ impl Fx {
             etag: "\"p\"".into(),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         assert_eq!(
             self.cat

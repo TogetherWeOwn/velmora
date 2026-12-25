@@ -1790,6 +1790,7 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         etag: "\"e\"".into(),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     };
     let lease = Lease {
         extent: extent.id.clone(),

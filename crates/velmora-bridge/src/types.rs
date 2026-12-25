@@ -13,6 +13,7 @@ use core::fmt;
 
 use futures_util::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
+use velmora_s3_proto::ChecksumAlgorithm;
 use zeroize::Zeroize;
 
 pub type Result<T> = core::result::Result<T, BridgeError>;
@@ -1022,6 +1023,9 @@ pub struct UploadPartRow {
     pub etag: String,
     /// Base64 SHA-256, present only when validated against the upload body.
     pub checksum_sha256: Option<String>,
+    /// The checksum of another algorithm the upload body was validated
+    /// against. Only CompleteMultipartUpload compares it.
+    pub checksum_other: Option<(ChecksumAlgorithm, String)>,
     pub uploaded_at: UnixMs,
 }
 
