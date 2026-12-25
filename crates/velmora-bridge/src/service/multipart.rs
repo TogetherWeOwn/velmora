@@ -43,7 +43,7 @@ use velmora_s3_proto::mutation::{
     UploadMetadata,
 };
 use velmora_s3_proto::{
-    verify, Authority, ChecksumAlgorithm, Credential, DecodedUpload, ErrorCode, Headers, Limits,
+    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits,
     PartUploadValidator, Policy, StoredChecksum, Target, UploadValidator, VerifiedRequest,
 };
 use zeroize::Zeroizing;
@@ -759,9 +759,15 @@ struct StoredPart {
     checksum_sha256: Option<String>,
 }
 
-fn validated_sha256(decoded: &DecodedUpload, enabled: bool) -> Option<String> {
-    let (algorithm, value) = decoded.checksum()?;
-    (enabled && *algorithm == ChecksumAlgorithm::Sha256).then(|| value.clone())
+type PartChecksum = (ChecksumAlgorithm, String);
+
+/// The part's validated checksum, as SHA-256 or as that of another
+/// algorithm.
+fn split_checksum(checksum: Option<PartChecksum>) -> (Option<String>, Option<PartChecksum>) {
+    match checksum {
+        Some((ChecksumAlgorithm::Sha256, value)) => (Some(value), None),
+        other => (None, other),
+    }
 }
 
 fn upload_part_response(part: UploadPartRow) -> S3Response {
@@ -827,6 +833,7 @@ where
             &a.bucket.bdk_wrapped,
         )
     };
+    let mut checksum_other = None;
     let stored = if copy {
         // Plaintext and ciphertext live together while sealing: the
         // charge covers both and is held until the ciphertext has been
@@ -892,6 +899,11 @@ where
         )
         .await?;
         drop(charge);
+        let checksum = decoded
+            .checksum()
+            .filter(|_| bridge.catalog.multipart_sha256_enabled());
+        let (checksum_sha256, other) = split_checksum(checksum.cloned());
+        checksum_other = other;
         StoredPart {
             plain_size: decoded.length(),
             cipher_size: sealed.cipher_size,
@@ -900,7 +912,7 @@ where
             plain_md5: *decoded.md5(),
             plain_sha256: *decoded.sha256(),
             cipher_sha256: sealed.cipher_sha256,
-            checksum_sha256: validated_sha256(&decoded, bridge.catalog.multipart_sha256_enabled()),
+            checksum_sha256,
         }
     };
     let declared = stored.plain_size;
@@ -937,6 +949,7 @@ where
         size: declared,
         etag,
         checksum_sha256: stored.checksum_sha256,
+        checksum_other,
         uploaded_at: now,
     };
     match bridge
@@ -1058,7 +1071,7 @@ where
     let StoredPartSlices {
         slices,
         md5,
-        checksum_sha256,
+        checksum,
     } = match store_part_slices(sink, body, lengths, charge, validator).await {
         Ok(stored) => stored,
         Err(e) => {
@@ -1114,13 +1127,16 @@ where
         give_up().await;
         return Err(Fail::Internal);
     };
+    let (checksum_sha256, checksum_other) =
+        split_checksum(checksum.filter(|_| bridge.catalog.multipart_sha256_enabled()));
     let part = UploadPartRow {
         upload_id: target.id.clone(),
         part_number: number,
         extent_id: first.clone(),
         size: lengths.decoded,
         etag,
-        checksum_sha256: checksum_sha256.filter(|_| bridge.catalog.multipart_sha256_enabled()),
+        checksum_sha256,
+        checksum_other,
         uploaded_at: now,
     };
     // A write this old stops here. The sweep takes `open` rows only
@@ -1284,9 +1300,18 @@ fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
             h.update(part.number.to_be_bytes());
             h.update((etag.len() as u64).to_be_bytes());
             h.update(etag);
-            h.update([u8::from(part.checksum.is_some())]);
-            if let Some(checksum) = &part.checksum {
-                h.update(checksum);
+            match &part.checksum {
+                None => h.update([0]),
+                Some((ChecksumAlgorithm::Sha256, checksum)) => {
+                    h.update([1]);
+                    h.update(checksum);
+                }
+                Some((algorithm, checksum)) => {
+                    h.update([2]);
+                    h.update(algorithm.name());
+                    h.update([0]);
+                    h.update(checksum);
+                }
             }
         }
         return h.finalize().into();
@@ -1299,6 +1324,10 @@ fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
         h.update(b"\n");
     }
     h.finalize().into()
+}
+
+fn names_sha256(part: &PartEvidence) -> bool {
+    matches!(part.checksum, Some((ChecksumAlgorithm::Sha256, _)))
 }
 
 struct ListedPart {
@@ -1332,8 +1361,13 @@ fn plan(
         if bare_etag(&want.etag) != bare_etag(&have.etag) {
             return Err(ErrorCode::InvalidPart.into());
         }
-        if let Some(checksum) = &want.checksum {
-            if have.checksum_sha256.as_deref() != Some(STANDARD.encode(checksum).as_str()) {
+        if let Some((algorithm, checksum)) = &want.checksum {
+            let validated = match (algorithm, &have.checksum_other) {
+                (ChecksumAlgorithm::Sha256, _) => have.checksum_sha256.as_ref(),
+                (want, Some((have, value))) if want == have => Some(value),
+                _ => None,
+            };
+            if validated != Some(&STANDARD.encode(checksum)) {
                 return Err(ErrorCode::InvalidPart.into());
             }
         }
@@ -1351,8 +1385,7 @@ fn plan(
         return Err(ErrorCode::EntityTooSmall.into());
     }
     let etag = format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), listed.len());
-    let requires_composite =
-        requires_composite || listed.iter().any(|part| part.checksum.is_some());
+    let requires_composite = requires_composite || listed.iter().any(names_sha256);
     let consecutive = listed
         .iter()
         .enumerate()
@@ -1650,7 +1683,7 @@ where
         &a.policy,
         MAX_PARTS,
         if sha256_enabled {
-            MultipartChecksum::OptionalCompositeSha256
+            MultipartChecksum::Optional
         } else {
             MultipartChecksum::None
         },
@@ -1693,7 +1726,7 @@ where
         None
     };
     let sha256_response = checksum_type.is_some()
-        || listed.iter().any(|part| part.checksum.is_some())
+        || listed.iter().any(names_sha256)
         || initial.as_ref().is_some_and(|(upload, parts)| {
             upload.sha256_composite
                 || upload.result_checksum_json.is_some()

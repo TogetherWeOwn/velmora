@@ -8,7 +8,7 @@ use std::rc::Rc;
 use futures_util::{stream, StreamExt};
 use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use velmora::rng::FillRandom;
-use velmora_s3_proto::{PartUploadValidator, UploadSha256};
+use velmora_s3_proto::{ChecksumAlgorithm, PartUploadValidator, UploadSha256};
 
 use super::slices::{SliceError, SliceSink};
 use crate::crypto::{ExtentSealer, SealedStream};
@@ -30,7 +30,7 @@ pub(super) struct StoredPartSlice {
 pub(super) struct StoredPartSlices {
     pub(super) slices: Vec<StoredPartSlice>,
     pub(super) md5: [u8; 16],
-    pub(super) checksum_sha256: Option<String>,
+    pub(super) checksum: Option<(ChecksumAlgorithm, String)>,
 }
 
 struct PartBody {
@@ -252,11 +252,11 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
     if !input.plain.is_empty() {
         return Err(SliceError::Internal);
     }
-    let (md5, checksum_sha256) = input.validator.finish_with_sha256()?;
+    let (md5, checksum) = input.validator.finish_with_checksum()?;
     Ok(StoredPartSlices {
         slices: stored,
         md5,
-        checksum_sha256,
+        checksum,
     })
 }
 

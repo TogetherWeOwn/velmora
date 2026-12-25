@@ -162,6 +162,7 @@ impl Fx {
             etag: format!("\"etag-{number}-{}\"", e.id),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let g = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         (e.id, g)
@@ -344,6 +345,21 @@ async fn part_checksum_is_tied_to_the_extent_across_an_old_worker_replacement() 
     let (_, parts) = fx.read(&t).await;
     assert_eq!(parts[0].extent_id, replacement);
     assert_eq!(parts[0].checksum_sha256, None);
+
+    // Another algorithm's evidence names it first, where a Worker that
+    // knows only SHA-256 looks for the extent.
+    let crc = "CRC64NVME";
+    for (extent, expected) in [(&old, None), (&replacement, Some("AAAAAAAAAAA="))] {
+        let evidence = text(&format!("{crc}:{extent}:AAAAAAAAAAA="));
+        fx.run(set_evidence, &[evidence, text(id.as_str())]).await;
+        let (_, parts) = fx.read(&t).await;
+        assert_eq!(parts[0].checksum_sha256, None);
+        let other = parts[0].checksum_other.as_ref();
+        assert_eq!(
+            other.map(|(algorithm, sum)| (algorithm.name(), sum.as_str())),
+            expected.map(|sum| (crc, sum))
+        );
+    }
 }
 
 #[tokio::test]
@@ -360,6 +376,7 @@ async fn upload_part_refuses_a_mismatched_extent() {
         etag: "\"e\"".into(),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     };
     assert!(matches!(
         fx.cat.put_upload_part(&t, &part, &e, T0).await,
@@ -396,6 +413,7 @@ async fn wrong_target_is_unknown(
         etag: "\"e\"".into(),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     };
     assert_eq!(
         fx.cat.put_upload_part(&wrong, &part, &e, T0).await.unwrap(),
@@ -1344,6 +1362,7 @@ fn sliced_row(t: &UploadTarget<'_>, number: u16, extents: &[ExtentRow]) -> Uploa
         etag: format!("\"etag-{number}\""),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     }
 }
 

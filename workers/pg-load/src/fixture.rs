@@ -264,6 +264,7 @@ impl Row {
             size: 1,
             etag: ETAG.into(),
             checksum_sha256: None,
+            checksum_other: None,
             uploaded_at: self.now,
         }
     }
