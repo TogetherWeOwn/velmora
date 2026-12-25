@@ -842,6 +842,7 @@ async fn without_the_replay_marker_an_earlier_claim_can_leave_a_damaged_object()
     assert_eq!(extents[0].id, extent_id);
     assert_eq!(extents[0].safety_state, SafetyState::Deleted);
     assert_eq!(c.replay_damaged(10).await.unwrap(), (1, vec![gen.id]));
+    assert_eq!(c.replay_unchecked().await.unwrap(), 1);
 }
 
 #[tokio::test]
