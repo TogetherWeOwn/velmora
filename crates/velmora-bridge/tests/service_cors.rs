@@ -257,6 +257,44 @@ async fn bucket_cors_roundtrips_and_applies_to_preflight_and_actual_responses() 
     );
 }
 
+/// A script of the page gets to see the generation only through the rule.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rule_exposes_the_generation_of_get_and_head() {
+    let rig = cors_rig();
+    let (_, signer) = rig.standard(&BUCKET[1..]).await;
+    let object = "/cors-test/file";
+    rig.call(&signer, Method::Put, object, &[], &[], b"data")
+        .await
+        .expect(200);
+    for exposed in ["ETag", "ETag, x-kofra-generation"] {
+        let names: String = exposed
+            .split(", ")
+            .map(|name| format!("<ExposeHeader>{name}</ExposeHeader>"))
+            .collect();
+        let doc = format!(
+            "<CORSConfiguration><CORSRule><AllowedOrigin>{ORIGIN}</AllowedOrigin>\
+             <AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod>\
+             {names}</CORSRule></CORSConfiguration>"
+        );
+        put_config(&rig, &signer, doc.as_bytes()).await.expect(200);
+        rig.bridge.clock.advance_ms(120_000);
+        for method in [Method::Get, Method::Head] {
+            let asked = rig
+                .send(preflight(object, ORIGIN, method.as_str(), ""))
+                .await;
+            let origin = [("origin", ORIGIN)];
+            let read = rig
+                .call(&signer, method.clone(), object, &[], &origin, b"")
+                .await;
+            for answer in [&asked, &read] {
+                let listed = answer.expect(200).header("access-control-expose-headers");
+                assert_eq!(listed, Some(exposed), "{method:?}");
+            }
+            assert!(read.header("x-kofra-generation").is_some(), "{method:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn preflight_ignores_object_existence_and_presigned_reads_still_verify() {
     const PRESENT: &str = "/cors-test/present";

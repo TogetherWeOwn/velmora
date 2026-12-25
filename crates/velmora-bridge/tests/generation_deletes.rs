@@ -48,7 +48,7 @@ async fn remove(rig: &Rig, signer: &Signer, bucket: &str, key: &str) {
 
 async fn generation(rig: &Rig, signer: &Signer, bucket: &str, key: &str) -> String {
     let head = rig.head(signer, bucket, key).await;
-    let name = head.expect(200).header("x-velmora-generation");
+    let name = head.expect(200).header("x-kofra-generation");
     name.expect("a HEAD names its generation").to_owned()
 }
 
@@ -263,29 +263,37 @@ async fn a_read_names_the_generation_it_answers_for() {
         let name = generation(&rig, &signer, BUCKET, "k").await;
         assert!(is_live(&rig, &name), "change {change}");
         let etag = md5_etag(&small(1));
-        for (headers, status) in [
-            (vec![], 200),
-            (vec![("range", "bytes=0-9")], 206),
-            (vec![("if-none-match", etag.as_str())], 304),
+        for (method, headers, status) in [
+            (Method::Get, vec![], 200),
+            (Method::Head, vec![], 200),
+            (Method::Get, vec![("range", "bytes=0-9")], 206),
+            (Method::Head, vec![("range", "bytes=0-9")], 206),
+            (Method::Get, vec![("if-none-match", etag.as_str())], 304),
+            (Method::Head, vec![("if-none-match", etag.as_str())], 304),
         ] {
+            let what = format!("{method:?} {status} after {change}");
             let path = path(BUCKET, "k");
-            let read = rig
-                .call(&signer, Method::Get, &path, &[], &headers, b"")
-                .await;
-            let named = read.expect(status).header("x-velmora-generation");
-            assert_eq!(named, Some(name.as_str()), "{status} after {change}");
-            assert_eq!(read.header("etag"), Some(etag.as_str()));
+            let read = rig.call(&signer, method, &path, &[], &headers, b"").await;
+            let named = read.expect(status).header("x-kofra-generation");
+            assert_eq!(named, Some(name.as_str()), "{what}");
+            assert_eq!(read.header("etag"), Some(etag.as_str()), "{what}");
+            // Once, and under no name of ours.
+            let with_id = read.headers.iter().filter(|(_, v)| v.contains(&name));
+            assert_eq!(with_id.count(), 1, "{what}");
+            for (header, _) in &read.headers {
+                assert!(!header.contains("velmora"), "{what}: {header}");
+            }
         }
         assert!(!seen.contains(&name), "change {change} kept the generation");
         seen.push(name);
     }
     let gone = get(&rig, &signer, "none").await;
-    assert_eq!(gone.expect(404).header("x-velmora-generation"), None);
+    assert_eq!(gone.expect(404).header("x-kofra-generation"), None);
 
     // Where no delete can be held to it, no generation is offered.
     rig.bridge.catalog.sql.no_versioning.set(true);
     let read = get(&rig, &signer, "k").await;
-    assert_eq!(read.expect(200).header("x-velmora-generation"), None);
+    assert_eq!(read.expect(200).header("x-kofra-generation"), None);
 }
 
 #[tokio::test(flavor = "current_thread")]

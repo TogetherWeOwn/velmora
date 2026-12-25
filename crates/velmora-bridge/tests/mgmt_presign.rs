@@ -655,7 +655,7 @@ async fn a_presigned_move_deletes_its_source_only_while_the_copy_stands() {
             .await
             .expect(200);
         let read = redeem(&rig, &link(&issue(&rig, TENANT, &files, "a").await)).await;
-        let generation = read.expect(200).header("x-velmora-generation").unwrap();
+        let generation = read.expect(200).header("x-kofra-generation").unwrap();
 
         let fields = json!({"op": "CreateMultipart", "key": "b"});
         let create = write(&archive, fields).await;
