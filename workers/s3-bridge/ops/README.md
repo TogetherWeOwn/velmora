@@ -656,7 +656,10 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. This replay settles deletes that were under way
+   and writes that to the safety bucket. A Worker with
+   `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
+   drills, so remove the variable for a restore.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
@@ -1004,7 +1007,7 @@ While the fence stands every write answers `503`, and a job that starts then pos
 
 One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
 
-*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
+*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It ends no held record either ("Held records", under Bucket versioning), except one it is writing at that moment. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
 
 - It got no answer or a `5xx`, also when it was sent again and the second one was answered. `ops/catalog-replay.sh` sends such a call again by itself. It prints `sent again` and ends with status `3`, or with `1` when it gives up.
 - The script, or another caller, was stopped before the answer came.
@@ -1157,6 +1160,36 @@ the code real data relies on. Never roll back past the floor:
   good (see the rollback hazard under Bucket versioning). Fix forward,
   or roll back with writes refused. The deploy that turns it on rolls
   back to a release with versioning, which is safe.
+- **Once a delete of a `Generation` has been served** (from then on a
+  held record can exist; see "Held records" under Bucket versioning): to
+  a version from before held records only with `GC_MODE = "off"` in the
+  version that is rolled back to, and never to replay with it.
+  - Its disposable GC does not know that a delete can still lack its
+    tombstone, and takes the bytes in its next run after such a delete. The
+    next replay then brings the object back and every GET of it fails. The CI
+    auto-rollback does not check this. Production has `GC_MODE = "off"`
+    today, so do not turn it on in the deploy that first brings held
+    records, or in any deploy that could roll back past them.
+  - Its replay reports held records as `unreadable` and ends none, so a
+    request that still runs can store its tombstone after that replay.
+
+  These rows are the deletes that still lack their tombstone:
+
+  ```
+  SELECT count(*) FROM generations g
+  JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
+  WHERE g.state = 'deleted' AND g.deleted_by IS NOT NULL
+    AND f.unpublished <> 0;
+  ```
+
+  The same request sent again settles a row, and so does any later write
+  or delete of its key that is acknowledged. The count can include keys
+  marked by another write that failed. Only at 0, with writes refused
+  since before the count, can the older version run with
+  `GC_MODE = "disposable"`.
+- **While a write fence stands** ("The write fence"): not to a version
+  from before it. That version refuses every write, as it should, but has
+  no call to lift the fence. Lift it first. A lifted fence is no hindrance.
 
 Above the floor a rollback is still not free:
 
@@ -1637,6 +1670,15 @@ npx wrangler d1 execute <db> --remote --command \
   "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
 ```
 
+A delete of a `Generation` (DeleteObjects) that ended after its batch and
+before its tombstone was stored leaves the same mark. The object is
+deleted in the catalogue, its record is only held, and a rebuild brings
+the object back. So its bytes stay while the key is marked:
+`GC_MODE=full` stops at any marked key, and `GC_MODE=disposable` passes
+over the extents of every deleted object of a marked key and looks at
+them again an hour later. The client's same request sent again ends
+this, and so does settling the key as below.
+
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
 has no object). The parts of that key's upload go with the pass after
@@ -1879,7 +1921,8 @@ batch, as any delete does. A delete with `versionId` stores no record.
 **Refused deletes.** A delete reads the bucket's status before its
 batch. When versioning is configured in between, the unversioned batch
 is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
-key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+key, a conditional DeleteObject `501`, a key of DeleteObjects with an
+`ETag` `NotImplemented`) and deletes nothing. A retry of
 a plain delete leaves a marker; a retry of a conditional delete gets
 `501` again, as every conditional delete on a bucket with versioning
 configured does. Residual: a delete that was refused or lost keeps its
@@ -1892,6 +1935,20 @@ restores the object. While the bucket is `Suspended`, the replay puts
 a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
+A key of DeleteObjects with a `Generation` has no such residual: it is
+answered `NotImplemented`, and what it can leave is a held record.
+
+**Held records.** Under `m/del/` there are also records of version 2, from
+deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
+generation"). They delete nothing. A restore's replay ends each one it
+meets, as a tombstone or as void, so it writes to the safety bucket. Only
+the catalogue that will be in service may decide that. A replay into any
+other catalogue on the same bucket has to run with
+`SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
+records as they are, counts them (`undecided_deletes`) and never opens its
+catalogue for writes. Do not replay with a Worker from before held
+records (see "Rollback floor"). The default margin of one hour before the
+restore point covers every request that can still run.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are
@@ -2370,6 +2427,15 @@ The catalogue keeps the place the replay has come to. A cursor that is
 ahead of it (a later phase, a later record, another restore point)
 answers 400, so no part of the records can be left out; a cursor that
 is behind repeats a step, which changes nothing.
+
+It also keeps what the replay was started as. A replay of a drill
+(`read_only`) steps over held records, so nothing but a drill goes on from
+its cursors, and a drill goes on from no cursor of a restore: both answer
+409, whatever the request and the Worker's variables say. In
+`restore_state` such a replay has a `reached_phase` below -50 (100 less
+than the phase it is in). It is never `complete`. Only a new restore,
+begun with `since_ms`, ends that. A Worker from before this rule finds
+every cursor of a drill ahead of the replay and answers 400.
 
 ## A GET above GET_FANOUT_BYTES
 
@@ -4007,6 +4073,11 @@ check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
 
+The two modes treat the records differently. A rehearsal owns its buckets
+and runs the restore itself: it settles held records, ends the replay and
+opens the catalogue. A production drill shares `SAFETY` with the running
+production Worker, so it only reads it (`SAFETY_READ_ONLY`, below).
+
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
 and credential file the moment it exists. The run deletes them at its
@@ -4078,10 +4149,11 @@ drill links each one to every version that uses it on the restored
 branch (`generation_extents`, with the version's state and its bucket's
 owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
-ended, and links made before a later pass do not count. Anything else
-stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Linking is optional: if it fails, `replay_links`
-says why (`stopped`), every piece not linked stays unresolved, and the
+ended (a production drill's branch is still `replaying` then), and
+links made before a later pass do not count. Anything else stays
+unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links` says
+why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
 only once the findings are resolved and every open record in
 `state.json` is reconciled (above).
@@ -4202,21 +4274,40 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
    migrations since the backup and runs `pg-restore-arm.sql`.
 3. Deploys the pre-merge drill Worker with both pools on the branch,
    production's SAFETY bucket for the records and the escrowed KEK
-   versions, and `MAINTENANCE = "restore"` from its first deploy to
-   its deletion: it never writes there (the replay only reads records,
-   and every write answers 503, checked before and after the replay).
+   versions, and `MAINTENANCE = "restore"` with
+   `SAFETY_READ_ONLY = "on"` from its first deploy to its deletion. Every
+   request that writes answers 503 (checked before and after the replay),
+   and the Worker's store refuses every put and delete in SAFETY, also
+   those of a replay and of admin routes that maintenance lets through.
 4. Replays as the Restore's step 4 does (again from 0 on
-   `held_missing` only), checks `restore_state` is `complete`, counts
-   the 50 generations on the branch again (point lookups) and checks
-   the fence once more. **t1**, only when every one is there.
+   `held_missing` only), but with `read_only` in each call. A Worker that
+   may write records refuses that before it reads any, and a call that
+   does not confirm the mode fails the drill. The replay ends no held
+   record. A delete that is not decided stays as the backup has it, and
+   the run reports how many there are (`undecided_deletes`). It is no
+   damage: production's own requests decide them. Then the drill counts
+   the 50 generations on the branch again (point lookups) and checks the
+   fence once more. **t1**, only when every one is there.
+
+`restore_state` stays `replaying`, and the drill fails if it does not: no
+Worker takes writes on the branch, so it can never be put in service with
+deletes undecided. The last step of a restore (`complete`, writes open
+again) is what the rehearsal proves, not this drill. To use such a branch
+after all, run a whole restore on it, from the first call (`since_ms`): the
+catalogue refuses a Worker that goes on from the drill's cursor.
+
+The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
+the archived module and stops before it creates anything when it is not
+there. So the first release that can be drilled on production is the one
+that brings the mode. For an older one there is only the rehearsal.
 
 RTO is t1 - t0. RPO is the number of those generations missing (it
 must be 0); the run also reports how many the backup held and how many
 came back through the replay. With no key rows on the copy, the one admin
 route served under maintenance that writes to SAFETY (`DELETE
 /_admin/keys/<id>`, which stores a revocation record) answers 404
-before it writes; the drill's admin token stays in the run directory
-and goes at teardown.
+before it writes, and the store would refuse that write as well; the
+drill's admin token stays in the run directory and goes at teardown.
 
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account

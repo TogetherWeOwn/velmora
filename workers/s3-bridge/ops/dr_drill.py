@@ -8,8 +8,14 @@ release modules) at that branch, fences writes, replays the recovery
 records and times every step. The production Worker and its pools are
 never changed.
 
+`rehearse` runs the restore itself, on staging buckets: it settles held
+records and opens the catalogue again. `drill` reads production's SAFETY
+bucket, so its Worker may not write there (SAFETY_READ_ONLY): it counts the
+deletes that are not decided and never opens its branch for writes. A
+release without that mode is refused before anything is created.
+
   dr_drill.py rehearse  --work DIR ...   staging: synthetic data, own buckets
-  dr_drill.py drill     --work DIR ...   production backup, read-only replay
+  dr_drill.py drill     --work DIR ...   production backup, SAFETY read-only
   dr_drill.py preflight --release DIR   check local tools and archived modules
   dr_drill.py probe     --work DIR ...   PITR branch login probe
   dr_drill.py teardown  --work DIR       delete what a run created
@@ -53,6 +59,7 @@ CF_API = "api.cloudflare.com"
 DRILL_PREFIX = "velmora-drill-"
 BRANCH_PREFIX = "drill-"
 MAX_PAGES = 40
+READ_ONLY_VAR = "SAFETY_READ_ONLY"
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?")
 BRANCH_ID = re.compile(r"[a-z0-9]{8,32}")
 # Catalogue tables that carry data. A staging source copy is emptied of
@@ -726,7 +733,11 @@ def empty_copy(pg_migrate):
 
 
 def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, maintenance, kek_active,
-                 catalogue_id):
+                 catalogue_id, read_only=False):
+    if safety in production_buckets() and not read_only:
+        raise DrillError("a drill Worker binds a production SAFETY bucket read-only or not at all")
+    if read_only and maintenance != "restore":
+        raise DrillError("a read-only drill Worker stays under maintenance")
     with open(WORKER / "wrangler.toml", "rb") as file:
         production = tomllib.load(file)
     vars_ = dict(production["vars"])
@@ -749,6 +760,9 @@ def drill_config(name, host, release, hd_w, hd_r, safety, cache, queues, mainten
             "post": True, "read": True, "max_conns": 1}]),
     })
     vars_.pop("PERMITS", None)
+    vars_.pop(READ_ONLY_VAR, None)
+    if read_only:
+        vars_[READ_ONLY_VAR] = "on"
     return {
         "name": name,
         "main": str(Path(release, "entry.js").resolve()),
@@ -883,13 +897,14 @@ def wait_http(host, deadline_s=300):
 
 
 REPLAY_SUMS = ("disables", "tenants", "manifests", "published", "present", "superseded", "extents",
-               "article_plans", "safety_missing", "tombstones", "deleted", "duplicate",
+               "article_plans", "safety_missing", "tombstones", "deleted", "undecided_deletes", "duplicate",
                "other_bucket_total", "held_checked", "held_missing_total", "held_dropped_total",
                "owner_changes")
 REPLAY_LISTS = ("unpublishable", "damaged_unpublished", "unreadable", "other_bucket", "twins",
                 "held_missing")
 # Left out of a ReplayReport when zero (skip_serializing_if).
-REPLAY_OPTIONAL = frozenset({"owner_changes", "held_dropped_total", "disables", "tenants"})
+REPLAY_OPTIONAL = frozenset({"owner_changes", "held_dropped_total", "disables", "tenants",
+                             "undecided_deletes"})
 
 
 class NoAnswer(Exception):
@@ -1218,17 +1233,20 @@ def well_formed(answer):
 
 
 def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, limit_s=6 * 3600,
-           deadline=None):
+           deadline=None, read_only=False):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
     same sums and exit status) driven from here. Its answers can name
     buckets and objects, so only counts and list lengths leave, and the
     ids they list go to the private `Evidence` alone, never the bucket or
-    object names. A pass that has not ended shows no exit status."""
+    object names. A pass that has not ended shows no exit status.
+    `read_only`: every call asks for it, which a Worker that writes records
+    refuses before it reads any, and every answer has to confirm it."""
     state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None, replay_links=None)
     token = Path(token_file).read_text().strip()
     evidence = Evidence(state.work)
     run = evidence.passes + 1
-    body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms})}
+    mode = {"read_only": True} if read_only else {}
+    body = {"since_ms": since_ms, **({} if margin_ms is None else {"margin_ms": margin_ms}), **mode}
     counts = {k: 0 for k in REPLAY_SUMS}
     # The script keeps these unique; digests only, and at most SEEN_CAP of
     # each (a replay with that much damage ends with exit 2 either way).
@@ -1269,6 +1287,10 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
                 tenant_conflicts=len(conflicts) if isinstance(conflicts, list) else 0)
             code = 1
             break
+        if answer.get("read_only", False) is not read_only:
+            log("replay_mode_unconfirmed", call=calls, read_only=read_only)
+            code = 1
+            break
         # Saved before it counts: an answer whose ids are not on disk adds nothing.
         try:
             evidence.call(run, calls, answer)
@@ -1299,7 +1321,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
             log("replay_cursor_stuck", call=calls)
             code = 1
         else:
-            body = {"cursor": answer["next"]}
+            body = {"cursor": answer["next"], **mode}
         del answer
     if code == 0:
         damage = sum(lengths[k] for k in ("unpublishable", "damaged_unpublished", "unreadable", "twins"))
@@ -1320,7 +1342,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     return code, counts, lengths
 
 
-def replay_to_end(state, host, since_ms, margin_ms=None, pg=None):
+def replay_to_end(state, host, since_ms, margin_ms=None, pg=None, read_only=False):
     """The Restore runbook's step 4: replay from the restore point; when
     its only finding is pinned copies released since (`held_missing`),
     replay again from 0. Any other damage, or a retried call (exit 3,
@@ -1328,17 +1350,21 @@ def replay_to_end(state, host, since_ms, margin_ms=None, pg=None):
     missing pieces are linked to their versions on the branch `pg`."""
     token = state.work / "admin.token"
     deadline = time.monotonic() + 6 * 3600
-    code, counts, lists = replay(state, host, token, since_ms, margin_ms, deadline=deadline)
+    code, counts, lists = replay(state, host, token, since_ms, margin_ms, deadline=deadline,
+                                 read_only=read_only)
     others = sum(n for k, n in lists.items() if k != "held_missing")
     if (code == 2 and counts.get("held_missing_total", 0) > 0 and not others
             and not counts.get("damaged_total") and not counts.get("other_bucket_total")):
         log("replay_again_from_0", held_missing=counts["held_missing_total"])
-        code, counts, lists = replay(state, host, token, 0, deadline=deadline)
+        code, counts, lists = replay(state, host, token, 0, deadline=deadline, read_only=read_only)
     if pg is not None:
         # Optional: a failure leaves every unlinked piece unresolved and
         # never decides the replay's result. An interrupt still stops it.
         try:
-            link_pieces(state, pg)
+            if read_only:
+                link_pieces(state, pg, ended=code != 1, closed="replaying")
+            else:
+                link_pieces(state, pg)
         except DrillError:  # the evidence file is open to others: not read
             stopped = "evidence_unsafe"
         except OSError:
@@ -1364,7 +1390,7 @@ GENERATION_ID = re.compile(r"g_[0-9a-f]{29}")
 LINK_BATCH = 500
 
 
-def link_pieces(state, pg):
+def link_pieces(state, pg, ended=True, closed="complete"):
     """Links each missing piece in the evidence to every version that
     uses it (`generation_extents`) on the restored branch `pg`, with the
     version's state and the owner of its bucket, in one read-only
@@ -1373,7 +1399,9 @@ def link_pieces(state, pg):
     ended. A piece the catalogue lacks is `absent`, one no version uses
     is `no_version`, a malformed id is never sent; anything else that
     cannot be read so leaves the rest unlinked. Already answered pieces
-    are skipped, so a restart resumes. Only counts reach the log."""
+    are skipped, so a restart resumes. Only counts reach the log.
+    A read-only replay leaves the branch `replaying` at its end as well, so
+    its caller says whether it `ended`."""
     catalogue = catalogue_of(state)
     evidence = Evidence(state.work)
     todo = [p for p, c in evidence.pieces.items()
@@ -1400,7 +1428,7 @@ def link_pieces(state, pg):
             stopped = "lookup_failed"
         elif seen.get("catalogue") != catalogue:
             stopped = "other_catalogue"
-        elif seen.get("restore") != "complete":
+        elif not ended or seen.get("restore") != closed:
             stopped = "replay_unfinished"
         if stopped:
             break
@@ -1458,6 +1486,15 @@ def preflight(args):
     args.release = str(Path(args.release).resolve())
     release_digest = verify_release(args.release, args.expect_digest)
     log("preflight_ok", wrangler=pinned, release_digest=release_digest)
+
+
+def require_read_only_release(release):
+    """A Worker reads the variable by name, so a module without the name has
+    no read-only mode and would ignore it. The replay asks again (`read_only`)."""
+    modules = sorted(Path(release).glob("*.wasm"))
+    if not modules or not all(READ_ONLY_VAR.encode() in m.read_bytes() for m in modules):
+        raise DrillError(f"--release does not know {READ_ONLY_VAR}: on production's SAFETY bucket its "
+                         "replay could write. Drill a release that has it; nothing was created")
 
 
 def verify_release(release, expected):
@@ -1746,6 +1783,7 @@ def cmd_drill(args):
     if args.cache_bucket in production_buckets():
         raise DrillError("the drill's CACHE is never a production bucket")
     preflight(args)
+    require_read_only_release(args.release)
     state, ps, cf = start(args)
     prod = prepare(args, state, ps)
     stamp = state.data["facts"]["stamp"]
@@ -1784,26 +1822,28 @@ def cmd_drill(args):
         verify_release(args.release, args.expect_digest)
         token, kek_active = worker_secrets(state, args.kek_file)
         admin = Admin(host, token)
-        # Production's SAFETY bucket, read by the replay. The drill Worker
-        # stays fenced from its first deploy to its deletion, so it never
-        # writes there; with no key rows nothing but the admin token opens it.
+        # Production's SAFETY bucket. The fence alone does not keep a replay
+        # from ending held records, so this Worker's store refuses writes;
+        # with no key rows nothing but the admin token opens it.
         deploy(state, drill_config(worker, host, args.release, pools["w"], pools["r"],
                                    args.safety_bucket, args.cache_bucket, queues,
-                                   "restore", kek_active, f"drill-{stamp}"),
+                                   "restore", kek_active, f"drill-{stamp}", read_only=True),
                state.work / "secrets.json")
         wait_http(host)
         check_fenced(host, admin, None, None)
         state.mark("replay_start")
-        replay_to_end(state, host, restore_point, pg=migrate)
+        replay_to_end(state, host, restore_point, pg=migrate, read_only=True)
         state.mark("replay_end")
         after = sampled()
         done = psql(migrate, "SELECT state FROM restore_state WHERE id = 1;").stdout.strip()
         state.fact(rpo_checked_generations=len(newest), rpo_in_backup=in_backup,
                    rpo_replayed=after - in_backup, rpo_missing=len(newest) - after,
+                   undecided_deletes=state.data["facts"]["replay_counts"]["undecided_deletes"],
                    restore_state=done)
         check_fenced(host, admin, None, None)
-        if done != "complete":
-            raise DrillError(f"restore_state is {done!r} after the replay")
+        # Open for writes, it could be put in service with deletes undecided.
+        if done != "replaying":
+            raise DrillError(f"restore_state is {done!r} after a read-only replay")
         if after != len(newest):
             report(state)
             raise DrillError(f"{len(newest) - after} sampled generations missing after the replay")
@@ -1904,6 +1944,8 @@ def report(state):
         out["rpo_lost_writes"] = len(f["lost_writes"])
     if "rpo_missing" in f:
         out["rpo_missing_generations"] = f["rpo_missing"]
+    if "undecided_deletes" in f:
+        out["undecided_deletes"] = f["undecided_deletes"]
     state.fact(summary=out)
     log("summary", **out)
 
@@ -2009,7 +2051,7 @@ def main(argv=None):
                           metavar="2..200")
     drill.add_argument("--pg-ro", required=True, help="0600 production kofra_ro connection file")
     drill.add_argument("--kek-file", required=True, help="0600 KEK escrow file")
-    drill.add_argument("--safety-bucket", required=True, help="production SAFETY bucket (read by the replay)")
+    drill.add_argument("--safety-bucket", required=True, help="production SAFETY bucket (bound read-only; the replay writes no record)")
     drill.add_argument("--check-generations", type=int, default=50, choices=range(1, 201),
                        metavar="1..200")
     probe = sub.add_parser("probe", parents=[common])

@@ -286,6 +286,19 @@ macro_rules! in_use {
     };
 }
 
+/// True while a rebuild from the records can still bring back an object
+/// that reads the extent `?1`: it was deleted, and its key carries the mark
+/// of a record that may be missing (`super::generation_delete`).
+macro_rules! owed {
+    () => {
+        "EXISTS (SELECT 1 FROM generations og JOIN key_floors kf \
+             ON kf.bucket_id = og.bucket_id AND kf.key = og.key \
+           WHERE og.state = 'deleted' AND og.deleted_by IS NOT NULL AND kf.unpublished <> 0 \
+             AND og.id IN (SELECT ge.generation_id FROM generation_extents ge WHERE ge.extent_id = ?1 \
+               UNION ALL SELECT oe.generation_id FROM extents oe WHERE oe.id = ?1))"
+    };
+}
+
 /// True while `?2` is an open row for exactly this extent (`?1`) and
 /// action (`?3`): the caller's copy of the row is not trusted.
 macro_rules! open_row {
@@ -384,10 +397,16 @@ pub(super) async fn gc_begin<S: Sql>(
             text(row.action.as_str()),
         ]
     };
+    // A frozen D1 schema has no `deleted_by`, and no delete that owes.
+    let (open_query, guard_open) = if super::generation_delete::enabled(c) {
+        (GC_OPEN_OWED_QUERY, GUARD_GC_OPEN_OWED)
+    } else {
+        (GC_OPEN_QUERY, GUARD_GC_OPEN)
+    };
     let close: Stmt = (MARK_KEY_GC_DONE, vec![SqlValue::Int(row.id), ms(now)]);
     let free = match row.action {
         GcAction::DeleteCache | GcAction::DeleteSafety => {
-            let rows = c.sql.query(GC_OPEN_QUERY, &ident()).await?;
+            let rows = c.sql.query(open_query, &ident()).await?;
             let free = match rows.into_iter().next() {
                 Some(r) => Cols::new(r).num::<i64>()? != 0,
                 None => false,
@@ -414,7 +433,7 @@ pub(super) async fn gc_begin<S: Sql>(
                 DROP_ARTICLES
             };
             let stmts = vec![
-                (GUARD_GC_OPEN, ident()),
+                (guard_open, ident()),
                 (apply, vec![text(row.extent_id.as_str())]),
                 (
                     DROP_PLAN,
@@ -811,6 +830,15 @@ const MARK_KEY_GC_DONE: &str = "UPDATE gc SET done_at = ?2 WHERE id = ?1 AND don
 
 const GC_OPEN_QUERY: &str = concat!("SELECT ", open_row!(), " AND NOT ", in_use!());
 
+const GC_OPEN_OWED_QUERY: &str = concat!(
+    "SELECT ",
+    open_row!(),
+    " AND NOT ",
+    in_use!(),
+    " AND NOT ",
+    owed!()
+);
+
 pub(super) const CLEAR_DELETED_CACHE: &str =
     "UPDATE extents SET hot_cache_bytes = 0, evict_seq = evict_seq + 1 \
                          WHERE id = ?1 AND hot_cache_bytes > 0";
@@ -824,6 +852,15 @@ const GUARD_GC_OPEN: &str = concat!(
     open_row!(),
     " OR ",
     in_use!()
+);
+
+const GUARD_GC_OPEN_OWED: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT ",
+    open_row!(),
+    " OR ",
+    in_use!(),
+    " OR ",
+    owed!()
 );
 
 const DROP_PLAN: &str = "UPDATE extents SET plan = NULL, parity = NULL, parity_count = NULL \
@@ -912,11 +949,11 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (UNREFERENCED.to_owned(), vec![T]),
         (ENQUEUE_SCRUB_SAFETY.to_owned(), vec![T, I]),
         (MARK_KEY_GC_DONE.to_owned(), vec![I, I]),
-        (GC_OPEN_QUERY.to_owned(), vec![T, I, T]),
+        (GC_OPEN_OWED_QUERY.to_owned(), vec![T, I, T]),
         (CLEAR_DELETED_CACHE.to_owned(), vec![T]),
         (SHRED_KEY.to_owned(), vec![T]),
         (DROP_ARTICLES.to_owned(), vec![T]),
-        (GUARD_GC_OPEN.to_owned(), vec![T, I, T]),
+        (GUARD_GC_OPEN_OWED.to_owned(), vec![T, I, T]),
         (DROP_PLAN.to_owned(), vec![T, T]),
         (DEFER_GC.to_owned(), vec![T, I, T, I]),
         (DELETE_GC_SAFETY.to_owned(), vec![I]),

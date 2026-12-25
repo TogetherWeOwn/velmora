@@ -165,7 +165,7 @@ pub(super) async fn upload_extents<S: Sql>(
 const GUARD_UNVERSIONED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
      (SELECT 1 FROM bucket_versioning WHERE bucket_id = ?1)";
 
-const GUARD_DELETE_FLOOR: &str =
+pub(super) const GUARD_DELETE_FLOOR: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM key_floors \
              WHERE bucket_id = ?1 AND key = ?2 AND floor_id > ?3)";
 

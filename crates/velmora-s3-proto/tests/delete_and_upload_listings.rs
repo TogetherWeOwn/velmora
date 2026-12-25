@@ -115,7 +115,6 @@ fn a_delete_document_that_is_not_one_is_refused() {
         ErrorCode::InvalidArgument
     );
     for condition in [
-        "<ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>",
         "<LastModifiedTime>Fri, 15 Jan 2027 08:00:00 GMT</LastModifiedTime>",
         "<Size>7</Size>",
     ] {
@@ -137,18 +136,20 @@ fn a_delete_document_that_is_not_one_is_refused() {
 
 #[test]
 fn a_delete_document_may_open_only_as_many_elements_as_1000_entries_need() {
-    let entries = "<Object><Key>k</Key><VersionId>v</VersionId></Object>".repeat(1000);
+    let entries =
+        "<Object><Key>k</Key><VersionId>v</VersionId><ETag>e</ETag></Object>".repeat(1000);
     let full = format!("<Delete><Quiet>true</Quiet>{entries}</Delete>");
     let request = parse_delete(full.as_bytes(), &policy(), 1000).unwrap();
     assert_eq!((request.keys.len(), request.quiet), (1000, true));
     assert_eq!(request.version_ids.len(), 1000);
+    assert_eq!(request.etags.len(), 1000);
     let malformed = |xml: &str| parse_delete(xml.as_bytes(), &policy(), 1000).unwrap_err();
 
     let few = format!("<Delete>{}</Delete>", "<a></a>".repeat(5));
     assert_eq!(malformed(&few), ErrorCode::InvalidRequest);
-    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(3002));
+    let unknown = format!("<Delete>{}</Delete>", "<a></a>".repeat(7002));
     assert_eq!(malformed(&unknown), ErrorCode::MalformedXML);
-    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(1501));
+    let nested = format!("<Delete>{}</Delete>", "<a><b></b></a>".repeat(3501));
     assert_eq!(malformed(&nested), ErrorCode::MalformedXML);
     let three = format!(
         "<Delete>{}</Delete>",
@@ -246,6 +247,123 @@ fn a_delete_entry_may_name_one_version_of_its_key() {
         refused("<VersionId>v</VersionId><Key>k</Key><Size>1</Size>"),
         ErrorCode::NotImplemented
     );
+}
+
+#[test]
+fn a_delete_entry_may_name_the_etag_of_its_object() {
+    let xml = "<Delete><Object><Key>a</Key><ETag>&quot;e-2&quot;</ETag></Object>\
+               <Object><Key>b</Key></Object>\
+               <Object><ETag></ETag><Key>c</Key></Object></Delete>";
+    let request = parse_delete(xml.as_bytes(), &policy(), 1000).unwrap();
+    assert_eq!(request.keys, ["a", "b", "c"]);
+    assert_eq!(
+        request.etags,
+        [Some("\"e-2\"".to_string()), None, Some(String::new())]
+    );
+    for object in [
+        "<Key>k</Key><ETag>e</ETag><ETag>e</ETag>",
+        "<Key>k</Key><ETag><a></a></ETag>",
+        "<ETag>e</ETag>",
+    ] {
+        let xml = format!("<Delete><Object>{object}</Object></Delete>");
+        assert!(
+            parse_delete(xml.as_bytes(), &policy(), 1000).is_err(),
+            "{object}"
+        );
+    }
+}
+
+const COPY: &str = "<Bucket>b</Bucket><Key>to &amp; fro</Key><UploadId>u</UploadId>";
+
+fn parse_one(object: &str) -> Result<mutation::DeleteRequest> {
+    let xml = format!("<Delete><Object>{object}</Object></Delete>");
+    parse_delete(xml.as_bytes(), &policy(), 1000)
+}
+
+#[test]
+fn a_delete_entry_may_name_its_generation_and_the_copy_that_must_stand() {
+    let xml = format!(
+        "<Delete><Object><Key>a</Key><Generation>g</Generation></Object>\
+         <Object><Key>b</Key></Object><Object> <WhileCopied> {COPY} </WhileCopied>\
+         <Generation>h</Generation><Key>c</Key></Object></Delete>"
+    );
+    let request = parse_delete(xml.as_bytes(), &policy(), 1000).unwrap();
+    assert_eq!(request.keys, ["a", "b", "c"]);
+    assert_eq!(
+        request.generations,
+        [Some("g".to_string()), None, Some("h".to_string())]
+    );
+    let copy = mutation::CopiedTo {
+        bucket: "b".into(),
+        key: "to & fro".into(),
+        upload_id: "u".into(),
+    };
+    assert_eq!(request.copies, [None, None, Some(copy)]);
+}
+
+#[test]
+fn a_malformed_generation_or_copy_is_refused() {
+    let while_copied = |inner: &str| {
+        format!("<Key>k</Key><Generation>g</Generation><WhileCopied>{inner}</WhileCopied>")
+    };
+    for object in [
+        "<Key>k</Key><Generation></Generation>".to_string(),
+        "<Key>k</Key><Generation>g</Generation><Generation>g</Generation>".to_string(),
+        "<Key>k</Key><Generation><a>g</a></Generation>".to_string(),
+        "<Generation>g</Generation>".to_string(),
+        format!("<Key>k</Key><WhileCopied>{COPY}</WhileCopied>"),
+        while_copied(""),
+        while_copied("text"),
+        while_copied(&format!("text{COPY}")),
+        while_copied("<Key>k</Key><Bucket>b</Bucket><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><Key></Key><UploadId>u</UploadId>"),
+        while_copied("<Bucket>b</Bucket><Key>k</Key><UploadId><a>u</a></UploadId>"),
+        while_copied(&format!("{COPY}<UploadId>u</UploadId>")),
+        while_copied(&format!("{COPY}<Other>u</Other>")),
+        format!("{}<WhileCopied>{COPY}</WhileCopied>", while_copied(COPY)),
+    ] {
+        let refused = parse_one(&object).unwrap_err();
+        assert_eq!(refused.status(), 400, "{object}: {refused:?}");
+    }
+    for beside in ["<ETag>e</ETag>", "<VersionId>v</VersionId>"] {
+        let object = format!("{}{beside}", while_copied(COPY));
+        assert_eq!(
+            parse_one(&object).unwrap_err(),
+            ErrorCode::NotImplemented,
+            "{beside}"
+        );
+    }
+}
+
+#[test]
+fn a_full_delete_document_of_moves_fits_its_limits() {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let moves = |n: usize, key: usize| {
+        let entry = format!(
+            "<Object><Key>{}</Key><Generation>g_{}</Generation><WhileCopied><Bucket>{}</Bucket>\
+             <Key>{}</Key><UploadId>{}</UploadId></WhileCopied></Object>",
+            "k".repeat(key),
+            "0".repeat(29),
+            "b".repeat(63),
+            "d".repeat(key),
+            "f".repeat(32),
+        );
+        format!("<Delete><Quiet>false</Quiet>{}</Delete>", entry.repeat(n))
+    };
+    let parse = |xml: String| parse_delete(xml.as_bytes(), &policy_with(LIMIT), 1000);
+    assert_eq!(parse(moves(1000, 800)).unwrap().copies.len(), 1000);
+    assert_eq!(parse(moves(800, 1024)).unwrap().copies.len(), 800);
+    // One entry too many, and the longest names a thousand times over:
+    // refused whole, never cut short.
+    assert_eq!(parse(moves(1001, 8)).unwrap_err(), ErrorCode::MalformedXML);
+    let long = moves(1000, 1024);
+    assert!(long.len() > LIMIT);
+    assert_eq!(parse(long).unwrap_err(), ErrorCode::InvalidRequest);
+    // Nothing may nest deeper than a name of the copy.
+    let deep = "<Key>k</Key><Generation>g</Generation><WhileCopied><Bucket><a><b>c</b></a>\
+                </Bucket></WhileCopied>";
+    assert_eq!(parse_one(deep).unwrap_err(), ErrorCode::MalformedXML);
 }
 
 #[test]

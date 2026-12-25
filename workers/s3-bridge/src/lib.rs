@@ -525,7 +525,13 @@ fn log_budget(bridge: &env::WorkerBridge) {
 fn copier<'a>(
     bridge: &'a env::WorkerBridge,
     remote: &'a velmora_bridge::remote::S3Remote<e2::FetchHttp>,
-) -> Copier<'a, r2::R2Blobs, velmora_bridge::KekRing, env::WorkerClock, e2::FetchHttp> {
+) -> Copier<
+    'a,
+    velmora_bridge::read_only::Guarded<r2::R2Blobs>,
+    velmora_bridge::KekRing,
+    env::WorkerClock,
+    e2::FetchHttp,
+> {
     Copier {
         safety: &bridge.safety,
         kek: &bridge.kek,

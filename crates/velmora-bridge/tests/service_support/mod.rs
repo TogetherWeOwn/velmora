@@ -102,6 +102,8 @@ pub struct Tripwire(Rc<TripState>);
 struct TripState {
     armed: Cell<Option<(u64, Trip)>>,
     held: Cell<bool>,
+    // A stalled call inside a `buffered` stream is polled again only when woken.
+    stalled: Cell<Option<std::task::Waker>>,
     calls: Cell<u64>,
     jitter: Cell<Option<u64>>,
 }
@@ -113,7 +115,7 @@ impl Tripwire {
 
     pub fn disarm(&self) {
         self.0.armed.set(None);
-        self.0.held.set(false);
+        self.release();
     }
 
     pub fn tripped(&self) -> bool {
@@ -122,6 +124,9 @@ impl Tripwire {
 
     pub fn release(&self) {
         self.0.held.set(false);
+        if let Some(waker) = self.0.stalled.take() {
+            waker.wake();
+        }
     }
 
     pub fn jitter(&self, seed: u64) {
@@ -154,8 +159,9 @@ impl Tripwire {
                     return Some(trip);
                 }
                 self.0.held.set(true);
-                std::future::poll_fn(|_| {
+                std::future::poll_fn(|cx| {
                     if self.0.held.get() {
+                        self.0.stalled.set(Some(cx.waker().clone()));
                         std::task::Poll::Pending
                     } else {
                         std::task::Poll::Ready(())
@@ -980,6 +986,7 @@ pub fn config(providers: Vec<ProviderConfig>) -> BridgeConfig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,
@@ -1433,6 +1440,7 @@ pub struct Signer {
     pub region: String,
 }
 
+#[derive(Clone)]
 pub struct Req {
     pub method: Method,
     pub target: String,

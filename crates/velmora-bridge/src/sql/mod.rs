@@ -70,6 +70,7 @@ mod auth;
 mod cors;
 mod gc;
 mod gc_full;
+mod generation_delete;
 mod health;
 mod hot;
 mod hotctl;
@@ -146,6 +147,7 @@ use crate::types::{
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -805,6 +807,31 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         recovery::delete_object_before(self, bucket, key, before, Some(condition), now, None).await
     }
+    fn generation_deletes_enabled(&self) -> bool {
+        generation_delete::enabled(self)
+    }
+    async fn generation_delete_state(
+        &self,
+        delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        generation_delete::state(self, delete).await
+    }
+    async fn delete_generation(
+        &self,
+        delete: &GenerationDelete,
+        before: &GenerationId,
+        now: UnixMs,
+    ) -> Result<bool> {
+        generation_delete::delete(self, delete, before, now).await
+    }
+    async fn owe_tombstone(
+        &self,
+        delete: &GenerationDelete,
+        owed: &GenerationId,
+        next: &GenerationId,
+    ) -> Result<bool> {
+        generation_delete::owe(self, delete, owed, next).await
+    }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>> {
         objects::key_heads(self, bucket, keys).await
     }
@@ -1282,7 +1309,14 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>> {
-        replay::restore_begin(self, since, now).await
+        replay::restore_begin(self, since, now, false).await
+    }
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        replay::restore_begin(self, since, now, true).await
     }
     async fn restore_finish(
         &self,
@@ -1351,8 +1385,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>> {
         replay::restore_progress(self, run).await
     }
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()> {
-        replay::restore_advance(self, run, next).await
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()> {
+        replay::restore_advance(self, run, next, read_only).await
     }
     async fn replay_floor(
         &self,
@@ -1886,6 +1920,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         read::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
+        generation_delete::pg_statements(),
         versioning::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         idem::pg_statements(),

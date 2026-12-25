@@ -238,6 +238,15 @@ class Integrity(inventory.Catalogue):
                 records[f"{other}del/{tid}"] = {**first, "id": tid, "deleted_at": first["deleted_at"] + delta}
             return edit
 
+        def held_tombstone(own, void):
+            # The one `tmp` was deleted under, or one of a delete that was refused.
+            def edit(records):
+                name, first = next((n, r) for n, r in records.items() if "/del/" in n and r["key"] == w.key("tmp"))
+                tid = first["id"] if own else w.generation_id(first["deleted_at"])
+                records[name if own else f"{other}del/{tid}"] = {
+                    **first, "v": 2, "id": tid, "generation": w.generation_id(1), "void": void}
+            return edit
+
         def wrong(name, size, **fields):
             return {"wrong": {name: {"count": 1, "bytes": size, "fields": fields}}}
 
@@ -287,6 +296,11 @@ class Integrity(inventory.Catalogue):
             # Minted above its clock, and its delete found nothing: no row says when it was stored.
             "a second tombstone of a key, earlier than its id": (second_tombstone(-1), {"unknown": {
                 "tombstone_time_unproven": {"count": 1, "bytes": 0}}}),
+            "a refused delete left a held tombstone": (held_tombstone(False, False), {}),
+            "a refused delete left a void tombstone": (held_tombstone(False, True), {}),
+            # A rebuild brings that object back.
+            "a delete whose tombstone is only held": (held_tombstone(True, False), {"wrong": {
+                "recovery_missing.tombstone": {"count": 1, "bytes": 8}}}),
         })
 
     def test_each_tombstone_names_the_key_its_delete_made(self):
