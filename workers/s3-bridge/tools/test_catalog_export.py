@@ -1740,7 +1740,7 @@ class CatalogueReplayScript(unittest.TestCase):
                     damaged_unpublished=["generation-a"])
         retry = dict(lost, published=0, present=1, damaged_unpublished=[])
         for report in (lost, retry):
-            report.update(damaged_total=0, damaged=[], held_missing_total=0,
+            report.update(damaged_total=0, damaged=[], unchecked_total=0, held_missing_total=0,
                           unpublishable=[], unreadable=[], twins=[], held_missing=[],
                           other_bucket_total=0, other_bucket=[], next=None)
 
@@ -1817,21 +1817,42 @@ class CatalogueReplayScript(unittest.TestCase):
             return result, (slept.read_text().split() if slept.exists() else [])
 
     @staticmethod
+    def report(**fields):
+        base = dict(disables=0, tenants=0, tenant_conflicts=[], manifests=0, published=0,
+                    present=0, superseded=0, extents=0, article_plans=0, safety_missing=0,
+                    tombstones=0, deleted=0, duplicate=0, unpublishable=[],
+                    damaged_unpublished=[], other_bucket_total=0, other_bucket=[],
+                    held_checked=0, held_missing_total=0, held_missing=[],
+                    damaged_total=0, damaged=[], twins=[], unreadable=[], next=None)
+        base.update(fields)
+        return base
+
+    @classmethod
+    def answering(cls, answers):
+        """Answers each call with the next report; `None` is a 500."""
+        left = iter(answers)
+
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                fields = next(left)
+                data = json.dumps({} if fields is None else cls.report(**fields)).encode()
+                self.send_response(500 if fields is None else 200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        return Worker
+
+    @staticmethod
     def tenant_state_worker(missing_disables, missing_tenants, page=50, conflict=None):
         """The restore route's answers for a replay that begins with the
         tenant state: one page of names per call, `next` to go on from,
         then one step of objects that ends the replay."""
-        bodies = []
-
-        def report(**fields):
-            base = dict(disables=0, tenants=0, tenant_conflicts=[], manifests=0, published=0,
-                        present=0, superseded=0, extents=0, article_plans=0, safety_missing=0,
-                        tombstones=0, deleted=0, duplicate=0, unpublishable=[],
-                        damaged_unpublished=[], other_bucket_total=0, other_bucket=[],
-                        held_checked=0, held_missing_total=0, held_missing=[],
-                        damaged_total=0, damaged=[], twins=[], unreadable=[], next=None)
-            base.update(fields)
-            return base
+        report, bodies = CatalogueReplayScript.report, []
 
         class Worker(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -1859,7 +1880,7 @@ class CatalogueReplayScript(unittest.TestCase):
                                if at + page < missing_tenants else {"phase": "manifests", "after": 0})
                         out = report(tenants=done, next=nxt)
                 else:
-                    out = report(manifests=1, published=1)
+                    out = report(manifests=1, published=1, unchecked_total=0)
                 data = json.dumps(out).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
@@ -1894,32 +1915,29 @@ class CatalogueReplayScript(unittest.TestCase):
                       result.stderr)
         self.assertIn("keep maintenance on", result.stderr)
 
+    def test_exit_status_says_whether_extents_were_left_unchecked(self):
+        held = {"phase": "held"}
+        for last, first, code, said in (
+            (dict(unchecked_total=0), {}, 0, ""),
+            (dict(unchecked_total=3), {}, 4, "3 extents in service have no pinned copy"),
+            (dict(unchecked_total=3, damaged_total=1), {}, 2, "finished with damage"),
+            ({}, {}, 1, "does not say how many"),
+            # Never taken from a call before the last one, and never summed.
+            ({}, dict(unchecked_total=0), 1, "does not say how many"),
+            (dict(unchecked_total=0), dict(unchecked_total=3), 0, ""),
+        ):
+            with self.subTest(last=last, first=first):
+                worker = self.answering([dict(first, next=held), last])
+                result, slept = self.run_replay(worker)
+                self.assertEqual((result.returncode, slept), (code, []), result.stderr)
+                self.assertIn(said, result.stderr)
+
+        worker = self.answering([None, dict(unchecked_total=3)])
+        self.assertEqual(self.run_replay(worker)[0].returncode, 3)
+
     def test_a_real_5xx_is_still_sent_again_after_a_wait(self):
-        calls = []
-
-        class Flaky(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                calls.append(1)
-                if len(calls) == 1:
-                    data, status = b'{"error":"InternalError"}', 500
-                else:
-                    data, status = json.dumps(dict(
-                        disables=0, tenants=0, tenant_conflicts=[], manifests=0, published=0,
-                        present=0, superseded=0, extents=0, article_plans=0, safety_missing=0,
-                        tombstones=0, deleted=0, duplicate=0, unpublishable=[],
-                        damaged_unpublished=[], other_bucket_total=0, other_bucket=[],
-                        held_checked=0, held_missing_total=0, held_missing=[], damaged_total=0,
-                        damaged=[], twins=[], unreadable=[], next=None)).encode(), 200
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-        result, slept = self.run_replay(Flaky)
+        flaky = self.answering([None, dict(unchecked_total=0)])
+        result, slept = self.run_replay(flaky)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertEqual(slept, ["35"])
 
