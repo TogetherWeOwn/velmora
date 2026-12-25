@@ -166,17 +166,16 @@ impl Catalogue {
             .all(|r| !self.extent(&r.id).articles.is_empty())
     }
 
-    fn open_bucket(
-        &self,
-        kek: &impl Kek,
-        selected: &Selection<'_>,
-    ) -> Result<DataKey, &'static str> {
+    fn open_bucket(&self, kek: &impl Kek, selected: &Selection<'_>) -> Result<DataKey, String> {
         if !self.recoverable(selected.object) {
-            return Err("object is not recoverable: extent has no usable Usenet plan");
+            return Err("object is not recoverable: extent has no usable Usenet plan".into());
         }
         let b = selected.bucket;
+        if kek.version(b.kek_version).is_none() {
+            return Err(format!("the key file has no KEK version {}", b.kek_version));
+        }
         crypto::unwrap_bdk(kek, b.kek_version, &b.id, &b.wrapped)
-            .map_err(|_| "bucket data key authentication failed")
+            .map_err(|_| "bucket data key authentication failed".into())
     }
 
     pub async fn restore(
