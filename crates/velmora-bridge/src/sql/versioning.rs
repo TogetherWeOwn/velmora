@@ -586,7 +586,7 @@ pub(super) async fn replay_marker<S: Sql>(
     run: UnixMs,
     bucket: &BucketId,
     key: &str,
-    marker: &GenerationId,
+    (marker, deleted_at): (&GenerationId, UnixMs),
     now: UnixMs,
 ) -> Result<bool> {
     unsupported_unless(c)?;
@@ -614,7 +614,7 @@ pub(super) async fn replay_marker<S: Sql>(
     stmts.extend(replaced_in(bucket, key, marker, now));
     stmts.push((
         INSERT_MARKER,
-        vec![text(marker.as_str()), b(), text(key), ms(now)],
+        vec![text(marker.as_str()), b(), text(key), ms(deleted_at)],
     ));
     stmts.push((DELETE_POINTER, vec![b(), text(key)]));
     stmts.extend(stamp_stmts(bucket, marker));

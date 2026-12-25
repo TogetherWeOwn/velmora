@@ -137,7 +137,7 @@ async fn do_write(rig: &Rig, bucket: &Bucket, write: Write) -> Result<()> {
         }
         Write::Tombstone => {
             catalog
-                .replay_tombstone(RUN, &bucket.id, "doc", &id, now)
+                .replay_tombstone(RUN, &bucket.id, "doc", &id, now, now)
                 .await?
         }
         Write::OwnerChange => {
@@ -204,7 +204,7 @@ async fn control_the_other_refusals_stay_what_they_are() {
         // A tombstone from before the object retires nothing.
         let old = id_after(UnixMs(1), None, [3; 8]);
         let deleted = catalog
-            .replay_tombstone(RUN, &bucket.id, "doc", &old, rig.now())
+            .replay_tombstone(RUN, &bucket.id, "doc", &old, rig.now(), rig.now())
             .await;
         assert!(!deleted.unwrap());
         assert!(rig.live(&bucket, "doc").await.is_some());
