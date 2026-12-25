@@ -26,8 +26,10 @@ from ops_lib import (  # noqa: E402
     RollbackPlan,
     emit_report,
     read_json_file,
+    read_s3_creds,
     read_secret_file,
     run_procedure,
+    sign_s3_headers,
     sql_literal,
 )
 
@@ -654,6 +656,28 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _probe_object(args: argparse.Namespace) -> CheckResult:
+    """Read one object as an S3 client does. The S3 path refuses the admin bearer token."""
+    path = args.probe_object_path
+    if not path.startswith("/") or "?" in path or "#" in path:
+        raise OpsRefusal(
+            "--probe-object-path is /<bucket>/<key> without a query: the command signs the request itself, "
+            "so pass no presigned URL, and write %, ? and # in a key as %25, %3F and %23"
+        )
+    key_id, secret = read_s3_creds(args.s3_creds_file)
+    client = AdminClient(args.base_url)
+    url = client.base_url + urllib.parse.quote(path, safe="/%-_.~")
+    resp = client.request("GET", url, headers=sign_s3_headers("GET", url, b"", key_id, secret))
+    detail = f"GET {path} as {key_id} -> HTTP {resp.status}"
+    if resp.status != 200:
+        code = re.search(r"<Code>([A-Za-z]+)</Code>", resp.text())
+        detail += f" {code.group(1)}" if code else ""
+        # The Worker answers NoSuchBucket for a key without a grant, so only NoSuchKey clears the credentials.
+        if resp.status < 500 and not (code and code.group(1) == "NoSuchKey"):
+            detail += "; before another replay, check the key, its grant on this bucket and this machine's clock"
+    return CheckResult("recent_object_read", resp.status == 200, detail)
+
+
 def cmd_verify_restore_post(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         client = _client(args)
@@ -691,7 +715,8 @@ def cmd_verify_restore_post(args: argparse.Namespace) -> int:
                 CheckResult(
                     "verification_inputs_supplied",
                     False,
-                    "supply PostgreSQL step 7 inputs (--pg-env with lists) or --revoked-keys-file / --probe-object-path",
+                    "supply PostgreSQL step 7 inputs (--pg-env with lists), --revoked-keys-file, "
+                    "or --probe-object-path with --s3-creds-file",
                 )
             )
         if args.revoked_keys_file:
@@ -717,9 +742,12 @@ def cmd_verify_restore_post(args: argparse.Namespace) -> int:
             checks.append(
                 CheckResult("disabled_tokens_present", not missing_tok, f"missing={len(missing_tok)} checked={len(digests)}")
             )
-        if args.probe_object_path:
-            resp = client.request("GET", args.probe_object_path)
-            checks.append(CheckResult("recent_object_read", resp.status == 200, f"GET {args.probe_object_path} -> HTTP {resp.status}"))
+        if bool(args.probe_object_path) != bool(args.s3_creds_file):
+            checks.append(
+                CheckResult("probe_inputs_paired", False, "--probe-object-path and --s3-creds-file are required together")
+            )
+        elif args.probe_object_path:
+            checks.append(_probe_object(args))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -923,7 +951,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--disabled-tokens-file", help="Newline-separated post-restore token_sha256 values.")
     sp.add_argument("--no-post-restore-disabled-tokens", action="store_true", help="Confirm zero mgmt tokens were disabled after T.")
     sp.add_argument("--revoked-keys-file", help="Newline-separated revoked access_key_id values.")
-    sp.add_argument("--probe-object-path", help="Optional GET path to verify readback.")
+    sp.add_argument("--probe-object-path", help="Read this /<bucket>/<key> with a signed GET (needs --s3-creds-file).")
+    sp.add_argument("--s3-creds-file", help="0600 file with ACCESS_KEY_ID and SECRET_ACCESS_KEY of a key that can read the object.")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--retry-delay-s", type=float, default=1.0)
     sp.set_defaults(func=cmd_verify_restore_post)
