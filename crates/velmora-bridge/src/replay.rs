@@ -1631,7 +1631,7 @@ mod segment_reads {
 }
 
 #[cfg(test)]
-mod heap {
+pub(crate) mod heap {
 
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
