@@ -9,6 +9,9 @@ const MAX_KEYS: u32 = 1000;
 pub struct VersionRow {
     pub key: String,
     pub version_id: String,
+    /// The row's own id, null version or not: the next page starts below
+    /// it even when the row is deleted before that page is asked for.
+    pub position: String,
     pub is_latest: bool,
     pub delete_marker: bool,
     pub last_modified_ms: i64,
@@ -25,7 +28,7 @@ enum Entry {
 impl Entry {
     fn marker(&self) -> (&str, Option<&str>) {
         match self {
-            Self::Version(v) => (&v.key, Some(&v.version_id)),
+            Self::Version(v) => (&v.key, Some(&v.position)),
             Self::CommonPrefix(p) => (p, None),
         }
     }
