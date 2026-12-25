@@ -70,7 +70,7 @@ DATA_TABLES = (
 KEPT_TABLES = ("meta", "restore_state", "rollback_stamp", "schema_migrations", "scrub_state",
                "tx_closed", "tx_customer_quota", "tx_guard", "usage_global")
 
-# Assumed to mean that nothing was made.
+# Taken to mean that nothing was made, if a listing does not show the name.
 REFUSALS = (400, 401, 403, 422)
 
 
@@ -453,7 +453,7 @@ class PlanetScale:
 
 
 class CloudflareRefused(DrillError):
-    """The Cloudflare API itself reported a failure. The drill assumes that it
+    """The Cloudflare API itself reported a failure. That does not show that it
     did not carry out the call."""
 
 
@@ -522,8 +522,9 @@ class Cloudflare:
 
     def create(self, state, kind, path, body, name_key, id_key):
         """Creates a run's resource with one call. Only a clear success with an
-        id makes it the run's (`answered`). After any other end but a refusal
-        it may exist, and a second call could make a duplicate."""
+        id makes it the run's (`answered`). After any other end it may exist,
+        and a second call could make a duplicate. A refusal is recorded
+        (`refused`), and teardown looks whether the name is listed."""
         name = body[name_key]
         entry = state.add(kind, name=name, answered=False)
         try:
@@ -532,7 +533,7 @@ class Cloudflare:
             if not (made and isinstance(made, str)):
                 raise DrillError(f"Cloudflare returned no clear id for {kind} {name}")
         except CloudflareRefused:
-            entry["deleted"] = "never created"
+            entry["refused"] = True
             state.save()
             raise
         except BaseException as error:
@@ -546,7 +547,9 @@ class Cloudflare:
         """Deletes a resource by the id its own create returned. Without that
         nothing shows whose a resource of the name is, not even the id in an
         older version's record. Then it only collects the ids for a person:
-        `kept` has all seen so far, `listed` those of this lookup."""
+        `kept` has all seen so far, `listed` those of this lookup. A refused
+        create counts as never carried out once a whole listing lacks its
+        name and no earlier one showed it."""
         kind, own = entry["kind"], entry.get("id")
         if entry.get("answered") is True:
             (self.hyperdrive_delete if kind == "hyperdrive" else self.queue_delete)(own)
@@ -555,7 +558,12 @@ class Cloudflare:
         entry.update(kept=list(dict.fromkeys(kept)), listed=None)
         entry["listed"] = self.ids_named(kind, entry["name"])
         entry["kept"] = list(dict.fromkeys(kept + entry["listed"]))
-        raise DrillError("no clear answer to its create is recorded, so a person has to find out what is the run's")
+        refused = entry.get("refused") is True
+        if refused and not entry["kept"]:
+            entry["deleted"] = "never created"
+            return
+        why = "its create was refused, but its name was listed" if refused else "no clear answer to its create is recorded"
+        raise DrillError(f"{why}, so a person has to find out what is the run's")
 
     def hyperdrive_create(self, state, name, pg, limit):
         return self.create(state, "hyperdrive", "hyperdrive/configs", {
@@ -1959,8 +1967,9 @@ def remote_teardown(state, ps, cf):
                     path = state.work / name
                     if path.exists():
                         path.unlink()
-            res["deleted"] = iso(now_ms())
-            log("deleted", kind=kind, name=res.get("name") or res.get("id"))
+            if not res.get("deleted"):  # else it was never created
+                res["deleted"] = iso(now_ms())
+                log("deleted", kind=kind, name=res.get("name") or res.get("id"))
         except (DrillError, OSError, KeyError, AttributeError, TypeError, ValueError,
                 http.client.HTTPException) as error:
             ids = f"; seen so far: {id_text(res['kept'])}; listed now: {id_text(res.get('listed'))}" if "kept" in res else ""
