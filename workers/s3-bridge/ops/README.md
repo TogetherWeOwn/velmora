@@ -3440,7 +3440,8 @@ and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests a
 an existing shared or production cluster.
 `tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
 synthetic files at each step, rolls back with R0 and compares every file and key;
-`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps. CI runs both files with all
+of these set and `psycopg` from `tools/requirements-pg.txt`, and fails if a test skips.
 
 ### Rolling back grouped queue notifications
 

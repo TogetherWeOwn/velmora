@@ -747,6 +747,55 @@ jobs:
           VELMORA_TEST_PG_MIGRATE: "1"
         run: python3 -I workers/s3-bridge/tools/test_pg_migrate.py -v
 
+  bridge-postgres-cutover:
+    name: bridge PostgreSQL catalogue copy
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        volumes:
+          - /tmp/pg-socket:/var/run/postgresql
+        # While it sets the database up, the image answers on the socket only.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned wrangler (npm ci)
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install pinned psycopg
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pg-tools"
+          "$RUNNER_TEMP/pg-tools/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
+            --require-hashes -r workers/s3-bridge/tools/requirements-pg.txt
+      - name: Copy the catalogue, and roll back a copy killed at every step
+        working-directory: workers/s3-bridge
+        env:
+          PGUSER: postgres
+          WP5_TEST_PG_SOCKET: /tmp/pg-socket
+          WP5_TEST_WRANGLER: ${{ github.workspace }}/workers/s3-bridge/node_modules/.bin/wrangler
+          WP5_TEST_EVERY_STEP: "1"
+        run: |
+          set -euo pipefail
+          for test in test_pg_copy test_pg_rollback; do
+            "$RUNNER_TEMP/pg-tools/bin/python" -I "tools/$test.py" -v 2>&1 | tee "$RUNNER_TEMP/$test.log"
+            # unittest passes a skipped test. Only a run without one ends in a bare OK.
+            if ! grep -qx OK "$RUNNER_TEMP/$test.log"; then
+              echo "::error::$test.py skipped a test, so the catalogue copy is not proven"
+              exit 1
+            fi
+          done
+
   worker-build:
     name: worker build (s3-bridge)
     needs: changes
@@ -993,7 +1042,7 @@ jobs:
   # Branch protection requires this job by its name, `Check`.
   check:
     name: Check
-    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-coverage, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test, diff-rules]
+    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-coverage, bridge-postgres-differential, bridge-postgres-migrations, bridge-postgres-cutover, worker-build, worker-e2e, console-test, alerts-test, diff-rules]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1005,7 +1054,7 @@ jobs:
               engine: ["rust-test-features", "rust-tls-pq-wasm"],
               wasm: ["rust-wasm"],
               msrv: ["rust-msrv"],
-              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-coverage", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build"],
+              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-coverage", "bridge-postgres-differential", "bridge-postgres-migrations", "bridge-postgres-cutover", "worker-build"],
               console: ["console-test"],
               alerts: ["alerts-test"],
               bench: []
