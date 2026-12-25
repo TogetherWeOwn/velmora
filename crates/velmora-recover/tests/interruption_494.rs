@@ -1148,7 +1148,6 @@ revoked: vault refused, shelf refused, empty refused
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fails until #548"]
 async fn a_revoked_key_stays_refused_if_maintenance_ends_before_the_replay() {
     let (mut w, copy) = world_and_catalogue_from_before_its_files().await;
     w.replace_catalogue(copy).await;
