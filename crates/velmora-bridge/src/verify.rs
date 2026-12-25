@@ -171,12 +171,12 @@ use crate::types::{
 pub const MISSING_BACKOFF_SECS: [u32; 4] = [120, 600, 3600, 21_600];
 pub const REVERIFY_SECS: u32 = 21_600;
 /// `Lease::cursor` = `backbone index * CURSOR_STEPS + missing retries used`.
-const CURSOR_STEPS: u32 = 8;
+pub(crate) const CURSOR_STEPS: u32 = 8;
 /// In place of the retries used: the missing articles were posted to the
 /// backbone itself, and the next read is the one that is recorded.
 const REPOSTED: u32 = CURSOR_STEPS - 1;
 
-type Staged<V> = core::result::Result<V, Stop>;
+pub(crate) type Staged<V> = core::result::Result<V, Stop>;
 
 #[derive(Serialize)]
 struct Evidence<'a> {
@@ -409,7 +409,7 @@ fn read_failed(b: &BackboneStatus, total: u32) -> bool {
     b.result != VerifyResult::Ok || b.articles_ok != b.articles_total || b.articles_total != total
 }
 
-fn result_of(tally: &ReadTally) -> VerifyResult {
+pub(crate) fn result_of(tally: &ReadTally) -> VerifyResult {
     if !tally.corrupt.is_empty() {
         VerifyResult::Corrupt
     } else if !tally.missing.is_empty() {
@@ -518,7 +518,7 @@ where
         }
     }
 
-    async fn read_backbone<'p>(
+    pub(crate) async fn read_backbone<'p>(
         &self,
         lease: &Lease,
         plan: &[ArticleRow],
@@ -626,7 +626,7 @@ where
         }
     }
 
-    async fn record(
+    pub(crate) async fn record(
         &self,
         lease: &Lease,
         extent: &ExtentRow,
@@ -664,7 +664,7 @@ where
         }
     }
 
-    async fn round_failed(&self, lease: &Lease, class: FailClass) -> Staged<()> {
+    pub(crate) async fn round_failed(&self, lease: &Lease, class: FailClass) -> Staged<()> {
         if lease.cursor != 0 {
             self.cursor(lease, 0).await?;
         }
@@ -760,7 +760,7 @@ where
     /// sent on until `at` when it is delivered: a release, due a
     /// minimum age after the post, is on its way from here on and does
     /// not wait for the dispatcher to find it.
-    async fn notify_at(&self, lease: &Lease, stage: OutboxStage, at: UnixMs) {
+    pub(crate) async fn notify_at(&self, lease: &Lease, stage: OutboxStage, at: UnixMs) {
         // Rounded up: a job that arrives early cannot claim the row.
         let delay_secs = self.delay_until(at);
         let (v, extent, generation) = (JOB_VERSION, lease.extent.clone(), lease.generation.clone());
@@ -828,6 +828,9 @@ where
                 self.cursor(lease, cursor - retries + REPOSTED).await?;
                 return Ok(Some(self.cfg.verify_delay_secs.max(1)));
             }
+            if posters.is_empty() && retries == 0 && self.replan_begun(extent).await? {
+                return Ok(None);
+            }
         }
         let Some(&wait) = MISSING_BACKOFF_SECS.get(retries as usize) else {
             return Ok(None);
@@ -836,6 +839,13 @@ where
         let left = grace_ends.map(|ends| (ends.0 - now.0).saturating_add(999).div_euclid(1000));
         let left = left.map_or(u32::MAX, |secs| u32::try_from(secs).unwrap_or(u32::MAX));
         Ok(Some(wait.min(left.max(1))))
+    }
+
+    /// Whether a backbone lacks an article and no provider posts to it.
+    pub(crate) fn lacks_unpostable(&self, status: &[BackboneStatus]) -> bool {
+        let lacks = |s: &&BackboneStatus| s.result == VerifyResult::Missing;
+        let mut lacking = status.iter().filter(lacks);
+        lacking.any(|s| !self.posts_to(&label(&s.backbone)))
     }
 
     async fn sample_failed(
@@ -1058,6 +1068,9 @@ where
         reached: &mut Option<u32>,
     ) -> Staged<()> {
         let extent = &job.extent;
+        if lease.cursor >= crate::replan::CURSOR {
+            return self.replan_round(lease, extent, reached).await;
+        }
         let plan = self.posted_plan(job).await?;
         let groups = release_backbones(&self.cfg.providers);
         let labels: Vec<String> = groups.iter().map(|(name, _)| name.clone()).collect();
@@ -1182,6 +1195,9 @@ where
         let failed = |r| status.iter().any(|s| s.result == r);
         if failed(VerifyResult::Corrupt) {
             return self.round_failed(lease, FailClass::Corrupt).await;
+        }
+        if self.lacks_unpostable(&status) {
+            return self.replan_round(lease, extent, reached).await;
         }
         if status.iter().any(|s| !s.counts) || status.len() < groups.len() || status.is_empty() {
             return self.round_failed(lease, FailClass::MissingPending).await;

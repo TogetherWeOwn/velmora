@@ -3460,7 +3460,7 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
     resp.expect_error(503, "SlowDown");
     let once = CHARGE_WAIT_MS / CHARGE_POLL_MS;
     assert!(
-        (once..once + 10).contains(&looks.get()),
+        (once..=once + 9).contains(&looks.get()),
         "it looked {} times",
         looks.get()
     );

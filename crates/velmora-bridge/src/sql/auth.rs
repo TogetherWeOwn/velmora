@@ -7,9 +7,11 @@ use super::objects::{ms, text, Cols};
 use super::replay::{guard_no_replay, replay_active};
 use super::uploads::guarded;
 use super::SqlCatalog;
-use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue};
+use crate::crypto::WRAP_VERSION;
+use crate::ports::{Authority, GrantPut, Guard, Row, Sql, SqlValue, StatusRead};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, BridgeError, Bucket, BucketId, KeyStatus, Perm, Result, UnixMs,
+    UploadId, UploadState,
 };
 
 pub(super) fn bucket_row(row: Row) -> Result<Bucket> {
@@ -289,30 +291,63 @@ pub(super) async fn authority<S: Sql>(
     authority_row(row)
 }
 
-pub(super) async fn write_authority<S: Sql>(
+/// See [`crate::ports::Catalog::part_authority`]: [`authority`] and
+/// the upload's status ([`super::uploads::upload_status`]) in one statement.
+/// When it fails the authority is read alone, so a request that is refused
+/// anyway is refused as if its upload could be read.
+pub(super) async fn part_authority<S: Sql>(
     c: &SqlCatalog<S>,
     akid: &str,
     bucket: &str,
-) -> Result<(Authority, bool)> {
-    let rows = c
-        .sql
-        .query(WRITE_AUTHORITY, &[text(akid), text(bucket)])
-        .await?;
+    key: &str,
+    id: &UploadId,
+) -> Result<(Authority, StatusRead)> {
+    let stmt = if c.sql.supports_multipart_sha256() {
+        PART_AUTHORITY
+    } else {
+        PART_AUTHORITY_D1
+    };
+    let params = [
+        text(akid),
+        text(bucket),
+        text(id.as_str()),
+        text(key),
+        SqlValue::Blob(vec![WRAP_VERSION]),
+    ];
+    let rows = match c.sql.query(stmt, &params).await {
+        Ok(rows) => rows,
+        Err(failed) => {
+            return Ok((authority(c, akid, bucket).await?, Some(Err(failed))));
+        }
+    };
     let mut rows = rows.into_iter();
     let (Some(mut row), None) = (rows.next(), rows.next()) else {
-        return Err(BridgeError::Sql("write authority: row count".into()));
+        return Err(BridgeError::Sql("part authority: row count".into()));
     };
-    let replaying = match row.pop() {
-        Some(SqlValue::Int(n)) if row.len() == AUTHORITY_WIDTH => n != 0,
-        _ => return Err(BridgeError::Sql("write authority: width".into())),
+    let (Some(composite), Some(state)) = (row.pop(), row.pop()) else {
+        return Err(BridgeError::Sql("part authority: width".into()));
     };
-    Ok((authority_row(row)?, replaying))
+    let status = match state {
+        SqlValue::Null => None,
+        SqlValue::Text(state) if state.is_empty() => Some(Ok(None)),
+        state => {
+            let mut r = Cols::new(vec![state, composite]);
+            Some(
+                r.parsed(UploadState::parse)
+                    .and_then(|state| Ok(Some((state, r.num::<i64>()? != 0)))),
+            )
+        }
+    };
+    Ok((authority_row(row)?, status))
 }
 
 pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if row.len() != AUTHORITY_WIDTH {
         return Err(BridgeError::Sql("authority: width".into()));
     }
+    let Some(SqlValue::Int(replaying)) = row.pop() else {
+        return Err(BridgeError::Sql("authority: replay flag".into()));
+    };
     let perm = match row.pop() {
         Some(SqlValue::Null) | None => None,
         Some(value) => Some(Cols::new(vec![value]).parsed(Perm::parse)?),
@@ -326,7 +361,12 @@ pub(super) fn authority_row(mut row: Row) -> Result<Authority> {
     if (bucket.is_some() && key.is_none()) || (perm.is_some() && bucket.is_none()) {
         return Err(BridgeError::Sql("authority: rows".into()));
     }
-    Ok(Authority { key, bucket, perm })
+    Ok(Authority {
+        key,
+        bucket,
+        perm,
+        replaying: replaying != 0,
+    })
 }
 
 fn joined(cols: Row, at: usize) -> Option<Row> {
@@ -562,15 +602,19 @@ const GUARD_NO_ACTIVE_INTERNAL_KEY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WH
 /// nonempty name, then [`ACTIVE_GRANT`] only with both, joined. Each
 /// later lookup key is NULL unless the earlier row was found, so no index
 /// is searched for a row that the lookups in turn would not have read.
-/// The columns of [`AUTHORITY`]: the key, the bucket and the permission.
+/// The columns of [`AUTHORITY`]: the key, the bucket, the permission and
+/// whether a replay is due.
 macro_rules! authority_cols {
     () => {
-        "k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
+        concat!(
+            "k.access_key_id, k.principal, k.secret_wrapped, k.kek_version, \
                k.status, k.created_at, \
                b.id, b.name, b.owner, b.bdk_wrapped, b.kek_version, b.disposable, b.created_at, \
                (SELECT gr.perm FROM grants gr \
                  WHERE gr.access_key_id = CASE WHEN b.name IS NOT NULL THEN k.access_key_id END \
-                   AND gr.bucket_id = b.id)"
+                   AND gr.bucket_id = b.id), ",
+            replay_active!()
+        )
     };
 }
 macro_rules! authority_from {
@@ -584,17 +628,43 @@ macro_rules! authority_from {
 pub(super) use authority_cols;
 pub(super) use authority_from;
 const AUTHORITY: &str = concat!("SELECT ", authority_cols!(), " FROM ", authority_from!());
-const WRITE_AUTHORITY: &str = concat!(
-    "SELECT ",
-    authority_cols!(),
-    ", ",
-    replay_active!(),
-    " FROM ",
-    authority_from!()
-);
+
+/// `$column` of the upload `?3` of the key `?4` in the bucket found, or
+/// `$absent` without one. NULL, and no upload is searched for, unless the
+/// key's secret is a plain wrap (`?5`): any other form may carry limits.
+macro_rules! named_upload {
+    ($column:literal, $absent:literal) => {
+        concat!(
+            "CASE WHEN substr(k.secret_wrapped, 1, 1) = ?5 THEN COALESCE((SELECT ",
+            $column,
+            " FROM uploads u WHERE u.id = ?3 AND u.bucket_id = b.id AND u.key = ?4), ",
+            $absent,
+            ") END"
+        )
+    };
+}
+
+/// [`AUTHORITY`] with the state and SHA-256 negotiation of an
+/// upload, as `UPLOAD_STATE` reads them.
+macro_rules! part_authority_sql {
+    ($negotiated:literal) => {
+        concat!(
+            "SELECT ",
+            authority_cols!(),
+            ", ",
+            named_upload!("u.state", "''"),
+            ", ",
+            named_upload!($negotiated, "0"),
+            " FROM ",
+            authority_from!()
+        )
+    };
+}
+const PART_AUTHORITY: &str = part_authority_sql!("u.sha256_composite");
+const PART_AUTHORITY_D1: &str = part_authority_sql!("0");
 
 const KEY_WIDTH: usize = 6;
-pub(super) const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1;
+pub(super) const AUTHORITY_WIDTH: usize = KEY_WIDTH + 7 + 1 + 1;
 
 const ACTIVE_GRANT: &str = "SELECT g.perm FROM grants g \
              JOIN access_keys k ON k.access_key_id = g.access_key_id \
@@ -681,7 +751,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (GUARD_NO_ACTIVE_INTERNAL_KEY, "TT"),
         (ACTIVE_GRANT, "TT"),
         (AUTHORITY, "TT"),
-        (WRITE_AUTHORITY, "TT"),
+        (PART_AUTHORITY, "TTTTB"),
         (KEY_EXISTS, "T"),
         (LIST_KEYS, "TI"),
         (MARK_REVOKED_PG, "TI"),

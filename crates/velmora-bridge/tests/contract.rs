@@ -240,7 +240,7 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_extent_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.inflight_budget_bytes, 48 * 1024 * 1024);
     assert_eq!(cfg.job_budget_bytes, 90 * 1024 * 1024);
-    assert_eq!(cfg.safety_min_age_secs, 0);
+    assert_eq!(cfg.safety_min_age_secs, 2_592_000);
     assert_eq!(cfg.verify_delay_secs, 120);
     assert!(!cfg.release_at_verify);
     assert_eq!(
@@ -2013,7 +2013,7 @@ async fn contract_compiles_against_fakes() {
             body: Body::Empty,
         })
         .await;
-    assert!((200..600).contains(&resp.status));
+    assert!((200..=599).contains(&resp.status));
 }
 
 #[test]
@@ -3361,4 +3361,16 @@ fn scrub_settings_are_bounded() {
         with(&prod, &[("SCRUB_SOCKETS", "9")]).map(|_| ()),
         invalid("SCRUB_SOCKETS")
     );
+    let replan = |vars| with(&prod, vars).map(|c| (c.scrub.replan, c.scrub.replan_recovery));
+    assert_eq!(replan(&[]), Ok((false, 0)), "off as shipped");
+    assert_eq!(replan(&[("SCRUB_REPLAN", "on")]), Ok((true, 0)));
+    assert_eq!(replan(&[("SCRUB_REPLAN_RECOVERY", "8")]), Ok((false, 8)));
+    for (name, bad) in [
+        ("SCRUB_REPLAN", "1"),
+        ("SCRUB_REPLAN", "ON"),
+        ("SCRUB_REPLAN_RECOVERY", "9"),
+        ("SCRUB_REPLAN_RECOVERY", "on"),
+    ] {
+        assert_eq!(with(&prod, &[(name, bad)]).map(|_| ()), invalid(name));
+    }
 }

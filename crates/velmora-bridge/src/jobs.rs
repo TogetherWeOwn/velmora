@@ -589,9 +589,9 @@ where
     }
 
     pub(crate) async fn slot_wait(&self, lease: &Lease, providers: usize) -> bool {
-        let age = self.clock.now().0 - lease.claimed_at.0;
+        let now = self.clock.now();
         match self.budget.sleeper() {
-            Some(sleep) if (0..SLOT_WAIT_MS).contains(&age) => {
+            Some(sleep) if now.own_wait_under(lease.claimed_at, SLOT_WAIT_MS) => {
                 crate::trace::job_note(|t| t.slot_waiting(self.clock.now()));
                 sleep(slot_poll_ms(providers)).await;
                 crate::trace::job_note(|t| t.slot_wait_finished(self.clock.now()));
@@ -1208,8 +1208,7 @@ where
             return None;
         }
         let recent = |rows: &HotRows| {
-            hot_time(rows, "hot_ctl_at")
-                .is_some_and(|at| at <= now && now.0.saturating_sub(at.0) < HOT_CTL_EVERY_MS)
+            hot_time(rows, "hot_ctl_at").is_some_and(|at| now.within(at, HOT_CTL_EVERY_MS))
         };
         match self.hot_ctl_rows(&["hot_ctl_at"]).await {
             Ok(rows) if recent(&rows) => return None,

@@ -1101,6 +1101,31 @@ async fn the_gate_waits_until_the_catalogue_callers_have_drained() {
     assert!(new.renew_permit(&c1, w.now()).await.unwrap());
 }
 
+/// Each call brings the time of its own clock, so the next one can bring a little less.
+#[tokio::test]
+async fn a_call_whose_clock_is_a_moment_behind_does_not_ask_for_the_slots_again() {
+    let w = World::new();
+    let p = provider("p", 1);
+    let providers = [p.clone()];
+    let old = w.old_catalog();
+    old.seed_permits(&providers).await.unwrap();
+    let new = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    take(&old, &w, &p, JOB, "old-job").await.unwrap();
+    for (passed, asks, why) in [
+        (0, true, "the first call"),
+        (-5, false, "asked a moment ahead of this clock"),
+        (5 - SEIZE_EVERY_MS, true, "a clock that jumped back"),
+        (SEIZE_EVERY_MS - 1, false, "asked not long ago"),
+        (1, true, "asked long ago"),
+    ] {
+        w.pass(passed);
+        *w.db.1.borrow_mut() = Some(Vec::new());
+        assert!(take(&new, &w, &p, JOB, "new-job").await.is_none(), "{why}");
+        let sent = w.db.1.borrow_mut().take().unwrap();
+        assert_eq!(!sent.is_empty(), asks, "{why}: {sent:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_pool_changes_hands_as_a_whole() {
     let w = World::new();
@@ -1546,19 +1571,29 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
 }
 
-#[tokio::test]
-async fn slot_rows_and_several_gates_keep_the_limits_together() {
+#[tokio::main(flavor = "current_thread")]
+async fn slot_rows_and_gates_storms(cases: &[(u32, u64)]) -> u32 {
     let mut gates_took = 0;
-    for shards in [2, 3] {
-        for seed in 1..=12u64 {
-            let taken = storm(
-                &[(PermitMode::Catalog, 1), (PermitMode::Gate, shards)],
-                seed,
-            )
-            .await;
-            gates_took += taken[1];
-        }
+    for &(shards, seed) in cases {
+        let kinds = [(PermitMode::Catalog, 1), (PermitMode::Gate, shards)];
+        gates_took += storm(&kinds, seed).await[1];
     }
+    gates_took
+}
+
+#[test]
+fn slot_rows_and_several_gates_keep_the_limits_together() {
+    let cases: Vec<(u32, u64)> = [2, 3]
+        .into_iter()
+        .flat_map(|shards| (1..=12).map(move |seed| (shards, seed)))
+        .collect();
+    let gates_took: u32 = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(6)
+            .map(|cases| scope.spawn(move || slot_rows_and_gates_storms(cases)))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
     assert!(gates_took > 0, "the gates never took charge");
 }
 
@@ -2282,7 +2317,7 @@ async fn a_session_holds_no_more_than_fits_with_its_connection() {
     while take(&c, &w, &p, JOB, "job-1").await.is_some() {
         taken += 1;
     }
-    assert!((64..1999).contains(&taken), "{taken} slots on one session");
+    assert!((64..=1998).contains(&taken), "{taken} slots on one session");
     let kept = serde_json::to_string(&w.sockets.borrow()["permits:all:0"])
         .unwrap()
         .len();

@@ -515,7 +515,9 @@ pub(super) async fn safety_copy_written<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
 ) -> Result<()> {
-    c.sql.exec(SAFETY_WRITTEN, &[text(extent.as_str())]).await?;
+    c.sql
+        .exec_unserialized(SAFETY_WRITTEN, &[text(extent.as_str())])
+        .await?;
     Ok(())
 }
 
@@ -683,7 +685,7 @@ pub(super) async fn record_cache_fill<S: Sql>(
     now: UnixMs,
 ) -> Result<()> {
     c.sql
-        .exec(RECORD_CACHE_FILL, &[text(extent.as_str()), ms(now)])
+        .exec_unserialized(RECORD_CACHE_FILL, &[text(extent.as_str()), ms(now)])
         .await?;
     Ok(())
 }
@@ -697,7 +699,7 @@ pub(super) async fn touch_read<S: Sql>(
 ) -> Result<UnixMs> {
     let changed = c
         .sql
-        .exec(
+        .exec_unserialized(
             TOUCH_READ,
             &[
                 text(extent.as_str()),

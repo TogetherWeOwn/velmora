@@ -23,7 +23,7 @@ impl Answered<'_> {
             observed,
         );
         write_line(&line);
-        if (500..600).contains(&wire) {
+        if matches!(wire, 500..=599) {
             crate::metrics::write_request_error(&RequestError {
                 method: self.method,
                 operation: ingress::request_operation(self.method, self.target, self.answer.copy),

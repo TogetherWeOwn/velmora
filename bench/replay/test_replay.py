@@ -83,11 +83,15 @@ class FakeS3:
         self._count("delete")
         self.objects.pop(Key, None)
 
+    uploads_per_page = 1000
+
     def list_multipart_uploads(self, Bucket, Prefix):
         uploads = [
             {"Key": v["key"], "UploadId": u} for u, v in self.open_uploads.items()
         ]
-        return {"Uploads": [x for x in uploads if x["Key"].startswith(Prefix)]}
+        uploads = [x for x in uploads if x["Key"].startswith(Prefix)]
+        n = self.uploads_per_page
+        return {"Uploads": uploads[:n], "IsTruncated": len(uploads) > n}
 
     def get_bucket_versioning(self, Bucket):
         return {"Status": self.versioning} if self.versioning else {}
@@ -417,14 +421,36 @@ class ReplayRunTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             r.cleanup()
 
+    def test_cleanup_stops_when_an_abort_fails_on_a_later_page(self):
+        s3 = FakeS3()
+        s3.uploads_per_page = 2
+        r = self.make(s3)
+        r.put(f"{r.prefix}o/a", 10)
+        s3.open_uploads = {f"u{i}": {"key": f"{r.prefix}o/{i}"} for i in range(5)}
+        failures = {"u3": client_error(500)}
+
+        def abort(Bucket, Key, UploadId):
+            if UploadId in failures:
+                raise failures.pop(UploadId)
+            del s3.open_uploads[UploadId]
+
+        s3.abort_multipart_upload = abort
+        with self.assertRaises(SystemExit):
+            r.cleanup()
+        self.assertEqual(list(s3.open_uploads), ["u3", "u4"])
+        self.assertEqual(list(s3.objects), [f"{r.prefix}o/a"])
+        self.assertEqual(r.cleanup(), 0)
+        self.assertEqual((s3.open_uploads, s3.objects), ({}, {}))
+
     def test_torn_receipt_line_does_not_swallow_the_next_row(self):
         r = self.make(FakeS3())
+        r.record("head", "ok", 0)
         r.out.write('{"kind": "put", "sta')
         r.out.flush()
         again = self.make(FakeS3())
         again.record("get", "err:500", 0)
         again.out.flush()
-        self.assertEqual(again.recount()["get:err:500"], 1)
+        self.assertEqual(again.recount(), Counter({"head:ok": 1, "get:err:500": 1}))
 
     def test_cleanup_stops_when_versioning_is_unknown(self):
         s3 = FakeS3()
@@ -449,6 +475,21 @@ class ReplayRunTest(unittest.TestCase):
         r.put(f"{r.prefix}o/a", 10)
         self.assertEqual(r.cleanup(), 0)
         self.assertEqual(list(s3.objects), ["unrelated"])
+
+    def test_versioned_cleanup_stops_when_a_deleted_version_is_listed_again(self):
+        s3 = FakeS3()
+        s3.versioning = "Enabled"
+        r = self.make(s3)
+        key = f"{r.prefix}o/a"
+        page = {"Versions": [{"Key": key, "VersionId": v} for v in ("v2", "v1")]}
+        s3.list_object_versions = mock.Mock(side_effect=[page] * 3)
+        s3.delete_object = mock.Mock(return_value={})
+        with self.assertRaises(SystemExit):
+            r.cleanup()
+        self.assertEqual(
+            [c.kwargs["VersionId"] for c in s3.delete_object.call_args_list],
+            ["v2", "v1"],
+        )
 
     def test_guard_refuses_other_hosts(self):
         try:
@@ -541,6 +582,7 @@ class ReadbackTest(unittest.TestCase):
         finished="2026-01-03T23:59:00+00:00",
         legacy_receipt=False,
         legacy_schedule=False,
+        min_hours=72,
     ):
         ops = Path(d) / "ops.jsonl"
         identity = {} if legacy_receipt else {"run_id": receipt_run_id}
@@ -605,10 +647,10 @@ class ReadbackTest(unittest.TestCase):
             idle_end=None,
             idle_pg_before=None,
             idle_pg_after=None,
-            out=None,
+            out=str(Path(d) / "report.json"),
             planning_tb_per_day=3.5,
             interim=interim,
-            min_hours=72,
+            min_hours=min_hours,
             prices=str(Path(__file__).resolve().parent.parent / "prices.json"),
         )
         if idle:
@@ -670,6 +712,9 @@ class ReadbackTest(unittest.TestCase):
             )
             self.assertFalse(self.report(d, self.DONE, self.GOOD, ledger=False)["pass"])
             self.assertFalse(self.report(d, self.DONE, self.GOOD, interim=True)["pass"])
+            self.assertFalse(self.report(d, self.DONE, self.GOOD, min_hours=73)["pass"])
+            saved = json.loads((Path(d) / "report.json").read_text())
+            self.assertEqual(saved["min_hours"], 73)
 
     def test_final_window_binds_to_the_run(self):
         with tempfile.TemporaryDirectory() as d:

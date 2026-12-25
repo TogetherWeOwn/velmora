@@ -41,6 +41,16 @@ function urlDecode(s, encoded) {
   }
 }
 
+/** Callers delete and move what a listing names, so part of one never passes for all of it. */
+const cutShort = () => new UpstreamError(502, "IncompleteListing", "The listing stopped before its end.");
+
+function nextPage(top, marker) {
+  if (text(top, "IsTruncated") !== "true") return null;
+  const next = text(top, marker);
+  if (!next) throw cutShort();
+  return next;
+}
+
 /**
  * Second guard behind key validation: the URL parser must not have
  * changed the path (dot segments, for one), or the request would go
@@ -142,13 +152,8 @@ export function createClient(cfg) {
         modified: text(b, "LastModified"),
         etag: text(b, "ETag"),
       }));
-      const top = strip(strip(xml, "Contents"), "CommonPrefixes");
-      return {
-        folders,
-        files,
-        truncated: text(top, "IsTruncated") === "true",
-        next: text(top, "NextContinuationToken") || null,
-      };
+      const next = nextPage(strip(strip(xml, "Contents"), "CommonPrefixes"), "NextContinuationToken");
+      return { folders, files, truncated: next !== null, next };
     },
 
     async head(bucket, key) {
@@ -200,12 +205,10 @@ export function createClient(cfg) {
         for (const b of blocks(xml, "Part")) {
           parts.push({ partNumber: Number(text(b, "PartNumber")), etag: text(b, "ETag"), size: Number(text(b, "Size")) });
         }
-        const top = strip(xml, "Part");
-        if (text(top, "IsTruncated") !== "true") break;
-        marker = text(top, "NextPartNumberMarker");
-        if (!marker) break;
+        marker = nextPage(strip(xml, "Part"), "NextPartNumberMarker");
+        if (!marker) return parts;
       }
-      return parts;
+      throw cutShort();
     },
 
     async listUploads(bucket) {
@@ -214,18 +217,17 @@ export function createClient(cfg) {
       let idMarker;
       for (let page = 0; page < 50; page++) {
         const query = [["uploads", ""]];
-        if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker ?? ""]);
+        if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker]);
         const xml = await (await ok(await send({ operation: "list-uploads", method: "GET", bucket, query }))).text();
         for (const b of blocks(xml, "Upload")) {
           uploads.push({ key: text(b, "Key"), uploadId: text(b, "UploadId"), initiated: text(b, "Initiated") });
         }
         const top = strip(xml, "Upload");
-        if (text(top, "IsTruncated") !== "true") break;
-        keyMarker = text(top, "NextKeyMarker");
-        idMarker = text(top, "NextUploadIdMarker");
-        if (!keyMarker) break;
+        keyMarker = nextPage(top, "NextKeyMarker");
+        if (!keyMarker) return uploads;
+        idMarker = nextPage(top, "NextUploadIdMarker");
       }
-      return uploads;
+      throw cutShort();
     },
 
     async completeUpload(bucket, key, uploadId, parts, overwrite = false) {

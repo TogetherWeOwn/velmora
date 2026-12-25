@@ -261,7 +261,7 @@ jobs:
       # selected in the committed production [vars] for cutover and rollback.
       #
       # The scrub and its durability fence (workers/s3-bridge/ops/README.md,
-      # Scrub) are switched with seven variables. Unset or empty, each adds
+      # Scrub) are switched with nine variables. Unset or empty, each adds
       # nothing and the Worker's default holds: the scrub off, eviction on,
       # and the file is the one this step wrote before them, byte for byte.
       # VELMORA_SCRUB: off (adds nothing) | on -> SCRUB = "on".
@@ -273,6 +273,8 @@ jobs:
       # VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: 0 to 1000 (needs a Worker that
       # knows it) -> SCRUB_AGE_SAMPLE_PER_WEEK.
       # VELMORA_SCRUB_REPAIRS_PER_RUN: 0 to 10000 -> SCRUB_REPAIRS_PER_RUN.
+      # VELMORA_SCRUB_REPLAN: off (adds nothing) | on -> SCRUB_REPLAN = "on".
+      # VELMORA_SCRUB_REPLAN_RECOVERY: 0 to 8 -> SCRUB_REPLAN_RECOVERY.
       # VELMORA_D1_ROLLBACK_RETIRED: 1 -> D1_ROLLBACK_RETIRED = "1"; set it
       # only once the frozen D1 is no longer a rollback target.
       # Each one that is set adds one line to the prod [vars] table, after
@@ -309,6 +311,8 @@ jobs:
           VELMORA_SCRUB_FULL_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_FULL_INTERVAL_DAYS }}
           VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: ${{ vars.VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK }}
           VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
+          VELMORA_SCRUB_REPLAN: ${{ vars.VELMORA_SCRUB_REPLAN }}
+          VELMORA_SCRUB_REPLAN_RECOVERY: ${{ vars.VELMORA_SCRUB_REPLAN_RECOVERY }}
           VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
           VELMORA_MGMT_ENTRY: ${{ vars.VELMORA_MGMT_ENTRY }}
           VELMORA_TENANT_QUOTAS: ${{ vars.VELMORA_TENANT_QUOTAS }}
@@ -387,11 +391,17 @@ jobs:
               sys.exit("VELMORA_EVICTION must be unset, on or paused")
           if eviction == "paused":
               scrub_vars.append(("EVICTION", "paused"))
+          replan = os.environ.get("VELMORA_SCRUB_REPLAN", "") or "off"
+          if replan not in ("off", "on"):
+              sys.exit("VELMORA_SCRUB_REPLAN must be unset, off or on")
+          if replan == "on":
+              scrub_vars.append(("SCRUB_REPLAN", "on"))
           for name, raw, low, high, word in (
               ("SCRUB_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_INTERVAL_DAYS", ""), 1, 3650, None),
               ("SCRUB_FULL_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_FULL_INTERVAL_DAYS", ""), 1, 3650, "off"),
               ("SCRUB_AGE_SAMPLE_PER_WEEK", os.environ.get("VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK", ""), 0, 1000, None),
               ("SCRUB_REPAIRS_PER_RUN", os.environ.get("VELMORA_SCRUB_REPAIRS_PER_RUN", ""), 0, 10000, None),
+              ("SCRUB_REPLAN_RECOVERY", os.environ.get("VELMORA_SCRUB_REPLAN_RECOVERY", ""), 0, 8, None),
           ):
               if not raw:
                   continue
@@ -512,7 +522,8 @@ jobs:
               profile_toml = "\n".join(f'{name} = "{value}"' for name, value in profile_vars.items())
               subs.append((f'MAX_PUT_BYTES = "{shipped_put}"', profile_toml))
           scrub_names = ("SCRUB", "EVICTION", "SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
-                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "D1_ROLLBACK_RETIRED")
+                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "SCRUB_REPLAN",
+                         "SCRUB_REPLAN_RECOVERY", "D1_ROLLBACK_RETIRED")
           scrub_key = re.compile(r"""\s*["']?(%s)["']?\s*[.=]""" % "|".join(scrub_names))
           if any(scrub_key.match(lines[i]) for i in range(end)):
               sys.exit("the prod section of the shipped file sets a scrub or fence setting")
@@ -870,8 +881,8 @@ jobs:
 
   # The console Worker (apps/console) is promoted after the S3 Worker. It needs
   # a Web Analytics site token and an Access service token for its smoke test, all
-  # stored in the `production` environment. Without them the job skips with a
-  # warning and the S3 Worker is unaffected.
+  # stored in the `production` environment. Without them the job fails and names
+  # what is missing; the S3 Worker is unaffected.
   deploy-console:
     name: deploy console (production)
     needs: [deploy]
@@ -885,30 +896,37 @@ jobs:
     outputs:
       # true only when the console was promoted and verified.
       deployed: ${{ steps.deployed.outputs.deployed }}
-      # Why the console was not deployed: credentials (the smoke credentials
-      # are empty) or stale (main moved on). Empty when it was deployed.
+      # Why the console was not promoted: credentials (a required setting is
+      # empty, so the job failed) or stale (main moved on). Empty otherwise.
       skipped: ${{ steps.gate.outputs.skipped }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      # Decides whether to promote. Only the two emptiness checks read the
-      # smoke credentials, and they never reach this step's environment.
+      # Decides whether to promote. A superseded run skips before the settings are
+      # checked, so only the run that should promote fails for a missing one. This
+      # step gets whether each setting is set, never its value.
       - id: gate
-        name: Check the console credentials and that this commit is still the tip of main
+        name: Check that this commit is still the tip of main and the console settings are set
         env:
-          HAVE_CREDENTIALS: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_ID != '' && secrets.CONSOLE_SMOKE_ACCESS_CLIENT_SECRET != '' && secrets.VELMORA_WEB_ANALYTICS_TOKEN != '' }}
+          HAVE_CLIENT_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_ID != '' }}
+          HAVE_CLIENT_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_SECRET != '' }}
+          HAVE_ANALYTICS_TOKEN: ${{ secrets.VELMORA_WEB_ANALYTICS_TOKEN != '' }}
         run: |
           set -euo pipefail
-          if [[ "$HAVE_CREDENTIALS" != "true" ]]; then
-            echo "::warning::Console not deployed: set CONSOLE_SMOKE_ACCESS_CLIENT_ID, CONSOLE_SMOKE_ACCESS_CLIENT_SECRET and VELMORA_WEB_ANALYTICS_TOKEN in the production environment (apps/console/README.md)."
-            echo "skipped=credentials" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
           if [[ "$tip" != "$GITHUB_SHA" ]]; then
             echo "Console deploy skipped: main moved to ${tip}; the newer run deploys." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "skipped=stale" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          missing=""
+          [[ "$HAVE_CLIENT_ID" == "true" ]] || missing+=" CONSOLE_SMOKE_ACCESS_CLIENT_ID"
+          [[ "$HAVE_CLIENT_SECRET" == "true" ]] || missing+=" CONSOLE_SMOKE_ACCESS_CLIENT_SECRET"
+          [[ "$HAVE_ANALYTICS_TOKEN" == "true" ]] || missing+=" VELMORA_WEB_ANALYTICS_TOKEN"
+          if [[ -n "$missing" ]]; then
+            echo "::error::Console not promoted. Missing in the production environment:${missing}. The S3 Worker is already deployed. See apps/console/README.md."
+            echo "skipped=credentials" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -933,9 +951,9 @@ jobs:
         run: echo "deployed=true" >> "$GITHUB_OUTPUT"
 
   # Marks the commit only with what happened: completed when the S3 Worker,
-  # the alerts Worker and the console all deployed; a partial success when
-  # only the console was skipped for its missing smoke credentials; superseded
-  # when main moved on and a newer run exists; failure otherwise.
+  # the alerts Worker and the console all deployed; superseded when main moved
+  # on and a newer run exists; failure otherwise, which says so when only the
+  # console is missing a required setting.
   publish-status:
     name: Publish deploy commit status
     needs: [deploy-build, deploy, deploy-alerts, deploy-console]
@@ -969,9 +987,8 @@ jobs:
             if (s3 && alerts && console_) {
               state = "success";
               description = "Production deploy completed.";
-            } else if (s3 && alerts && !console_ && env.CONSOLE_SKIPPED === "credentials") {
-              state = "success";
-              description = "S3 and alerts deployed; console skipped (smoke credentials missing).";
+            } else if (s3 && alerts && env.CONSOLE_SKIPPED === "credentials") {
+              description = "S3 and alerts deployed; console not promoted (required setting missing).";
             } else if (!failed) {
               // Nothing failed, so a part was skipped because main moved on.
               // That is only a success when a newer run is deploying main.

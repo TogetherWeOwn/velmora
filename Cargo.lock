@@ -2689,6 +2689,8 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crc",
+ "futures-util",
+ "hmac",
  "libc",
  "md5",
  "quick-xml",
@@ -2703,6 +2705,7 @@ dependencies = [
  "velmora-bridge",
  "velmora-kit",
  "velmora-s3-proto",
+ "velmora-test-nntp",
  "windows-sys 0.61.2",
  "zeroize",
 ]

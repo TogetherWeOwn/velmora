@@ -1,5 +1,7 @@
 # Velmora recovery kit, format 1
 
+2026-12-23 — Named the plan record that counts when an extent has two.
+
 2026-11-23 — Bound drill sample evidence to the generation and exact selected plan recording times.
 
 2026-11-23 — Named the drill sample evidence sources and assigned exactly 1 GiB to the middle bin.
@@ -36,6 +38,8 @@ A record is `kek_version:u32be || 0x01 || nonce[24] || ciphertext || tag[16]`. T
 - `articles` contains the explicit data rows in zero-based `idx` order: `idx`, `message_id`, `newsgroup`, `headers` (binary), `cipher_offset`, `cipher_len`, `payload_sha256` (32 bytes), and optional `yenc_name`. `packed` and `parity` are binary. A packed data plan never replaces the explicit rows for recovery. The native codec in `crates/velmora-bridge/src/parity.rs` validates and expands parity; see below.
 
 Compute the replay-live state for each `(bucket.id, generation.key)` by selecting the lexicographically highest generation or tombstone ID across both layouts. A winning tombstone suppresses the object. A generation ID is `g_` plus 13 lowercase hexadecimal digits of mint milliseconds and 16 lowercase random hex digits. Do not order by the remote key, last modified time, JSON timestamp, or pack order. This is replay-live state, not evidence that a particular publication was acknowledged; the sealed record can precede its catalogue commit. Superseded generations remain in the packs.
+
+An extent can have an `art/` record in both layouts. When the two differ, use the flat one, unless the catalogue's released `plan_rev` is known and names the other. Do not choose by `plan_rev`: a plan that was put back has a lower one than the plan it replaces.
 
 ## Key chain and media
 

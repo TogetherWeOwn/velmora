@@ -288,15 +288,17 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         call: "usage_days",
         method: "GET",
-        path: "/v1/tenants/t_1a2b3c4d5e6f7a8b/usage/days?after_day=2026-11-01&limit=1",
+        path: "/v1/tenants/t_1a2b3c4d5e6f7a8b/usage/days?after_day=2026-11-20&limit=1",
         token: TokenClass::Standard,
         acting: None,
         idempotency_key: None,
         request: None,
         status: 200,
         answer: Some(
-            r#"{"items": [{"day": "2026-11-21", "status": "final", "peak_stored_bytes": 52428800,
-  "uploaded_bytes": 1048576, "downloaded_bytes": 0, "requests_approx": 310}], "next": "d2026-11-21"}"#,
+            r#"{"items": [{"day": "2026-11-21", "status": "final",
+  "peak_stored_bytes": 0, "peak_stored_bytes_measured": false,
+  "uploaded_bytes": 0, "uploaded_bytes_measured": false,
+  "downloaded_bytes": 0, "requests_approx": 310}], "next": "d2026-11-21"}"#,
         ),
     },
     Example {
