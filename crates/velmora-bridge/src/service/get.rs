@@ -396,8 +396,8 @@ pub(super) struct Piece {
     copies: Option<R2Copies>,
     /// When the extent was read before this read, as the lookup found it.
     read_at: Option<UnixMs>,
-    pub(super) off: u64,
-    pub(super) len: u64,
+    off: u64,
+    len: u64,
 }
 
 enum ReadFail {
@@ -554,6 +554,13 @@ fn pieces(extents: Vec<ReadExtent>, start: u64, len: u64) -> Option<Vec<Piece>> 
         expect = ext_end;
     }
     (covered == len).then_some(out)
+}
+
+impl Piece {
+    /// The plaintext bytes of the extent to read.
+    pub(super) fn range(&self) -> core::ops::Range<u64> {
+        self.off..self.off + self.len
+    }
 }
 
 /// [`pieces`] of the source of a copy, whose rows come without counts.

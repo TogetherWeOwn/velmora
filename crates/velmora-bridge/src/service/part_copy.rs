@@ -125,7 +125,8 @@ where
     async fn open_next(&mut self) -> Option<()> {
         let piece = self.todo.pop_front()?;
         let extent = &piece.extent;
-        let span = cipher_span(extent.plain_size, piece.off, piece.len)?;
+        let range = piece.range();
+        let span = cipher_span(extent.plain_size, range.start, range.end - range.start)?;
         let (first, _) = stores(extent.safety_state, None);
         for from_cache in first {
             let body = match from_cache {
@@ -140,7 +141,7 @@ where
             };
             if let Ok(Some(body)) = body {
                 self.reading = Some(Reading {
-                    at: piece.off,
+                    at: range.start,
                     piece,
                     from_cache,
                     body,
@@ -159,7 +160,7 @@ where
         }
         let reading = self.reading.as_mut()?;
         let extent = &reading.piece.extent;
-        let end = reading.piece.off + reading.piece.len;
+        let end = reading.piece.range().end;
         let to = end.min((reading.at / PLAIN_CHUNK_SIZE + 1) * PLAIN_CHUNK_SIZE);
         let span = cipher_span(extent.plain_size, reading.at, to - reading.at)?;
         let size = usize::try_from(span.len).ok()?;
