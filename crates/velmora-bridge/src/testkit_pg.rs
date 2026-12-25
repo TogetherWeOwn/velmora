@@ -1,12 +1,13 @@
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use sha2::{Digest, Sha256};
-use tokio::runtime::{Builder, Handle, Id};
+use tokio::runtime::{Builder, Handle, Id, Runtime};
 use tokio::task::JoinHandle;
 use tokio_postgres::{config::SslMode, Client, Config, NoTls};
 
@@ -320,7 +321,28 @@ pub struct TestPostgres {
     catalog_pool: Arc<SessionPool>,
     lock_key: i64,
     pub(super) sql: PgSql<NativePgConnect>,
-    pub(super) fixture_sql: PgSql<NativePgConnect>,
+    fixture_sql: PgSql<NativePgConnect>,
+    pooled: NativePgConnect,
+    pooled_fixture_sql: PgSql<NativePgConnect>,
+    /// The test may have functions of its own: no fixture shares a session.
+    own_functions: Cell<bool>,
+}
+
+/// Whether `sql` is a plain read or write that sets nothing by name.
+/// [`RESET_SESSION`] undoes the rest of what one leaves in its session.
+fn resets_cleanly(sql: &str) -> bool {
+    let sql = sql.trim_start().to_ascii_lowercase();
+    ["select ", "insert ", "update ", "delete ", "with "]
+        .iter()
+        .any(|verb| sql.starts_with(verb))
+        && !sql.contains("set_config")
+}
+
+/// Whether `sql` can define a function, which can set anything out of sight
+/// of [`resets_cleanly`].
+fn may_define_function(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    sql.contains("function") || sql.contains("procedure")
 }
 
 impl TestPostgres {
@@ -362,6 +384,10 @@ impl TestPostgres {
             config: scoped,
             pool: None,
         };
+        let pooled = NativePgConnect {
+            config: connector.config.clone(),
+            pool: Some(Arc::default()),
+        };
         let sql = |connector: NativePgConnect, write_tx| {
             PgSql::new(
                 connector.clone(),
@@ -390,12 +416,11 @@ impl TestPostgres {
         let setup_config = base.clone();
         let setup_schema = schema.clone();
         management(move || async move {
-            let (client, _) = connect(&setup_config).await?;
             let arm = if armed { ARM_USAGE } else { "" };
-            client.batch_execute(&format!(
+            run_script(&setup_config, "apply baseline", &format!(
                 "BEGIN; CREATE SCHEMA {setup_schema}; SET LOCAL search_path = {setup_schema}, pg_temp; \
                  {script}{arm}; COMMIT;"
-            )).await.map_err(|error| pg_error("apply baseline", error))
+            )).await
         })?;
         Ok(Self {
             base,
@@ -403,6 +428,9 @@ impl TestPostgres {
             lock_key,
             sql: catalog,
             fixture_sql: sql(connector.clone(), fixture_write_tx),
+            pooled_fixture_sql: sql(pooled.clone(), fixture_write_tx),
+            pooled,
+            own_functions: Cell::new(false),
             connector,
             catalog_pool,
         })
@@ -410,6 +438,24 @@ impl TestPostgres {
 
     pub fn lock_key(&self) -> i64 {
         self.lock_key
+    }
+
+    fn may_share_session(&self, sql: &str) -> bool {
+        if may_define_function(sql) {
+            self.own_functions.set(true);
+        }
+        !self.own_functions.get() && resets_cleanly(sql)
+    }
+
+    pub(super) fn fixture<'a>(
+        &self,
+        mut stmts: impl Iterator<Item = &'a str>,
+    ) -> &PgSql<NativePgConnect> {
+        if stmts.all(|sql| self.may_share_session(sql)) {
+            &self.pooled_fixture_sql
+        } else {
+            &self.fixture_sql
+        }
     }
 
     pub async fn compare_transports(
@@ -467,13 +513,18 @@ impl TestPostgres {
     }
 
     pub async fn client(&self) -> Result<Client> {
+        self.own_functions.set(true);
         connect(&self.connector.config)
             .await
             .map(|(client, _)| client)
     }
 
     pub(super) fn fixture_query_now(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        let connector = self.connector.clone();
+        let connector = if self.may_share_session(sql) {
+            self.pooled.clone()
+        } else {
+            self.connector.clone()
+        };
         let lock_key = self.lock_key;
         let sql = sql.to_owned();
         let params = params.to_vec();
@@ -496,16 +547,15 @@ impl TestPostgres {
     }
 
     pub(super) fn fixture_script(&self, script: &str) -> Result<()> {
+        if may_define_function(script) {
+            self.own_functions.set(true);
+        }
         let config = self.connector.config.clone();
         let script = script.to_owned();
         management(move || async move {
-            let (client, _) = connect(&config).await?;
-            client
-                .batch_execute(&format!(
-                    "SET lock_timeout = '3s'; SET statement_timeout = '20s'; {script}"
-                ))
-                .await
-                .map_err(|error| pg_error("run fixture script", error))
+            let script =
+                format!("SET lock_timeout = '3s'; SET statement_timeout = '20s'; {script}");
+            run_script(&config, "run fixture script", &script).await
         })
     }
 }
@@ -515,13 +565,8 @@ impl Drop for TestPostgres {
         let config = self.base.clone();
         let schema = self.schema.clone();
         let result = management(move || async move {
-            let (client, _) = connect(&config).await?;
-            client
-                .batch_execute(&format!(
-                    "SET lock_timeout = '3s'; DROP SCHEMA {schema} CASCADE"
-                ))
-                .await
-                .map_err(|error| pg_error("drop isolated schema", error))
+            let script = format!("SET lock_timeout = '3s'; DROP SCHEMA {schema} CASCADE");
+            run_script(&config, "drop isolated schema", &script).await
         });
         if let Err(error) = result {
             if std::thread::panicking() {
@@ -533,24 +578,59 @@ impl Drop for TestPostgres {
     }
 }
 
+/// Runs `script` in a session of its own, which has ended when this returns.
+async fn run_script(config: &Config, context: &str, script: &str) -> Result<()> {
+    let (client, driver) = connect(config).await?;
+    let ran = client.batch_execute(script).await;
+    drop(client);
+    let _ = driver.await;
+    ran.map_err(|error| pg_error(context, error))
+}
+
+type ManagementJob = Box<dyn FnOnce(&Runtime) + Send>;
+
+/// A thread with a runtime of its own, for as long as the sender lives.
+fn management_thread() -> mpsc::Sender<ManagementJob> {
+    let (jobs, queue) = mpsc::channel::<ManagementJob>();
+    std::thread::spawn(move || {
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("pg testkit: initialize management runtime");
+        for job in queue {
+            job(&rt);
+        }
+    });
+    jobs
+}
+
 // Existing native test constructors and destructors are synchronous and run
 // inside current-thread runtimes. Keep schema I/O off that runtime rather
-// than attempting to run a nested Tokio executor.
+// than attempting to run a nested Tokio executor. One thread serves all the
+// calls of a test thread, so that a pooled session outlives a call.
 fn management<F, Fut, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T>>,
     T: Send + 'static,
 {
-    std::thread::spawn(move || {
-        let rt = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| BridgeError::Sql("pg testkit: initialize management runtime".into()))?;
-        rt.block_on(f())
-    })
-    .join()
-    .map_err(|_| BridgeError::Sql("pg testkit: management thread panicked".into()))?
+    thread_local! {
+        static THREAD: RefCell<mpsc::Sender<ManagementJob>> = RefCell::new(management_thread());
+    }
+    let (done, result) = mpsc::channel();
+    let job: ManagementJob = Box::new(move |rt| {
+        let _ = done.send(rt.block_on(f()));
+    });
+    THREAD.with_borrow_mut(|jobs| {
+        // A panic in an earlier call ended that thread.
+        if let Err(mpsc::SendError(job)) = jobs.send(job) {
+            *jobs = management_thread();
+            let _ = jobs.send(job);
+        }
+    });
+    result
+        .recv()
+        .map_err(|_| BridgeError::Sql("pg testkit: management thread panicked".into()))?
 }
 
 #[cfg(test)]
@@ -563,6 +643,30 @@ mod tests {
             .parse()
             .unwrap_or_else(|_| panic!("invalid PostgreSQL test configuration"));
         (config.get_ssl_mode() == SslMode::Disable).then_some(config)
+    }
+
+    #[test]
+    fn only_a_plain_read_or_write_resets_cleanly() {
+        for sql in [
+            "SELECT 1",
+            " \n WITH a AS (SELECT 1) UPDATE t SET x = 1",
+            "insert into t values (1)",
+        ] {
+            assert!(resets_cleanly(sql), "{sql}");
+        }
+        for sql in [
+            "SET velmora.x = 'y'",
+            "SELECT set_config('velmora.x', 'y', false)",
+            "DO $$ BEGIN PERFORM Set_Config('velmora.x', 'y', false); END $$",
+            "CREATE TABLE t (x int)",
+            "BEGIN",
+        ] {
+            assert!(!resets_cleanly(sql), "{sql}");
+        }
+        assert!(may_define_function(
+            "create or replace function f() RETURNS void"
+        ));
+        assert!(!may_define_function("CREATE TABLE t (x int)"));
     }
 
     #[test]
