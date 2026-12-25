@@ -639,6 +639,24 @@ async fn a_catalogue_without_versioning_does_not_serve_it() {
     let gone = get(&rig, &signer, "k", &[]).await;
     gone.expect(404);
     assert_eq!(gone.code(), "NoSuchKey");
+
+    // A conditional delete reads the newest id in a statement of its own.
+    let kept = put(&rig, &signer, "held", b"y").await;
+    let etag = kept.header("etag").unwrap();
+    for (tag, status, left) in [("\"other\"", 412, 200), (etag, 204, 404)] {
+        let resp = rig
+            .call(
+                &signer,
+                Method::Delete,
+                &path(BUCKET, "held"),
+                &[],
+                &[("if-match", tag)],
+                b"",
+            )
+            .await;
+        resp.expect(status);
+        get(&rig, &signer, "held", &[]).await.expect(left);
+    }
     assert_eq!(rig.count("bucket_versioning"), 0);
 }
 
