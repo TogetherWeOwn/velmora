@@ -292,21 +292,21 @@ pub(super) async fn upload_status<S: Sql>(
     }
 }
 
-pub(super) async fn upload<S: Sql>(
+pub(super) async fn upload_row<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
-) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
-    let (upload_stmt, parts_stmt) = if c.sql.supports_multipart_sha256() {
-        (READ_UPLOAD, READ_PARTS)
+) -> Result<Option<UploadRow>> {
+    let upload_stmt = if c.sql.supports_multipart_sha256() {
+        READ_UPLOAD
     } else {
-        (READ_UPLOAD_D1, READ_PARTS_D1)
+        READ_UPLOAD_D1
     };
     let rows = c.sql.query(upload_stmt, &target(t)).await?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
     let mut r = Cols::new(row);
-    let upload = UploadRow {
+    Ok(Some(UploadRow {
         id: UploadId::new(r.text()?),
         bucket_id: BucketId::new(r.text()?),
         key: r.text()?,
@@ -323,8 +323,19 @@ pub(super) async fn upload<S: Sql>(
         initiated_at: UnixMs(r.num()?),
         result_checksum_json: r.opt_text()?,
         sha256_composite: r.num::<i64>()? != 0,
+    }))
+}
+
+pub(super) async fn upload_parts<S: Sql>(
+    c: &SqlCatalog<S>,
+    id: &UploadId,
+) -> Result<Vec<UploadPartRow>> {
+    let parts_stmt = if c.sql.supports_multipart_sha256() {
+        READ_PARTS
+    } else {
+        READ_PARTS_D1
     };
-    let rows = c.sql.query(parts_stmt, &[text(t.id.as_str())]).await?;
+    let rows = c.sql.query(parts_stmt, &[text(id.as_str())]).await?;
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
         let mut r = Cols::new(row);
@@ -343,6 +354,17 @@ pub(super) async fn upload<S: Sql>(
         });
         parts.push(part);
     }
+    Ok(parts)
+}
+
+pub(super) async fn upload<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
+    let Some(upload) = upload_row(c, t).await? else {
+        return Ok(None);
+    };
+    let parts = upload_parts(c, t.id).await?;
     Ok(Some((upload, parts)))
 }
 
@@ -528,9 +550,13 @@ macro_rules! adopted {
     };
 }
 
+// Force primary-key lookups per adopted extent; freshly inserted generation
+// ids estimate 1 row on `extents_by_generation` and otherwise plan O(N^2).
 macro_rules! adopted_pg {
     () => {
-        "generation_extents ge JOIN extents e ON e.id = ge.extent_id \
+        "generation_extents ge CROSS JOIN LATERAL \
+          (SELECT id, generation_id, seq, plain_offset, plain_size FROM extents \
+            WHERE id = ge.extent_id OFFSET 0) e \
           WHERE ge.generation_id = ?1 AND e.generation_id = ?1 AND e.seq = ge.seq"
     };
 }
@@ -781,7 +807,39 @@ pub(super) async fn complete_upload<S: Sql>(
             };
             Ok((outcome, VersionStamp::Unversioned))
         }
-        // Still unknown, or it had applied: the record stays.
+        Err(BridgeError::GuardFailed) => match upload_row(c, t).await {
+            Ok(Some(row))
+                if row.state == UploadState::Completed
+                    && row.completed_generation_id.as_ref() == Some(&g.id) =>
+            {
+                let stamp = if versioning {
+                    match super::versioning::generation_stamp(c, t.bucket, &g.id).await {
+                        Ok(stamp) => stamp,
+                        Err(_) => return Err(failed),
+                    }
+                } else {
+                    VersionStamp::Unversioned
+                };
+                Ok((PublishOutcome::Applied, stamp))
+            }
+            Ok(Some(row)) if row.state != UploadState::Open || row.revision != revision => {
+                let unpublished = record.refused(super::GuardRefused(()));
+                let outcome = if failed.is_pg_overloaded() && row.state == UploadState::Open {
+                    PublishOutcome::FencedOverloaded(unpublished)
+                } else {
+                    PublishOutcome::Refused(unpublished)
+                };
+                Ok((outcome, VersionStamp::Unversioned))
+            }
+            Ok(None) => {
+                let unpublished = record.refused(super::GuardRefused(()));
+                Ok((
+                    PublishOutcome::Refused(unpublished),
+                    VersionStamp::Unversioned,
+                ))
+            }
+            Ok(Some(_)) | Err(_) => Err(failed),
+        },
         Err(_) => Err(failed),
     }
 }

@@ -95,7 +95,22 @@ const ADOPT_RECORD_PG: &str = concat!(
       UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
       FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
 );
-const ADOPT_UPLOAD_PG: &str = concat!(adopt_pg!(placed_pg!()), upload_source!(), has_copy!());
+// Join upload ownership once instead of correlated OR EXISTS probes, and
+// resolve each staged extent by primary key like ADOPT_RECORD_PG.
+const ADOPT_UPLOAD_PG: &str = concat!(
+    placed_pg!(),
+    ", owned(extent_id) AS (SELECT extent_id FROM upload_parts WHERE upload_id = ?4 \
+      UNION SELECT extent_id FROM upload_part_extents WHERE upload_id = ?4), \
+      staged AS (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      JOIN owned o ON o.extent_id = m.extent_id \
+      CROSS JOIN LATERAL (SELECT ctid FROM extents WHERE id = m.extent_id \
+        AND bucket_id = ?3 AND state = 'staged' AND generation_id IS NULL",
+    has_copy!(),
+    " OFFSET 0) e \
+      ORDER BY m.seq) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id"
+);
 
 // Each selected part contributes its first extent and its later pieces.
 // The first id ties the statement to the exact part validated by Complete.

@@ -1392,7 +1392,7 @@ async fn a_fence_after_a_batch_that_committed_is_not_fenced() {
         .push_back(Fault::Unreported("D1_ERROR: Network connection lost."));
     let outcome = complete_outcome(&fx, &s).await;
     assert!(
-        matches!(&outcome, Err(BridgeError::Sql(m)) if m.contains("Network connection lost")),
+        matches!(&outcome, Ok(PublishOutcome::Applied)),
         "{outcome:?}"
     );
     assert_eq!(fx.sql().batches.borrow().last().unwrap().len(), 2);
@@ -1748,4 +1748,103 @@ async fn unread_plans_are_read_in_runs_bounded_by_their_bytes() {
     assert_eq!(fx.dump().await, before);
     assert_eq!(asked(&fx, SIZES), [500, 20]);
     assert_eq!(asked(&fx, PLANS), [1]);
+}
+
+#[tokio::test]
+async fn pg_adopted_queries_use_primary_key_lookup_when_warm() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let fx = Fx::new(false).await;
+    for i in 0..3 {
+        let key = format!("warm-{i}");
+        let prior = fx.staged(&fx.bucket, &key, 120, |_| 100).await;
+        assert_eq!(fx.complete(&prior, None).await, Guard::Applied(()));
+    }
+    let fresh = fx.staged(&fx.bucket, "warm-fresh", 120, |_| 100).await;
+    fx.sql().db.fixture_script("ANALYZE").unwrap();
+
+    fx.sql().batches.borrow_mut().clear();
+    assert_eq!(fx.complete(&fresh, None).await, Guard::Applied(()));
+    let batch = fx.sql().batches.borrow().last().unwrap().clone();
+    let mut checked = 0usize;
+    fx.sql()
+        .db
+        .fixture_script("CREATE TABLE IF NOT EXISTS _plan_check(line TEXT)")
+        .unwrap();
+    for (stmt, _) in &batch {
+        if stmt.contains("generation_extents ge CROSS JOIN LATERAL") {
+            let plan_sql = stmt
+                .replace("?1", &format!("'{}'", fresh.commit.generation.id))
+                .replace("?2", "120")
+                .replace("?3", "12000");
+            let script = format!(
+                "DELETE FROM _plan_check; DO $$ DECLARE r RECORD; BEGIN FOR r IN EXPLAIN (FORMAT TEXT) {plan_sql} LOOP INSERT INTO _plan_check(line) VALUES (r.\"QUERY PLAN\"); END LOOP; END $$;"
+            );
+            fx.sql().db.fixture_script(&script).unwrap();
+            let rows = fx
+                .sql()
+                .db
+                .fixture_query("SELECT line FROM _plan_check", &[])
+                .await
+                .unwrap();
+            let plan: String = rows
+                .into_iter()
+                .filter_map(|r| match r.into_iter().next() {
+                    Some(SqlValue::Text(line)) => Some(line),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan.contains("extents_pkey"),
+                "expected extents_pkey lookup in plan:\n{plan}"
+            );
+            assert!(
+                !plan.contains("extents_by_generation"),
+                "unexpected extents_by_generation scan in plan:\n{plan}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked, 2,
+        "expected GUARD_ADOPTED_LAYOUT_PG and POST_ADOPTED_PG"
+    );
+    let adopt = batch
+        .iter()
+        .find(|(stmt, _)| stmt.contains("owned(extent_id) AS"))
+        .expect("ADOPT_UPLOAD_PG in batch");
+    let adopt_sql = adopt
+        .0
+        .replace("?1", &format!("'{}'", fresh.commit.generation.id))
+        .replace("?2", r#"'[["x_1",0,0]]'"#)
+        .replace("?3", &format!("'{}'", fx.bucket.as_str()))
+        .replace("?4", &format!("'{}'", fresh.id.as_str()));
+    let adopt_script = format!(
+        "DELETE FROM _plan_check; DO $$ DECLARE r RECORD; BEGIN FOR r IN EXPLAIN (FORMAT TEXT) {adopt_sql} LOOP INSERT INTO _plan_check(line) VALUES (r.\"QUERY PLAN\"); END LOOP; END $$;"
+    );
+    fx.sql().db.fixture_script(&adopt_script).unwrap();
+    let rows = fx
+        .sql()
+        .db
+        .fixture_query("SELECT line FROM _plan_check", &[])
+        .await
+        .unwrap();
+    let plan: String = rows
+        .into_iter()
+        .filter_map(|r| match r.into_iter().next() {
+            Some(SqlValue::Text(line)) => Some(line),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("extents_pkey"),
+        "expected extents_pkey in ADOPT_UPLOAD_PG:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SubPlan"),
+        "unexpected correlated SubPlan in ADOPT_UPLOAD_PG:\n{plan}"
+    );
 }

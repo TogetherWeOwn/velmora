@@ -1507,6 +1507,10 @@ pub trait Catalog {
     async fn create_upload(&self, u: &UploadRow) -> Result<()>;
     async fn upload(&self, t: &UploadTarget<'_>)
         -> Result<Option<(UploadRow, Vec<UploadPartRow>)>>;
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        Ok(self.upload(t).await?.map(|(upload, _)| upload))
+    }
+    async fn upload_parts(&self, id: &UploadId) -> Result<Vec<UploadPartRow>>;
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>>;
     async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
         Ok(self.upload_status(t).await?.map(|(state, _)| state))
