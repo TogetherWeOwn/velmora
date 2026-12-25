@@ -347,8 +347,9 @@ impl Headers {
                         return refuse(ErrorCode::InvalidStorageClass, k);
                     }
                 }
+                // The CRT client, aws-cli's default, sends `enabled`.
                 "x-amz-checksum-mode" => {
-                    if v != "ENABLED" {
+                    if !v.eq_ignore_ascii_case("ENABLED") {
                         return refuse(ErrorCode::InvalidRequest, k);
                     }
                 }
