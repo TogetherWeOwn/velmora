@@ -736,6 +736,9 @@ pub struct Authority {
     pub key: Option<AccessKeyRow>,
     pub bucket: Option<Bucket>,
     pub perm: Option<Perm>,
+    /// [`Catalog::restore_pending`]: the key may be one that was revoked
+    /// after this copy of the catalogue was taken.
+    pub replaying: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1158,7 +1161,8 @@ pub trait Catalog {
     /// What [`Self::access_key`], [`Self::bucket_by_name`] and
     /// [`Self::grant`] answer for one request: the active key; only with
     /// it, the bucket named `bucket` (none for an empty name); only with
-    /// both, the key's permission on it.
+    /// both, the key's permission on it. [`Self::restore_pending`] is read
+    /// whatever the rest says.
     ///
     /// By default these are read in turn. A catalogue may read them with
     /// one statement.
@@ -1172,19 +1176,14 @@ pub trait Catalog {
             Some(b) => self.grant(akid, &b.id).await?,
             None => None,
         };
-        Ok(Authority { key, bucket, perm })
+        Ok(Authority {
+            key,
+            bucket,
+            perm,
+            replaying: self.restore_pending().await?,
+        })
     }
-    /// [`Self::authority`] for a request that writes, with
-    /// [`Self::restore_pending`]. The flag is read whatever the authority
-    /// says; the caller uses it only once the request is judged.
-    ///
-    /// By default these are read in turn. A catalogue may read them with
-    /// one statement.
-    async fn write_authority(&self, akid: &str, bucket: &str) -> Result<(Authority, bool)> {
-        let authority = self.authority(akid, bucket).await?;
-        Ok((authority, self.restore_pending().await?))
-    }
-    /// [`Self::write_authority`] for an UploadPart of `id`, with its
+    /// [`Self::authority`] for an UploadPart of `id`, with its
     /// [`Self::upload_status`]. The status, or the failure to read it, is
     /// used only once the request is judged. It is not read for a key that
     /// may carry limits the caller has yet to check, nor by default.
@@ -1194,9 +1193,8 @@ pub trait Catalog {
         bucket: &str,
         _key: &str,
         _id: &UploadId,
-    ) -> Result<(Authority, bool, StatusRead)> {
-        let (authority, replaying) = self.write_authority(akid, bucket).await?;
-        Ok((authority, replaying, None))
+    ) -> Result<(Authority, StatusRead)> {
+        Ok((self.authority(akid, bucket).await?, None))
     }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents
@@ -2105,6 +2103,31 @@ pub trait Catalog {
     ) -> Result<Vec<ScrubCandidate>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
+    /// The extents with a check on `backbone` that is due at `now` and has a
+    /// loss on record, the one due longest first: at most `limit`, read from
+    /// indexes of only such checks. Each candidate has all the checks of the
+    /// extent due on the `counted` backbones.
+    async fn scrub_losses_due(
+        &self,
+        _backbone: &str,
+        _counted: &[String],
+        _now: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Moves those of `checks` that have a loss to `next`, each only while
+    /// its deadline and that loss are still the ones on record. `false`: the
+    /// run of `token` no longer holds the lease.
+    async fn scrub_requeue(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _checks: &[crate::types::ScrubCheck],
+        _next: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
     /// The weekly age sample's next page on `backbone`: up to `limit`
     /// enrolled copies after `after` (`(newest post, id)`), oldest first,
     /// with that time. Each candidate has its copy's full
@@ -2150,6 +2173,20 @@ pub trait Catalog {
         _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
         _verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// [`Self::scrub_advance`] for checks that all passed. The same batch
+    /// records the extent `ok` at the given time, unless one of the given
+    /// backbones still has a loss of it on record. `Applied(false)`: the
+    /// checks moved and no result was recorded.
+    async fn scrub_advance_ok(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        _verified: Option<(UnixMs, u32)>,
+        _counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     async fn scrub_has_loss(

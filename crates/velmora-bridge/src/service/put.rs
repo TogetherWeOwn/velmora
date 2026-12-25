@@ -30,7 +30,7 @@ use velmora_s3_proto::mutation::{CommitResult, UploadMetadata};
 use velmora_s3_proto::{ErrorCode, StoredChecksum, UploadValidator};
 
 use super::common::{
-    authenticate_write_observed, catalog_error, check_precondition_observed, checksum_json,
+    authenticate_observed, catalog_error, check_precondition_observed, checksum_json,
     conditional_gate, discard_before_retry, discard_quota_refusal, from_proto, hold_precondition,
     internal, local_error, local_fault, metadata_json, quota_refused, restore_gate_authed,
     restore_gate_observed, s3_error, send_post_jobs, store_streamed, writes_refused,
@@ -96,7 +96,7 @@ where
             .any(|(n, v)| n.eq_ignore_ascii_case(REQUEST_HEADER) && v.trim() == "1"),
         bridge.clock.now(),
     );
-    let authed = authenticate_write_observed(bridge, &req, observed).await?;
+    let authed = authenticate_observed(bridge, &req, observed).await?;
     hops.lap("auth", bridge.clock.now());
     let (bucket, key) = authed.object()?;
     // `If-None-Match: *` or `If-Match`, held to by the batch that

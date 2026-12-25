@@ -6,6 +6,7 @@
 //! The cron dispatcher sends one [`Job::Scrub`](crate::types::Job) while
 //! `SCRUB=on` and no run holds the scrub's lease. A run takes the lease
 //! (one run at a time; every write it makes names the lease's token),
+//! looks at a few due loss confirmations ([`CONFIRMS_PER_RUN`]), then
 //! checks the extents that are due, the one due longest first, a page at
 //! a time, and ends after `SCRUB_EXTENTS_PER_RUN` extents, after
 //! `SCRUB_RUN_SECS`, when repair reconstruction has no slot, or when
@@ -101,7 +102,10 @@
 //!     week's turn and was counted against the old week. A run reads at
 //!     most [`SCRUB_PAGE`] of them per backbone. 0 turns it off.
 
+use std::collections::BTreeMap;
+
 use futures_util::future::{select, Either};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha2::{Digest, Sha256};
 
 use crate::fetch::ProviderSession;
@@ -111,12 +115,12 @@ use crate::fetch::{
 use crate::jobtable::JOB_MAX_AGE_MS;
 use crate::plan::StoredPlan;
 use crate::pool::Pool;
-use crate::ports::PermitClass;
 use crate::ports::{BlobMeta, BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{Guard, PermitClass};
 use crate::post::Stop;
 use crate::types::{
-    ArticleRow, ArticleState, BridgeError, ExtentRow, JobOutcome, ProviderConfig, Result,
-    SafetyState, ScrubCandidate, ScrubEnd, ScrubResult, ScrubRun, UnixMs,
+    ArticleRow, ArticleState, BridgeError, ExtentId, ExtentRow, JobOutcome, ProviderConfig, Result,
+    SafetyState, ScrubCandidate, ScrubCheck, ScrubEnd, ScrubResult, ScrubRun, UnixMs,
 };
 use crate::verify::{release_backbones, MISSING_BACKOFF_SECS, REVERIFY_SECS};
 
@@ -132,6 +136,11 @@ pub const INCIDENT_MIN_EXTENTS: u32 = 8;
 /// of 12 articles (the repair-data design, section 5.4); beyond that the
 /// cause is the backbone, not the articles.
 pub const INCIDENT_PERCENT: u32 = 12;
+
+/// Due loss confirmations a run completes at most before its other work.
+/// Fewer than the breaker needs, so they alone never trip it.
+pub const CONFIRMS_PER_RUN: u32 = 4;
+const _: () = assert!(CONFIRMS_PER_RUN < INCIDENT_MIN_EXTENTS);
 
 /// How old the first sighting of a loss must be before it is re-pinned:
 /// two queue invocations. Eviction keeps the safety copy of an extent
@@ -237,6 +246,19 @@ struct CopyChecks {
     deferred: bool,
     prior_loss: Option<UnixMs>,
     confirmed: Vec<String>,
+    /// Whether the extent was recorded `ok` with its checks; `None`: that
+    /// is still to be decided.
+    recorded_ok: Option<bool>,
+}
+
+/// What the run found waiting and what it answered, for its log line.
+#[derive(Default)]
+struct Waits {
+    loss_visits: u32,
+    loss_age_ms: i64,
+    due_ms: i64,
+    /// The due checks answered on each backbone, STAT and full.
+    answered: BTreeMap<String, [u32; 2]>,
 }
 
 enum Halt {
@@ -258,7 +280,8 @@ struct Walk<'w, 's, C: Catalog, N: NntpConnector, T: Clock> {
     blocked: Vec<String>,
     body_blocked: Vec<String>,
     deferred_checks: bool,
-    completed_checks: bool,
+    /// The extents of which a copy was answered for.
+    completed_visits: u32,
     stats: &'w mut Vec<ProviderSession<'s, C, N, T>>,
     stat_confirms: StatConfirms,
     refused: Vec<String>,
@@ -269,6 +292,7 @@ struct Walk<'w, 's, C: Catalog, N: NntpConnector, T: Clock> {
     sampling: bool,
     sampled: Option<(bool, Option<UnixMs>)>,
     sample_week: Option<i64>,
+    waits: Waits,
 }
 
 struct Observation {
@@ -333,6 +357,57 @@ fn digest_ok(extent: &ExtentRow, bytes: &[u8]) -> bool {
         && <[u8; 32]>::from(Sha256::digest(bytes)) == extent.cipher_sha256
 }
 
+fn stat_presence(found: Option<bool>) -> Presence {
+    match found {
+        Some(intact) => Presence::Complete { intact, bytes: 0 },
+        None => Presence::Unknown,
+    }
+}
+
+/// How long before `now` the earliest of the page's checks lies, by the
+/// time `at` reads from each; 0 when none has one.
+fn longest_wait(
+    page: &[ScrubCandidate],
+    now: UnixMs,
+    at: impl Fn(&ScrubCheck) -> Option<UnixMs>,
+) -> i64 {
+    page.iter()
+        .flat_map(|candidate| &candidate.checks)
+        .filter_map(at)
+        .min()
+        .map_or(0, |first| now.0.saturating_sub(first.0))
+}
+
+/// The providers of one backbone in the order a check asks them, the one
+/// whose session is already open first.
+fn ask_order<'p, C: Catalog, N: NntpConnector, T: Clock>(
+    pool: &Pool<'_>,
+    providers: &[&'p ProviderConfig],
+    refused: &[String],
+    open: &[ProviderSession<'_, C, N, T>],
+    plan: &[ArticleRow],
+    now: UnixMs,
+) -> Vec<&'p ProviderConfig> {
+    // A provider past its retention answers 430 for what it no longer
+    // keeps, which is no loss of the backbone.
+    let oldest = plan.iter().filter_map(|a| a.posted_at).min();
+    let askable = providers
+        .iter()
+        .copied()
+        .filter(|p| !refused.contains(&p.id));
+    let (mut fresh, expired): (Vec<_>, Vec<_>) = askable.partition(|p| p.retains(oldest, now));
+    if fresh.is_empty() {
+        fresh = expired;
+    }
+    let mut order = pool.order(fresh, PermitClass::Background);
+    let held = |p: &&ProviderConfig| open.iter().any(|s| s.provider.id == p.id);
+    if let Some(at) = order.iter().position(held) {
+        let kept = order.remove(at);
+        order.insert(0, kept);
+    }
+    order
+}
+
 impl<C, B, N, J, K, T> Bridge<C, B, N, J, K, T>
 where
     C: Catalog,
@@ -395,10 +470,10 @@ where
             blocked,
             body_blocked,
             deferred_checks: false,
-            completed_checks: false,
+            completed_visits: 0,
             stats: &mut stats,
             stat_confirms: StatConfirms {
-                remaining: STAT_CONFIRM_COMMANDS_PER_RUN,
+                remaining: STAT_CONFIRM_COMMANDS_PER_RUN.into(),
                 deadline: started.plus_secs(self.cfg.scrub.run_secs),
                 head_hits: Default::default(),
             },
@@ -410,13 +485,15 @@ where
             sampling: false,
             sampled: None,
             sample_week: None,
+            waits: Waits::default(),
         };
         let ended = self.scrub_pages(started, &mut reader, &mut walk).await;
         let mut blocked = core::mem::take(&mut walk.blocked);
         let mut body_blocked = core::mem::take(&mut walk.body_blocked);
         let mut clean = core::mem::take(&mut walk.clean);
-        let no_copy_progress = !walk.completed_checks && walk.deferred_checks;
-        let head_hits = core::mem::take(&mut walk.stat_confirms.head_hits);
+        let no_copy_progress = walk.completed_visits == 0 && walk.deferred_checks;
+        let head_hits = walk.stat_confirms.head_hits.take();
+        let waits = core::mem::take(&mut walk.waits);
         ProviderSession::close_all(stats).await;
         reader.close().await;
         run.ended = ended;
@@ -447,7 +524,8 @@ where
         crate::trace::scrub_run(|| {
             format!(
                 "checked={} ok={} suspect={} repaired={} unrecoverable={} stalled={} \
-                 bytes={} refetched={} ended={} ms={} stat_miss_head_hit={} \
+                 bytes={} refetched={} ended={} ms={} loss_visits={} loss_age_ms={} \
+                 due_wait_ms={} due_answered_by_backbone={:?} stat_miss_head_hit={} \
                  stat_miss_head_hit_by_backbone={head_hits:?}",
                 run.checked,
                 run.ok,
@@ -459,6 +537,10 @@ where
                 run.refetched,
                 run.ended.as_str(),
                 now.0 - started.0,
+                waits.loss_visits,
+                waits.loss_age_ms,
+                waits.due_ms,
+                waits.answered,
                 head_hits.values().sum::<u32>(),
             )
         });
@@ -534,7 +616,16 @@ where
         };
         let due_quota = cfg.extents_per_run.saturating_sub(reserve);
         let mut ended = ScrubEnd::Idle;
-        let mut seen: Vec<crate::types::ExtentId> = Vec::new();
+        let mut seen: Vec<ExtentId> = Vec::new();
+        let losses = self.scrub_losses(reader, walk, &backbones, (deadline, due_quota), &mut seen);
+        let cut = match Box::pin(losses).await {
+            Ok(cut) => {
+                taken += walk.waits.loss_visits;
+                cut
+            }
+            Err(ended) => return ended,
+        };
+        let mut first_page = true;
         'pages: loop {
             let left = due_quota.saturating_sub(taken);
             if left == 0 {
@@ -557,6 +648,9 @@ where
                 Ok(page) => page,
                 Err(_) => return ScrubEnd::Stopped,
             };
+            if core::mem::take(&mut first_page) {
+                walk.waits.due_ms = longest_wait(&page, now, |check| Some(check.due_at));
+            }
             let fresh: Vec<&ScrubCandidate> = page
                 .iter()
                 .filter(|c| !seen.contains(&c.extent.id))
@@ -592,7 +686,117 @@ where
                 return sampled;
             }
         }
-        ended
+        cut.unwrap_or(ended)
+    }
+
+    /// The run's share for due loss confirmations. It comes first so that the
+    /// clean checks after it can still end an incident. A look that breaks off
+    /// closes the share for its backbone alone. Returns how the run ends at best
+    /// when a look or a lookup failed.
+    async fn scrub_losses<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        backbones: &[String],
+        (deadline, quota): (UnixMs, u32),
+        broke_off: &mut Vec<ExtentId>,
+    ) -> core::result::Result<Option<ScrubEnd>, ScrubEnd> {
+        let share = (quota / 4).min(CONFIRMS_PER_RUN);
+        let now = self.clock.now();
+        let until = now
+            .plus_ms(i64::from(self.cfg.scrub.run_secs) * 1000 / 4)
+            .min(deadline);
+        let mut cut = None;
+        let mut order: Vec<&String> = backbones.iter().collect();
+        let first = walk.token % (order.len() as u64).max(1);
+        order.rotate_left(first as usize);
+        let mut queues = Vec::with_capacity(order.len());
+        for backbone in order {
+            let due = self
+                .catalog
+                .scrub_losses_due(backbone, backbones, now, SCRUB_PAGE);
+            let Ok(page) = self.idle(reader, walk.stats, due).await else {
+                cut = Some(ScrubEnd::Stopped);
+                continue;
+            };
+            let age = longest_wait(&page, now, |check| check.loss_at);
+            walk.waits.loss_age_ms = walk.waits.loss_age_ms.max(age);
+            queues.push((backbone, page.into_iter()));
+        }
+        // The other work keeps half of the run's confirming commands.
+        let kept_back = STAT_CONFIRM_COMMANDS_PER_RUN / 2;
+        let commands = &walk.stat_confirms.remaining;
+        commands.set(commands.get() - kept_back);
+        let mut visited: Vec<ExtentId> = Vec::new();
+        'share: loop {
+            let mut idle = true;
+            for (backbone, queue) in &mut queues {
+                if walk.waits.loss_visits == share || self.clock.now() >= until {
+                    break 'share;
+                }
+                if walk.unavailable.contains(*backbone) {
+                    continue;
+                }
+                let Some(candidate) = queue.next() else {
+                    continue;
+                };
+                idle = false;
+                let id = &candidate.extent.id;
+                if visited.contains(id) {
+                    continue;
+                }
+                visited.push(id.clone());
+                let (closed, completed) = (walk.unavailable.len(), walk.completed_visits);
+                let halted = match self.scrub_one(reader, &candidate, backbones, walk).await {
+                    Ok(observed) => {
+                        walk.waits.loss_visits += u32::from(observed);
+                        if walk.unavailable.len() == closed {
+                            continue;
+                        }
+                        None
+                    }
+                    // It can fail after its checks were answered and counted.
+                    Err(halt) => {
+                        walk.waits.loss_visits += walk.completed_visits - completed;
+                        Some(match halt {
+                            Halt::Busy => ScrubEnd::Busy,
+                            Halt::Deferred | Halt::Stopped => ScrubEnd::Stopped,
+                        })
+                    }
+                };
+                broke_off.push(id.clone());
+                self.requeue_losses(reader, walk, &candidate).await?;
+                if halted.is_some() {
+                    cut = halted;
+                    break 'share;
+                }
+            }
+            if idle {
+                break;
+            }
+        }
+        walk.unavailable.clear();
+        let commands = &walk.stat_confirms.remaining;
+        commands.set(commands.get() + kept_back);
+        Ok(cut)
+    }
+
+    /// Puts unanswered confirmations behind the other due ones, so that one
+    /// that never answers cannot hold them up. A check that was answered, or
+    /// whose loss a repair took over, stays as it is.
+    async fn requeue_losses<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        candidate: &ScrubCandidate,
+    ) -> core::result::Result<(), ScrubEnd> {
+        let now = self.clock.now();
+        let (id, checks) = (&candidate.extent.id, &candidate.checks);
+        let write = self.catalog.scrub_requeue(walk.token, id, checks, now);
+        match self.idle(reader, walk.stats, write).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(ScrubEnd::Stopped),
+        }
     }
 
     async fn sample_reserve<'s>(
@@ -999,7 +1203,10 @@ where
             deferred,
             prior_loss,
             confirmed,
-        } = self.check_copies(reader, walk, candidate, &plan).await?;
+            recorded_ok,
+        } = self
+            .check_copies(reader, walk, candidate, &plan, backbones)
+            .await?;
         if walk.sampling {
             walk.sampled = observed
                 .iter()
@@ -1008,7 +1215,7 @@ where
         }
         let observed_any = !observed.is_empty();
         walk.deferred_checks |= busy || deferred;
-        walk.completed_checks |= observed_any;
+        walk.completed_visits += u32::from(observed_any);
         walk.breaker.note(&observed);
         for backbone in &walk.blocked {
             let checks = || observed.iter().filter(|check| &check.backbone == backbone);
@@ -1040,6 +1247,10 @@ where
             return Ok(observed_any);
         }
         walk.run.checked += 1;
+        if let Some(ok) = recorded_ok {
+            walk.run.ok += u32::from(ok);
+            return Ok(true);
+        }
         if lacking.is_empty() {
             let unresolved = self.catalog.scrub_has_loss(&extent.id, backbones);
             if prior_loss.is_none() && self.idle(reader, walk.stats, unresolved).await?.is_empty() {
@@ -1217,7 +1428,7 @@ where
         reader: &mut ColdReader<'s, C, N, T>,
         walk: &mut Walk<'_, 's, C, N, T>,
         extent: &ExtentRow,
-        updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        updates: &[(ScrubCheck, UnixMs, Option<UnixMs>)],
         verified: Option<UnixMs>,
     ) -> core::result::Result<(), Halt> {
         if !updates.is_empty() {
@@ -1238,6 +1449,7 @@ where
         walk: &mut Walk<'_, 's, C, N, T>,
         candidate: &ScrubCandidate,
         plan: &[ArticleRow],
+        backbones: &[String],
     ) -> core::result::Result<CopyChecks, Halt> {
         let extent = &candidate.extent;
         let holder = reader.holder().to_owned();
@@ -1247,6 +1459,8 @@ where
         let mut out = CopyChecks::default();
         let mut updates = Vec::with_capacity(candidate.checks.len());
         let mut verified = None;
+        let together = self.stat_together(reader, walk, candidate, plan, &groups);
+        let mut early = Box::pin(together).await?;
         for check in &candidate.checks {
             if walk.unavailable.contains(&check.backbone) {
                 continue;
@@ -1282,11 +1496,22 @@ where
                 None
             };
             let full = check.full.then_some((extent, walk.sample_week));
-            let answer = self.presence(&holder, walk, plan, providers, full).await;
+            let asked = early
+                .iter()
+                .position(|(name, _)| !check.full && *name == check.backbone);
+            let answer = match asked {
+                Some(at) => Ok(early.swap_remove(at).1),
+                None => self.presence(&holder, walk, plan, providers, full).await,
+            };
             let now = self.clock.now();
             match answer {
                 Ok(Presence::Complete { intact, bytes }) => {
                     walk.run.bytes_read += bytes;
+                    if check.due_at <= now {
+                        let answered = &mut walk.waits.answered;
+                        let kinds = answered.entry(check.backbone.clone()).or_default();
+                        kinds[usize::from(check.full)] += 1;
+                    }
                     out.observed.push(Observation {
                         backbone: check.backbone.clone(),
                         full: check.full,
@@ -1337,9 +1562,101 @@ where
                 Err(halt) => return Err(halt),
             }
         }
-        self.advance_checks(reader, walk, extent, &updates, verified)
-            .await?;
+        let passed = !out.observed.is_empty()
+            && out.lacking.is_empty()
+            && !out.busy
+            && !out.deferred
+            && self.releasable(extent, backbones);
+        if !passed {
+            self.advance_checks(reader, walk, extent, &updates, verified)
+                .await?;
+            return Ok(out);
+        }
+        let write = self.catalog.scrub_advance_ok(
+            walk.token,
+            &extent.id,
+            &updates,
+            verified.map(|at| (at, extent.plan_rev)),
+            (backbones, self.clock.now()),
+        );
+        match self.idle(reader, walk.stats, write).await? {
+            Guard::Applied(ok) => out.recorded_ok = Some(ok),
+            Guard::Lost => return Err(Halt::Stopped),
+        }
         Ok(out)
+    }
+
+    /// The presence checks due on two or more backbones whose sessions are
+    /// already open, asked at the same time, with no permit added. A session
+    /// that is done waits in `walk.stats`, which ends it before its permit
+    /// does. A backbone with no answer is left to [`Self::presence`].
+    async fn stat_together<'s>(
+        &'s self,
+        reader: &mut ColdReader<'s, C, N, T>,
+        walk: &mut Walk<'_, 's, C, N, T>,
+        candidate: &ScrubCandidate,
+        plan: &[ArticleRow],
+        groups: &[(String, Vec<&'s ProviderConfig>)],
+    ) -> core::result::Result<Vec<(String, Presence)>, Halt> {
+        let open = |stats: &[ProviderSession<'s, C, N, T>], providers: &[&ProviderConfig]| {
+            stats
+                .iter()
+                .any(|s| providers.iter().any(|p| p.id == s.provider.id))
+        };
+        let due: Vec<_> = candidate
+            .checks
+            .iter()
+            .filter(|check| !check.full && !walk.unavailable.contains(&check.backbone))
+            .filter_map(|check| groups.iter().find(|(name, _)| *name == check.backbone))
+            .filter(|(_, providers)| open(walk.stats, providers))
+            .collect();
+        if due.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now();
+        let load = Pool::load(&self.catalog, &self.cfg.providers, now);
+        let pool = self.idle(reader, walk.stats, load).await?;
+        let mut asked = Vec::with_capacity(due.len());
+        for (name, providers) in due {
+            let order = ask_order(&pool, providers, &walk.refused, walk.stats, plan, now);
+            let held = order
+                .first()
+                .and_then(|p| walk.stats.iter().position(|s| s.provider.id == p.id));
+            if let Some(at) = held {
+                asked.push((name.clone(), walk.stats.swap_remove(at)));
+            }
+        }
+        let rows: Vec<&ArticleRow> = plan.iter().collect();
+        let (rows, confirms) = (&rows, &walk.stat_confirms);
+        let ask = |(name, mut session): (String, ProviderSession<'s, C, N, T>)| async move {
+            match scrub_stat(&mut session, rows, confirms, &self.budget).await {
+                Ok(found) => (name, Ok((session, stat_presence(found)))),
+                Err(stop) => {
+                    let id = session.provider.id.clone();
+                    session.close().await;
+                    (name, Err((id, stop)))
+                }
+            }
+        };
+        let mut asks: FuturesUnordered<_> = asked.into_iter().map(ask).collect();
+        let mut out = Vec::with_capacity(asks.len());
+        let mut stopped = false;
+        while let Some((name, answer)) = self.idle(reader, walk.stats, asks.next()).await {
+            match answer {
+                Ok((session, found)) => {
+                    walk.stats.push(session);
+                    out.push((name, found));
+                }
+                Err((_, Stop::NoPermit)) => {}
+                Err((id, Stop::Refused)) => walk.refused.push(id),
+                Err((_, Stop::Catalog)) => stopped = true,
+                Err(_) => out.push((name, Presence::Unknown)),
+            }
+        }
+        match stopped {
+            true => Err(Halt::Stopped),
+            false => Ok(out),
+        }
     }
 
     async fn repair_read<'s>(
@@ -1410,31 +1727,11 @@ where
             }
         }?;
         let rows: Vec<&ArticleRow> = plan.iter().collect();
-        // A provider past its retention answers 430 for what it no longer
-        // keeps, which is no loss of the backbone.
-        let oldest = plan.iter().filter_map(|a| a.posted_at).min();
-        let askable: Vec<&ProviderConfig> = providers
-            .iter()
-            .copied()
-            .filter(|p| !refused.contains(&p.id))
-            .collect();
-        let (mut fresh, expired): (Vec<_>, Vec<_>) =
-            askable.into_iter().partition(|p| p.retains(oldest, now));
-        if fresh.is_empty() {
-            fresh = expired;
-        }
+        let order = ask_order(&pool, providers, refused, stats, plan, now);
         let (mine, parked): (Vec<_>, Vec<_>) = core::mem::take(stats)
             .into_iter()
             .partition(|s| providers.iter().any(|p| p.id == s.provider.id));
         *stats = mine;
-        let mut order = pool.order(fresh, PermitClass::Background);
-        if let Some(at) = order
-            .iter()
-            .position(|p| stats.iter().any(|s| s.provider.id == p.id))
-        {
-            let kept = order.remove(at);
-            order.insert(0, kept);
-        }
         let first = order.first().map(|p| p.id.clone());
         let (stale, keep): (Vec<_>, Vec<_>) = core::mem::take(stats).into_iter().partition(|s| {
             providers.iter().any(|p| p.id == s.provider.id)
@@ -1500,10 +1797,7 @@ where
                         let checked = match full {
                             None => scrub_stat(&mut session, &rows, stat_confirms, &self.budget)
                                 .await
-                                .map(|found| match found {
-                                    Some(intact) => Presence::Complete { intact, bytes: 0 },
-                                    None => Presence::Unknown,
-                                }),
+                                .map(stat_presence),
                             Some((extent, _)) => Self::body_copy(&mut session, extent, &rows)
                                 .await
                                 .map(|(intact, bytes)| Presence::Complete { intact, bytes }),

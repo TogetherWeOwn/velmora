@@ -342,6 +342,38 @@ const DUE_PG: &str = concat!(
      ORDER BY LEAST(stat_at, full_at), s.extent_id"
 );
 
+// The page of copies with a loss whose own check is due, each with every copy
+// of its extent. Both kinds are a range of their own index, cut to a page
+// before they are put together.
+macro_rules! losses_due_sql {
+    ($stat_index:literal, $full_index:literal) => {
+        concat!(
+            "SELECT ",
+            extent_cols!(),
+            ", scrub_result, last_scrubbed_at, scrub_next_at, s.first_due, c.backbone, \
+               c.stat_at, c.full_at, c.stat_loss_at, c.full_loss_at, c.stat_phase_at, \
+               c.full_phase_at \
+             FROM (SELECT extent_id, MIN(due_at) AS first_due FROM \
+               (SELECT * FROM (SELECT extent_id, stat_at AS due_at FROM scrub_copies",
+            $stat_index,
+            " WHERE backbone = ?1 AND stat_loss_at IS NOT NULL AND stat_at <= ?2 \
+                 ORDER BY stat_at, extent_id LIMIT ?3) a \
+               UNION ALL SELECT * FROM (SELECT extent_id, full_at AS due_at FROM scrub_copies",
+            $full_index,
+            " WHERE backbone = ?1 AND full_loss_at IS NOT NULL AND full_at <= ?2 \
+                 ORDER BY full_at, extent_id LIMIT ?3) b) d \
+               GROUP BY extent_id ORDER BY first_due, extent_id LIMIT ?3) s \
+             CROSS JOIN extents e CROSS JOIN scrub_copies c \
+             WHERE e.id = s.extent_id AND c.extent_id = s.extent_id"
+        )
+    };
+}
+const LOSSES_DUE: &str = losses_due_sql!(
+    " INDEXED BY scrub_copies_stat_loss_due",
+    " INDEXED BY scrub_copies_full_loss_due"
+);
+const LOSSES_DUE_PG: &str = losses_due_sql!("", "");
+
 macro_rules! watch_sql {
     ($index:literal) => {
         concat!(
@@ -395,7 +427,7 @@ const SAMPLE_PG: &str = concat!(
      ORDER BY s.posted_at, s.extent_id"
 );
 
-pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 6] {
+pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 7] {
     [
         dialect.pick(DUE, DUE_PG),
         dialect.pick(WATCH, WATCH_PG),
@@ -403,6 +435,7 @@ pub(super) fn range_queries(dialect: Dialect) -> [&'static str; 6] {
         dialect.pick(BACKFILL, BACKFILL_PG),
         dialect.pick(SAMPLE, SAMPLE_PG),
         dialect.pick(UNKEYED, UNKEYED_PG),
+        dialect.pick(LOSSES_DUE, LOSSES_DUE_PG),
     ]
 }
 
@@ -547,30 +580,12 @@ pub(super) async fn due<S: Sql>(
             .await?
         {
             let (candidate, mut extra) = parse_candidate(row)?;
-            let stat = UnixMs(extra.num()?);
-            let full = UnixMs(extra.num()?);
-            let stat_loss = extra.opt_ms()?;
-            let full_loss = extra.opt_ms()?;
-            let stat_phase = extra.ms()?;
-            let full_phase = extra.ms()?;
+            let (first, checks) = due_checks(&mut extra, backbone, now)?;
             let (oldest, candidate) = grouped
                 .entry(candidate.extent.id.clone())
-                .or_insert((stat.min(full), candidate));
-            *oldest = (*oldest).min(stat.min(full));
-            for (due_at, phase_at, loss_at, full) in [
-                (stat, stat_phase, stat_loss, false),
-                (full, full_phase, full_loss, true),
-            ] {
-                if due_at <= now {
-                    candidate.checks.push(ScrubCheck {
-                        backbone: backbone.clone(),
-                        full,
-                        due_at,
-                        phase_at,
-                        loss_at,
-                    });
-                }
-            }
+                .or_insert((first, candidate));
+            *oldest = (*oldest).min(first);
+            candidate.checks.extend(checks);
         }
     }
     let mut grouped: Vec<_> = grouped.into_values().collect();
@@ -583,6 +598,64 @@ pub(super) async fn due<S: Sql>(
         .take(limit as usize)
         .map(|(_, candidate)| candidate)
         .collect())
+}
+
+/// When a copy of a due page first came due, and its checks due at `now`.
+fn due_checks(
+    extra: &mut Cols,
+    backbone: &str,
+    now: UnixMs,
+) -> Result<(UnixMs, impl Iterator<Item = ScrubCheck>)> {
+    let stat = UnixMs(extra.num()?);
+    let full = UnixMs(extra.num()?);
+    let stat_loss = extra.opt_ms()?;
+    let full_loss = extra.opt_ms()?;
+    let stat_phase = extra.ms()?;
+    let full_phase = extra.ms()?;
+    let backbone = backbone.to_owned();
+    let checks = [
+        (stat, stat_phase, stat_loss, false),
+        (full, full_phase, full_loss, true),
+    ]
+    .into_iter()
+    .filter(move |(due_at, ..)| *due_at <= now)
+    .map(move |(due_at, phase_at, loss_at, full)| ScrubCheck {
+        backbone: backbone.clone(),
+        full,
+        due_at,
+        phase_at,
+        loss_at,
+    });
+    Ok((stat.min(full), checks))
+}
+
+pub(super) async fn losses_due<S: Sql>(
+    c: &SqlCatalog<S>,
+    backbone: &str,
+    counted: &[String],
+    now: UnixMs,
+    limit: u32,
+) -> Result<Vec<ScrubCandidate>> {
+    let limit = limit.min(crate::scrub::SCRUB_PAGE);
+    let sql = c.sql.dialect().pick(LOSSES_DUE, LOSSES_DUE_PG);
+    let params = [text(backbone), ms(now), SqlValue::Int(i64::from(limit))];
+    let mut grouped = BTreeMap::new();
+    for row in c.sql.query(sql, &params).await? {
+        let (candidate, mut extra) = parse_candidate(row)?;
+        let first_due = extra.num::<i64>()?;
+        let of = extra.text()?;
+        let key = (first_due, candidate.extent.id.as_str().to_owned());
+        let candidate = grouped.entry(key).or_insert(candidate);
+        if counted.contains(&of) {
+            candidate.checks.extend(due_checks(&mut extra, &of, now)?.1);
+        }
+    }
+    let mut page: Vec<ScrubCandidate> = grouped.into_values().collect();
+    for candidate in &mut page {
+        let place = |check: &ScrubCheck| counted.iter().position(|b| *b == check.backbone);
+        candidate.checks.sort_by_key(place);
+    }
+    Ok(page)
 }
 
 const ADVANCE_GUARD: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT \
@@ -599,14 +672,13 @@ const ADVANCE_STAT: &str =
 const STAMP_VERIFIED: &str = "UPDATE extents SET last_verified_at = ?2 \
     WHERE id = ?1 AND plan_rev = ?3 AND (last_verified_at IS NULL OR last_verified_at < ?2)";
 
-pub(super) async fn advance<S: Sql>(
-    c: &SqlCatalog<S>,
+fn advance_stmts(
     token: u64,
     extent: &ExtentId,
     updates: &[(ScrubCheck, UnixMs, Option<UnixMs>)],
     verified: Option<(UnixMs, u32)>,
-) -> Result<bool> {
-    let mut stmts = Vec::with_capacity(updates.len() + 2);
+) -> Result<Vec<Stmt>> {
+    let mut stmts = Vec::with_capacity(updates.len() + 3);
     stmts.push((ADVANCE_GUARD, vec![uint(token)?]));
     if let Some((at, plan_rev)) = verified {
         stmts.push((
@@ -632,7 +704,88 @@ pub(super) async fn advance<S: Sql>(
             ],
         ));
     }
+    Ok(stmts)
+}
+
+pub(super) async fn advance<S: Sql>(
+    c: &SqlCatalog<S>,
+    token: u64,
+    extent: &ExtentId,
+    updates: &[(ScrubCheck, UnixMs, Option<UnixMs>)],
+    verified: Option<(UnixMs, u32)>,
+) -> Result<bool> {
+    let stmts = advance_stmts(token, extent, updates, verified)?;
     Ok(guarded(c, stmts).await? == Guard::Applied(()))
+}
+
+const REQUEUE_FULL: &str = "UPDATE scrub_copies SET full_at = ?4 \
+    WHERE extent_id = ?1 AND backbone = ?2 AND full_at = ?3 AND full_loss_at = ?5";
+const REQUEUE_STAT: &str = "UPDATE scrub_copies SET stat_at = ?4 \
+    WHERE extent_id = ?1 AND backbone = ?2 AND stat_at = ?3 AND stat_loss_at = ?5";
+
+pub(super) async fn requeue<S: Sql>(
+    c: &SqlCatalog<S>,
+    token: u64,
+    extent: &ExtentId,
+    checks: &[ScrubCheck],
+    next: UnixMs,
+) -> Result<bool> {
+    let mut stmts = vec![(ADVANCE_GUARD, vec![uint(token)?])];
+    for check in checks {
+        let Some(loss_at) = check.loss_at else {
+            continue;
+        };
+        let sql = match check.full {
+            true => REQUEUE_FULL,
+            false => REQUEUE_STAT,
+        };
+        stmts.push((
+            sql,
+            vec![
+                text(extent.as_str()),
+                text(&check.backbone),
+                ms(check.due_at),
+                ms(next),
+                ms(loss_at),
+            ],
+        ));
+    }
+    Ok(guarded(c, stmts).await? == Guard::Applied(()))
+}
+
+macro_rules! record_ok {
+    ($items:literal) => {
+        concat!(
+            "UPDATE extents SET scrub_result = 'ok', last_scrubbed_at = ?3, scrub_next_at = NULL \
+             WHERE id = ?1 AND safety_state IN ('released', 'held', 'releasing') AND NOT EXISTS \
+               (SELECT 1 FROM scrub_copies s WHERE s.extent_id = ?1 \
+                AND s.backbone IN (SELECT value FROM ",
+            $items,
+            ") AND (s.stat_loss_at IS NOT NULL OR s.full_loss_at IS NOT NULL))"
+        )
+    };
+}
+const RECORD_OK: &str = record_ok!("json_each(?2)");
+const RECORD_OK_PG: &str = record_ok!("jsonb_array_elements_text(CAST(?2 AS jsonb))");
+
+pub(super) async fn advance_ok<S: Sql>(
+    c: &SqlCatalog<S>,
+    token: u64,
+    extent: &ExtentId,
+    updates: &[(ScrubCheck, UnixMs, Option<UnixMs>)],
+    verified: Option<(UnixMs, u32)>,
+    (backbones, now): (&[String], UnixMs),
+) -> Result<Guard<bool>> {
+    let mut stmts = advance_stmts(token, extent, updates, verified)?;
+    stmts.push((
+        c.sql.dialect().pick(RECORD_OK, RECORD_OK_PG),
+        vec![text(extent.as_str()), json(&backbones)?, ms(now)],
+    ));
+    match c.sql.batch(stmts).await {
+        Ok(changed) => Ok(Guard::Applied(changed.last() == Some(&1))),
+        Err(BridgeError::GuardFailed) => Ok(Guard::Lost),
+        Err(e) => Err(e),
+    }
 }
 
 const HAS_LOSS: &str = "SELECT s.backbone FROM json_each(?2) j CROSS JOIN scrub_copies s \
@@ -962,6 +1115,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ENROLL_EXTENTS_PG, "TI"),
         (ENROLL_PROGRESS, "TINI"),
         (DUE_PG, "TII"),
+        (LOSSES_DUE_PG, "TII"),
         (WATCH_PG, "II"),
         (SAMPLE_PG, "TITI"),
         (UNKEYED_PG, "T"),
@@ -970,7 +1124,10 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ADVANCE_GUARD, "I"),
         (ADVANCE_FULL, "TTIINI"),
         (ADVANCE_STAT, "TTIINI"),
+        (REQUEUE_FULL, "TTIII"),
+        (REQUEUE_STAT, "TTIII"),
         (STAMP_VERIFIED, "TII"),
+        (RECORD_OK_PG, "TTI"),
         (HAS_LOSS_PG, "TT"),
         (RETIRE_GUARD, "TI"),
         (RETIRE_COPIES, "T"),

@@ -315,12 +315,16 @@ A remote run of `e2e/slice.sh` revokes the keys it made when it exits.
 An export, or a Time Travel point, from before a revocation still holds
 the key's row. The first call of a replay (`since_ms`) deletes every key
 that has a `m/rk/` record before it replays anything. Until then, while
-`MAINTENANCE = "restore"`, every request also checks the key against
-its `m/rk/` record (one `SAFETY` lookup per request, in that mode only),
-so a key revoked after the export stays refused although maintenance
-serves reads. Keep maintenance on until the replay has ended (Restore,
-step 6): with maintenance off, only the replay's first call deletes such
-a key, so that call is never skipped. A revocation record is never deleted: every later
+`MAINTENANCE = "restore"` or the catalogue is closed for a replay
+(Restore, step 2), a request with a key the catalogue holds also checks
+that key against its `m/rk/` record (one `SAFETY` lookup per request,
+only then). Calls that create, fill, complete or abort a multipart upload
+are refused without that lookup. So a key revoked after the export stays
+refused although reads are served, also when maintenance is switched off
+too early. A copy that was not closed has no
+such protection with maintenance off: never skip the last command of
+step 2, and keep maintenance on until the replay has ended (Restore,
+step 6). A revocation record is never deleted: every later
 replay deletes that id again. The ids the Worker mints are random, so a
 new key does not get the id of a revoked one.
 
@@ -1387,7 +1391,7 @@ deployed Worker has passed.
 
 | Field | Meaning | If it stays above 0 |
 |---|---|---|
-| `open_writes` | requests under way, and dead ones younger than a day | nothing to do |
+| `open_writes` | write intents younger than a day: PutObject and UploadPart requests that store slices, under way or dead. Other writes, such as a CopyObject, open none, so `0` does not prove that no write is under way | nothing to do |
 | `waiting_writes`, `oldest_waiting_at` | writes that are due for the sweep: bytes in `SAFETY` that no object uses | the sweep is off, a replay is unfinished, the catalogue is rolled back, the cron could not send the jobs (it logs `dispatch: the sweep of unpublished writes was not sent`), or the jobs fail (each failed job logs `alert: intent sweep: a job failed and is tried again: class=…`, with the class `catalog`, `blob`, `crypto` or `internal`, and is tried again; a job of any kind that did not end or was dropped logs `job table: a job did not end and was given up` or `job table: a running job was dropped`, which does not name the sweep) |
 | `kept_writes`, `kept_slices`, `oldest_kept_at` | writes with a recovery record and without an object in the catalogue: the request died between the two, its publication was refused and the record could not be removed, or the database was restored to a point before the commit and the restore was not noticed | run the restore steps above with a `since_ms` no later than `oldest_kept_at`. The replay reads only the records from `since_ms` (less the margin) on: it publishes those, a refused one too (the first limit under "What a restore gives back"), and its first step removes their rows. A `kept` row whose record is older than that stays, and so does the figure |
 | `anomalies` | how often a write was marked `kept`, ever; it does not go down | see `kept_writes` |
@@ -2430,7 +2434,7 @@ connection lost now is opened again.
 
 The scrub checks released extents on every counting backbone and queues repairs through verify (`src/scrub.rs` in the bridge crate). `SCRUB` is off by default.
 
-**Schema rollout.** Merge only after the PostgreSQL cutover. Apply PostgreSQL migrations `0005`, `0006` and `0010` (the age sample's key on `scrub_copies` and its indexes, in one transaction) with `ops/pg-migrate.sh`, then run `--verify` before enabling `SCRUB`. **Known limit: `0010` needs an empty `scrub_copies`, that is, a catalogue on which `SCRUB` was never enabled.** It backfills no key: its unique index `scrub_copies_unkeyed` fails the stage on a populated table (unique violation on `backbone`), and a single leftover copy per backbone is caught at run time, where the sample refuses that backbone (`scrub-sample-unkeyed`). A deployment that already ran the scrub needs a backfill that this release does not ship. PostgreSQL builds the three indexes on the existing extent table concurrently without holding W1; how long a build waits for older transactions is the runner's, described in `pg/README.md`. If a build fails (an error, a cancel, or a lost connection), it can leave an INVALID index behind, and the rerun then stops with `VL015`. To recover, drop that index with `DROP INDEX CONCURRENTLY IF EXISTS <name>;` (`extents_scrub_pending`, `extents_scrub_enrolled`, `extents_scrub_watch`, as the error or `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` names it) and rerun the migrator. The scrub ships no D1 migration: the frozen D1 never takes its schema, and local development and the tests take its SQLite twins, `migrations-local/0005_scrub.sql`, `0006_scrub_indexes.sql` and `0010_scrub_age_index.sql`. `0005` is additive and runs online in one message within the 3-second budget; `0006` builds the indexes as above. Leaving the switch off prevents scheduled work, not migration work.
+**Schema rollout.** Merge only after the PostgreSQL cutover. Apply PostgreSQL migrations `0005`, `0006` and `0010` (the age sample's key on `scrub_copies` and its indexes, in one transaction) with `ops/pg-migrate.sh`, then run `--verify` before enabling `SCRUB`. `0020` comes with a later release, see "Due loss confirmations and catch-up". **Known limit: `0010` needs an empty `scrub_copies`, that is, a catalogue on which `SCRUB` was never enabled.** It backfills no key: its unique index `scrub_copies_unkeyed` fails the stage on a populated table (unique violation on `backbone`), and a single leftover copy per backbone is caught at run time, where the sample refuses that backbone (`scrub-sample-unkeyed`). A deployment that already ran the scrub needs a backfill that this release does not ship. PostgreSQL builds the three indexes on the existing extent table concurrently without holding W1; how long a build waits for older transactions is the runner's, described in `pg/README.md`. If a build fails (an error, a cancel, or a lost connection), it can leave an INVALID index behind, and the rerun then stops with `VL015`. To recover, drop that index with `DROP INDEX CONCURRENTLY IF EXISTS <name>;` (`extents_scrub_pending`, `extents_scrub_enrolled`, `extents_scrub_watch`, as the error or `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;` names it) and rerun the migrator. The scrub ships no D1 migration: the frozen D1 never takes its schema, and local development and the tests take its SQLite twins, `migrations-local/0005_scrub.sql`, `0006_scrub_indexes.sql` and `0010_scrub_age_index.sql`. `0005` is additive and runs online in one message within the 3-second budget; `0006` builds the indexes as above. Leaving the switch off prevents scheduled work, not migration work.
 
 **PostgreSQL precondition.** Do not enable `SCRUB` on a PostgreSQL catalogue while the frozen D1 is still the rollback target. A scrub repair moves a released extent of any age back to `held` and writes the repair only to PostgreSQL; a rollback to D1 replays only extents created after the cutover, so D1 would count that extent on a backbone that lacks it. The Worker enforces this: with `CATALOG_BACKEND` `pg` or `pg-frozen`, `SCRUB=on` needs `D1_ROLLBACK_RETIRED=1`, set only once the D1 rollback window has closed. On a D1 catalogue the Worker refuses `SCRUB=on`: the frozen D1 has none of the scrub's schema, and with `SCRUB` off nothing reads it.
 
@@ -2456,6 +2460,23 @@ SELECT k, v FROM scan_cursors WHERE k >= 'scrub-sample:' AND k < 'scrub-sample;'
 4. Deploy `EVICTION=on` and restore `SCRUB_REPAIRS_PER_RUN`. Every eviction and re-pin from then on is decided under the new configuration, and every Worker still on an older one is paused and makes no re-pins.
 5. Wait for the sweep. The dispatcher's next eviction check (at most 30 minutes) finds that the rule's fingerprint (the backbones that count, `REQUIRED_BACKBONES`, `VERIFY_MODE` and `SCRUB`, which decides whether a loss on record keeps a row from promotion) differs from the one the last sweep covered and logs `evict-sweep-start rule=<fingerprint>`. Promote-only steps then walk the whole eviction order, whatever the cap, and write every kept cache fill to the safety store, including one whose safety count outlived its copy. The fence ends with `evict-sweep-done rule=<fingerprint>`. Drains wait meanwhile. On the 2026-11-25 snapshot a sweep reads about 217,000 rows in about 1,090 steps. Under the current rule it writes nothing. A switch to `VERIFY_MODE=body` would write 504 fills (8.2 GB): about $0.003 of R2 operations once, and $0.12 a month of storage until those extents are re-verified. The first check after this release finds no rule on record and runs a sweep as well, so the release depends on no count made before it. Each step reads one keyset window of at most 200 rows of `extents_evictable`.
 
+**Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn, a different one first in each run, and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is found by the deadline of the check that saw the loss, never by another check of the same copy, and is not looked at before it. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
+
+**Merging this change to `main` deploys it to production at once: no step after the merge waits for a person or checks for the migration.** All of these must hold before the merge:
+
+1. `0020` is applied with `ops/pg-migrate.sh`, and a `--verify` after it passes. It builds two partial indexes concurrently, `scrub_copies_stat_loss_due` and `scrub_copies_full_loss_due`, and `SCRUB` can stay on. If a build fails, drop the INVALID index by its name as described above and run it again. The Worker from before this change does not use them. Without them the new Worker gives the same answers, but every run scans the whole of `scrub_copies` twice for each backbone.
+2. Engineering has cleared the merge.
+3. The merge falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
+
+Take the first snapshot under "Watching it" before the merge, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
+
+Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If fewer due checks are answered than come due over a day ("Watching it" has both in the same unit), the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
+
+To roll it back, deploy the Worker from before it. `SCRUB` can stay on, no fence is needed, and the indexes can stay. Every deadline and loss time it wrote means the same to the older Worker, which goes back to looking at confirmations in order of their deadline. Two things to know:
+
+- Run `ops/pg-migrate.sh`, `--verify` included, from a checkout that has `0020`, also while the older Worker runs. An older checkout refuses the database with "applied migration history does not match the shipped files". That says nothing about the Worker.
+- A `scrub-incident` can be logged for a time. In the old order the losses that wait can come up in one bunch, which is enough to trip the breaker. Treat it as any other incident: it ends once enough clean checks follow, and until then that backbone gets one repair a run.
+
 **Rolling back below the age sample's release.** In this order:
 
 1. Turn `SCRUB` off through the fence (steps above) while this release still runs.
@@ -2476,7 +2497,7 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
-**Holding every safety copy.** Production ships with a minimum age of `0`. A copy is then released minutes after its extent passed verify, and eviction can delete it. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings:
+**Holding every safety copy.** The normal minimum age is `0`. A copy is then released minutes after its extent passed verify, and eviction can delete it. A longer age in `wrangler.toml`, such as 30 days, is a hold for a time, and step 5 takes it back. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings:
 
 | Setting | What it keeps | What it does not keep |
 |---|---|---|
@@ -2484,15 +2505,17 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 | `EVICTION=paused` | The bytes of every copy, `held` or `released`. | The state. A copy is still released, and `undo` then answers `released`. |
 
 1. Set `SAFETY_MIN_AGE_SECS` in `wrangler.toml` to more than the work and its check will take, for example `2592000` (30 days). The deploy workflow has no variable for it, so this is a commit. Set the variable `VELMORA_EVICTION` to `paused`. Deploy both.
-2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before.
+2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before. Then check that the hold is on. The file and the variable do not prove what is deployed: `wrangler versions view <id> --json` must show both settings for every version that takes traffic.
 3. Do the work and check its result in full.
-4. When it takes longer, raise the age and deploy before the first row is due. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
+4. When it takes longer, raise the age and deploy at least 16 minutes before the first row is due, and check it as in step 2. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
 
    ```sql
    SELECT min(next_at) FROM outbox WHERE stage = 'release';
    ```
 
-5. To end the hold, set the age back, set `VELMORA_EVICTION` to `on`, and deploy. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+   It is the first date of all rows, uploads that have nothing to do with the work included. For the rows of the work alone, add `AND extent_id IN (...)`. A deploy moves no date: a row keeps its old `next_at` until that is due, and its job then finds the longer age and puts the row off. So an old date after the deploy does not mean that the longer age is not on.
+
+5. To end the hold, set the age back (after plans were replaced, only as "Ending the hold after a replacement" says, below), set `VELMORA_EVICTION` to `on`, and deploy. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -2521,6 +2544,26 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
     ORDER BY o.updated_at, e.id;
    ```
 
+   This is the row's own target, and `/_admin/replan` is given nothing else. Its `generation` is the version the extent was uploaded with. That stays so when this version is overwritten or deleted and only a copy still uses the extent, as after a rename (a copy, then a delete).
+
+   Before a row is armed, also record every use of its extent: each place in a live version that has it. The drill is given these. The output has object keys, so keep it private:
+
+   ```sql
+   SELECT ge.extent_id AS extent, b.name AS bucket, g.key, g.id AS generation, g.size, ge.seq,
+          COALESCE(p.generation_id = g.id, false) AS is_current,
+          ge.plain_offset AS first, ge.plain_offset + e.plain_size - 1 AS last,
+          encode(e.plain_sha256, 'hex') AS plain_sha256
+     FROM generation_extents ge
+     JOIN extents e ON e.id = ge.extent_id
+     JOIN generations g ON g.id = ge.generation_id AND g.state = 'live'
+     JOIN buckets b ON b.id = g.bucket_id
+     LEFT JOIN objects p ON p.bucket_id = g.bucket_id AND p.key = g.key
+    WHERE ge.extent_id IN ('<extent>')
+    ORDER BY ge.extent_id, g.id, ge.seq;
+   ```
+
+   One extent can have several uses: copies, versions, or two places in one version. The row's own `generation` need not be among them. Each line is proven for itself in step 5, with its own `generation`, `size` and range. Do not arm the row, and report it, when a use cannot be proven: there is no line, `is_current` is false on one (the drill reads the current version of a key and no other), or `last` is below `first` while `size` is not `0`.
+
 3. Write one of them to a file and ask what would be done. This changes nothing:
 
    ```json
@@ -2534,12 +2577,73 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
 
    Go on only with the outcome `ready`. Any other outcome names what keeps the row from it, such as `no-safety-copy`, `no-unpostable-loss` or `another-generation`. Leave that row as it is and report it.
 4. Send the same file with `"action": "arm"`. The outcome is `armed`. A second call answers `running` and changes nothing, so a call without an answer can be sent again.
-5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `release`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The plan is replaced when the outcome is `replaced` and `stage` is `release`. The row waits there, with its copy held, until the minimum age is over. Read its object back from Usenet now, with `POST /_admin/drill/<bucket>/<key>`. The answer must have `"match": true`. A `503` says nothing, so ask again. With `"match": false` take the plan back (below). The row is `done` when its copy is released.
+5. Wait. The dispatcher takes the row up, and nothing else is to be sent. `inspect` shows how far it is: `step` goes `armed`, `planned`, `posted`, `live`, and then `stage` goes `post`, `verify`, `release`. A network that does not have the new articles yet is waited for with the usual waits, about 7 hours for each. The plan is replaced when the outcome is `replaced` and `stage` is `release`. The row waits there, with its copy held, until the minimum age is over. It is `done` when its copy is released.
 
-   The outcome `not-dead` with the stage `done` means that the network has the article again. No plan was replaced, and the copy is released, also during a hold when its articles are older than the age.
-6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every object of the last one was read back with `"match": true`. End the hold after the last one.
+   The network can also have the article again before the plan is replaced. `inspect` tells the cases apart, always with the entry from step 3, unchanged:
 
-Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, or a `scrub-incident` is logged. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
+   | `outcome` | `stage` | also | Case |
+   |---|---|---|---|
+   | `replaced` | `release` | `step` is `live`, `plan_rev` is one above the entry's, the copy is `held` | A new plan. It can be taken back. |
+   | `running` | `release` | `step` is not `live`, `plan_rev` is the entry's, the copy is `held` | Healed: the old plan passed verify. The copy waits for the minimum age. |
+   | `not-dead` | `done` | `plan_rev` is the entry's, the copy is `released` | Healed, and the copy is released, also during a hold when its articles are older than the age. |
+   | `running` | `post`, `verify` | | Still on its way. Wait. |
+
+   Anything else is not settled: stop and report it. A healed row has no new plan, so there is nothing to take back, whatever its read says.
+
+   Now prove the extent in each of the first three cases, by reading exactly its bytes back from Usenet. Every use recorded in step 2 needs its own proof. One attempt at one use is these four parts, in order:
+
+   1. *Before.* Send `inspect`, and note the whole answer, `live_at` included. Run the query for the uses again: it must give the lines recorded in step 2, no more, no fewer and none changed. Then run this, read-only:
+
+      ```sql
+      SELECT e.id AS extent, o.generation_id AS generation, o.stage, o.next_at, e.safety_state,
+             e.scrub_result, e.released_at, e.plan_rev,
+             encode(sha256(e.plan), 'hex') AS plan_sha256,
+             encode(sha256(e.parity), 'hex') AS parity_sha256,
+             encode(e.cipher_sha256, 'hex') AS cipher_sha256
+        FROM outbox o JOIN extents e ON e.id = o.extent_id
+       WHERE e.id = '<extent>';
+      ```
+
+      `generation` and `cipher_sha256` must be those of the row's own target, `stage` and `plan_rev` those of `inspect`, and `safety_state` that of the case. For a new plan `scrub_result` must be `repairing`, `stalled` or `unrecoverable`.
+   2. *Read.* Send `POST /_admin/drill/<bucket>/<key>?range=<first>-<last>` with the values of this use. Both ends are included. For an object of `size` `0`, send no `range`.
+   3. *Whose answer it is.* Before you look at `match`, the answer must be a `200` with `"source": "nntp"`, `"extents": 1`, the `generation` and `size` of this use, a `range` of exactly its `first` and `last` (`null` for `size` `0`), and a `rebuilt` that is there and is a whole number, `0` or more. An answer with another `generation` is of another object: the key was overwritten. Its `"match": false` says nothing of this extent, which a copy can still use and which can be sound.
+   4. *After.* Do part 1 again. Nothing but `next_at` may differ, except that `scrub_result` may be another of its three values.
+
+   What an attempt says:
+
+   - **Proven:** parts 1, 3 and 4 hold, `match` is `true`, `plaintext_sha256` is the `plain_sha256` recorded in step 2, and `rebuilt` is `0`. Do not use `running` for this: it is `null` for a range that starts later in the object.
+   - **Rebuilt:** the same, but `rebuilt` is above `0`. The bytes are right, but that many data articles were not found intact by this read, and were made again from parity. So `"match": true` can hide articles that no network has any more. This is not a proof. Stop, keep the copy held and report it. It is no reason to take the plan back, and a later `0` does not settle it by itself.
+   - **No answer:** a `503`, or none at all. It says nothing. Wait 10 minutes before the next attempt. Each use gets 5 attempts in all, the first one included and whatever they ended with. When they are used up, stop and report it. Neither a `503` nor used-up attempts are a reason to take a plan back.
+   - **Mismatch:** parts 1, 3 and 4 hold, and `match` is `false`, or it is `true` with another SHA-256 of 64 hex digits. Stop, and confirm it with one more attempt at this use, if one is left. Take the plan back (below) only when that attempt is a mismatch too, the case is a new plan, and no attempt at any use of the extent had `"match": true` with the recorded digest under this `live_at`, rebuilt or not. Take back this row and no other, with the `live_at` from part 1. In every other case report it and take nothing back.
+   - **Anything else:** another status, a field that is missing or not as part 3 asks, or a change that part 1 or 4 found. Stop, report it and take nothing back. When the uses changed for a known reason, such as a copy or a delete by the customer, record them again as in step 2 and prove every line anew.
+
+   A proof says that these bytes could be read from Usenet through this plan at that moment. It does not say how many networks have them: the read takes each article from any one provider. A `rebuilt` of `0` says that no parity was used, so it does not say that the parity articles are there. The release checks, which ask each network that counts, stay as they are. A proof says nothing of the rest of the object.
+6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every use of every extent of the last one is proven, and nothing is stopped. Before each batch, look at the first `next_at` of the rows of this work that wait at `release`. It must leave time for the batches that remain and for the full reads below. When it does not, raise the age first ("Holding every safety copy", 4). Once the longer age is checked as deployed, count that date as later by the time you added, also while `next_at` still shows the old one.
+
+   After the last batch, and before that first date, read every version that has a use in full from Usenet. The proofs of single extents do not replace this, and this does not replace them. Take one version at a time:
+
+   1. Do part 1 of step 5 for each extent of this work in the version.
+   2. Read the version with the drill in ranges that follow each other without a gap, from byte `0` to `size - 1`. Send the first without `state`, and each later one with `&state=<state>` from the answer before it. Each answer must be a `200` with `"source": "nntp"`, the `generation` and `size` of the version, exactly the `range` that was sent, `"match": true`, a `rebuilt` that is there and is `0`, and a `running.bytes` one above the last byte of the range. The last one must have `running.bytes` equal to `size`. Repeat a range that got no answer with the same `state`, after 10 minutes, 5 attempts in all with the first. An object of `size` `0` was read in full in step 5.
+   3. Do part 4 of step 5 for the same extents.
+
+   On anything else, stop and report it. Never take a plan back for a full read: a `"match": false` does not say which extent it is about. A `rebuilt` above `0` with `"match": true` means that data articles somewhere in that range were not found intact: keep the copies held, as in step 5. When the answer is `"match": false` and is otherwise about this version and range, make a new attempt of step 5 at each use in that range, with 5 attempts again. Only what step 5 says of one use can lead to taking its plan back. When all of them are proven, the fault is elsewhere in the object.
+
+   A version that still has a `dead` row, or is no longer the current one of its key, is not proven: keep the hold and report it. When the first date comes near before all are read, raise the age in time. After the last version, run the query for the uses once more, for all extents of this work, and compare it with what was proven and read. For a line that is new or changed, prove the use as in step 5 and read its version in full, then run the query again. This finds what is left to read. It does not end the hold: a copy can add a use right after the query.
+
+*Ending the hold after a replacement.* The last look at the uses counts only while nothing can write to the catalogue, from before that look until the hold has ended. A copy that commits in between is a live version nobody read, and once its key is overwritten no drill can read it. Neither `EVICTION=paused` nor asking again stops a write.
+
+**As the Worker is now, this guide has no way to prove part 2. Until Engineering has approved one ([#570](https://github.com/TogetherWeOwn/velmora/issues/570)), do not go past step 6: keep the hold, raise the age before the first date, and report it.** For as long as that lasts, the operator who armed the rows tracks the first `next_at` of the rows of this work and gets the longer age deployed and checked in time ("Holding every safety copy", 4). The report names that operator and the date. Whoever takes the work over is named there before the first one leaves it.
+
+With an approved way, and a time agreed for it (every write answers `503`, and no job runs):
+
+1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. `wrangler versions view <id> --json` must show it for every version that takes traffic, and a signed PUT to a test bucket must answer `503`. No replay and no SQL by hand may write either.
+2. *Prove that no earlier write is under way.* A request looks at `MAINTENANCE` once, when it starts, and not when it commits. A CopyObject that started before can commit long after: its client can keep it open, and the Worker sets it no time limit. The 16 minutes are for queue jobs and do not cover it. `open_writes` in `/_admin/status` counts write intents only: a CopyObject has none, and an intent older than a day is counted elsewhere. So neither `0` there nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
+3. *Look for the last time.* Run the query for the uses, for all extents of this work. Every line must be one that was proven, in a version that was read in full, and none may be new or changed.
+4. *End the hold* as in "Holding every safety copy", 5, with `MAINTENANCE` still `restore`, and check the version that is deployed. Only then set `MAINTENANCE` to `off`, in a deploy of its own.
+
+The drill, `arm` and `undo` answer `503` too while writes are stopped, so nothing can be proven or taken back then. When part 3 finds another line, keep the hold and set `MAINTENANCE` to `off`. If the version is the current one of its key, prove and read it as in steps 5 and 6, and begin again with part 1. If it is not, the drill cannot read it: keep the hold and report it. When the stop is lost before part 4 is checked, by another deploy, a rollback or a version without it that takes traffic, what part 3 said is void: keep the hold, or put it back, and begin again.
+
+Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, step 5 or 6 says to stop, or a `scrub-incident` is logged. Keep the hold until it is settled. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
 *Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, send `inspect` with the `plan_rev` of the plan that was replaced, add the `live_at` it answers to the row, and send that with `"action": "undo"`:
 
@@ -2571,7 +2675,34 @@ SELECT runs, checked, ok, suspect, repaired, unrecoverable, stalled, incidents, 
   FROM scrub_state;
 ```
 
-Each run logs one `scrub: checked=... ended=...` line. `refetched=` counts articles recovered from a different provider during repair-source reads. Unreferenced extents are never read. A busy, unknown, or interrupted copy check leaves its deadline unchanged and removes that backbone from scheduled checks for the rest of the run. The next run can try it again. A repeatedly interrupted oldest BODY check can postpone STAT work on that same backbone across runs; other backbones continue. Visits without a completed check or repair watch do not spend the quota. Held extents' copy checks wait for their repair watch. A run that deferred due checks but could complete none logs `alert: scrub-no-progress`, even when it ends idle.
+Whether it keeps up is a question per backbone and per kind of check (STAT and full). These queries read index ranges only. Each gives a **snapshot**, not a rate:
+
+```sql
+-- $1 = the backbone, $2 = now in ms. Single checks: overdue now, and those
+-- that today's deadlines put into the next day.
+SELECT count(*) FILTER (WHERE stat_at <= $2) AS stat_overdue,
+       count(*) FILTER (WHERE full_at <= $2) AS full_overdue,
+       min(LEAST(stat_at, full_at)) AS oldest_due_at,
+       count(*) FILTER (WHERE stat_at > $2 AND stat_at <= $2 + 86400000) AS stat_next_day,
+       count(*) FILTER (WHERE full_at > $2 AND full_at <= $2 + 86400000) AS full_next_day
+  FROM scrub_copies WHERE backbone = $1 AND LEAST(stat_at, full_at) <= $2 + 86400000;
+-- Single loss confirmations that are due, by the deadline of their own check.
+SELECT count(*) AS losses_due, min(due_at) AS oldest_due_at, min(loss_at) AS oldest_loss_at
+  FROM (SELECT stat_at AS due_at, stat_loss_at AS loss_at FROM scrub_copies
+         WHERE backbone = $1 AND stat_loss_at IS NOT NULL AND stat_at <= $2
+        UNION ALL
+        SELECT full_at, full_loss_at FROM scrub_copies
+         WHERE backbone = $1 AND full_loss_at IS NOT NULL AND full_at <= $2) l;
+```
+
+The **flows** come from two snapshots and the log lines of the runs between them. For one backbone and one kind:
+
+- Answered: the sum of its number in `due_answered_by_backbone=` (`{"<backbone>": [STAT, full]}`), the checks that were due and got an answer, good or bad.
+- Came due: overdue at the end, less overdue at the start, plus answered.
+
+The backlog shrinks when more are answered than come due. A check moved without an answer (its extent was deleted, is being repaired or cannot be read) lowers "came due" by one, and so does an answer whose log line was lost. Do not compare either flow with `checked`: that counts visits to extents, and one visit can answer several checks. `stat_next_day` and `full_next_day` are a forecast from the deadlines on record, not arrivals: they leave out checks that a run moves into that day later, such as the confirmation of a loss not seen yet.
+
+Each run logs one `scrub: checked=... ended=...` line. `loss_visits=` counts the visits its first share completed, by extent: one can answer several confirmations and routine checks of that extent, and confirmations that the rest of the run answers are not in it. `loss_age_ms=` is the age of the oldest loss among the due confirmations it found for that share, up to 8 extents for each backbone. `due_wait_ms=` is how long the longest overdue check on the first page of the other work had waited, read after that share, and 0 when nothing was left due; it is not the longest wait of the whole run. `refetched=` counts articles recovered from a different provider during repair-source reads. Unreferenced extents are never read. A busy, unknown, or interrupted copy check leaves its deadline unchanged (a loss confirmation among the first looks of a run is moved to now) and removes that backbone from scheduled checks for the rest of the run. The next run can try it again. A repeatedly interrupted oldest BODY check can postpone STAT work on that same backbone across runs; other backbones continue. Visits without a completed check or repair watch do not spend the quota. Held extents' copy checks wait for their repair watch. A run that deferred due checks but could complete none logs `alert: scrub-no-progress`, even when it ends idle.
 
 **Alert lines** (`alert:` in the Worker logs; no key, bucket, message-id or host):
 

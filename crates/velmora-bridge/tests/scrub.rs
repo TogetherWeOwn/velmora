@@ -1,5 +1,6 @@
 mod intent_support;
 mod nntp_support;
+mod scrub_backlog;
 mod scrub_replan;
 mod service_support;
 
@@ -1584,7 +1585,38 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
             "an index page, not a scan: {reads:?}"
         );
     }
+    // The others have a routine check due too, and a loss not due before 100.
+    for loss in [
+        "UPDATE scrub_copies SET stat_loss_at = -5 WHERE extent_id > 'fixture-19990'",
+        "UPDATE scrub_copies SET full_loss_at = -9 WHERE extent_id <= 'fixture-19990'",
+    ] {
+        db.fixture_exec(loss, &[]).await.unwrap();
+    }
     if db.dialect() == Dialect::Sqlite {
+        db.sqlite().reset_read_stats();
+    }
+    let losses = c
+        .scrub_losses_due("alpha", &["alpha".into()], UnixMs(0), u32::MAX)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = losses.iter().map(|c| c.extent.id.as_str()).collect();
+    assert_eq!(ids.first(), Some(&"fixture-19991"));
+    assert_eq!(ids.len(), 8);
+    assert!(losses
+        .iter()
+        .all(|c| c.checks.len() == 1 && c.checks[0].loss_at == Some(UnixMs(-5))));
+    let early = c
+        .scrub_losses_due("alpha", &["alpha".into()], UnixMs(-1), 8)
+        .await
+        .unwrap();
+    assert!(early.is_empty(), "never before it is due");
+    if db.dialect() == Dialect::Sqlite {
+        let reads = db.sqlite().read_stats();
+        assert_eq!((reads.queries, reads.rows), (2, 8));
+        assert!(
+            reads.vm_steps < 1000,
+            "only due losses are read, behind 19,990 that are not: {reads:?}"
+        );
         db.sqlite().reset_read_stats();
     }
     let page = c
@@ -1616,13 +1648,14 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
             )
             .await
             .unwrap();
-        let binds: [&[&(dyn tokio_postgres::types::ToSql + Sync)]; 6] = [
+        let binds: [&[&(dyn tokio_postgres::types::ToSql + Sync)]; 7] = [
             &[&"alpha", &0i64, &8i64],
             &[&0i64, &8i64],
             &[&"", &128i64],
             &[&"", &128i64],
             &[&"alpha", &19_990i64, &"fixture-19990", &8i64],
             &[&"alpha"],
+            &[&"alpha", &0i64, &8i64],
         ];
         for ((query, args), index) in velmora_bridge::sql::scrub_range_queries(Dialect::Postgres)
             .into_iter()
@@ -1634,6 +1667,7 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
                 "extents_scrub_enrolled",
                 "scrub_copies_age",
                 "scrub_copies_unkeyed",
+                "scrub_copies_stat_loss_due",
             ])
         {
             let query = velmora_bridge::pg::normalize_statement(query).unwrap();
@@ -1651,6 +1685,11 @@ async fn due_work_is_bounded_even_when_twenty_thousand_copies_are_due() {
                 "{plan}"
             );
             assert!(!plan.contains("Seq Scan"), "{plan}");
+            if index == "scrub_copies_stat_loss_due" {
+                assert!(plan.contains("scrub_copies_full_loss_due"), "{plan}");
+                let own = |due: &str| plan.contains(&format!("({due} <= '0'::bigint)"));
+                assert!(own("stat_at") && own("full_at"), "{plan}");
+            }
             if index == "scrub_copies_age" {
                 assert!(
                     plan.lines().any(|l| l.contains("Index Cond:")
@@ -2171,6 +2210,10 @@ async fn scheduler_queries_use_indexed_ranges_without_sorting() {
             ],
         ),
         ("scrub_copies_unkeyed", vec![Text("alpha".into())]),
+        (
+            "scrub_copies_stat_loss_due",
+            vec![Text("alpha".into()), Int(0), Int(8)],
+        ),
     ];
     for (query, (index, bind)) in velmora_bridge::sql::scrub_range_queries(Dialect::Sqlite)
         .into_iter()
@@ -2193,6 +2236,25 @@ async fn scheduler_queries_use_indexed_ranges_without_sorting() {
                 "the cursor bounds the seek: {text}"
             );
         }
+        // The two index ranges are cut to 8 rows each before anything sorts
+        // or scans them: `a` and `b`, put together as `d`, are the page `s`.
+        let text = match index {
+            "scrub_copies_stat_loss_due" => {
+                for (index, due) in [
+                    ("scrub_copies_stat_loss_due", "stat_at"),
+                    ("scrub_copies_full_loss_due", "full_at"),
+                ] {
+                    let range = format!("{index} (backbone=? AND {due}<?)");
+                    assert!(text.contains(&range), "{text}");
+                }
+                let pages = ["SCAN a\"", "SCAN b\"", "SCAN d\"", "SCAN s\""];
+                let sorts = ["GROUP BY", "ORDER BY"].map(|by| format!("TEMP B-TREE FOR {by}"));
+                let sorts = sorts.iter().map(String::as_str);
+                let small = pages.into_iter().chain(sorts);
+                small.fold(text, |text, part| text.replace(part, ""))
+            }
+            _ => text,
+        };
         assert!(
             !text.contains("TEMP B-TREE") && !text.contains("SCAN "),
             "{text}"

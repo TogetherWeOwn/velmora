@@ -5,8 +5,8 @@ server, for [#494](https://github.com/TogetherWeOwn/velmora/issues/494). No live
 service, member data or real key was used.
 
 Every file that finished posting came back with the right bytes, given the right
-keys. No interrupted download left a short file that looked complete. Three gaps
-remain open: #546, #547 and #548.
+keys. No interrupted download left a short file that looked complete. Two gaps
+remain open: #546 and #547. A third, #548, was fixed afterwards.
 
 ## Repeat it
 
@@ -14,7 +14,7 @@ remain open: #546, #547 and #548.
 cargo test -p velmora-recover --features recovery-cli --test interruption_494
 ```
 
-13 tests pass and 3 are ignored. The ignored ones assert the right result for the
+14 tests pass and 2 are ignored. The ignored ones assert the right result for the
 open gaps, and each fails today:
 
 ```sh
@@ -43,7 +43,7 @@ owner key, a read-only key and a revoked key may do in each bucket.
 | 4 | Encryption keys from before the last rotation | Files return as of the rotation, so an overwritten file is old and a deleted file is back. The replay counts 2 unreadable records. A replay with both keys corrects this. |
 | 4 | Recovery tool without the older key version | Nothing is written. **The error does not name the missing key (#547).** |
 | 4 | Older catalogue copy, then the records and the right key | Everything returns, including older versions and the empty bucket. |
-| 4 | The same, with maintenance ended before the replay | **The revoked key can read again (#548).** |
+| 4 | The same, with maintenance ended before the replay | The revoked key stays refused. It could read again until #548 was fixed. |
 
 Every other test that checks access found the revoked key refused.
 
