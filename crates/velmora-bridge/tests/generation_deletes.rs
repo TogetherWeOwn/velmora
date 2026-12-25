@@ -4,6 +4,7 @@ mod service_support;
 use base64::Engine as _;
 use intent_support::*;
 use service_support::*;
+use velmora_bridge::config::{BridgeConfig, GcMode, FULL_GC_GRACE_MS};
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
 use velmora_bridge::*;
 
@@ -202,7 +203,11 @@ struct Scene {
 
 /// `FROM` was copied to `TO` of the bucket `to` through a multipart upload.
 async fn copied(to: &str) -> Scene {
-    let rig = small_rig_selected();
+    copied_in(small_config(), to).await
+}
+
+async fn copied_in(cfg: BridgeConfig, to: &str) -> Scene {
+    let rig = rig_with_selected(NoNntp, cfg);
     let (_, signer) = rig.standard(BUCKET).await;
     let other = rig.bucket(OTHER, true).await;
     rig.grant(AKID, &other, Perm::Rw).await;
@@ -764,6 +769,207 @@ async fn a_rebuild_under_a_running_move_is_never_answered_as_deleted() {
         assert_eq!(s.kept(), kept, "call {n}");
     }
     assert!(stops > 4, "{stops} calls");
+}
+
+async fn source_bytes(s: &Scene, what: &str) {
+    let read = get(&s.rig, &s.signer, FROM).await;
+    assert_eq!(read.status, 200, "{what}: {}", read.text());
+    assert!(read.body == small(1), "{what}: other bytes");
+}
+
+/// The rebuild gives the source back, the request goes on, and only then
+/// is the copy lost. The source is the last one, also for a rebuild after
+/// it, whatever became of what that request still stored.
+async fn a_late_record_is_void(ends: &[Option<Trip>], copy_replaced: bool) {
+    let mut late = 0;
+    for how in ends {
+        for n in 0.. {
+            let mut steps = 0;
+            for m in 0.. {
+                let s = copied(OTHER).await;
+                let rig = &s.rig;
+                let request = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(OTHER)));
+                let Ran::Stalled(request) = run_until(rig, request, n, Trip::Stall).await else {
+                    break;
+                };
+                let committed = !s.kept();
+                rebuild(rig).await;
+                let what = format!("stalled at {n}, then {how:?} at {m}, replaced {copy_replaced}");
+                rig.trip().release();
+                match how {
+                    None => drop(request.await),
+                    Some(how) => match run_until(rig, request, m, *how).await {
+                        Ran::Stalled(request) => drop(request),
+                        Ran::Done(_) => {}
+                    },
+                }
+                let interrupted = how.is_some() && rig.trip().tripped();
+                rig.trip().disarm();
+                steps += 1;
+                if s.kept() {
+                    late += usize::from(committed);
+                    tick(rig);
+                    let again = outcome(&s.delete(OTHER).await);
+                    assert_eq!(again, "DestinationChanged", "{what}");
+                    source_bytes(&s, &what).await;
+                    if copy_replaced {
+                        put_at(rig, &s.signer, OTHER, TO, &small(9)).await;
+                    } else {
+                        remove(rig, &s.signer, OTHER, TO).await;
+                    }
+                    source_bytes(&s, &what).await;
+                    let before = live(rig);
+                    rebuild(rig).await;
+                    source_bytes(&s, &format!("{what}, rebuilt again")).await;
+                    assert_eq!(live(rig), before, "{what}");
+                }
+                if !interrupted {
+                    break;
+                }
+            }
+            assert!(n < 40 && steps < 40, "stall {n}: {steps} steps");
+            if steps == 0 {
+                break;
+            }
+        }
+    }
+    assert!(late > 0, "no delete was overtaken by a rebuild");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_overtaken_by_a_rebuild_never_costs_the_last_copy_once_the_copy_is_removed() {
+    a_late_record_is_void(&[None], false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_overtaken_by_a_rebuild_never_costs_the_last_copy_once_the_copy_is_replaced() {
+    a_late_record_is_void(&[None], true).await;
+}
+
+/// A record that is withdrawn after the fact is not enough: here the
+/// request ends, or its store does, at every call after the rebuild.
+#[tokio::test(flavor = "current_thread")]
+async fn a_move_interrupted_after_a_rebuild_never_costs_the_last_copy() {
+    let ends = [Trip::Stall, Trip::Fail, Trip::Lost].map(Some);
+    a_late_record_is_void(&ends, false).await;
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+async fn collect(rig: &Rig) {
+    for _ in 0..4 {
+        let done = rig.bridge.run_job(&Job::Gc { v: JOB_VERSION }).await;
+        assert_eq!(done, JobOutcome::Ack);
+    }
+}
+
+/// What a rebuild can bring back is readable, however long the request
+/// that ended after its batch is not sent again. A twin shares the bytes
+/// and is deleted on record: it must not take them along.
+async fn an_owed_record_keeps_its_bytes(mode: GcMode, twin: bool) {
+    let mut owed = 0;
+    for wait in [1000, DAY_MS, FULL_GC_GRACE_MS + DAY_MS] {
+        for n in 0.. {
+            let mut cfg = small_config();
+            cfg.gc_mode = mode;
+            let s = copied_in(cfg, OTHER).await;
+            let rig = &s.rig;
+            if twin {
+                let source = format!("/{BUCKET}/{}", uri_encode(FROM, true));
+                let headers = [("x-amz-copy-source", source.as_str())];
+                let path = path(BUCKET, "twin");
+                rig.call(&s.signer, Method::Put, &path, &[], &headers, b"")
+                    .await
+                    .expect(200);
+                tick(rig);
+            }
+            if crash(&s, n, Crash::Gone).await.is_none() {
+                break;
+            }
+            let what = format!("{mode:?} {wait} ms after a crash at call {n}, twin {twin}");
+            let gone = !s.kept();
+            let marked = unrecorded(rig) > 0;
+            owed += usize::from(gone && marked);
+            if twin {
+                remove(rig, &s.signer, BUCKET, "twin").await;
+            }
+            rig.bridge.clock.advance_ms(wait);
+            collect(rig).await;
+            rebuild(rig).await;
+            if s.kept() {
+                source_bytes(&s, &what).await;
+            } else {
+                assert!(gone, "{what}: the rebuild deleted the source");
+            }
+        }
+    }
+    assert!(
+        owed > 0,
+        "{mode:?}: no crash between the batch and the record"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crash_before_the_record_keeps_the_bytes_with_gc_off() {
+    an_owed_record_keeps_its_bytes(GcMode::Off, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crash_before_the_record_keeps_the_bytes_from_disposable_gc() {
+    an_owed_record_keeps_its_bytes(GcMode::Disposable, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crash_before_the_record_keeps_shared_bytes_from_disposable_gc() {
+    an_owed_record_keeps_its_bytes(GcMode::Disposable, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_crash_before_the_record_keeps_the_bytes_from_full_gc() {
+    an_owed_record_keeps_its_bytes(GcMode::Full, false).await;
+}
+
+/// The hold ends with the record: the same request, sent again, lets the
+/// bytes go, and no rebuild lists what they were.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_after_a_crash_lets_the_bytes_go() {
+    for (mode, wait) in [
+        (GcMode::Disposable, DAY_MS),
+        (GcMode::Full, FULL_GC_GRACE_MS + DAY_MS),
+    ] {
+        let mut owed = 0;
+        for n in 0.. {
+            let mut cfg = small_config();
+            cfg.gc_mode = mode;
+            let s = copied_in(cfg, OTHER).await;
+            let rig = &s.rig;
+            let bucket = rig.bridge.catalog.bucket_by_name(BUCKET).await.unwrap();
+            let extents = rig.live(&bucket.unwrap(), FROM).await.unwrap().1;
+            if crash(&s, n, Crash::Gone).await.is_none() {
+                break;
+            }
+            owed += usize::from(!s.kept() && unrecorded(rig) > 0);
+            collect(rig).await;
+            tick(rig);
+            let again = outcome(&s.delete(OTHER).await);
+            let what = format!("{mode:?} crash at call {n}, then {again}");
+            assert!(matches!(again.as_str(), "Deleted" | "NoSuchKey"), "{what}");
+            assert_eq!(unrecorded(rig), 0, "{what}");
+            rig.bridge.clock.advance_ms(wait);
+            collect(rig).await;
+            for x in &extents {
+                let held = rig.bridge.safety.contains(&x.id.safety_key());
+                assert!(!held, "{what}: the bytes stay");
+            }
+            rebuild(rig).await;
+            assert!(!s.kept(), "{what}: listed again");
+            let at = path(OTHER, TO);
+            let copy = rig.call(&s.signer, Method::Get, &at, &[], &[], b"");
+            let copy = copy.await;
+            assert!(copy.expect(200).body == small(1), "{what}: the copy");
+        }
+        assert!(owed > 0, "{mode:?}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
