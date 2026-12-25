@@ -1046,10 +1046,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
     }
 
     /// A delete whose request ended, or still runs, between its batch and
-    /// its tombstone. The catalogue this replay fills decides: the record
-    /// applies only if that delete is in it. Otherwise the object is back,
-    /// and the record is void before anything can be done on it.
-    async fn end_held_tombstone(&self, t: &HeldTombstone) -> Result<bool> {
+    /// its tombstone: the record applies only if the catalogue this replay
+    /// fills holds it, or else the object is back and the record is void. No
+    /// batch guards this write, so a replay that is over is refused first.
+    async fn end_held_tombstone(&self, run: UnixMs, t: &HeldTombstone) -> Result<bool> {
         let id = GenerationId::new(t.id.clone());
         let applies = self.catalog.generation_deletes_enabled() && {
             let delete = GenerationDelete {
@@ -1061,6 +1061,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             let seen = self.catalog.generation_delete_state(&delete).await?;
             seen.deleted.is_some_and(|(by, _)| by == id)
         };
+        let progress = self.catalog.restore_progress(run).await?;
+        if progress.is_none_or(|now| now.ended) {
+            return Err(BridgeError::ReplayOver);
+        }
         decide_tombstone(&self.safety, &self.kek, &id, applies).await
     }
 

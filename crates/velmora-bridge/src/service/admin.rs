@@ -976,8 +976,9 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             }
             // The run ended between the read of its progress and here
             // (another call ended it): if the catalogue was rolled back
-            // since, that replay does not cover it.
-            if bridge.stamp_row().await.or_internal()?.rolled_back {
+            // since, that replay does not cover it. A read-only one never
+            // ends, so it also leaves a mark, or a fence, from before it.
+            if !read_only && bridge.stamp_row().await.or_internal()?.rolled_back {
                 return Err(rolled_back());
             }
         }

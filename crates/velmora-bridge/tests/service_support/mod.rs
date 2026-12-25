@@ -1440,6 +1440,7 @@ pub struct Signer {
     pub region: String,
 }
 
+#[derive(Clone)]
 pub struct Req {
     pub method: Method,
     pub target: String,

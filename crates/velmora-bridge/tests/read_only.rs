@@ -105,6 +105,20 @@ fn place(rig: &Rig) -> Vec<String> {
     column(rig, &format!("SELECT {row} FROM restore_state"))
 }
 
+/// Signs a delete of `a` by the `Generation` that is live now.
+async fn delete_req(rig: &Rig, signer: &Signer) -> Req {
+    let head = rig.head(signer, BUCKET, "a").await;
+    let id = head.header("x-kofra-generation").unwrap().to_owned();
+    let document =
+        format!("<Delete><Object><Key>a</Key><Generation>{id}</Generation></Object></Delete>");
+    let md5 = md5::compute(document.as_bytes()).0;
+    let md5 = base64::engine::general_purpose::STANDARD.encode(md5);
+    let headers = [("content-md5", md5.as_str())];
+    let (target, query) = (format!("/{BUCKET}"), [("delete", "")]);
+    let body = document.into_bytes();
+    signer.sign(rig.now(), Method::Post, &target, &query, &headers, body)
+}
+
 /// A delete of a `Generation` that stopped with its record held, and an
 /// older catalogue on the same bucket that does not hold that delete.
 struct Pending {
@@ -121,20 +135,9 @@ impl Pending {
         let rig = rig_selected();
         let (_, signer) = rig.standard(BUCKET).await;
         rig.put(&signer, BUCKET, "a", b"one").await.expect(200);
-        let head = rig.head(&signer, BUCKET, "a").await;
-        let id = head.header("x-kofra-generation").unwrap().to_owned();
-        let document =
-            format!("<Delete><Object><Key>a</Key><Generation>{id}</Generation></Object></Delete>");
-        let md5 = md5::compute(document.as_bytes()).0;
-        let md5 = base64::engine::general_purpose::STANDARD.encode(md5);
-        let delete = || {
-            let headers = [("content-md5", md5.as_str())];
-            let (target, query) = (format!("/{BUCKET}"), [("delete", "")]);
-            let body = document.clone().into_bytes();
-            signer.sign(rig.now(), Method::Post, &target, &query, &headers, body)
-        };
+        let delete = delete_req(&rig, &signer).await;
         for n in 0..40 {
-            let ran = run_until(&rig, start(&rig, delete()), n, Trip::Stall).await;
+            let ran = run_until(&rig, start(&rig, delete.clone()), n, Trip::Stall).await;
             assert!(matches!(ran, Ran::Stalled(_)), "no record was held");
             drop(ran);
             rig.trip().disarm();
@@ -387,4 +390,136 @@ async fn the_catalogue_keeps_what_a_replay_was_started_as() {
         .await;
     assert!(ended.unwrap());
     assert!(!catalog.restore_pending().await.unwrap());
+}
+
+/// All of the catalogue that decides which objects are seen or which bytes
+/// are used, and the replay it is in.
+fn catalogue(rig: &Rig) -> Vec<Vec<Row>> {
+    [
+        "SELECT * FROM generation_extents ORDER BY generation_id, seq",
+        "SELECT * FROM generations ORDER BY id",
+        "SELECT * FROM objects ORDER BY bucket_id, key",
+        "SELECT * FROM key_floors ORDER BY bucket_id, key",
+        "SELECT * FROM extents ORDER BY id",
+        "SELECT * FROM buckets ORDER BY id",
+        "SELECT * FROM restore_state",
+    ]
+    .map(|sql| {
+        let db = &rig.bridge.catalog.sql.inner;
+        db.fixture_query_now(sql, &[]).unwrap()
+    })
+    .to_vec()
+}
+
+/// Wherever a call waits while a newer replay starts: it writes nothing to
+/// the catalogue, a drill nothing to the bucket, and a restore settles no
+/// delete there. No transaction spans both stores, so the last holds only up
+/// to the requests that settle it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_overtaken_replay_writes_neither_to_the_catalogue_nor_to_the_bucket() {
+    const SETTLING: usize = 3;
+    for (read_only, newer_reads_only) in
+        [(true, false), (true, true), (false, true), (false, false)]
+    {
+        let (mut stops, mut settled) = (0, 0);
+        for n in 0.. {
+            let what = format!("read_only {read_only}, then {newer_reads_only}, call {n}");
+            let mut s = Pending::new().await;
+            s.deploy(read_only, Maintenance::Restore);
+            let (rig, call) = (&s.drill, replay(&s.drill, read_only));
+            let Ran::Stalled(call) = run_until(rig, call, n, Trip::Stall).await else {
+                rig.trip().disarm();
+                break;
+            };
+            if restore_state(rig) != ["replaying"] {
+                continue;
+            }
+            stops += 1;
+            rig.trip().disarm();
+            let catalog = &rig.bridge.catalog;
+            let begun = if newer_reads_only {
+                catalog.restore_begin_read_only(UnixMs(0), rig.now()).await
+            } else {
+                catalog.restore_begin(UnixMs(0), rig.now()).await
+            };
+            begun.unwrap().unwrap();
+            let (rows, blobs) = (catalogue(rig), s.blobs());
+
+            let (status, _, report) = call.await;
+            assert_eq!(status, 409, "{what}: {report}");
+            let told = report["message"].as_str().unwrap();
+            assert!(told.contains("of an earlier replay"), "{what}: {told}");
+            assert!(catalogue(rig) == rows, "{what}: wrote to the catalogue");
+            if read_only {
+                assert!(s.blobs() == s.before, "{what}: wrote to the bucket");
+            }
+            settled += usize::from(s.blobs() != blobs);
+        }
+        assert!(stops > 10, "{stops} stops");
+        assert!(settled <= SETTLING, "{settled} late calls settled a delete");
+    }
+}
+
+/// The write fence holds for a delete of a `Generation` too, which stores
+/// its record before its batch: it is in the look that follows the fence,
+/// or it is refused and the object stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_generation_delete_is_in_the_look_under_a_fence_or_refused() {
+    let (mut in_look, mut refused) = (0, 0);
+    for n in 0.. {
+        let rig = rig_selected();
+        let (_, signer) = rig.standard(BUCKET).await;
+        rig.put(&signer, BUCKET, "a", b"one").await.expect(200);
+        let delete = delete_req(&rig, &signer).await;
+        let ran = run_until(&rig, start(&rig, delete.clone()), n, Trip::Stall).await;
+        rig.trip().disarm();
+        let Ran::Stalled(request) = ran else {
+            break;
+        };
+        let live = || column(&rig, "SELECT generation_id FROM objects");
+        let fence = rig.bridge.raise_write_fence().await.unwrap().unwrap();
+        let look = live();
+        let answer = request.await;
+        assert_eq!(live(), look, "call {n}: {}", answer.text());
+        let deleted = answer.status == 200 && answer.text().contains("<Deleted>");
+        assert_eq!(deleted, look.is_empty(), "call {n}: {}", answer.text());
+        assert!(rig.bridge.lift_write_fence(fence).await.unwrap());
+        if deleted {
+            in_look += 1;
+            continue;
+        }
+        refused += 1;
+        let read = get(&rig, &signer, "a").await;
+        assert_eq!(read.expect(200).body, b"one", "call {n}");
+        let again = rig.send(delete.clone()).await;
+        assert!(again.expect(200).text().contains("<Deleted>"), "call {n}");
+        assert!(live().is_empty(), "call {n}");
+    }
+    assert!(in_look > 0 && refused > 0, "{in_look} and {refused}");
+}
+
+/// A drill ends a fence as a restore does, says so to `lift`, and lets no
+/// new one stand: it never ends by itself, so neither does its closure.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drill_ends_a_fence_and_keeps_the_catalogue_closed() {
+    async fn fence(rig: &Rig, body: Value) -> (u16, Value) {
+        let body = body.to_string().into_bytes();
+        let answer = admin(rig, Method::Post, "/write-fence", &body).await;
+        (answer.status, serde_json::from_slice(&answer.body).unwrap())
+    }
+    let mut s = Pending::new().await;
+    s.deploy(true, Maintenance::Restore);
+    let raise = json!({ "action": "raise" });
+    let (status, raised) = fence(&s.drill, raise.clone()).await;
+    assert_eq!(status, 200, "{raised}");
+    let (status, undecided, report) = replay(&s.drill, true).await;
+    assert_eq!((status, undecided), (200, 1), "{report}");
+    let lift = json!({ "action": "lift", "fence": raised["fence"] });
+    for (body, code) in [(lift, "WriteFenceLost"), (raise, "WriteFenceRefused")] {
+        let (status, answer) = fence(&s.drill, body).await;
+        assert_eq!((status, answer["error"].as_str()), (409, Some(code)));
+    }
+    assert_eq!(restore_state(&s.drill), ["replaying"]);
+    assert!(s.blobs() == s.before, "the bucket was changed");
+    assert_eq!(s.write().await, 503);
 }
