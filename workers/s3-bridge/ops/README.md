@@ -2565,12 +2565,16 @@ A read from Usenet (an extent that is neither in the cache nor a safety
 copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
 
 - **Verified, then sent.** The articles of an extent arrive on whichever
-  connection is free, each is checked against its hash, the extent
-  against its own, and only then is it decrypted and sent. The cache
-  write of an extent normally runs beside the read of the next one. If
-  the next extent cannot charge the bytes for a rebuild, the GET waits
-  for its own previous cache write, then tries that charge once more
-  before giving up on that rebuild attempt. A cache write that fails
+  connection is free, and each is checked against its hash. A read of the
+  whole extent also checks the extent against its own hash. For the last
+  extent of a range that is not to be cached (see "Cold-read cache
+  admission"), the read may ask only for the articles that hold the
+  range, and then the hash of the extent is not checked. In both cases
+  every chunk is authenticated as it is decrypted, and only then sent.
+  The cache write of an extent normally runs beside the read of the next
+  one. If the next extent cannot charge the bytes for a rebuild, the GET
+  waits for its own previous cache write, then tries that charge once
+  more before giving up on that rebuild attempt. A cache write that fails
   does not fail the read.
 - **One step ahead, no further.** The Worker reads one extent ahead of
   the client and holds one cache write, all within
@@ -2584,11 +2588,16 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   shipped 48 MiB budget already fits.
 - **A failed article.** An article a provider lacks, or sends wrong, is
   asked for from the next provider that has a connection or a permit. A
-  connection that breaks is opened again a bounded number of times,
-  and a provider that keeps failing is left for the others. The
-  read fails only when no provider can supply an article, and then the
-  download breaks as described above: never a short body that looks
-  complete.
+  provider that said it lacks one is asked once more after the other
+  articles, as a fresh article can take a moment to appear. A range read
+  that asks for its own articles first goes on with all the others, over
+  the same connections, as soon as one of them does not arrive intact. A
+  retry after that, and every extent that another one of the range
+  follows, is read whole from the start. A connection that breaks is
+  opened again a bounded number of times, and a provider that keeps
+  failing is left for the others. The read fails only when no provider
+  can supply an article, and then the download breaks as described
+  above: never a short body that looks complete.
 - **A slow connection.** A connection that takes over three times as
   long per article as the others, and over a second, holds up every
   extent. It is ended and another is opened in its place, at most
@@ -3178,14 +3187,24 @@ writes it to CACHE. Unset or `reread` caches it only if the extent's
 creation time for eviction order. For extents under 1 MiB, the first
 actual read replaces that creation stamp and a subsequent cold read can
 promote the extent. When the read skips promotion, the GET serves from
-the ciphertext the cold reader checked against the extent's SHA-256,
-authenticates every chunk it serves, and stamps the read, so a re-read
-within 24 hours fills.
+the ciphertext the cold reader holds, authenticates every chunk it
+serves, and stamps the read, so a re-read within 24 hours fills.
 Such a read skips the fill PUT and its readback GET. Any CACHE probes
 the GET made before reading Usenet are charged as for any cold read.
-`always` restores
-a fill and readback on every cold read. Extents that are not released,
-or no longer releasable, always fill, the latter as their safety copy.
+
+What the cold reader checked depends on what it read:
+
+- **Only the articles that hold the range.** Each matched the SHA-256 of
+  its plan row. The extent's SHA-256 was not checked, because the rest
+  of the extent was not read. These bytes are never written to CACHE.
+- **The whole extent.** Every article and the extent's SHA-256 matched.
+  This is the only ciphertext a fill writes. A range read also ends here
+  when one of its articles does not arrive intact, or when the extent
+  turns out to need a fill.
+
+`always` restores a fill and readback on every cold read. Extents that
+are not released, or no longer releasable, always fill, the latter as
+their safety copy.
 
 ### Hot-cache size proposals
 

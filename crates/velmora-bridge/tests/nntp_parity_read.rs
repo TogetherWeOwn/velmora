@@ -1891,3 +1891,743 @@ async fn a_broken_session_frees_the_shared_slot_for_a_waiting_provider() {
     assert!(stats.broken > 0);
     assert_eq!(stats.rebuilt, 0);
 }
+
+/// Bytes of plaintext in one article.
+const ARTICLE: usize = 720_896;
+
+/// An extent that is released, on no R2 store and last read long ago, so
+/// that a cold read of it is not written to the cache.
+struct Deferred {
+    cold: ColdGet,
+    body: Vec<u8>,
+    data: Vec<ArticleRow>,
+    parity: Vec<ArticleRow>,
+    asked: Rc<RefCell<Vec<String>>>,
+}
+
+async fn deferred(with_parity: bool, sleeper: Option<Sleeper>) -> Deferred {
+    deferred_of(TEN, with_parity, sleeper).await
+}
+
+async fn deferred_of(len: usize, with_parity: bool, sleeper: Option<Sleeper>) -> Deferred {
+    deferred_with(len, with_parity, false, sleeper, |_| {}).await
+}
+
+async fn deferred_with(
+    len: usize,
+    with_parity: bool,
+    pooled: bool,
+    sleeper: Option<Sleeper>,
+    tune: impl FnOnce(&mut BridgeConfig),
+) -> Deferred {
+    let body = marked_plaintext(len);
+    let cold = posted_for_get(&body, with_parity, pooled, sleeper, |cfg| {
+        cfg.cold_fill = config::ColdFill::Reread;
+        tune(cfg);
+    })
+    .await;
+    let bridge = &cold.svc.bridge;
+    let sql = "UPDATE extents SET safety_state = 'released', hot_safety_bytes = 0, \
+                 last_read_at = created_at - 1, release_evidence = \
+                 '[{\"backbone\":\"bb0\",\"kind\":\"body\",\"plan_rev\":' || plan_rev || '}]'";
+    bridge.catalog.sql.inner.fixture_script(sql).unwrap();
+    bridge.clock.advance_secs(3 * 86_400);
+    let extent = &cold.extents[0];
+    let stored = bridge.catalog.stored_plan(&extent.id).await.unwrap();
+    let parity = stored.parity_plan(&extent.id, extent.cipher_size).unwrap();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    before_body({
+        let asked = Rc::clone(&asked);
+        move |_, id| {
+            asked.borrow_mut().push(id.to_owned());
+            None
+        }
+    });
+    Deferred {
+        data: stored.rows,
+        parity: parity.map(|plan| plan.articles).unwrap_or_default(),
+        cold,
+        body,
+        asked,
+    }
+}
+
+impl Deferred {
+    async fn get(&self, from: usize, len: usize) -> service_support::Resp {
+        self.asked.borrow_mut().clear();
+        let range = format!("bytes={from}-{}", from + len - 1);
+        self.cold.observed_get(&[("range", &range)]).await.0
+    }
+
+    async fn expect(&self, from: usize, len: usize) {
+        let response = self.get(from, len).await;
+        response.expect(206);
+        assert!(response.stream_error.is_none());
+        assert!(response.body == self.body[from..from + len], "other bytes");
+        assert_eq!(self.cold.svc.bridge.budget.in_use(), 0);
+    }
+
+    /// How often each data and each parity article was asked for.
+    fn asks(&self) -> (Vec<usize>, Vec<usize>) {
+        let asked = self.asked.borrow();
+        let count = |rows: &[ArticleRow]| {
+            let of = |row: &ArticleRow| asked.iter().filter(|id| **id == row.message_id).count();
+            rows.iter().map(of).collect()
+        };
+        (count(&self.data), count(&self.parity))
+    }
+
+    fn cached(&self) -> bool {
+        let key = self.cold.extents[0].id.cache_key();
+        self.cold.svc.bridge.cache.contains(&key)
+    }
+}
+
+fn only(articles: std::ops::Range<usize>) -> Vec<usize> {
+    let mut asks = vec![0; 10];
+    asks[articles].fill(1);
+    asks
+}
+
+#[tokio::test]
+async fn an_unstored_range_reads_only_its_articles_and_a_reread_fills_the_cache() {
+    for (from, len, articles) in [
+        (0, 1, 0..1),
+        (5 * ARTICLE, 65_536, 5..6),
+        (6 * ARTICLE - 1, 2, 5..7),
+        (TEN - 4_096, 4_096, 9..10),
+    ] {
+        let read = deferred(true, None).await;
+
+        read.expect(from, len).await;
+        assert_eq!(read.asks(), (only(articles), vec![0, 0]), "{from}+{len}");
+        assert!(!read.cached());
+
+        read.cold.svc.bridge.clock.advance_secs(60);
+        read.expect(from, len).await;
+        assert_eq!(read.asks(), (vec![1; 10], vec![0, 0]));
+        assert!(read.cached());
+
+        read.expect(from, len).await;
+        assert_eq!(read.asks(), (vec![0; 10], vec![0, 0]));
+    }
+}
+
+#[tokio::test]
+async fn a_range_read_that_another_read_overtook_stores_the_whole_extent() {
+    let read = deferred(true, None).await;
+    let bridge = &read.cold.svc.bridge;
+    let sql = format!("UPDATE extents SET last_read_at = {}", bridge.clock.now().0);
+    let admission = "SELECT last_read_at FROM extents WHERE id";
+    *bridge.catalog.sql.before_matching.borrow_mut() = Some((admission, 0, sql));
+
+    read.expect(5 * ARTICLE, 4_096).await;
+
+    assert_eq!(read.asks(), (vec![1; 10], vec![0, 0]));
+    let extent = &read.cold.extents[0];
+    let stored = bridge.cache.inner.stored(&extent.id.cache_key()).unwrap();
+    assert_eq!(sha256(&stored.bytes), extent.cipher_sha256);
+}
+
+#[tokio::test]
+async fn a_range_with_a_lost_article_is_rebuilt_without_asking_twice() {
+    for other in [None, Some(8)] {
+        let read = deferred(true, None).await;
+        let mut data = vec![1; 10];
+        for lost in [Some(5), other].into_iter().flatten() {
+            let id = &read.data[lost].message_id;
+            read.cold.nntp.server().hide(id).await;
+            data[lost] = 2;
+        }
+
+        read.expect(5 * ARTICLE + 9_000, 4_096).await;
+
+        let parity = vec![1, usize::from(other.is_some())];
+        assert_eq!(read.asks(), (data, parity));
+        assert!(!read.cached());
+    }
+}
+
+/// The range is held by two articles. One is lost, and the other arrives
+/// only once an article outside the range was asked for.
+#[tokio::test]
+async fn a_range_with_a_lost_article_goes_on_with_the_rest_at_once() {
+    let read = deferred(true, None).await;
+    read.cold.nntp.server().hide(&read.data[5].message_id).await;
+    let (asked, slow) = (Rc::clone(&read.asked), read.data[6].message_id.clone());
+    let rest = read.data[0].message_id.clone();
+    before_body(move |_, id| {
+        asked.borrow_mut().push(id.to_owned());
+        let (asked, rest) = (Rc::clone(&asked), rest.clone());
+        (id == slow).then(|| -> futures_util::future::LocalBoxFuture<'static, ()> {
+            Box::pin(async move {
+                while !asked.borrow().contains(&rest) {
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+    });
+
+    let get = read.expect(6 * ARTICLE - 1, 2);
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, get)
+        .await
+        .expect("the rest waits for the range");
+}
+
+/// One connection reads the range while the other waits. After the loss
+/// neither has to ask the catalogue anything before its next article.
+#[tokio::test]
+async fn a_range_with_a_lost_article_reads_the_rest_without_the_catalogue() {
+    let sleeper: Sleeper = Rc::new(|_| Box::pin(std::future::pending()));
+    let read = deferred(true, Some(sleeper)).await;
+    read.cold.nntp.server().hide(&read.data[5].message_id).await;
+    let bridge = Rc::clone(&read.cold.svc.bridge);
+    let data: Vec<_> = read.data.iter().map(|row| row.message_id.clone()).collect();
+    let trips = Rc::new(RefCell::new(Vec::new()));
+    before_body({
+        let trips = Rc::clone(&trips);
+        move |_, id| {
+            if data.iter().any(|row| row == id) {
+                let sql = &bridge.catalog.sql;
+                trips.borrow_mut().push(sql.round_trips.get());
+            }
+            None
+        }
+    });
+
+    read.expect(5 * ARTICLE, 4_096).await;
+
+    let trips = trips.borrow();
+    assert_eq!(trips.len(), 11);
+    assert!(trips.iter().all(|at| *at == trips[0]), "{trips:?}");
+}
+
+#[tokio::test]
+async fn a_range_is_served_when_only_other_articles_are_lost() {
+    for with_parity in [false, true] {
+        let read = deferred(with_parity, None).await;
+        for lost in [1, 2, 8] {
+            let id = &read.data[lost].message_id;
+            read.cold.nntp.server().hide(id).await;
+        }
+
+        read.expect(5 * ARTICLE, 4_096).await;
+
+        assert_eq!(read.asks().0, only(5..6));
+        assert!(!read.cached());
+    }
+}
+
+#[tokio::test]
+async fn a_lost_parity_article_is_replaced_by_the_next_one() {
+    let read = deferred(true, None).await;
+    let server = read.cold.nntp.server();
+    server.hide(&read.data[5].message_id).await;
+    server.hide(&read.parity[0].message_id).await;
+
+    read.expect(5 * ARTICLE, 4_096).await;
+
+    assert_eq!(read.asks().1, [2, 1]);
+}
+
+#[tokio::test]
+async fn a_range_with_a_damaged_article_is_rebuilt_or_refused() {
+    for with_parity in [true, false] {
+        let read = deferred(with_parity, None).await;
+        let row = &read.data[5];
+        let server = read.cold.nntp.server();
+        assert!(
+            server
+                .replace_posted_body(&row.message_id, b"junk\r\n")
+                .await
+        );
+
+        if with_parity {
+            read.expect(5 * ARTICLE, 4_096).await;
+        } else {
+            read.get(5 * ARTICLE, 4_096).await.expect(503);
+            assert_eq!(read.asks().0, vec![1; 10]);
+        }
+        assert!(!read.cached());
+    }
+}
+
+#[tokio::test]
+async fn a_range_that_reads_the_whole_extent_checks_its_digest() {
+    for damaged in [false, true] {
+        let read = deferred(true, None).await;
+        read.cold.nntp.server().hide(&read.data[5].message_id).await;
+        if damaged {
+            let sql = "UPDATE extents SET cipher_sha256 = zeroblob(32)";
+            let catalog = &read.cold.svc.bridge.catalog;
+            catalog.sql.inner.fixture_script(sql).unwrap();
+        }
+
+        if damaged {
+            read.get(5 * ARTICLE, 4_096).await.expect(503);
+        } else {
+            read.expect(5 * ARTICLE, 4_096).await;
+        }
+
+        assert!(!read.cached());
+    }
+}
+
+#[tokio::test]
+async fn a_retried_range_read_asks_again_whether_to_fill_the_cache() {
+    let block = Rc::new(RefCell::new(None));
+    let (retrying, answers) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    let sleeper: Sleeper = {
+        let (block, retrying) = (Rc::clone(&block), Rc::clone(&retrying));
+        let answers = Rc::clone(&answers);
+        Rc::new(move |ms| {
+            if !service_support::cold_get_backoff(ms) {
+                return Box::pin(std::future::pending());
+            }
+            block.borrow_mut().take();
+            retrying.set(true);
+            let answers = Rc::clone(&answers);
+            Box::pin(async move {
+                while !answers.get() {
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+    };
+    let read = deferred(true, Some(sleeper)).await;
+    let bridge = &read.cold.svc.bridge;
+    // A read that cannot learn when the extent was read last fills the cache.
+    let admission = "SELECT last_read_at FROM extents WHERE id";
+    *bridge.catalog.sql.fail_matching.borrow_mut() = Some((admission, 0));
+    // The first try reads the whole extent and has no room for the rebuild.
+    read.cold.nntp.server().hide(&read.data[8].message_id).await;
+    let step = cold_step_bytes(read.cold.extents[0].cipher_size, bridge.cfg.cold_sockets);
+    let rest = bridge.budget.try_charge(bridge.budget.capacity() - step);
+    *block.borrow_mut() = Some(rest.expect("the budget is free"));
+    let recovery = async {
+        while !retrying.get() {
+            tokio::task::yield_now().await;
+        }
+        *bridge.catalog.sql.fail_matching.borrow_mut() = None;
+        answers.set(true);
+    };
+
+    let get = read.expect(5 * ARTICLE, 4_096);
+    let both = futures_util::future::join(get, recovery);
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, both)
+        .await
+        .expect("both finish");
+
+    assert!(!read.cached(), "the retry kept the answer of the first try");
+}
+
+/// The first try finds every connection in use by other reads.
+#[tokio::test]
+async fn a_range_read_that_waits_for_a_connection_reads_only_its_articles() {
+    let (waits, freed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    let sleeper: Sleeper = {
+        let (waits, freed) = (Rc::clone(&waits), Rc::clone(&freed));
+        Rc::new(move |ms| {
+            if !service_support::cold_get_backoff(ms) {
+                return Box::pin(std::future::pending());
+            }
+            waits.set(true);
+            let freed = Rc::clone(&freed);
+            Box::pin(async move {
+                while !freed.get() {
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+    };
+    let read = deferred(true, Some(sleeper)).await;
+    let bridge = &read.cold.svc.bridge;
+    let (catalog, now) = (&bridge.catalog, bridge.clock.now());
+    let mut held = Vec::new();
+    while let Some(permit) = catalog
+        .acquire_permit(&bridge.cfg.providers[0], PermitClass::Read, "other", now)
+        .await
+        .unwrap()
+    {
+        held.push(permit);
+    }
+    assert!(!held.is_empty());
+    let others = async {
+        while !waits.get() {
+            tokio::task::yield_now().await;
+        }
+        for permit in &held {
+            catalog.release_permit(permit).await.unwrap();
+        }
+        freed.set(true);
+    };
+
+    let both = futures_util::future::join(read.expect(5 * ARTICLE, 4_096), others);
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, both)
+        .await
+        .expect("both finish");
+
+    assert_eq!(read.asks(), (only(5..6), vec![0, 0]));
+    assert!(!read.cached());
+}
+
+#[tokio::test]
+async fn a_missing_article_of_a_range_is_asked_for_again_after_the_others() {
+    // Without parity, or with more articles lost than the parity covers.
+    for (with_parity, lost) in [(false, vec![5]), (true, vec![5, 7, 8])] {
+        for appears in [true, false] {
+            let read = deferred(with_parity, None).await;
+            let server = read.cold.nntp.server();
+            let mut data = vec![1; 10];
+            for &slot in &lost {
+                server.hide(&read.data[slot].message_id).await;
+                data[slot] = 2;
+            }
+            let rest = async {
+                while (0..10).any(|slot| read.asks().0[slot] == 0) {
+                    tokio::task::yield_now().await;
+                }
+                if appears {
+                    server.unhide(&read.data[5].message_id).await;
+                }
+            };
+            let (asked, late) = (Rc::clone(&read.asked), read.data[5].message_id.clone());
+            let shown = Rc::new(Cell::new(false));
+            before_body({
+                let shown = Rc::clone(&shown);
+                move |_, id| {
+                    asked.borrow_mut().push(id.to_owned());
+                    let again = asked.borrow().iter().filter(|a| **a == late).count() == 2;
+                    let shown = Rc::clone(&shown);
+                    (id == late && again).then(
+                        || -> futures_util::future::LocalBoxFuture<'static, ()> {
+                            Box::pin(async move {
+                                // Asked too early, it is still missing.
+                                for _ in 0..1_000 {
+                                    if shown.get() {
+                                        break;
+                                    }
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                        },
+                    )
+                }
+            });
+
+            let get = async { read.get(5 * ARTICLE, 4_096).await };
+            let show = async {
+                rest.await;
+                shown.set(true);
+                std::future::pending::<()>().await;
+            };
+            let response = tokio::select! {
+                response = get => response,
+                () = show => unreachable!(),
+            };
+
+            if appears {
+                response.expect(206);
+                assert!(response.body == read.body[5 * ARTICLE..][..4_096]);
+            } else {
+                response.expect(503);
+            }
+            assert_eq!(read.asks().0, data, "{lost:?} {appears}");
+            assert!(read.asks().1.iter().all(|&asks| asks <= 1));
+            assert!(!read.cached());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_range_whose_connection_keeps_breaking_goes_on_over_new_ones() {
+    for with_parity in [false, true] {
+        let read = deferred(with_parity, None).await;
+        read.cold.nntp.server().drop_next_bodies(3).await;
+
+        read.expect(5 * ARTICLE, 4_096).await;
+
+        assert_eq!(read.asks().0[5], 4);
+        assert!(!read.cached());
+    }
+}
+
+/// An article of the second extent appears when a read of the whole first
+/// extent would have asked for all of its articles.
+#[tokio::test]
+async fn a_range_over_two_extents_does_not_ask_for_the_second_too_early() {
+    let extent = 4 * service_support::MIB;
+    let read = deferred_with(2 * extent, false, false, None, |cfg| {
+        cfg.max_extent_bytes = extent as u64;
+        cfg.slice_bytes = extent as u64;
+    })
+    .await;
+    let bridge = &read.cold.svc.bridge;
+    assert_eq!(read.cold.extents.len(), 2);
+    let second = bridge.catalog.stored_plan(&read.cold.extents[1].id).await;
+    let late = second.unwrap().rows[0].message_id.clone();
+    let server = read.cold.nntp.server();
+    server.hide(&late).await;
+    let hidden = late.clone();
+    let shown = Rc::new(Cell::new(false));
+    before_body({
+        let (asked, shown) = (Rc::clone(&read.asked), Rc::clone(&shown));
+        let first: Vec<_> = read.data.iter().map(|row| row.message_id.clone()).collect();
+        move |_, id| {
+            asked.borrow_mut().push(id.to_owned());
+            let due = first.iter().all(|id| asked.borrow().contains(id));
+            let shown = Rc::clone(&shown);
+            (id == late && due).then(|| -> futures_util::future::LocalBoxFuture<'static, ()> {
+                Box::pin(async move {
+                    while !shown.get() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+        }
+    });
+    let show = async {
+        while read.asks().0.contains(&0) {
+            tokio::task::yield_now().await;
+        }
+        server.unhide(&hidden).await;
+        shown.set(true);
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        () = read.expect(extent - 4_096, 8_192) => {}
+        () = show => unreachable!(),
+    }
+}
+
+/// Three tries share one deadline. An article that is read alone on the first
+/// retry takes until then, and the third try is the one that succeeds.
+#[tokio::test]
+async fn a_retried_range_read_does_not_wait_for_its_own_articles_first() {
+    let tries = Rc::new(Cell::new(1));
+    let sleeper: Sleeper = {
+        let tries = Rc::clone(&tries);
+        Rc::new(move |ms| match service_support::cold_get_backoff(ms) {
+            true => {
+                tries.set(tries.get() + 1);
+                Box::pin(std::future::ready(()))
+            }
+            false => Box::pin(std::future::pending()),
+        })
+    };
+    let read = deferred(false, Some(sleeper)).await;
+    let bridge = Rc::clone(&read.cold.svc.bridge);
+    let covering = read.data[5].message_id.clone();
+    let others = Rc::new(Cell::new(0));
+    before_body({
+        let tries = Rc::clone(&tries);
+        move |_, id| {
+            if tries.get() != 2 {
+                return None;
+            }
+            if id != covering {
+                others.set(others.get() + 1);
+            } else if others.get() == 0 {
+                bridge.clock.advance_ms(1_750);
+            }
+            None
+        }
+    });
+    let server = read.cold.nntp.server();
+    server.drop_next_bodies(1_000).await;
+    let outage = async {
+        while tries.get() < 3 {
+            tokio::task::yield_now().await;
+        }
+        server.drop_next_bodies(0).await;
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        () = read.expect(5 * ARTICLE, 4_096) => {}
+        () = outage => unreachable!(),
+    }
+}
+
+/// Two tries find both providers down. The third needs the second one, which
+/// must not be cooling: a whole read counts one failure for each try.
+#[tokio::test]
+async fn a_range_read_counts_an_outage_once_for_each_try() {
+    let tries = Rc::new(Cell::new(1));
+    let sleeper: Sleeper = {
+        let tries = Rc::clone(&tries);
+        Rc::new(move |ms| match service_support::cold_get_backoff(ms) {
+            true => {
+                tries.set(tries.get() + 1);
+                let tries = Rc::clone(&tries);
+                Box::pin(async move {
+                    while tries.get() == 3 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+            }
+            false => Box::pin(std::future::pending()),
+        })
+    };
+    let read = deferred_with(TEN, false, true, Some(sleeper), |cfg| {
+        for p in &mut cfg.providers {
+            (p.pool, p.pool_max_conns) = (None, None);
+        }
+    })
+    .await;
+    let nntp = &read.cold.nntp;
+    let id = &read.data[5].message_id;
+    let mut article = Vec::new();
+    let mut src = nntp.raw_client(0).await;
+    src.article_to(id, &mut article).await.unwrap();
+    src.quit().await;
+    let mut dst = nntp.raw_client(1).await;
+    dst.post_article(id, &article).await.unwrap();
+    dst.quit().await;
+    nntp.servers[0].hide(id).await;
+    for server in &nntp.servers {
+        server.drop_next_logins(1_000).await;
+    }
+    let outage = async {
+        while tries.get() < 3 {
+            tokio::task::yield_now().await;
+        }
+        for server in &nntp.servers {
+            server.drop_next_logins(0).await;
+        }
+        tries.set(4);
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        () = read.expect(5 * ARTICLE, 4_096) => {}
+        () = outage => unreachable!(),
+    }
+    assert_eq!(tries.get(), 4);
+}
+
+/// The first provider has the article read when the second one's first login
+/// fails. Three such reads cool the second one only when it is down.
+#[tokio::test]
+async fn a_login_a_range_read_did_not_need_is_no_strike_unless_the_provider_is_down() {
+    // Connections of each provider, logins of one of them that fail, cooling.
+    for (conns, fails, cools) in [(1, 1, false), (2, 3, false), (1, 3, true)] {
+        let read = deferred_with(TEN, false, true, None, |cfg| {
+            cfg.cold_sockets = 2 * conns;
+            for p in &mut cfg.providers {
+                (p.pool, p.pool_max_conns) = (None, None);
+            }
+        })
+        .await;
+        let (bridge, nntp) = (&read.cold.svc.bridge, &read.cold.nntp);
+        let (first, fail) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+        before_login({
+            let (asked, first, fail) = (read.asked.clone(), first.clone(), fail.clone());
+            move |id| {
+                if id != "p1" {
+                    return None;
+                }
+                let (asked, fail, first) = (asked.clone(), fail.clone(), first.replace(false));
+                Some(Box::pin(async move {
+                    while asked.borrow().is_empty() || (first && !fail.get()) {
+                        tokio::task::yield_now().await;
+                    }
+                }))
+            }
+        });
+        for _ in 0..3 {
+            let sql = "UPDATE extents SET last_read_at = created_at - 1";
+            bridge.catalog.sql.inner.fixture_script(sql).unwrap();
+            read.asked.borrow_mut().clear();
+            first.set(true);
+            fail.set(false);
+            nntp.servers[1].drop_next_logins(0).await;
+            let others = bridge.nntp.connects_to("p1") + conns as usize - 1;
+            let failing = async {
+                while read.asked.borrow().is_empty() || bridge.nntp.connects_to("p1") < others {
+                    tokio::task::yield_now().await;
+                }
+                nntp.servers[1].drop_next_logins(fails).await;
+                fail.set(true);
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = read.expect(2 * ARTICLE, 4_096) => {}
+                () = failing => unreachable!(),
+            }
+        }
+        let now = bridge.clock.now();
+        let load = bridge.catalog.provider_load(now).await.unwrap();
+        let load = load.iter().find(|l| l.provider_id == "p1").unwrap();
+        assert_eq!(load.cooldown_until > now, cools, "{conns} {fails}");
+    }
+}
+
+/// The first provider's connections have the range when the second one still
+/// logs in, for longer than a slot lasts. No one else may take their slots.
+#[tokio::test]
+async fn a_range_read_keeps_the_slots_of_its_open_connections_until_it_ends() {
+    let clock = Rc::new(RefCell::new(None::<testkit::FixedClock>));
+    let moved = Rc::new(tokio::sync::Notify::new());
+    let sleeper: Sleeper = {
+        let (clock, moved) = (Rc::clone(&clock), Rc::clone(&moved));
+        Rc::new(move |ms| {
+            let (clock, moved) = (clock.borrow().clone(), Rc::clone(&moved));
+            Box::pin(async move {
+                let Some(clock) = clock else {
+                    return std::future::pending().await;
+                };
+                let end = clock.now().plus_ms(i64::from(ms));
+                while clock.now() < end {
+                    moved.notified().await;
+                }
+            })
+        })
+    };
+    let read = deferred_with(TEN, false, true, Some(Rc::clone(&sleeper)), |cfg| {
+        cfg.cold_sockets = 4;
+        for p in &mut cfg.providers {
+            (p.pool, p.pool_max_conns) = (None, None);
+        }
+    })
+    .await;
+    let bridge = &read.cold.svc.bridge;
+    *clock.borrow_mut() = Some(bridge.clock.clone());
+    // Each of its two connections logs in at the third try, after 57 s.
+    before_login(move |id| (id == "p1").then(|| sleeper(19_000)));
+    read.cold.nntp.servers[1].drop_next_logins(4).await;
+    let time = async {
+        while read.asked.borrow().is_empty() || bridge.nntp.dials_to("p1") < 2 {
+            tokio::task::yield_now().await;
+        }
+        for second in 0..57 {
+            let mut turns = 0;
+            while turns < 50 || !bridge.nntp.idle() {
+                tokio::task::yield_now().await;
+                turns += 1;
+            }
+            for p in bridge.cfg.providers.iter().filter(|_| second < 50) {
+                let now = bridge.clock.now();
+                let slot = bridge
+                    .catalog
+                    .acquire_permit(p, PermitClass::Read, "other", now);
+                assert!(slot.await.unwrap().is_none(), "{} at {second} s", p.id);
+            }
+            bridge.clock.advance_secs(1);
+            moved.notify_waiters();
+        }
+        // Only the end of a login can end the read now, no timer.
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        () = read.expect(5 * ARTICLE, 4_096) => {}
+        () = time => unreachable!(),
+        () = tokio::time::sleep(WAIT_TIMEOUT) => panic!("the read did not end"),
+    }
+    assert_eq!(bridge.nntp.dials_to("p1"), 6);
+}
