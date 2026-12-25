@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from types import SimpleNamespace
+import traceback
 import unittest
 from unittest.mock import patch
 import unittest.mock
@@ -135,40 +136,6 @@ class FormatTest(unittest.TestCase):
 
 
 class TeardownTest(unittest.TestCase):
-    def test_a_create_whose_answer_was_lost_is_found_by_name(self):
-        with tempfile.TemporaryDirectory() as work:
-            state = dr_drill.State(work)
-            state.add("hyperdrive", name="velmora-drill-1-src-w")
-            deleted = []
-            cf = type("CF", (), {
-                "ids_named": lambda self, kind, name: ["hd1"] if kind == "hyperdrive" else [],
-                "hyperdrive_delete": lambda self, i: deleted.append(i)})()
-            dr_drill.teardown(state, None, cf)
-            self.assertEqual(deleted, ["hd1"])
-            self.assertTrue(state.data["resources"][0]["deleted"])
-
-    def test_a_create_answered_with_a_server_error_is_looked_up_first(self):
-        cf = dr_drill.Cloudflare.__new__(dr_drill.Cloudflare)
-        sleep, dr_drill.time.sleep = dr_drill.time.sleep, lambda s: None
-        try:
-            def busy():
-                raise dr_drill.CloudflareBusy("busy")
-            cf.ids_named = lambda kind, name: ["q1"]
-            self.assertEqual(cf.create("queue", "velmora-drill-x-post", busy), "q1")
-            answers = iter([dr_drill.CloudflareBusy("busy"), "q2"])
-
-            def flaky():
-                answer = next(answers)
-                if isinstance(answer, BaseException):
-                    raise answer
-                return answer
-            cf.ids_named = lambda kind, name: []
-            self.assertEqual(cf.create("queue", "velmora-drill-x-post", flaky), "q2")
-            with self.assertRaises(dr_drill.CloudflareBusy):
-                cf.create("queue", "velmora-drill-x-post", busy)
-        finally:
-            dr_drill.time.sleep = sleep
-
     def test_a_branch_name_in_use_or_refused_is_never_deleted_by_name(self):
         with tempfile.TemporaryDirectory() as work:
             state = dr_drill.State(work)
@@ -213,6 +180,657 @@ class TeardownTest(unittest.TestCase):
         for bad in ("main", "drill-1", "drill-1203'1936"):
             with self.assertRaises(SystemExit):
                 dr_drill.isolate_catalogue({}, bad)
+
+
+class FakeCloudflare:
+    """Cloudflare's Hyperdrive and queue API in memory, on a clock that only
+    `sleep` moves. `plan` has one step per create."""
+    STATUS = {"ok": 200, "noid": 200, "refused": 400, "page": 403}
+
+    def __init__(self, *plan, lag=0):
+        self.plan, self.lag, self.now = list(plan), lag, 1_800_000_000.0
+        self.held, self.deleted, self.created, self.lists = {}, [], [], 0
+        self.stuck, self.requests = set(), []
+        self.shown, self.listing, self.missing = lambda rows: rows, None, None
+
+    def put(self, kind, name, created=None, **fields):
+        made = self.now if created is None else created
+        rid = f"{kind}-{len(self.held) + len(self.deleted) + 1}"
+        key, named = ("queue_id", "queue_name") if kind == "queue" else ("id", "name")
+        self.held[rid] = {"kind": kind, "listed": made + self.lag, "body": {
+            key: rid, named: name, "created_on": dr_drill.iso(int(made * 1000)), **fields}}
+        return rid
+
+    def https(self, host, method, path, headers, body=None, timeout=60):
+        assert host == dr_drill.CF_API, host
+        path, _, query = path.partition("/accounts/" + "a" * 32 + "/")[2].partition("?")
+        if path == "workers/subdomain":
+            return self.answer(200, {"subdomain": "sub"})
+        if path.startswith("workers/scripts/"):
+            return self.answer(404)
+        self.requests.append((method, path))
+        kind = "queue" if path.startswith("queues") else "hyperdrive"
+        rid = path.removeprefix("queues").removeprefix("hyperdrive/configs").strip("/")
+        if method == "POST":
+            return self.create(kind, json.loads(body))
+        if method == "GET" and not rid:
+            self.lists += 1
+            rows = [r["body"] for r in self.held.values() if r["kind"] == kind and r["listed"] <= self.now]
+            if self.listing is not None:
+                return 200, self.listing, {}
+            page = int(re.search(r"\bpage=(\d+)", query)[1])
+            rows = self.shown(rows)
+            return self.answer(200, rows[100 * (page - 1):100 * page], result_info={"total_count": len(rows)})
+        if method == "DELETE" and rid in self.stuck:
+            self.stuck.remove(rid)
+            return self.answer(503)
+        if rid not in self.held:
+            return self.answer(404) if self.missing is None else (200, self.missing, {})
+        if method == "DELETE":
+            self.deleted.append(rid)
+            return self.answer(200, self.held.pop(rid)["body"])
+        return self.answer(200, self.held[rid]["body"])
+
+    def create(self, kind, body):
+        step = self.plan.pop(0) if self.plan else "ok"
+        raw = step if isinstance(step, tuple) else None
+        step, _, status = ("raw" if raw else step).partition(":")
+        status = int(status or self.STATUS.get(step, 503))
+        name = body["queue_name" if kind == "queue" else "name"]
+        self.created.append(name)
+        if step == "page":
+            return status, b"<html>denied</html>", {}
+        if step in ("busy", "refused"):
+            return self.answer(status)
+        fields = {"producers": [], "consumers": []}
+        if kind == "hyperdrive":
+            fields = {k: v for k, v in body.items() if k != "name"}
+            fields["origin"] = {k: v for k, v in body["origin"].items() if k != "password"}
+        rid = self.put(kind, name, **fields)
+        if raw:
+            return *raw, {}
+        if step == "cut":
+            raise TimeoutError("timed out")
+        if step == "killed":
+            raise KeyboardInterrupt
+        return self.answer(status, {"id": None, "queue_id": None} if step == "noid" else self.held[rid]["body"])
+
+    @staticmethod
+    def answer(status, result=None, **fields):
+        done = status < 400
+        return status, json.dumps({"success": done, "errors": [] if done else [{"code": 1000}],
+                                   "result": result if done else None, **fields}).encode(), {}
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class LateListingTest(unittest.TestCase):
+    """A create without a clear answer is not sent again. Nothing of its name
+    is used or deleted, whatever is listed and whenever, and its record stays
+    open: a person has to find out what is the run's."""
+    STAMP = "12231200" + "ab" * 6
+    POOL = f"velmora-drill-{STAMP}-src-w"
+    QUEUE = f"velmora-drill-{STAMP}-post"
+    PASSWORD = "never-in-a-state-file"
+    # What the create of POOL sends, but for the name and the password.
+    SENT = {"origin": {"scheme": "postgres", "host": "h", "port": 5432, "database": "d",
+                       "user": f"kofra_app.{DRILL}"},
+            "caching": {"disabled": True}, "origin_connection_limit": 5}
+
+    def pg(self):
+        return {"PGUSER": f"kofra_app.{PROD}", "PGPASSWORD": self.PASSWORD, "PGHOST": "h", "PGDATABASE": "d"}
+
+    def run_with(self, provider):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        planetscale = SimpleNamespace(production_branch=lambda name: None,
+                                      branch_delete=lambda name, expected: None)
+        for patcher in (
+                patch.object(dr_drill, "https", provider.https),
+                patch.object(dr_drill.time, "sleep", provider.sleep),
+                patch.object(dr_drill.time, "time", lambda: provider.now),
+                patch.object(dr_drill, "PlanetScale", lambda env, database: planetscale),
+                patch.object(dr_drill, "read_secret_file", lambda path: self.pg()),
+                patch.object(dr_drill, "rotate_role", lambda ps, pg, branch, production, out:
+                             dr_drill.branch_pg(pg, branch["id"], production)),
+                patch.dict(os.environ, CLOUDFLARE_ACCOUNT_ID="a" * 32, CLOUDFLARE_API_TOKEN="t")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        state = dr_drill.State(work.name)
+        state.fact(stamp=self.STAMP)
+        state.add("branch", name=f"drill-{self.STAMP}-src", id=DRILL)
+        return state, dr_drill.Cloudflare()
+
+    def pools(self, state, cf):
+        args = SimpleNamespace(pg_app="app", pg_migrate="migrate")
+        with redirect_stdout(StringIO()):
+            return dr_drill.wire_branch(args, state, None, cf, {"id": PROD}, {"id": DRILL}, "src")[2]
+
+    def queues(self, state, cf):
+        with redirect_stdout(StringIO()):
+            return dr_drill.drill_resources(state, cf)
+
+    def attempt(self, make, state, cf):
+        """Runs a step that can fail, the way a run does before its teardown."""
+        try:
+            return make(state, cf)
+        except (dr_drill.DrillError, Exception, KeyboardInterrupt):
+            return None
+
+    def teardown(self, state, cf=None):
+        """The log of the `teardown` command, which starts from what is on disk."""
+        args = SimpleNamespace(work=str(state.work), planetscale_env="", database="d", production_branch="main")
+        with redirect_stdout(StringIO()) as out:
+            try:
+                dr_drill.cmd_teardown(args)
+            except dr_drill.DrillError as error:
+                print(json.dumps({"event": "failed", "error": str(error)}))
+            finally:
+                args._lock.close()
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def record(self, state, name):
+        return next(r for r in dr_drill.State(state.work).data["resources"] if r.get("name") == name)
+
+    def assert_done(self, log):
+        self.assertEqual(log[-1]["event"], "teardown_done", log)
+
+    def assert_open(self, state, log, name, *ids):
+        """The teardown failed, named the record and the ids it kept, never
+        called it deleted, and left it for the next teardown."""
+        self.assertEqual([e["event"] for e in log[-2:]], ["teardown_incomplete", "failed"], log)
+        (failure,) = [f for f in log[-2]["failures"] if name in f]
+        for part in (name, *ids):
+            self.assertIn(part, failure)
+        self.assertNotIn(name, [e.get("name") for e in log if e["event"] == "deleted"])
+        record = self.record(state, name)
+        self.assertNotIn("deleted", record)
+        self.assertEqual(sorted(record["kept"]), sorted(ids))
+
+    def assert_later_teardowns_finish(self, provider, state, name, *left):
+        """The next teardown closes the record and leaves only what is not the
+        run's, and one more makes no call at all."""
+        self.assert_done(self.teardown(state))
+        self.assertEqual(list(provider.held), list(left))
+        self.assertTrue(self.record(state, name)["deleted"])
+        before = list(provider.requests)
+        self.assert_done(self.teardown(state))
+        self.assertEqual((list(provider.held), provider.requests), (list(left), before))
+
+    def twin(self, provider, made=0, listed=None):
+        """Another owner's pool just like POOL, made `made` seconds from now."""
+        other = provider.put("hyperdrive", self.POOL, provider.now + made, **self.SENT)
+        if listed is not None:
+            provider.held[other]["listed"] = provider.now + listed
+        return other
+
+    def both(self):
+        return ((self.pools, "hyperdrive", self.POOL), (self.queues, "queue", self.QUEUE))
+
+    def create(self, kind, state, cf):
+        if kind == "queue":
+            return cf.queue_create(state, self.QUEUE)
+        return cf.hyperdrive_create(state, self.POOL, self.pg(), 5)
+
+    def test_the_text_of_an_exception_reaches_no_log_traceback_or_state(self):
+        class Broken(FakeCloudflare):
+            method = error = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == self.method:
+                    raise self.error
+                return super().https(host, method, path, *args, **kwargs)
+        marker = "SYNTHETIC-MARKER"
+        for _, kind, name in self.both():
+            for method, plan in (("POST", "ok"), ("GET", "lost"), ("DELETE", "ok")):
+                for error in (ValueError(f"Invalid header value b'Bearer {marker}'"), OSError(marker),
+                              dr_drill.http.client.BadStatusLine(marker), RuntimeError(marker), KeyboardInterrupt(marker)):
+                    stop = isinstance(error, KeyboardInterrupt)
+                    if stop and method != "POST":
+                        continue
+                    with self.subTest(kind=kind, method=method, error=type(error).__name__):
+                        provider, trace = Broken(plan), ""
+                        state, cf = self.run_with(provider)
+                        provider.method, provider.error = method, error
+                        with redirect_stdout(StringIO()) as out:
+                            try:
+                                self.create(kind, state, cf)
+                            except (dr_drill.DrillError, KeyboardInterrupt):
+                                trace = "" if stop else traceback.format_exc()
+                        log = self.teardown(state)
+                        self.assertEqual(log[-1]["event"], "failed")
+                        said = out.getvalue() + trace + json.dumps(log) + state.path.read_text()
+                        self.assertNotIn(marker, said)
+                        self.assertIn(type(error).__name__, said)
+
+    def test_an_error_answer_is_logged_by_status_and_codes_alone(self):
+        body = b'{"success": false, "errors": [{"code": 1000, "message": "SYNTHETIC-MARKER"}, {"code": 7}]}'
+        for _, kind, name in self.both():
+            for status in (400, 503):
+                with self.subTest(kind=kind, status=status):
+                    state, cf = self.run_with(FakeCloudflare((status, body)))
+                    with redirect_stdout(StringIO()) as out, self.assertRaises(dr_drill.DrillError) as raised:
+                        self.create(kind, state, cf)
+                    self.assertIn(f"HTTP {status} codes ['1000', '7']", str(raised.exception))
+                    self.assertNotIn("SYNTHETIC-MARKER", f"{raised.exception}{out.getvalue()}{state.path.read_text()}")
+
+    def test_a_token_that_http_client_rejects_is_not_quoted(self):
+        token = "SYNTHETIC-MARKER\n"
+        ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+        ps.org, ps.db, ps.auth, ps.protected = "o", "d", token, {"main"}
+        with patch.dict(os.environ, CLOUDFLARE_ACCOUNT_ID="a" * 32, CLOUDFLARE_API_TOKEN=token):
+            cf = dr_drill.Cloudflare()
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            state.add("branch", name="drill-x")
+            state.add("queue", name=self.QUEUE, id="q", answered=True)
+            with redirect_stdout(StringIO()) as out:
+                try:
+                    dr_drill.teardown(state, ps, cf)
+                except dr_drill.DrillError:
+                    trace = traceback.format_exc()
+            said = out.getvalue() + trace + state.path.read_text()
+        self.assertNotIn("SYNTHETIC-MARKER", said)
+        self.assertIn("Cloudflare DELETE queues: ValueError", said)
+        self.assertRegex(said, r"PlanetScale \w+ branches/drill-x: ValueError")
+
+    def test_teardown_names_any_other_failure_by_its_type(self):
+        def fail(self, name):
+            raise ValueError("SYNTHETIC-MARKER")
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            state.add("worker", name="velmora-drill-x")
+            with redirect_stdout(StringIO()) as out, self.assertRaises(dr_drill.DrillError):
+                dr_drill.teardown(state, None, type("CF", (), {"worker_delete": fail})())
+        self.assertIn("worker velmora-drill-x: ValueError", out.getvalue())
+        self.assertNotIn("SYNTHETIC-MARKER", out.getvalue())
+
+    def test_an_id_seen_once_stays_named_and_is_never_deleted(self):
+        for make, kind, name in self.both():
+            for older in (False, True):
+                with self.subTest(kind=kind, older=older):
+                    provider = FakeCloudflare("lost")
+                    state, cf = self.run_with(provider)
+                    if older:
+                        state.add(kind, name=name, id=provider.put(kind, name))
+                    else:
+                        self.attempt(make, state, cf)
+                    for _ in range(2):
+                        provider.put(kind, name)
+                    a, b, c = provider.held
+                    key = "queue_id" if kind == "queue" else "id"
+                    seen = [a] if older else []
+                    for shown in ((b, a), (b,), (), None, (b, b), (c,), (), None):
+                        provider.listing = b"<html></html>" if shown is None else None
+                        provider.shown = lambda rows: [r for i in shown or () for r in rows if r[key] == i]
+                        seen += [i for i in dict.fromkeys(shown or ()) if i not in seen]
+                        log = self.teardown(state)
+                        self.assert_open(state, log, name, *seen)
+                        unread = shown is None or len(set(shown)) < len(shown)
+                        record, now = self.record(state, name), None if unread else list(shown)
+                        self.assertEqual((record["kept"], record["listed"]), (seen, now))
+                        now = "unknown" if now is None else ", ".join(now) or "none"
+                        self.assertIn(f"; seen so far: {', '.join(seen)}; listed now: {now}", log[-2]["failures"][0])
+
+                    def interrupted(rows):
+                        raise KeyboardInterrupt
+                    provider.listing, provider.shown = None, interrupted
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.teardown(state)
+                    self.assertEqual(self.record(state, name)["kept"], seen)
+                    self.assertEqual(list(provider.held), [a, b, c])
+                    self.assertNotIn("DELETE", [method for method, _ in provider.requests])
+
+    def test_seen_ids_are_not_deleted_next_to_an_answered_one(self):
+        for make, kind, name in self.both():
+            with self.subTest(kind=kind):
+                provider = FakeCloudflare()
+                state, cf = self.run_with(provider)
+                self.create(kind, state, cf)
+                other = provider.put(kind, name)
+                next(r for r in state.data["resources"] if r.get("name") == name).update(kept=[other], listed=[other])
+                state.save()
+                self.assert_later_teardowns_finish(provider, state, name, other)
+
+    def test_a_create_without_a_clear_answer_is_sent_once_and_stays_open(self):
+        for make, kind, name in self.both():
+            for step in ("lost", "busy", "cut", "killed", "noid", "lost:404", "lost:408", "lost:409", "lost:429",
+                         "busy:404", "busy:408", "busy:409", "busy:429", "page:400", "page:403"):
+                for lag in (0, 60, 600):
+                    with self.subTest(kind=kind, step=step, lag=lag):
+                        provider = FakeCloudflare(step, lag=lag)
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        self.assertEqual((provider.created, provider.lists), ([name], 0))
+                        self.assertEqual(self.record(state, name), {"kind": kind, "name": name, "answered": False})
+                        held = list(provider.held)
+                        for elapsed in (0, 130, 3600, 86_400):
+                            provider.now = now = provider.now + elapsed
+                            listed = [i for i in held if provider.held[i]["listed"] <= now]
+                            self.assert_open(state, self.teardown(state), name, *listed)
+                            self.assertEqual((provider.now, list(provider.held), provider.deleted), (now, held, []))
+
+    def test_another_owners_pool_is_never_used_or_deleted(self):
+        elsewhere = {**self.SENT, "origin": {**self.SENT["origin"], "host": "unrelated.example", "database": "other"}}
+        for made in (-86_400, -300, -0.001, 0, 1, 120, 3600):
+            for listed in (0, 2, 60, 600):
+                for step in ("lost", "busy", "cut", "ok"):
+                    for fields in (self.SENT, elsewhere, {"origin": None}):
+                        with self.subTest(made=made, listed=listed, step=step, fields=fields):
+                            provider = FakeCloudflare(step, lag=600)
+                            state, cf = self.run_with(provider)
+                            other = self.twin(provider, made, listed)
+                            provider.held[other]["body"].update(fields)
+                            used = self.attempt(self.pools, state, cf) or {}
+                            self.assertEqual(bool(used), step == "ok")
+                            self.assertNotIn(other, used.values())
+                            for elapsed in (0, 310, 900):
+                                provider.now += elapsed
+                                log = self.teardown(state)
+                                self.assertIn(other, provider.held)
+                            if step == "ok":
+                                self.assert_later_teardowns_finish(provider, state, self.POOL, other)
+                            else:
+                                self.assert_open(state, log, self.POOL, *provider.held)
+                                self.assertEqual(provider.deleted, [])
+
+    def test_the_rest_of_a_stopped_run_is_deleted_once(self):
+        read = self.POOL.removesuffix("w") + "r"
+        for make, plan, name, own in ((self.pools, ("ok", "lost"), read, "hyperdrive"),
+                                      (self.queues, ("ok", "lost"), self.QUEUE.removesuffix("post") + "verify", "queue")):
+            with self.subTest(name=name):
+                provider = FakeCloudflare(*plan)
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(make, state, cf))
+                for _ in range(3):
+                    self.assert_open(state, self.teardown(state), name, f"{own}-2")
+                    self.assertEqual((list(provider.held), provider.deleted), ([f"{own}-2"], [f"{own}-1"]))
+                    self.assertTrue(self.record(state, f"drill-{self.STAMP}-src")["deleted"])
+                self.assertEqual([m for m, _ in provider.requests].count("DELETE"), 1)
+
+    def test_an_interrupted_delete_is_finished_by_the_next_teardown(self):
+        class Interrupted(FakeCloudflare):
+            when = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                when, self.when = (self.when, None) if method == "DELETE" else (None, self.when)
+                if when == "before":
+                    raise KeyboardInterrupt
+                answer = super().https(host, method, path, *args, **kwargs)
+                if when == "after":
+                    raise KeyboardInterrupt
+                return answer
+        for make, kind, name in self.both():
+            for when in ("before", "after", "busy"):
+                with self.subTest(kind=kind, when=when):
+                    provider = Interrupted()
+                    state, cf = self.run_with(provider)
+                    other = provider.put(kind, name, **self.SENT)
+                    make(state, cf)
+                    if when == "busy":
+                        provider.stuck = {f"{kind}-2", f"{kind}-3"}
+                        self.assertEqual(self.teardown(state)[-1]["event"], "failed")
+                    else:
+                        provider.when = when
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.teardown(state)
+                    self.assertNotIn("deleted", self.record(state, name))
+                    self.assert_later_teardowns_finish(provider, state, name, other)
+                    self.assertEqual(provider.lists, 0)
+
+    def test_a_run_killed_right_after_a_clear_answer_is_torn_down(self):
+        for _, kind, name in self.both():
+            with self.subTest(kind=kind):
+                provider = FakeCloudflare()
+                state, cf = self.run_with(provider)
+                self.assertEqual(self.create(kind, state, cf), f"{kind}-1")
+                self.assertEqual(self.record(state, name),
+                                 {"kind": kind, "name": name, "answered": True, "id": f"{kind}-1"})
+                self.assert_later_teardowns_finish(provider, state, name)
+
+    def test_a_run_killed_before_it_saved_the_answer_leaves_the_record_open(self):
+        save = dr_drill.State.save
+
+        def killed(state):
+            if any(r.get("answered") for r in state.data["resources"]):
+                raise KeyboardInterrupt
+            save(state)
+        for make, kind, name in self.both():
+            with self.subTest(kind=kind):
+                provider = FakeCloudflare()
+                state, cf = self.run_with(provider)
+                with patch.object(dr_drill.State, "save", killed):
+                    self.assertIsNone(self.attempt(make, state, cf))
+                for _ in range(2):
+                    self.assert_open(state, self.teardown(state), name, f"{kind}-1")
+                    self.assertEqual(provider.deleted, [])
+
+    def test_a_definite_refusal_leaves_nothing_to_look_for(self):
+        for make, kind, name in ((self.pools, "hyperdrive", self.POOL), (self.queues, "queue", self.QUEUE)):
+            for status in (400, 401, 403, 422):
+                with self.subTest(kind=kind, status=status):
+                    provider = FakeCloudflare(f"refused:{status}")
+                    state, cf = self.run_with(provider)
+                    other = provider.put(kind, name)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    self.assertEqual(self.record(state, name)["deleted"], "never created")
+                    log = self.teardown(state)
+                    self.assert_done(log)
+                    self.assertNotIn(name, [e.get("name") for e in log])
+                    self.assertEqual((provider.created, provider.lists, list(provider.held)), ([name], 0, [other]))
+
+    def test_the_record_holds_no_password_or_login(self):
+        for step in ("ok", "lost", "killed"):
+            with self.subTest(step=step):
+                state, cf = self.run_with(FakeCloudflare(step))
+                self.attempt(self.pools, state, cf)
+                saved = state.path.read_text()
+                for secret in (self.PASSWORD, "password", "kofra_app", "://"):
+                    self.assertNotIn(secret, saved)
+
+    def test_a_row_without_a_usable_id_deletes_nothing(self):
+        for bad in ("", None, 7):
+            with self.subTest(id=bad):
+                provider = FakeCloudflare("cut")
+                state, cf = self.run_with(provider)
+                self.attempt(self.pools, state, cf)
+                provider.shown = lambda rows: [{**r, "id": bad} for r in rows]
+                self.assertEqual(self.teardown(state)[-1]["event"], "failed")
+                record = self.record(state, self.POOL)
+                self.assertEqual((record["kept"], record["listed"]), ([""], [""]) if bad == "" else ([], None))
+                self.assertNotIn("DELETE", [method for method, _ in provider.requests])
+
+    def test_an_interrupted_lookup_stops_the_teardown(self):
+        for older in (False, True):
+            with self.subTest(older=older):
+                provider = FakeCloudflare("cut")
+                state, cf = self.run_with(provider)
+                if older:
+                    state.add("hyperdrive", name=self.POOL)
+                else:
+                    self.attempt(self.pools, state, cf)
+
+                def interrupted(rows):
+                    raise KeyboardInterrupt
+                provider.shown = interrupted
+                with self.assertRaises(KeyboardInterrupt):
+                    self.teardown(state)
+                provider.shown = lambda rows: rows
+                self.assert_open(state, self.teardown(state), self.POOL, *provider.held)
+
+    def test_a_listing_it_cannot_read_stops_no_other_deletion(self):
+        row = json.dumps({"id": "hyperdrive-2", "name": self.POOL.removesuffix("w") + "r"})
+        for listing in ("", "<html></html>", "[]", '{"success": true}', '{"success": true, "result": null}',
+                        f'{{"success": false, "result": [{row}]}}', f'{{"result": [{row}]}}',
+                        f'{{"success": false, "success": true, "result": [{row}]}}',
+                        f'{{"success": true, "result": [], "result": [{row}]}}',
+                        f'{{"success": true, "errors": [{{"code": 1}}], "result": [{row}]}}',
+                        f'{{"success": true, "result": [{{"id": "other", {row[1:]}]}}',
+                        '{"success": true, "result": {"a": 1}}', '{"success": true, "result": [null]}'):
+            with self.subTest(listing=listing[:90]):
+                provider = FakeCloudflare("ok", "lost")
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(self.pools, state, cf))
+                read = self.POOL.removesuffix("w") + "r"
+                self.assert_open(state, self.teardown(state), read, "hyperdrive-2")
+                dr_drill.State(state.work).add("worker", name=f"velmora-drill-{self.STAMP}")
+                provider.listing = listing.encode()
+                self.assert_open(state, self.teardown(state), read, "hyperdrive-2")
+                self.assertTrue(self.record(state, f"velmora-drill-{self.STAMP}")["deleted"])
+                self.assertEqual((list(provider.held), provider.deleted), (["hyperdrive-2"], ["hyperdrive-1"]))
+
+    def test_only_a_well_formed_failure_of_the_api_is_a_refusal(self):
+        code = '"errors": [{"code": 10000, "message": "no"}]'
+        page = '<html><script>window.meta={"success":false}</script></html>'
+        unclear = (
+            "", page, f'"{page[:6]}"', "null", "false", '{"success": false', '{"success": false} trailing',
+            '{"success": false}', '{"success": false, "errors": []}', '{"success": false, "errors": null}',
+            '{"success": false, "errors": {"code": 10000}}', '{"success": false, "errors": ["no"]}',
+            '{"success": false, "errors": [{"message": "no"}]}', '{"success": false, "errors": [{"code": true}]}',
+            f"[{{\"success\": false, {code}}}]", f"{{{code}}}", f'{{"success": null, {code}}}',
+            f'{{"success": 0, {code}}}', f'{{"success": "false", {code}}}', f'{{"success": true, {code}}}',
+            f'{{"success": true, "success": false, {code}}}', f'{{"result": {{"success": false}}, {code}}}',
+            f'{{"error": {{"success": false, {code}}}}}', f'{{"success": false, {code}, "result": {{"id": "x"}}}}',
+            "[" * 100_000, b'{"success": false, "errors": [{"code": 1, "message": "\xff"}]}')
+        for status in (400, 403):
+            for body in unclear:
+                body = body if isinstance(body, bytes) else body.encode()
+                with self.subTest(status=status, body=body[:80]):
+                    provider = FakeCloudflare((status, body), lag=600)
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(self.pools, state, cf))
+                    self.assertNotIn("deleted", self.record(state, self.POOL))
+                    self.assert_open(state, self.teardown(state), self.POOL)
+                    self.assertEqual(list(provider.held), ["hyperdrive-1"])
+                    provider.now += 3600
+                    self.assert_open(state, self.teardown(state), self.POOL, "hyperdrive-1")
+        for body in (f'{{"success": false, {code}}}', f'{{"result": null, "messages": [], "success": false, {code}}}'):
+            with self.subTest(refusal=body):
+                self.assertTrue(dr_drill.refusal(403, body.encode()))
+                self.assertFalse(dr_drill.refusal(409, body.encode()))
+
+    def test_an_id_counts_only_in_one_clear_success(self):
+        """The reply names another owner's resource; the run's own is the second."""
+        for make, kind, name, key, named in (
+                (self.pools, "hyperdrive", self.POOL, "id", "name"),
+                (self.queues, "queue", self.QUEUE, "queue_id", "queue_name")):
+            other, mine = f"{kind}-1", f"{kind}-2"
+            result = f'"result": {{"{key}": "{other}"}}'
+            for body in (
+                    f'{{"success": false, {result}}}', f'{{{result}}}', f'{{"success": "true", {result}}}',
+                    f'{{"{key}": "{other}"}}', f'[{{"success": true, {result}}}]', "[]", "", "{",
+                    f'{{"success": false, "success": true, {result}}}', f'{{"success": true, "success": true, {result}}}',
+                    f'{{"success": true, "result": {{"{key}": "{mine}", "{key}": "{other}"}}}}',
+                    f'{{"success": true, "result": {{"{key}": "{mine}"}}, {result}}}',
+                    f'{{"success": true, "errors": [{{"code": 1}}], {result}}}',
+                    f'{{"success": true, "result": {{"{key}": "{other}", "{named}": "other-name"}}}}',
+                    f'{{"success": true, "result": [{{"{key}": "{other}"}}]}}',
+                    f'{{"success": true, "result": {{"{key}": 1}}}}', f'{{"success": true, "result": {{"{key}": ""}}}}',
+                    '{"success": true, "result": null}'):
+                with self.subTest(kind=kind, body=body):
+                    provider = FakeCloudflare((200, body.encode()), lag=600)
+                    state, cf = self.run_with(provider)
+                    provider.put(kind, "other-name", provider.now - 3600)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    self.assertNotIn("id", self.record(state, name))
+                    self.assertEqual(provider.created, [name])
+                    self.assert_open(state, self.teardown(state), name)
+                    self.assertEqual((list(provider.held), provider.deleted), ([other, mine], []))
+                    provider.now += 3600
+                    self.assert_open(state, self.teardown(state), name, mine)
+                    self.assertEqual((list(provider.held), provider.deleted), ([other, mine], []))
+
+    def test_only_a_404_says_a_deleted_id_is_gone(self):
+        provider = FakeCloudflare()
+        state, cf = self.run_with(provider)
+        self.pools(state, cf)
+        for provider.missing in (b'{"success": true, "result": null}', b'{"success": false, "result": null}', b""):
+            with self.subTest(missing=provider.missing):
+                self.assertEqual(self.teardown(state)[-1]["event"], "failed")
+                self.assertNotIn("deleted", self.record(state, self.POOL))
+        provider.missing = None
+        self.assert_later_teardowns_finish(provider, state, self.POOL)
+
+    def test_a_queue_is_never_taken_for_the_runs_own(self):
+        """Not by its name, age or attachments, whoever made it."""
+        attachments = ({"producers": [], "consumers": []}, {}, {"created_on": None},
+                       {"producers": [{"type": "worker", "script": f"velmora-drill-{self.STAMP}"}]},
+                       {"producers": [{"type": "worker", "script": "velmora-s3"}]},
+                       {"consumers": [{"type": "http_pull"}]})
+        for fields in attachments:
+            for age in (0, 3600):
+                for plan in (("busy", "refused"), ("lost", "ok"), ("cut",), ("lost:409",)):
+                    with self.subTest(fields=fields, age=age, plan=plan):
+                        provider = FakeCloudflare(*plan)
+                        state, cf = self.run_with(provider)
+                        provider.put("queue", self.QUEUE, provider.now - age, **fields)
+                        self.assertIsNone(self.attempt(self.queues, state, cf))
+                        self.assertEqual(provider.created, [self.QUEUE])
+                        self.assertNotIn("id", self.record(state, self.QUEUE))
+                        held = list(provider.held)
+                        for _ in range(2):
+                            self.assert_open(state, self.teardown(state), self.QUEUE, *held)
+                            provider.now += 3600
+                        self.assertEqual((list(provider.held), provider.deleted), (held, []))
+
+    def test_the_answer_that_ended_the_run_is_logged(self):
+        for make, kind, name in self.both():
+            for step, cause in (("busy", "HTTP 503 codes ['1000']"), ("cut", ": TimeoutError")):
+                with self.subTest(kind=kind, step=step):
+                    state, cf = self.run_with(FakeCloudflare(step))
+                    with redirect_stdout(StringIO()) as out:
+                        self.assertRaises(dr_drill.DrillError, self.create, kind, state, cf)
+                    (event,) = map(json.loads, out.getvalue().splitlines())
+                    self.assertEqual((event["event"], event["name"]), ("create_unanswered", name))
+                    self.assertIn(cause, event["error"])
+
+    def test_answered_creates_are_deleted_by_id_alone(self):
+        for make, kind, name in self.both():
+            with self.subTest(kind=kind):
+                provider = FakeCloudflare()
+                state, cf = self.run_with(provider)
+                make(state, cf)
+                other = provider.put(kind, name, **self.SENT)
+                log = self.teardown(state)
+                self.assert_done(log)
+                self.assertEqual((list(provider.held), provider.lists), ([other], 0))
+                self.assertNotIn(other, json.dumps(log))
+                self.assertNotIn("kept", self.record(state, name))
+
+    def test_an_older_record_deletes_nothing(self):
+        """An older version took over any one resource of the name, so not even
+        the id it recorded is known to be the run's: all is left to a person."""
+        elsewhere = {**self.SENT, "origin": {**self.SENT["origin"], "host": "unrelated.example", "database": "other"}}
+        for kind, name, fields in (
+                ("hyperdrive", self.POOL, self.SENT), ("hyperdrive", self.POOL, elsewhere), ("hyperdrive", self.POOL, {}),
+                ("queue", self.QUEUE, {}), ("queue", self.QUEUE, {"consumers": [{"type": "http_pull"}]})):
+            path = "queues" if kind == "queue" else "hyperdrive/configs"
+            for with_id, others, lag in ((True, 0, 0), (True, 0, 600), (True, 2, 0), (False, 0, 0), (False, 2, 0)):
+                with self.subTest(kind=kind, fields=fields, with_id=with_id, others=others, lag=lag):
+                    provider = FakeCloudflare(lag=lag)
+                    state, _ = self.run_with(provider)
+                    held = [provider.put(kind, name, **fields) for _ in range(with_id + others)]
+                    state.add(kind, name=name, **({"id": held[0]} if with_id else {}))
+                    for _ in range(2):
+                        self.assert_open(state, self.teardown(state), name, *held)
+                        self.assertEqual((list(provider.held), provider.deleted), (held, []))
+                    self.assertEqual(provider.requests, [("GET", path)] * 2)
+                    provider.held.clear()
+                    self.assert_open(state, self.teardown(state), name, *held)
+                    self.assertEqual(self.record(state, name)["listed"], [])
+
+    def test_an_older_records_id_is_reported_even_without_a_lookup(self):
+        for kind, name in (("hyperdrive", self.POOL), ("queue", self.QUEUE)):
+            with self.subTest(kind=kind):
+                provider = FakeCloudflare()
+                state, _ = self.run_with(provider)
+                other, second = provider.put(kind, name), provider.put(kind, name)
+                state.add(kind, name=name, id=other)
+                for provider.listing, reported in ((b"<html></html>", [other]), (None, [other, second]),
+                                                   (b"<html></html>", [other, second])):
+                    self.assert_open(state, self.teardown(state), name, *reported)
+                self.assertEqual((list(provider.held), provider.deleted), ([other, second], []))
 
 
 def report(**fields):
@@ -643,12 +1261,11 @@ class TransportTest(unittest.TestCase):
 
 
 class ListingTest(unittest.TestCase):
-    """A drill makes a resource again, or records it as deleted, only when a whole listing lacks it."""
+    """A drill reads every page of a listing, and never takes a part of one for the whole."""
 
     NAME = "velmora-drill-x"
     ROLE = "drill-host-x"
-    # What each kind of resource is called in the answers of its API.
-    KINDS = {"hyperdrive": ("hyperdrive/configs", "id", "name"), "queue": ("queues", "queue_id", "queue_name")}
+    KINDS = ("hyperdrive", "queue")
 
     def setUp(self):
         for target, name, value in ((dr_drill, "https", self.https), (dr_drill.time, "sleep", lambda seconds: None)):
@@ -671,7 +1288,7 @@ class ListingTest(unittest.TestCase):
         if method == "DELETE":
             self.deletes.append(path.rsplit("/", 1)[1])
             self.names = [name for name in self.names if f"id-{name}" not in self.deletes]
-            return 200, b"{}", {}
+            return 200, b'{"success": true}', {}
         if method == "POST":  # the resource is made, but the answer is lost
             self.creates += 1
             self.names.append(self.NAME)
@@ -683,14 +1300,27 @@ class ListingTest(unittest.TestCase):
         rows = [{"id": f"id-{name}", "queue_id": f"id-{name}", "name": name, "queue_name": name} for name in shown]
         total, pages = len(self.names), (len(self.names) + 1) // 2
         if host == dr_drill.CF_API:
-            answer = {"result": rows, "result_info": {"page": page, "total_count": total, "total_pages": pages}}
+            answer = {"success": True, "result": rows,
+                      "result_info": {"page": page, "total_count": total, "total_pages": pages}}
         else:
             answer = {"data": rows, "current_page": page, "next_page": page + 1 if page < pages else None}
         return 200, json.dumps(self.change(page, answer)).encode(), {}
 
     def lost_create(self, kind):
-        path, key, label = self.KINDS[kind]
-        return self.cf.create(kind, self.NAME, lambda: self.cf.call("POST", path, {label: self.NAME})[key])
+        """The record of a create whose answer was lost, after a teardown."""
+        pg = {"PGHOST": "h", "PGDATABASE": "d", "PGUSER": "u", "PGPASSWORD": "p"}
+        with tempfile.TemporaryDirectory() as work, redirect_stdout(StringIO()):
+            state = dr_drill.State(work)
+            with self.assertRaisesRegex(dr_drill.DrillError, "HTTP 503"):
+                if kind == "queue":
+                    self.cf.queue_create(state, self.NAME)
+                else:
+                    self.cf.hyperdrive_create(state, self.NAME, pg, 5)
+            self.assertEqual(len(dr_drill.remote_teardown(state, self.ps, self.cf)), 1)
+            (entry,) = state.data["resources"]
+        self.assertNotIn("deleted", entry)
+        self.assertEqual((self.creates, self.deletes), (1, []))
+        return entry
 
     def torn_down(self, kind, **resource):
         """Whether the teardown recorded the resource as deleted."""
@@ -703,28 +1333,27 @@ class ListingTest(unittest.TestCase):
 
     @staticmethod
     def no_totals(page, answer):
-        return {"result": answer["result"]}
+        return {"success": True, "result": answer["result"]}
 
-    def test_what_a_drill_made_is_found_on_a_later_page(self):
+    def test_a_lost_create_is_named_from_a_later_page_and_not_deleted(self):
         for kind in self.KINDS:
             for change in (lambda page, answer: answer, self.no_totals):
                 with self.subTest(kind=kind, totals=change is not self.no_totals):
                     self.others("a", "b", "c", "d")
                     self.change = change
-                    self.assertEqual(self.lost_create(kind), f"id-{self.NAME}")
-                    self.assertEqual(self.creates, 1)
-                    self.assertTrue(self.torn_down(kind, name=self.NAME))
-                    self.assertEqual((self.deletes, self.names), ([f"id-{self.NAME}"], ["a", "b", "c", "d"]))
+                    entry = self.lost_create(kind)
+                    self.assertEqual((entry["kept"], entry["listed"]), ([f"id-{self.NAME}"],) * 2)
 
-    def test_a_whole_listing_without_the_resource_says_it_is_gone(self):
+    def test_a_whole_listing_without_the_name_gives_no_id_and_closes_no_record(self):
         for names in ((), ("a", "b", "c", "d")):
             for change in (lambda page, answer: answer, self.no_totals):
                 self.others(*names)
                 self.change = change
-                self.assertEqual(self.cf.ids_named("queue", self.NAME), [])
-                self.assertTrue(self.torn_down("hyperdrive", name=self.NAME))
+                for kind in self.KINDS:
+                    self.assertEqual(self.cf.ids_named(kind, self.NAME), [])
+                    self.assertFalse(self.torn_down(kind, name=self.NAME))
 
-    def test_a_listing_that_may_hide_a_row_causes_no_second_create_and_no_deletion_record(self):
+    def test_a_listing_that_may_hide_a_row_is_a_failed_lookup(self):
         first = [{"id": "id-a", "queue_id": "id-a", "name": "a", "queue_name": "a"},
                  {"id": "id-b", "queue_id": "id-b", "name": "b", "queue_name": "b"}]
 
@@ -753,11 +1382,9 @@ class ListingTest(unittest.TestCase):
             for kind in self.KINDS:
                 with self.subTest(case, kind=kind):
                     self.others("a", "b", "c", "d")
-                    self.change = change
-                    with self.assertRaises(dr_drill.DrillError):
-                        self.lost_create(kind)
-                    self.assertFalse(self.torn_down(kind, name=self.NAME))
-                    self.assertEqual((self.creates, self.deletes), (1, []))
+                    self.change = lambda page, answer: {"success": True, **change(page, answer)}
+                    entry = self.lost_create(kind)
+                    self.assertEqual((entry["kept"], entry["listed"]), ([], None))
 
     def test_a_role_is_dropped_from_a_later_page_and_never_on_a_guess(self):
         self.others("a", "b", "c", "d", self.ROLE)
