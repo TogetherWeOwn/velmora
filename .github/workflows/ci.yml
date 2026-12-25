@@ -594,25 +594,36 @@ jobs:
           prefix-key: v1-bridge-postgres
           shared-key: bridge-postgres
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - name: Run this shard's tests on PostgreSQL
+      - id: run-tests
+        name: Run this shard's tests on PostgreSQL
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
         run: |
           set -euo pipefail
-          mkdir "$VELMORA_PG_STATEMENTS_DIR"
+          mkdir -p "$VELMORA_PG_STATEMENTS_DIR"
           targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
           echo "$targets"
           read -ra targets <<< "$targets"
           cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast -- --test-threads=4
       - name: List the SQL this shard ran, each statement once
         if: ${{ !cancelled() }}
-        run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/shard-$SHARD.jsonl"
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          TEST_OUTCOME: ${{ steps.run-tests.outcome }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/shard-$SHARD-attempt-$ATTEMPT.jsonl"
+          if [[ "$TEST_OUTCOME" == "success" ]]; then
+            node .github/scripts/test-shards.cjs collect-sql "$RUNNER_TEMP/pg-statements" "$out" --require-non-empty
+          else
+            node .github/scripts/test-shards.cjs collect-sql "$RUNNER_TEMP/pg-statements" "$out"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: pg-statements-${{ matrix.shard }}
-          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.jsonl
+          name: pg-statements-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}.jsonl
           if-no-files-found: error
           # GitHub can rerun the coverage job alone for 30 days, without these shards.
           retention-days: 30
@@ -621,10 +632,11 @@ jobs:
     name: bridge PostgreSQL SQL coverage
     needs: [changes, bridge-postgres]
     # A failed shard does not skip this, so one run reports both results.
-    if: ${{ !cancelled() && needs.changes.outputs.bridge == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.bridge == 'true' && needs.bridge-postgres.result != 'cancelled' && needs.bridge-postgres.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      SHARDS: "5"
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services: *postgres
     steps:
@@ -643,8 +655,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pg-statements-*
-          path: ${{ runner.temp }}/pg-statements
+          path: ${{ runner.temp }}/pg-statements-raw
           merge-multiple: true
+      - name: Select the latest SQL recording from every shard
+        run: node .github/scripts/test-shards.cjs merge-sql "$RUNNER_TEMP/pg-statements-raw" "$RUNNER_TEMP/pg-statements" "$SHARDS"
       - name: Check that the shards together ran every catalogue statement
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
@@ -652,7 +666,7 @@ jobs:
         run: cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --test pg_statements catalog_statement_coverage -- --ignored --exact --nocapture
 
   bridge-postgres-differential:
-    name: bridge PostgreSQL differential (${{ matrix.part }})
+    name: bridge PostgreSQL differential (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
@@ -660,14 +674,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: permits
-            tests: --test gate_permits
-          - part: catalogue
-            tests: >-
-              --test sql_objects --test sql_outbox --test sql_permits --test sql_uploads --test sql_publish
-              --test sql_hot --test multipart --test conditional_writes --test usage
+        shard: [1, 2]
     env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
       postgres:
@@ -698,15 +708,16 @@ jobs:
       - name: Compare PostgreSQL write transports
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
-          TESTS: ${{ matrix.tests }}
         run: |
           : "${VELMORA_TEST_PG_URL:?}"
           set -euo pipefail
           VELMORA_PG_STATEMENTS_DIR="$(mktemp -d "${RUNNER_TEMP}/velmora-pg-statements.XXXXXX")"
           export VELMORA_PG_STATEMENTS_DIR
-          read -ra tests <<< "$TESTS"
-          VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record \
-            "${tests[@]}" --no-fail-fast -- --test-threads=4 \
+          targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
+          echo "$targets"
+          read -ra targets <<< "$targets"
+          VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record \
+            --no-fail-fast -- --test-threads=4 \
             --skip a_replay_leaves_the_rows_the_per_extent_statements_left \
             --skip complete_leaves_the_rows_the_per_extent_statements_left \
             --skip unread_plans_are_read_in_runs_bounded_by_their_bytes
