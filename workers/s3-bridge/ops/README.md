@@ -2955,6 +2955,65 @@ the GET made before reading Usenet are charged as for any cold read.
 a fill and readback on every cold read. Extents that are not released,
 or no longer releasable, always fill, the latter as their safety copy.
 
+### Hot-cache size proposals
+
+Production sets `HOT_CAP_MODE = "shadow"`. About once an hour the
+dispatcher stores a proposed cap between `HOT_CAP_MIN_BYTES` (10 GiB)
+and `HOT_CAP_MAX_BYTES` (100 GiB). Eviction uses `HOT_CAP_BYTES`
+(100 GiB) and nothing else. The maximum equals the cap, so demand for
+more reads `capped_at_max` and never proposes a larger cache.
+
+`GET /_admin/status` shows the latest decision under `hot`:
+
+- `cap_bytes` and `ctl.cap_after` are the cap that eviction uses. In
+  shadow both stay `107374182400`.
+- `ctl.target`, `ctl.reason`, `ctl.step` and `ctl.at` are the proposal.
+  The status keeps only the latest one, and the Worker's log line for
+  each decision is not retained. Record the status every hour to keep a
+  history.
+- A decision with valid inputs and no stored sample reads `hold_err`.
+  It stores a baseline sample and proposes nothing.
+
+Each decision turns the counts since the stored sample into daily
+rates. Fixed mode pauses counting and makes no decisions, but it leaves
+the stored sample and proposal in place. After a return to shadow, the
+next decision divides the counts by the whole time since that sample,
+the uncounted fixed period included. It can propose a shrink at once,
+with reason `idle` or `shrink` and `ctl.reads_day` far below the real
+reads. The rates are averages over past decisions, so that low estimate
+also weighs on the proposals that follow.
+
+Reads are counted in each isolate and sent in batches. When a batch
+fails or its answer is lost, the counter `hotc_unsure` in `meta` goes
+up. The next decision then reads `hold_unsure`: it keeps the last
+proposal and starts a new sample. Counts held by an isolate that the
+runtime evicts are lost without a trace, so a proposal can be too low.
+
+Held copies are not in the measured set. While `SAFETY_MIN_AGE_SECS`
+holds new uploads, their bytes are left out but their reads are not,
+so proposals made in that time can be far below the size needed.
+Proposals can also stay low after the hold ends and the released
+copies join the measured set.
+
+Disregard a proposal that a return from fixed or held copies can bias.
+Use it only when representative, continuous measurements support it:
+hourly status records over normal traffic, with no fixed period and no
+`hold_unsure` among them.
+
+To stop proposing, set `HOT_CAP_MODE = "fixed"` in `wrangler.toml` and
+deploy. Fixed mode ignores the stored state, so nothing needs cleaning
+up. It keeps that state, and a later return to shadow starts from it.
+
+Before `adaptive` is ever deployed, check the stored state:
+
+```sql
+SELECT k, v FROM meta WHERE k IN ('hot_cap_target', 'hot_ctl_applied_cap');
+```
+
+`hot_ctl_applied_cap` must be absent or `0`, and `hot_cap_target` at
+most `HOT_CAP_MAX_BYTES`. Adaptive keeps a stored cap above the maximum
+when the two rows match.
+
 ### Sampled queue attempts
 
 `JOB_METRICS_SAMPLE` controls `job` points on `METRICS`: `8` when unset.
