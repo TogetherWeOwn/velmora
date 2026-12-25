@@ -65,6 +65,8 @@ pub struct ObjectResult {
     pub checksum_warning: Option<&'static str>,
     pub unmapped: bool,
     pub extents: usize,
+    /// Extents found verified in the destination and not fetched again.
+    pub reused_extents: usize,
 }
 
 impl Catalogue {
@@ -207,14 +209,17 @@ impl Catalogue {
             checksum: checksums.full.as_ref(),
             extents: &checks,
         })?;
+        let mut reused = 0;
         for (ordinal, reference) in object.extents.iter().enumerate() {
-            if !out.verified(ordinal)? {
+            if out.verified(ordinal)? {
+                reused += 1;
+            } else {
                 let plaintext = open_extent(source, &bdk, self.extent(&reference.id)).await?;
                 out.write_verified(ordinal, plaintext.as_slice())?;
             }
         }
         let unmapped = out.is_unmapped();
-        Ok(result(object, &checksums, out.finish()?, unmapped))
+        Ok(result(object, &checksums, out.finish()?, unmapped, reused))
     }
 
     pub async fn check(
@@ -234,7 +239,7 @@ impl Catalogue {
         let md5 = hash
             .finish(checksums.md5)
             .ok_or("whole-object integrity check failed")?;
-        Ok(result(object, &checksums, md5, false))
+        Ok(result(object, &checksums, md5, false, 0))
     }
 }
 
@@ -291,6 +296,7 @@ fn result(
     checksums: &SelectedChecksums,
     md5: [u8; 16],
     unmapped: bool,
+    reused_extents: usize,
 ) -> ObjectResult {
     ObjectResult {
         md5: hex(&md5),
@@ -306,6 +312,7 @@ fn result(
         checksum_warning: checksums.warning,
         unmapped,
         extents: object.extents.len(),
+        reused_extents,
     }
 }
 
