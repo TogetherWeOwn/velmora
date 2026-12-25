@@ -78,11 +78,9 @@ jobs:
         with:
           persist-credentials: false
       # No build cache: a deploy never restores a cache another run wrote.
-      - name: Install Rust stable
+      - name: Install Rust (rust-toolchain.toml)
         if: steps.fresh.outputs.fresh == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
-          rustup default stable
+        run: rustup toolchain install --no-self-update
       # The same build as the worker-build job (bundle.sh), and the same
       # size check (Cloudflare's 64 MiB limit), here on the bundle that ships.
       - name: Build the Worker bundle

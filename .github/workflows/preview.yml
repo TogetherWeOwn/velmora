@@ -49,10 +49,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - name: Install Rust stable
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
-          rustup default stable
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
 
       - name: Build the Worker bundle
         working-directory: workers/s3-bridge

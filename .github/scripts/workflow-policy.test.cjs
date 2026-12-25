@@ -76,6 +76,69 @@ for (const { file, text } of workflows) {
   }
 }
 
+// Rust commands that can run a compiler rust-toolchain.toml does not name. `rustup default` is one:
+// the file outranks it, so a minimum-version job that used it would test the pinned release.
+function unpinnedRust(text) {
+  const allowed =
+    /^rustup (?:toolchain install(?: (?:1\.89|1\.91|"\$version"))?|override set (?:1\.89|1\.91))(?= --| <|$)/;
+  const moving = /\b(?:stable|beta|nightly)\b/;
+  const found = [];
+  for (const line of text.replace(/\\\n\s*/g, "").split("\n")) {
+    for (const [command] of line.matchAll(/\brustup\s[^;&|]*/g)) {
+      const words = command.trim().replace(/\s+/g, " ");
+      if (!allowed.test(words) || moving.test(words)) found.push(words);
+    }
+    const selector = /\+(?:stable|beta|nightly)\b|RUSTUP_TOOLCHAIN.*|uses:.*rust-toolchain.*/.exec(line);
+    if (selector) found.push(selector[0]);
+  }
+  return found;
+}
+
+test("Rust: rust-toolchain.toml names one exact release", () => {
+  const pin = readFileSync(join(__dirname, "..", "..", "rust-toolchain.toml"), "utf8");
+  assert.match(pin, /^channel = "1\.\d+\.\d+"$/m);
+});
+
+test("Rust: workflows and actions install only that release or a minimum version", () => {
+  const actionsDir = join(__dirname, "..", "actions");
+  const actions = readdirSync(actionsDir, { recursive: true })
+    .filter((f) => /action\.ya?ml$/.test(f))
+    .map((f) => ({
+      file: f,
+      text: readFileSync(join(actionsDir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
+    }));
+  assert.ok(actions.length > 0);
+  for (const { file, text } of [...workflows, ...actions]) {
+    assert.deepEqual(unpinnedRust(text), [], `${file} selects Rust outside rust-toolchain.toml`);
+  }
+});
+
+test("Rust: the check finds each way to a release that moves", () => {
+  for (const bad of [
+    "rustup toolchain install stable --profile minimal",
+    "rustup toolchain install --profile minimal stable",
+    "rustup toolchain install \\\n            stable",
+    "rustup install nightly",
+    "rustup toolchain install 1.100.1",
+    "rustup default 1.91",
+    "rustup update",
+    "true && rustup override set stable",
+    "cargo +stable build",
+    "RUSTUP_TOOLCHAIN: stable",
+    "uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789",
+  ]) {
+    assert.equal(unpinnedRust(`        run: ${bad}\n`).length, 1, bad);
+  }
+  for (const good of [
+    "rustup toolchain install --no-self-update",
+    "rustup toolchain install 1.91 --profile minimal --component clippy",
+    'rustup toolchain install "$version" --profile minimal < /dev/null',
+    "rustup override set 1.89",
+  ]) {
+    assert.deepEqual(unpinnedRust(`          ${good}\n`), [], good);
+  }
+});
+
 const ci = workflows.find(({ file }) => file === "ci.yml").text;
 
 test("ci.yml: Check, the one check main requires, needs every other job", () => {
