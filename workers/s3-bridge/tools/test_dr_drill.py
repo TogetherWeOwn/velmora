@@ -1633,7 +1633,8 @@ class LatestBackupTest(unittest.TestCase):
 
     def test_no_branch_is_restored_when_the_newest_backup_is_not_known(self):
         self.rows, self.most, self.reads = [self.backup(name, "01:00:00Z") for name in "abcdef"], 2, []
-        args = SimpleNamespace(production_branch="main", safety_bucket="s", cache_bucket="c", keep=False)
+        args = SimpleNamespace(production_branch="main", safety_bucket="s", cache_bucket="c", release="r",
+                               keep=False)
         for command, case in itertools.product((dr_drill.cmd_rehearse, dr_drill.cmd_drill),
                                                ("a server error", "an answer of null")):
             self.change = self.incomplete()[case]
@@ -1642,7 +1643,7 @@ class LatestBackupTest(unittest.TestCase):
                  patch.multiple(dr_drill, preflight=unittest.mock.DEFAULT, prepare=unittest.mock.DEFAULT,
                                 start=unittest.mock.DEFAULT, restore_branch=unittest.mock.DEFAULT,
                                 read_secret_file=unittest.mock.DEFAULT, teardown=unittest.mock.DEFAULT,
-                                log=unittest.mock.DEFAULT) as fakes:
+                                require_read_only_release=unittest.mock.DEFAULT, log=unittest.mock.DEFAULT) as fakes:
                 state = dr_drill.State(work)
                 state.fact(stamp="x")
                 fakes["start"].return_value = (state, self.ps, None)
