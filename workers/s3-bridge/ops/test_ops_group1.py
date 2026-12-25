@@ -82,7 +82,7 @@ class StandInState:
         }
         self.key_owners: dict[str, str] = {"AKVLexisting": "admin", "APVLwebdav": "admin", "AIVLinternal01": "admin"}
         self.minted_secret = secrets.token_hex(20)
-        self.s3_secret = secrets.token_hex(20)
+        self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
         self.buckets: dict[str, dict] = {"bkt-a": {"empty": False}, "bkt-stale": {"empty": True}}
         self.revoke_fail_once = False
         self.revoke_always_fail = False
@@ -134,7 +134,7 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
             canonical = "\n".join(["GET", self.path, "", fields, signed, self.headers["x-amz-content-sha256"]])
             digest = hashlib.sha256(canonical.encode()).hexdigest()
             to_sign = "\n".join(["AWS4-HMAC-SHA256", self.headers["x-amz-date"], scope, digest])
-            mac = ("AWS4" + state.s3_secret).encode()
+            mac = ("AWS4" + state.sigv4_seed).encode()
             for part in (*scope.split("/"), to_sign):
                 mac = hmac.digest(mac, part.encode(), "sha256")
             return hmac.compare_digest(mac.hex(), signature)
@@ -401,7 +401,7 @@ class Group1OpsTest(unittest.TestCase):
         self.assertIn("AIVLinternal01:bkt-a=ro", err)
 
     def test_verify_restore_post_reads_the_object_as_an_s3_client(self) -> None:
-        good = _write_0600(self.tmp / "good.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.s3_secret}\n")
+        good = _write_0600(self.tmp / "good.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
         wrong = _write_0600(self.tmp / "wrong.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={secrets.token_hex(20)}\n")
         base = ["verify-restore-post", "--base-url", self.url, "--token-file", str(self.tok)]
         obj = "/recent/object.txt"
@@ -1205,11 +1205,11 @@ class Group1OpsTest(unittest.TestCase):
                 "--probe-object-path",
                 "/recent/object.txt",
                 "--s3-creds-file",
-                str(_write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.s3_secret}\n")),
+                str(_write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")),
             ],
         )
         self.assertEqual(rc, 0)
-        self.assertNotIn(self.state.s3_secret, json.dumps(rep))
+        self.assertNotIn(self.state.sigv4_seed, json.dumps(rep))
 
         # restore-kek dry-run, worker-dir anchoring, rollback arg preservation, partial failure reporting, and clean apply.
         kek_val1 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
