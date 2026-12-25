@@ -1882,7 +1882,7 @@ pub trait Catalog {
     /// whose extent the catalogue does not say is deleted stays open.
     async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
-    // recovery replay (DESIGN §A.8); every call is idempotent. Each write
+    // recovery replay (DESIGN §A.8); every call is idempotent. A write
     // names its replay by the mark `run` that `restore_begin` gave. The
     // batch that writes checks that this replay is still under way, or it
     // is `BridgeError::ReplayOver` and nothing is written.

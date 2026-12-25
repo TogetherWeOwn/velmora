@@ -725,10 +725,10 @@ pub(super) fn guard_no_replay() -> Stmt {
     (GUARD_NO_REPLAY, Vec::new())
 }
 
-/// Every write of a replay goes through here: a call can outlive its
-/// replay and would write by records that are gone since. The check, the
-/// begin and end of a replay and the write fence share the writer lock.
-/// `Lost` = another guard of `stmts` refused the batch.
+/// What a replay writes to objects, extents and owners goes through here:
+/// a call can outlive its replay and the records it has read. The check,
+/// the begin and end of a replay and the write fence share the writer
+/// lock. `Lost` = another guard of `stmts` refused the batch.
 pub(super) async fn replay_batch<S: Sql>(
     c: &SqlCatalog<S>,
     run: UnixMs,
