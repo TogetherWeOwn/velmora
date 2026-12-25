@@ -270,3 +270,166 @@ async fn a_network_that_drops_out_mid_run_keeps_its_checks_due_and_the_other_goe
     assert!(moved[both..].iter().all(|moved| !moved), "{moved:?}");
     assert_eq!(run.suspect, 0, "a broken connection is no loss");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_runs_under_a_failing_network_preserve_retry_order_loss_time_and_other_network_progress(
+) {
+    let w = backlog_world(|cfg| cfg.scrub.extents_per_run = 24).await;
+    let good = w.original("good", 1).await;
+    let bad_beta = w.original("bad-beta", 2).await;
+    w.hide(1, &bad_beta, 1).await;
+    let t0 = w.now_ms();
+    let minute = 60_000;
+    let beta_due = w
+        .clones(
+            &good,
+            "bdue",
+            (80, minute),
+            &[presence("beta", t0 - 96 * HOUR_MS)],
+        )
+        .await;
+    let alpha_due = w
+        .clones(
+            &good,
+            "adue",
+            (80, minute),
+            &[presence("alpha", t0 - 24 * HOUR_MS)],
+        )
+        .await;
+    let alpha_healed = w
+        .clones(
+            &good,
+            "aheal",
+            (10, 1),
+            &[confirmation("alpha", t0 - 5 * minute)],
+        )
+        .await;
+    let b0 = &w
+        .clones(
+            &bad_beta,
+            "b0",
+            (1, 1),
+            &[confirmation("beta", t0 - 30 * minute)],
+        )
+        .await[0];
+    let b1 = &w
+        .clones(
+            &bad_beta,
+            "b1",
+            (1, 1),
+            &[confirmation("beta", t0 - 20 * minute)],
+        )
+        .await[0];
+    let b2 = &w
+        .clones(
+            &bad_beta,
+            "b2",
+            (1, 1),
+            &[confirmation("beta", t0 - 10 * minute)],
+        )
+        .await[0];
+    let b_early = &w
+        .clones(
+            &bad_beta,
+            "bearly",
+            (1, 1),
+            &[confirmation("beta", t0 + HOUR_MS)],
+        )
+        .await[0];
+    let loss_b0 = Some(t0 - 90 * minute);
+    let loss_b1 = Some(t0 - 80 * minute);
+    let loss_b2 = Some(t0 - 70 * minute);
+
+    w.servers[1].drop_next_logins(usize::MAX).await;
+    let run1 = w.scrub().await;
+    assert_eq!(
+        (run1.ended, &run1.incident, run1.checked, run1.ok),
+        (ScrubEnd::Quota, &None, 24, 24),
+        "{run1:?}"
+    );
+    assert_eq!(w.results(&alpha_healed[..4]).await, ["ok"; 4]);
+    assert_eq!(w.result(&alpha_healed[4]).await, "NULL");
+    assert_eq!(w.results(&alpha_due[..20]).await, ["ok"; 20]);
+    assert_eq!(w.result(&alpha_due[20]).await, "NULL");
+    assert_eq!(
+        w.clocks(&beta_due[0], "beta").await.0,
+        UnixMs(t0 - 96 * HOUR_MS)
+    );
+    assert_eq!(w.clocks(b0, "beta").await.0, UnixMs(t0));
+    assert_eq!(w.clocks(b1, "beta").await.0, UnixMs(t0 - 20 * minute));
+    assert_eq!(w.clocks(b2, "beta").await.0, UnixMs(t0 - 10 * minute));
+    assert_eq!(w.loss_at(b0, "beta").await, loss_b0);
+    assert_eq!(w.loss_at(b1, "beta").await, loss_b1);
+    assert_eq!(w.loss_at(b2, "beta").await, loss_b2);
+
+    w.advance_secs(TICK_SECS);
+    let t1 = w.now_ms();
+    let run2 = w.scrub().await;
+    assert_eq!(
+        (run2.ended, &run2.incident, run2.checked, run2.ok),
+        (ScrubEnd::Quota, &None, 24, 24),
+        "{run2:?}"
+    );
+    assert_eq!(w.results(&alpha_healed[4..8]).await, ["ok"; 4]);
+    assert_eq!(w.result(&alpha_healed[8]).await, "NULL");
+    assert_eq!(w.results(&alpha_due[20..40]).await, ["ok"; 20]);
+    assert_eq!(w.result(&alpha_due[40]).await, "NULL");
+    assert_eq!(
+        w.clocks(&beta_due[0], "beta").await.0,
+        UnixMs(t0 - 96 * HOUR_MS)
+    );
+    assert_eq!(w.clocks(b0, "beta").await.0, UnixMs(t0));
+    assert_eq!(w.clocks(b1, "beta").await.0, UnixMs(t1));
+    assert_eq!(w.clocks(b2, "beta").await.0, UnixMs(t0 - 10 * minute));
+    assert_eq!(w.loss_at(b0, "beta").await, loss_b0);
+    assert_eq!(w.loss_at(b1, "beta").await, loss_b1);
+    assert_eq!(w.loss_at(b2, "beta").await, loss_b2);
+
+    w.advance_secs(TICK_SECS);
+    w.servers[1].drop_next_logins(0).await;
+    let run3 = w.scrub().await;
+    assert_eq!(
+        (
+            run3.ended,
+            &run3.incident,
+            run3.checked,
+            run3.ok,
+            run3.repaired
+        ),
+        (ScrubEnd::Quota, &None, 24, 22, 2),
+        "{run3:?}"
+    );
+    assert_eq!(w.results(&alpha_healed[8..10]).await, ["ok"; 2]);
+    for o in [b2, b0] {
+        assert_eq!(w.safety_state(o).await, "held");
+        assert_eq!(w.result(o).await, "repairing");
+        assert_eq!(w.loss_at(o, "beta").await, None);
+    }
+    assert_eq!(w.safety_state(b1).await, "released");
+    assert_eq!(w.clocks(b1, "beta").await.0, UnixMs(t1));
+    assert_eq!(w.loss_at(b1, "beta").await, loss_b1);
+    assert_eq!(w.results(&beta_due[..20]).await, ["ok"; 20]);
+    assert_eq!(w.result(&beta_due[20]).await, "NULL");
+    assert_eq!(w.result(&alpha_due[40]).await, "NULL");
+
+    w.advance_secs(TICK_SECS);
+    let run4 = w.scrub().await;
+    assert_eq!(
+        (
+            run4.ended,
+            &run4.incident,
+            run4.checked,
+            run4.ok,
+            run4.repaired
+        ),
+        (ScrubEnd::Quota, &None, 24, 23, 1),
+        "{run4:?}"
+    );
+    assert_eq!(w.safety_state(b1).await, "held");
+    assert_eq!(w.result(b1).await, "repairing");
+    assert_eq!(w.loss_at(b1, "beta").await, None);
+    assert_eq!(w.safety_state(b_early).await, "released");
+    assert_eq!(w.loss_at(b_early, "beta").await, Some(t0));
+    assert_eq!(w.results(&beta_due[20..43]).await, ["ok"; 23]);
+    assert_eq!(w.result(&beta_due[43]).await, "NULL");
+}
