@@ -558,6 +558,10 @@ jobs:
         run: cargo nextest run --locked -p velmora-bridge --features pg-test-record --lib --no-tests=fail -E 'test(pg_manifest_tests)'
       - if: matrix.shard == 1
         run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
+      # test_pg_inventory.py has a test of velmora-bridge write its records.
+      - name: Test the ops scripts
+        if: matrix.shard == 1
+        run: python3 -I workers/s3-bridge/tools/run_tests.py workers/s3-bridge/ops
       - if: matrix.shard == 1
         run: cargo clippy --locked -p velmora-s3-proto -p velmora-bridge --all-targets --features velmora-bridge/testkit -- -D warnings
 
@@ -595,6 +599,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *restore-nextest
+      - *install-nextest
       - name: Check D1 baseline migration coverage
         run: workers/s3-bridge/ops/pg-migrate.sh --check-migrations
       - name: Install Rust stable
@@ -616,7 +622,7 @@ jobs:
           targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
           echo "$targets"
           read -ra targets <<< "$targets"
-          cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast -- --test-threads=4
+          cargo nextest run --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast --no-tests=fail
       - name: List the SQL this shard ran, each statement once
         if: ${{ !cancelled() }}
         run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/shard-$SHARD.jsonl"
@@ -848,13 +854,11 @@ jobs:
           path: ${{ runner.temp }}/size.json
           if-no-files-found: error
           retention-days: 90
-      - name: Test the tools and ops scripts
+      - name: Test the tools and the canary's sample check
         working-directory: workers/s3-bridge
         run: |
-          set -euo pipefail
-          for dir in tools ops ops/canary; do
-            python3 -I tools/run_tests.py "$dir"
-          done
+          python3 -I tools/run_tests.py tools
+          python3 -I tools/run_tests.py ops/canary
       - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
 
   worker-e2e:

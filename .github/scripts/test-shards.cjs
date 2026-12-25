@@ -5,10 +5,11 @@ const { execFileSync } = require("node:child_process");
 // Seconds a test file adds to its job, compile and run, from CI runs of 2026-12-23 and 24.
 // They only balance the shards: a file with no entry, or a wrong one, still runs in one shard.
 const native = {
-  scrub: 150, recovery: 90, hot_tier: 64, sliced_parts: 45, recovery_copy: 45,
-  recovery_segment_boundary: 42, delete_objects_batch: 37, conditional_writes: 33, intent_sweep: 31,
-  slice: 25, sliced_put: 24, gate_permits: 16, gc_orphans: 14, recovery_segmented: 13,
-  nntp_verify_light: 13, jobs: 12, nntp_release_invariant: 12, rs_parity: 11, service_get: 11,
+  // Measured again on 2026-12-25.
+  recovery_copy: 44, scrub: 42, recovery: 30, sliced_put: 23, sliced_parts: 20, slice: 16, intent_sweep: 14,
+  conditional_writes: 13, hot_tier: 12, service_get: 12, gate_permits: 10, delete_objects_batch: 9,
+  admin: 8, gc_orphans: 8, interruption_494: 8, jobs: 8, multipart: 8, nntp_verify_light: 8, sql_outbox: 8,
+  nntp_parity_read: 7, recovery_segmented: 7, rs_parity: 7, nntp_post_parallel: 6, recovery_segment_boundary: 6,
 };
 const postgres = {
   scrub: 365, pg_transport_diff: 330, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
