@@ -37,8 +37,10 @@ pub fn require(cond: bool, msg: &str) -> Result<(), Failure> {
     }
 }
 
+/// pg_catalog.py `safe_int`: the integers pg_inventory.py accepts from the catalogue and the files.
+#[inline]
 pub fn is_safe_int(v: i64) -> bool {
-    (0..=SAFE_INT).contains(&v)
+    (-SAFE_INT..=SAFE_INT).contains(&v)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

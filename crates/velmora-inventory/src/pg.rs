@@ -1,9 +1,9 @@
 use crate::parse::{feed_check_buf, packed_check};
 use crate::pg_wire::{PgWireConn, WireError};
 use crate::types::{
-    fail, require, BucketAttrs, BucketRef, CatalogueData, CleanupInfo, DigestBlob, Failure,
-    FloorAttrs, GenerationMeta, GrantAttrs, KeyAttrs, OpenUpload, PgPlan, PieceAttrs, PieceContent,
-    PlacementAttrs, RevocationAttrs, VersionAttrs, WriteIntent, WRAPPED,
+    fail, is_safe_int, require, BucketAttrs, BucketRef, CatalogueData, CleanupInfo, DigestBlob,
+    Failure, FloorAttrs, GenerationMeta, GrantAttrs, KeyAttrs, OpenUpload, PgPlan, PieceAttrs,
+    PieceContent, PlacementAttrs, RevocationAttrs, VersionAttrs, WriteIntent, WRAPPED,
 };
 use futures_util::StreamExt;
 use native_tls::{Certificate, Protocol, TlsConnector};
@@ -165,6 +165,14 @@ pub fn pg_settings(path: &Path, role: &str) -> Result<PgConfig, Failure> {
                 || matches!(host, "localhost" | "127.0.0.1" | "::1")
                 || sslmode.as_deref() == Some("verify-full")),
         "one Postgres host required; remote connections require verify-full TLS",
+    )?;
+    // libpq checks these on a socket too, where it then ignores them. `system` needs verify-full.
+    require(
+        matches!(
+            sslmode.as_deref(),
+            None | Some("disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full")
+        ) && values.get("PGSSLROOTCERT") != Some(&"system"),
+        "the native reader leaves this PGSSLMODE or PGSSLROOTCERT to psql",
     )?;
     // psql trusts only its root file and honours the revocation list beside it. This reader takes
     // the root file it is given and no list, so it leaves the other two cases to psql.
@@ -1207,9 +1215,13 @@ impl<'a> BinCursor<'a> {
                 if b.len() != 8 {
                     return Err(fail("catalogue read failed (bad int8 width)"));
                 }
-                Ok(Some(i64::from_be_bytes([
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                ])))
+                let v = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                // Every integer column passes here, so none skips the rule of pg_inventory.py.
+                require(
+                    is_safe_int(v),
+                    "catalogue read failed (integer out of range)",
+                )?;
+                Ok(Some(v))
             }
         }
     }

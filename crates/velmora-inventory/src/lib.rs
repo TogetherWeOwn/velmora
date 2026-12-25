@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::ser::{PrettyFormatter, Serializer};
 use std::fs::File;
 use std::io::{self, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -133,7 +134,7 @@ fn read_header_line_regular(path: &Path, label: &str) -> Result<Option<(Vec<u8>,
             return Ok(Some((Vec::new(), size)));
         }
         scanned += n;
-        if read_first_nonempty_line(&line).is_some() {
+        if read_first_nonempty_line(&line)?.is_some() {
             return Ok(Some((line, size)));
         }
         if scanned > 64 * 1024 {
@@ -189,10 +190,10 @@ fn check_headers_prefix(args: &CliArgs) -> Result<bool, Failure> {
     let Some((r_pre, r_sz)) = read_header_line_regular(&args.records, "records")? else {
         return Ok(false);
     };
-    let l_line = read_first_nonempty_line(&l_pre)
+    let l_line = read_first_nonempty_line(&l_pre)?
         .ok_or_else(|| fail("ledger is empty or has no closing count row"))?;
     let (_, cutoff) = parse_header_line(l_line, &[FORMAT], "ledger")?;
-    let r_line = read_first_nonempty_line(&r_pre)
+    let r_line = read_first_nonempty_line(&r_pre)?
         .ok_or_else(|| fail("records listing is empty or has no closing count row"))?;
     let (_, r_cutoff) =
         parse_header_line(r_line, &[RECORDS_FORMAT_1, RECORDS_FORMAT_2], "records")?;
@@ -200,7 +201,7 @@ fn check_headers_prefix(args: &CliArgs) -> Result<bool, Failure> {
         let Some((o_pre, _)) = read_header_line_regular(op, "off-site")? else {
             return Ok(l_sz + r_sz >= 512 * 1024);
         };
-        let o_line = read_first_nonempty_line(&o_pre)
+        let o_line = read_first_nonempty_line(&o_pre)?
             .ok_or_else(|| fail("off-site listing is empty or has no closing count row"))?;
         let (_, oc) = parse_header_line(o_line, &[OFFSITE_FORMAT], "off-site")?;
         oc
@@ -228,7 +229,23 @@ pub fn run_verify(args: &CliArgs) -> Result<(i32, String), Failure> {
     run_verify_inner(args, false)
 }
 
+/// Python's byte totals have no limit. A total past i64 is refused here: wrapped, it could look right.
 fn run_verify_inner(args: &CliArgs, leak_on_ok: bool) -> Result<(i32, String), Failure> {
+    let run = catch_unwind(AssertUnwindSafe(|| compare_all(args, leak_on_ok)));
+    run.unwrap_or_else(|panic| {
+        let text = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+        // The wording of rustc for the overflow checks that Cargo.toml turns on for this crate.
+        if text.is_some_and(|t| t.ends_with(" with overflow")) {
+            return Err(fail("a total is past the native range"));
+        }
+        resume_unwind(panic)
+    })
+}
+
+fn compare_all(args: &CliArgs, leak_on_ok: bool) -> Result<(i32, String), Failure> {
     let pg_cfg = pg_settings(&args.pg_env, "kofra_ro")?;
     let use_parallel_pg = check_headers_prefix(args)?;
 

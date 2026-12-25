@@ -1,4 +1,4 @@
-use crate::types::{fail, is_safe_int, require, BlobSpan, Failure};
+use crate::types::{fail, is_safe_int, require, BlobSpan, Failure, SAFE_INT};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{alphabet, Engine};
 use sha2::{Digest, Sha256};
@@ -391,10 +391,11 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Python also takes a negative one. Refusing it here leaves such a file to Python.
     #[inline]
     pub fn parse_safe_int(&mut self) -> Result<i64, Failure> {
         let v = self.parse_i64()?;
-        require(is_safe_int(v), "integer out of range")?;
+        require(v >= 0 && is_safe_int(v), "integer out of range")?;
         Ok(v)
     }
 
@@ -402,7 +403,7 @@ impl<'a> Scanner<'a> {
     pub fn parse_uint(&mut self, bits: u32) -> Result<i64, Failure> {
         let v = self.parse_i64()?;
         let limit: i64 = if bits >= 53 {
-            SAFE_INT_LIMIT
+            SAFE_INT
         } else {
             (1i64 << bits) - 1
         };
@@ -610,8 +611,6 @@ impl<'a> Scanner<'a> {
         Ok(&self.bytes[start..self.pos])
     }
 }
-
-const SAFE_INT_LIMIT: i64 = (1i64 << 53) - 1;
 
 #[inline]
 pub fn mark_field(seen: &mut u32, bit: u32) -> Result<(), Failure> {

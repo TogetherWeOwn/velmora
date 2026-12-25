@@ -15,45 +15,38 @@ use std::collections::BTreeMap;
 /// The most rows to reserve for on a closing row's word: its counts are checked only afterwards.
 const ROWS_HINT: usize = 1 << 20;
 
-#[inline]
-fn trim_ws(line: &[u8]) -> &[u8] {
-    let mut s = line;
-    while let Some(&b) = s.first() {
-        if b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
+/// The JSON of one line, `raw` being what stands between two newlines.
+///
+/// Python's text mode ends a line at any carriage return, and `json.loads` takes only spaces and tabs
+/// around the value. So a lone carriage return is refused, and any other white space stays.
+fn json_line(raw: &[u8]) -> Result<&[u8], Failure> {
+    let mut line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    require(
+        memchr::memchr(b'\r', line).is_none(),
+        "a carriage return without a newline",
+    )?;
+    while let [b' ' | b'\t', rest @ ..] = line {
+        line = rest;
     }
-    while let Some(&b) = s.last() {
-        if b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
+    while let [rest @ .., b' ' | b'\t'] = line {
+        line = rest;
     }
-    if s.is_ascii() {
-        return s;
-    }
-    match std::str::from_utf8(s) {
-        Ok(text) => text.trim().as_bytes(),
-        Err(_) => s,
-    }
+    Ok(line)
 }
 
-pub fn read_first_nonempty_line(data: &[u8]) -> Option<&[u8]> {
+pub fn read_first_nonempty_line(data: &[u8]) -> Result<Option<&[u8]>, Failure> {
     let mut start = 0;
     while start < data.len() {
         let end = memchr::memchr(b'\n', &data[start..])
             .map(|i| start + i)
             .unwrap_or(data.len());
-        let line = trim_ws(&data[start..end]);
+        let line = json_line(&data[start..end])?;
         if !line.is_empty() {
-            return Some(line);
+            return Ok(Some(line));
         }
         start = end + 1;
     }
-    None
+    Ok(None)
 }
 
 // Split data into (first_line, body_slice, last_line) in O(line_len) without scanning the middle.
@@ -68,7 +61,7 @@ fn split_header_body_footer(data: &[u8]) -> Result<HeaderBodyFooter<'_>, Failure
         let end = memchr::memchr(b'\n', &data[start..])
             .map(|i| start + i)
             .unwrap_or(data.len());
-        let line = trim_ws(&data[start..end]);
+        let line = json_line(&data[start..end])?;
         start = if end < data.len() {
             end + 1
         } else {
@@ -86,7 +79,7 @@ fn split_header_body_footer(data: &[u8]) -> Result<HeaderBodyFooter<'_>, Failure
         let line_start = memchr::memrchr(b'\n', &data[start..tail_end])
             .map(|i| start + i + 1)
             .unwrap_or(start);
-        let line = trim_ws(&data[line_start..tail_end]);
+        let line = json_line(&data[line_start..tail_end])?;
         let next_end = if line_start > start {
             line_start - 1
         } else {
@@ -798,7 +791,7 @@ pub fn read_ledger<'a>(data: &'a [u8]) -> Result<(CoreFacts<'a>, i64), Failure> 
             let nl = memchr::memchr(b'\n', &chunk[start..])
                 .map(|i| start + i)
                 .unwrap_or(chunk.len());
-            let line = trim_ws(&chunk[start..nl]);
+            let line = json_line(&chunk[start..nl])?;
             if !line.is_empty() {
                 parse_ledger_line_into(line, &mut local)?;
             }
@@ -1452,6 +1445,10 @@ fn parse_generation_body<'a>(
             )?;
             next_seq += entry.count;
             next_offset += entry.plain_size;
+            require(
+                next_seq < 1 << 32,
+                "format 2 head extent count overflows u32",
+            )?;
         }
         require(
             next_offset == gen.size,
@@ -1638,20 +1635,12 @@ fn parse_plan_body<'a>(
         }
         b"packed" => {
             mark_field(&mut seen, 4)?;
-            if s.peek() == Some(b'n') {
-                s.parse_null()?;
-            } else {
-                packed_raw = Some(s.parse_b64_vec("plan packed")?);
-            }
+            packed_raw = Some(s.parse_b64_vec("plan packed")?);
             Ok(())
         }
         b"parity" => {
             mark_field(&mut seen, 5)?;
-            if s.peek() == Some(b'n') {
-                s.parse_null()?;
-            } else {
-                parity_raw = Some(s.parse_b64_vec("plan parity")?);
-            }
+            parity_raw = Some(s.parse_b64_vec("plan parity")?);
             Ok(())
         }
         _ => Err(fail("plan record fields are incomplete or unknown")),
@@ -1677,7 +1666,8 @@ fn parse_plan_body<'a>(
 
     let (packed, own_matches) = match packed_raw {
         None => (DigestBlob::Absent, true),
-        Some(ref bytes) if bytes.is_empty() => (DigestBlob::EmptyBytes, true),
+        // Python counts an empty form as one that fails its own check too.
+        Some(ref bytes) if bytes.is_empty() => (DigestBlob::EmptyBytes, false),
         Some(ref bytes) => {
             let own = packed_check(bytes);
             let ok = own.is_none_or(|c| c == check);
@@ -2343,7 +2333,7 @@ pub fn read_records<'a>(data: &'a [u8]) -> Result<(RecordsData<'a>, i64), Failur
             let nl = memchr::memchr(b'\n', &chunk[start..])
                 .map(|i| start + i)
                 .unwrap_or(chunk.len());
-            let line = trim_ws(&chunk[start..nl]);
+            let line = json_line(&chunk[start..nl])?;
             start = nl + 1;
             if !line.is_empty() {
                 parse_record_line_into(
@@ -2539,7 +2529,7 @@ pub fn read_offsite<'a>(data: &'a [u8]) -> Result<(FxHashSet<Str<'a>>, i64), Fai
         let nl = memchr::memchr(b'\n', &body[start..])
             .map(|i| start + i)
             .unwrap_or(body.len());
-        let line = trim_ws(&body[start..nl]);
+        let line = json_line(&body[start..nl])?;
         start = nl + 1;
         if line.is_empty() {
             continue;

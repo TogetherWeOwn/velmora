@@ -10,14 +10,18 @@ tools/test_pg_migrate.py.
 
 import base64
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import copy
 import functools
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -35,6 +39,9 @@ from pg_catalog import Failure
 T0 = 1_765_000_000_000
 DAY = 86_400_000
 TOOL = OPS / "pg_inventory.py"
+# Integers the snapshot only hashes, sorts by or tests: Python never sees them. The engine refuses
+# one past the range of safe_int as in any column, and Python then does the comparison.
+PYTHON_TAKES_ANY = {("articles", "idx"), ("articles", "cipher_offset"), ("articles", "cipher_len")}
 
 
 def fixture_env(path):
@@ -1271,11 +1278,15 @@ class Catalogue(unittest.TestCase):
         missing.chmod(0o600)
         self.assertEqual(self.run_tool(env=missing, refused=True), (1, None))
 
-    def test_the_native_engine_agrees_with_python(self):
+    def engine(self):
         """The built engine itself, without the launcher that would hide a refusal behind Python."""
         engine = native_inventory.find_engine()
         if engine is None:
             self.skipTest("velmora-inventory is not built")
+        return engine
+
+    def test_the_native_engine_agrees_with_python(self):
+        engine = self.engine()
         ledger, listing = self.tmp / "ledger.jsonl", self.tmp / "records.jsonl"
         args = ["--pg-env", str(self.tmp / "kofra_ro.env"), "--ledger", str(ledger), "--records", str(listing)]
 
@@ -1301,6 +1312,196 @@ class Catalogue(unittest.TestCase):
         # A row that names nothing: the closing counts differ, so nothing is compared.
         psql(f'SET session_replication_role = replica; DELETE FROM "{self.schema}".access_keys;')
         self.assertEqual(both(), 1)
+
+    def with_every_record_form(self):
+        """The scenario with a packed plan and a format-2 head too. The snapshot still confirms it."""
+        plan = next(name for name in self.world.records if "art/" in name)
+        self.packed = plan.rpartition("/")[2]
+        packed, parity = b"\x01" + bytes(24) + bytes.fromhex(self.world.plans[self.packed]["check"]), b"parity"
+        self.world.records[plan].update(packed=b64(packed), parity=b64(parity))
+        self.owner_sql(f"UPDATE extents SET plan = {lit(packed)}, parity = {lit(parity)}, article_count = 1, "
+                       f"posted_at = {T0} WHERE id = {lit(self.packed)};")
+        name, record = next((n, r) for n, r in self.world.records.items() if len(r.get("extents") or ()) == 3)
+        entries, offset = [], 0
+        for index, extents in enumerate((record["extents"][:2], record["extents"][2:])):
+            sealed, size = secrets.token_bytes(40), sum(e["plain_size"] for e in extents)
+            entries.append(dict(seq=extents[0]["seq"], count=len(extents), plain_offset=offset, plain_size=size,
+                                sha256=b64(hashlib.sha256(sealed).digest())))
+            offset += size
+            self.world.segments[f"m/seg/s_1/{index:05}"] = dict(
+                sealed=b64(sealed), record=dict(v=2, set="s_1", index=index, extents=extents))
+        self.world.records[name] = dict(v=2, bucket=record["bucket"], generation=record["generation"], set="s_1",
+                                        segments=entries)
+
+    def test_every_integer_the_engine_reads_at_its_limits(self):
+        """Each integer column of the engine's own queries, in one row, at and past the range of safe_int.
+
+        Python alone, the launcher and the engine by itself read the same rows. The engine runs twice:
+        a listing past 512 KiB and an extents table past 2 MiB make it read over several connections."""
+        engine, limit = self.engine(), 2**53 - 1
+        self.with_every_record_form()
+        source = (OPS.parents[2] / "crates/velmora-inventory/src/pg.rs").read_text()
+        columns = []
+        for query in re.findall(r'const Q_\w+: &str =\s*"(.*?)";', source, re.DOTALL):
+            table = re.search(r"\bFROM (\w+)", query).group(1)
+            columns += [(table, name) for name in re.findall(
+                r"(\w+)(?:::bigint|(?: <> 0| = 1| IS NOT NULL)\)::boolean)", query)]
+        self.assertGreaterEqual(set(columns), {("generations", "retired_at"), ("extents", "article_count"),
+                                               ("articles", "idx"), ("buckets", "disposable")})
+        # A row where the column counts: a wrong retired_at here is the only fault, and changes no finding.
+        rows = {"extents": f"id = {lit(self.packed)}", "articles": f"extent_id = {lit(self.packed)}",
+                "mgmt_keys": "revoked_at_ms IS NOT NULL", "generations": "retired_at IS NOT NULL AND deleted_by IS NULL"}
+        admin = f'SET search_path TO "{self.schema}"; SET session_replication_role = replica;\n'
+        psql(admin + "ALTER TABLE extents SET (autovacuum_enabled = off); DO $$ BEGIN FOR i IN 1..600 LOOP "
+             "UPDATE extents SET key_mode = key_mode; UPDATE articles SET idx = idx; END LOOP; END $$;")
+        self.assertGreater(int(self.owner_sql("SELECT pg_relation_size('extents') / 8192")), 256)
+        ledger, small, large = (self.tmp / name for name in ("ledger.jsonl", "records.jsonl", "large.jsonl"))
+        ledger.write_text("\n".join(self.world.ledger_lines()) + "\n")
+        small.write_text("\n".join(self.world.record_lines()) + "\n")
+        large.write_text(small.read_text() + " " * 2**19 + "\n")
+
+        def runs():
+            """(exit, stdout, stderr) of Python, the launcher and the engine over one and several connections."""
+            tool, args = [sys.executable, str(TOOL)], ["--pg-env", str(self.tmp / "kofra_ro.env"), "--ledger", str(ledger)]
+            started = [subprocess.Popen(
+                [*command, *args, "--records", str(listing)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**os.environ, "VELMORA_INVENTORY_BIN": engine, "VELMORA_INVENTORY_ENGINE": chosen})
+                for command, listing, chosen in ((tool, small, "python"), (tool, small, ""), ([engine], small, ""),
+                                                 ([engine], large, ""))]
+            out = [run.communicate() for run in started]
+            return [(run.returncode, *text) for run, text in zip(started, out)]
+
+        def check():
+            python, launcher, *alone = runs()
+            self.assertEqual(launcher, python)
+            for native in alone:
+                self.assertEqual(native[:2], python[:2], native[2])
+            return python[0]
+
+        self.assertEqual(check(), 0)
+        for table, column in columns:
+            at, before = psql(f"{admin}SELECT ctid, {column} FROM {table} WHERE {rows.get(table, 'true')} "
+                              "LIMIT 1;").strip().split("|")
+            for value in (limit, -limit, limit + 1, -limit - 1, 2**63 - 1, -2**63, before or "NULL"):
+                at = psql(f"{admin}UPDATE {table} SET {column} = {value} WHERE ctid = '{at}' RETURNING ctid;").strip()
+                if value == (before or "NULL"):
+                    break
+                with self.subTest(f"{table}.{column}", value=value):
+                    if abs(value) > limit and (table, column) in PYTHON_TAKES_ANY:
+                        python, launcher, *alone = runs()
+                        self.assertEqual(launcher, python)
+                        self.assertEqual([native[0] for native in alone], [1, 1])
+                    else:
+                        check()
+        self.assertEqual(check(), 0)
+
+    def test_the_engine_refuses_every_file_python_refuses(self):
+        """Each field of each kind of row gone, given twice or holding another value, and each odd white space.
+
+        The engine by itself either gives Python's exit and report or refuses, and then Python decides."""
+        engine = self.engine()
+        self.with_every_record_form()
+        env, tmp = self.tmp / "kofra_ro.env", self.tmp / "files"
+        tmp.mkdir()
+        files = {"ledger": self.world.ledger_lines(), "records": self.world.record_lines(),
+                 "offsite": self.world.offsite_lines([*self.world.records, *self.world.segments])}
+        odd = (None, True, 0, -1, 2, 1.0, "", "x", 1 << 8, 1 << 32, 2**53 - 1, 2**53, -2**53, 10**400, [], {})
+
+        def paths(value, path=()):
+            for key in value if isinstance(value, dict) else range(min(len(value), 2)) if isinstance(value, list) else ():
+                yield (*path, key)
+                yield from paths(value[key], (*path, key))
+
+        def changed(line):
+            row = json.loads(line)
+            for path in paths(row):
+                for value in odd:
+                    copied = copy.deepcopy(row)
+                    functools.reduce(lambda v, k: v[k], path[:-1], copied)[path[-1]] = value
+                    yield json.dumps(copied)
+                copied = copy.deepcopy(row)
+                holder = functools.reduce(lambda v, k: v[k], path[:-1], copied)
+                value = json.dumps(holder.pop(path[-1]))
+                yield json.dumps(copied)
+                if isinstance(path[-1], str):
+                    holder["@"] = 0
+                    yield json.dumps(copied)
+                    yield json.dumps(copied).replace('"@": 0', f'{json.dumps(path[-1])}: {value}, ' * 2 + '"at": 0')
+                    yield json.dumps(copied).replace('"@": 0', ", ".join([f'{json.dumps(path[-1])}: {value}'] * 2))
+            for space in "\r\x0b\x0c\x1c\x85\xa0\u2028\u3000\ufeff\0":
+                yield from (space + line, line + space, line + "\n" + space, line.replace(": ", ":" + space, 1))
+
+        cases, kinds = [], set()
+        for name, lines in files.items():
+            for at, line in enumerate(lines):
+                row = json.loads(line)
+                record = row.get("record", {})
+                kind = (name, row.get("kind"), *sorted(row), *sorted(record), bool(record.get("extents")))
+                if kind not in kinds:
+                    kinds.add(kind)
+                    cases += [(name, at, text) for text in changed(line)]
+        # Two that take more than one value: a head whose piece counts pass u32, and sizes whose sum passes i64.
+        at, head = next((i, json.loads(x)) for i, x in enumerate(files["records"]) if '"segments"' in x)
+        first, second = head["record"]["segments"]
+        first["count"] = second["seq"] = 2**32 - 1
+        cases.append(("records", at, json.dumps(head)))
+        records, segments = dict(self.world.records), copy.deepcopy(self.world.segments)
+        segment = segments["m/seg/s_1/00000"]["record"]
+        segment["extents"] = [{**segment["extents"][0], "plain_size": 2**53 - 1}] * 1025
+        del records[head["name"]]
+        cases.append(("records", slice(None), "\n".join(self.world.record_lines(records, segments=segments))))
+
+        def args(folder):
+            return ["--pg-env", str(env), *(x for name in files for x in (f"--{name}", str(folder / name)))]
+
+        def native(number):
+            name, at, text = cases[number]
+            folder = tmp / str(number)
+            folder.mkdir()
+            for other, lines in files.items():
+                if other == name:
+                    lines = list(lines)
+                    lines[at] = [text] if isinstance(at, slice) else text
+                (folder / other).write_text("\n".join(lines) + "\n", newline="")
+            run = subprocess.run([engine, *args(folder)], capture_output=True, text=True, check=False)
+            return run.returncode, run.stdout
+
+        facts = pg_inventory.read_catalogue(env)
+
+        def python(folder):
+            out = io.StringIO()
+            with (unittest.mock.patch.object(sys, "argv", ["pg_inventory", *args(folder)]),
+                  unittest.mock.patch.object(pg_inventory, "read_catalogue", lambda _: facts),
+                  contextlib.redirect_stdout(out)):
+                try:
+                    return pg_inventory.main(), out.getvalue()
+                except Exception:  # As diagnostic_main: exit 1, and no report.
+                    return 1, ""
+
+        refused, other = 0, []
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            for number, got in enumerate(pool.map(native, range(len(cases)))):
+                want = python(tmp / str(number))
+                shutil.rmtree(tmp / str(number))
+                refused += want[0] == 1
+                if got not in (want, (1, "")):
+                    other.append((f"engine {got[0]}, Python {want[0]}", cases[number]))
+        self.assertGreater(refused, len(cases) // 2)
+        self.assertEqual(other[:9], [], f"{len(other)} of {len(cases)}")
+
+    def test_the_engine_refuses_a_connection_file_psql_refuses(self):
+        engine = self.engine()
+        self.run_tool()  # Writes the inputs.
+        args = ["--ledger", str(self.tmp / "ledger.jsonl"), "--records", str(self.tmp / "records.jsonl")]
+        for code, changes in ((0, {}), (0, {"PGSSLMODE": "prefer"}), (1, {"PGSSLMODE": "none"}), (1, {"PGSSLMODE": ""}),
+                              (1, {"PGSSLMODE": "prefer", "PGSSLROOTCERT": "system"}), (1, {"PGPORT": "0"}),
+                              (1, {"PGCONNECT_TIMEOUT": "2s"})):
+            with self.subTest(changes):
+                env = str(self.connection("changed.env", **changes))
+                for command, chosen in (([sys.executable, str(TOOL)], "python"), ([engine], "")):
+                    run = subprocess.run([*command, "--pg-env", env, *args], capture_output=True, text=True, check=False,
+                                         env={**os.environ, "VELMORA_INVENTORY_ENGINE": chosen})
+                    self.assertEqual(run.returncode, code, run.stderr)
 
     def connection(self, name, **changes):
         """The kofra_ro connection file with other values."""
