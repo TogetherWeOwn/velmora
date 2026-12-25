@@ -34,12 +34,17 @@ const WAIT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Gate {
     shut: Cell<bool>,
+    skip: Cell<u32>,
     waiting: Cell<u32>,
     moved: Notify,
 }
 
 impl Gate {
     async fn pass(&self) {
+        if self.shut.get() && self.skip.get() > 0 {
+            self.skip.set(self.skip.get() - 1);
+            return;
+        }
         while self.shut.get() {
             self.waiting.set(self.waiting.get() + 1);
             self.moved.notified().await;
@@ -1312,5 +1317,66 @@ mod postgres {
             );
         })
         .await;
+    }
+}
+
+// ---- rehearsal probe: conditional deletes (#589) against the write fence (#598) ----
+/// kind 0 = DeleteObject with If-Match, 1 = DeleteObjects with an ETag, 2 = DeleteObjects without.
+async fn probe(kind: usize, passes: u32, fenced: bool) -> Option<(u16, Vec<String>, bool)> {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let etag = rig.put(&signer, BUCKET, "doc", DOC).await.expect(200).header("etag").unwrap().to_owned();
+    let old = deploy(&rig, Maintenance::Off);
+    let quoted = etag.replace('"', "&quot;");
+    let whole = format!("/{BUCKET}");
+    let req = match kind {
+        0 => signer.sign(rig.now(), Method::Delete, &path(BUCKET, "doc"), &[], &[("if-match", &etag)], Vec::new()),
+        1 => old.sign(&signer, Method::Post, &whole, &[("delete", "")],
+            format!("<Delete><Object><Key>doc</Key><ETag>{quoted}</ETag></Object></Delete>").as_bytes()),
+        _ => old.sign(&signer, Method::Post, &whole, &[("delete", "")], b"<Delete><Object><Key>doc</Key></Object></Delete>"),
+    };
+    old.gate.skip.set(passes);
+    old.gate.shut.set(true);
+    let held = old.start(req);
+    let reached = within(async {
+        loop {
+            if old.gate.waiting.get() > 0 { return true; }
+            if held.is_finished() { return false; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await;
+    if !reached { old.gate.open(); return None; }
+    let stopped = deploy(&rig, Maintenance::Restore);
+    let fence = if fenced { Some(stopped.raise().await) } else { None };
+    let before = seen(&rig);
+    old.gate.open();
+    let answer = within(held).await.unwrap();
+    let same = seen(&rig) == before;
+    if let Some(fence) = fence {
+        assert_eq!(stopped.fence().await, Some(fence));
+        stopped.lift(fence).await.expect(200);
+        assert_eq!(seen(&rig) == before, same);
+        let open = deploy(&rig, Maintenance::Off);
+        assert_eq!(open.get(&signer, "doc").await.expect(200).body, DOC);
+    }
+    Some((answer.status, answer.values("Code"), same))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rehearsal_conditional_deletes_under_the_fence() {
+    for kind in 0..3 {
+        for fenced in [false, true] {
+            let mut stops = 0;
+            for passes in 0.. {
+                let Some((status, codes, same)) = local(probe(kind, passes, fenced)).await else { break };
+                stops += 1;
+                println!("PROBE kind {kind} fenced {fenced} after {passes} writes: {status} {codes:?} unchanged={same}");
+                assert_eq!(same, fenced, "kind {kind} fenced {fenced} passes {passes}: {status} {codes:?}");
+                if fenced {
+                    assert!(status == 503 || !codes.is_empty(), "kind {kind} passes {passes}: {status} {codes:?}");
+                }
+            }
+            assert!(stops > 1, "kind {kind}: {stops}");
+        }
     }
 }
