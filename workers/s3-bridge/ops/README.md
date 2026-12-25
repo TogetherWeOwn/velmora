@@ -3825,10 +3825,57 @@ a drill costs customers nothing and has no fail-back step.
 
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
-and credential file the moment it exists. The run deletes all of them
-at its end and reads back that each is gone; after an interrupted run,
+and credential file the moment it exists. The run deletes them at its
+end, except what it cannot show to be its own (below), and reads back
+that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
+
+A Hyperdrive config or queue is the run's only when Cloudflare answered
+its create with one clear success and an id (`answered` in `state.json`).
+Teardown deletes by that id alone, then checks that the same id is gone.
+It never searches for such a resource by name, and neither touches nor
+reports another one of the same name.
+
+After any other answer, or none, the resource may still exist, also
+while no listing shows it. The drill does not send that create again,
+because a second one could make a duplicate: the run stops and tears
+down the rest. An answer with a repeated field is not clear. One kind of
+answer closes the record: the API's own well-formed report of a failure
+with status 400, 401, 403 or 422. The drill assumes that nothing was
+made then; this was not checked with Cloudflare. If it is wrong, the
+resource stays behind and teardown does not report it.
+
+Nothing in a listing shows who made a resource. Another owner's can have
+the same name, settings and time, and can be listed when the run's own
+is not. So after a create without a clear answer the run uses nothing of
+the name and teardown deletes nothing of it. Each time, teardown looks
+once for the name, reports the ids, exits with an error and leaves the
+record open, whatever it finds. In `state.json`, `kept` holds every id
+seen under the name so far and `listed` those of the last lookup saved
+there, or null when that lookup was recorded as failed. An interrupted
+lookup is not saved, so `listed` can still show an earlier one. They are
+leads for a person: an id in `kept` may be gone, and neither shows whose
+it is. A lookup reads every page (40 at most) but shows one moment, so a
+missing name does not show that nothing was made or that it is gone. A
+listing that cannot be read to its end counts as a failed lookup.
+
+A record of an older version (no `answered`) is treated the same, and
+the id it holds is in `kept` too: that version could take over another
+owner's resource.
+
+A run can therefore leave one Hyperdrive config or one queue behind, the
+one whose create ended it. A run of an older version can have several
+open records, up to every config and queue it made. A person reconciles
+each one: look for its name and its `kept` ids in the Cloudflare
+account, find out from everyone who uses the account whose they are, and
+delete what is the drill's. Teardown does not learn of this and keeps
+failing.
+
+Keep the `--work` directory until both are true: every open record is
+reconciled and nothing else is left to tear down, and the replay's
+findings (below) are resolved. `state.json` and `replay-evidence.jsonl`
+hold the only record of them.
 
 The replay's findings stay in `replay-evidence.jsonl`: each id an answer
 lists, once, synced before the call counts as progress. The file is mode
@@ -3852,7 +3899,8 @@ stays unresolved with its reason; `state.json` holds the counts
 (`replay_links`). Linking is optional: if it fails, `replay_links`
 says why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
-once the findings are dealt with.
+only once the findings are resolved and every open record in
+`state.json` is reconciled (above).
 
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
