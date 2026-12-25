@@ -319,7 +319,16 @@ pub(super) async fn transaction(
     };
     match write_tx {
         WriteTx::Pipeline => {
-            pipelined(client, lock, lock_timeout, prepared, collect_rows, record, end).await
+            pipelined(
+                client,
+                lock,
+                lock_timeout,
+                prepared,
+                collect_rows,
+                record,
+                end,
+            )
+            .await
         }
         WriteTx::SingleSync => {
             match single_sync(

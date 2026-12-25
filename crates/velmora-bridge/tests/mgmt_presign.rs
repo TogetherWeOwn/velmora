@@ -702,7 +702,13 @@ async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
     use std::time::Duration;
 
     let mut rig = rig_with_selected(NoNntp, config_with_customer());
-    let Some(pg) = Rc::get_mut(&mut rig.bridge).unwrap().catalog.sql.inner.postgres_mut() else {
+    let Some(pg) = Rc::get_mut(&mut rig.bridge)
+        .unwrap()
+        .catalog
+        .sql
+        .inner
+        .postgres_mut()
+    else {
         return;
     };
     pg.disable_lock_timeout_for_test();
@@ -779,4 +785,35 @@ async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
         assert_eq!(internal_ids(&rig, &owner).await.len(), 1);
         redeem(&rig, &first).await.expect_error(404, "NoSuchKey");
     }
+}
+
+#[cfg(feature = "testkit-pg")]
+#[tokio::test]
+async fn first_presign_returns_503_when_w1_exceeds_lock_timeout() {
+    use std::time::{Duration, Instant};
+
+    let rig = rig_with_selected(NoNntp, config_with_customer());
+    let Some(pg) = rig.bridge.catalog.sql.inner.postgres() else {
+        return;
+    };
+    tenant(&rig, TENANT).await;
+    let bucket = rig.bucket_owned("downloads", true, TENANT).await;
+    let holder = pg.client().await.unwrap();
+    let key = pg.lock_key();
+    holder
+        .query_one("SELECT pg_advisory_lock($1)", &[&key])
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let refused = issue(&rig, TENANT, &bucket, "key").await.answer;
+    holder
+        .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+        .await
+        .unwrap();
+    assert_eq!(refused, gate::Answer::unavailable(gate::RETRY_AFTER_SECS));
+    assert!(
+        start.elapsed() >= Duration::from_millis(1900),
+        "lock_timeout is 2 s"
+    );
+    assert!(internal_ids(&rig, TENANT).await.is_empty());
 }

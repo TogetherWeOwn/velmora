@@ -42,7 +42,12 @@ pub fn single_sync_request_bytes(
         .map(|(sql, args)| Prepared::new(sql, args))
         .collect::<Result<Vec<_>>>()?;
     let lock = lock_key.map(Lock::Writer);
-    Ok(batch::single_sync_bytes(lock, LockTimeout::Default, &prepared, batch::COMMIT))
+    Ok(batch::single_sync_bytes(
+        lock,
+        LockTimeout::Default,
+        &prepared,
+        batch::COMMIT,
+    ))
 }
 
 /// Redact connection failures before they leave a runtime connector.
