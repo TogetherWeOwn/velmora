@@ -104,6 +104,29 @@ pub(super) async fn delete<S: Sql>(
     }
 }
 
+pub(super) async fn owe<S: Sql>(
+    c: &SqlCatalog<S>,
+    d: &GenerationDelete,
+    owed: &GenerationId,
+    next: &GenerationId,
+) -> Result<bool> {
+    required(c)?;
+    let at = |id: &GenerationId| vec![text(d.bucket.as_str()), text(&d.key), text(id.as_str())];
+    let of = |by: &GenerationId| [at(&d.generation), vec![text(by.as_str())]].concat();
+    let stmts = vec![
+        guard_no_replay(),
+        (GUARD_OWED, of(owed)),
+        (GUARD_DELETE_FLOOR, at(next)),
+        (DELETED_BY, of(next)),
+        (OWE_TOMBSTONE, at(next)),
+    ];
+    match c.sql.batch(stmts).await {
+        Ok(_) => Ok(true),
+        Err(BridgeError::GuardFailed) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn guard_copied(copy: &CompletedCopy) -> Stmt {
     (
         GUARD_COPIED,
@@ -161,6 +184,15 @@ const GUARD_GENERATION: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM objects \
          WHERE bucket_id = ?1 AND key = ?2 AND generation_id = ?3)";
 
+const GUARD_OWED: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
+       (SELECT 1 FROM objects WHERE bucket_id = ?1 AND key = ?2) OR NOT EXISTS \
+       (SELECT 1 FROM generations g JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key \
+         WHERE g.id = ?3 AND g.bucket_id = ?1 AND g.key = ?2 AND g.state = 'deleted' \
+           AND g.deleted_by = ?4 AND f.unpublished <> 0)";
+
+const DELETED_BY: &str = "UPDATE generations SET deleted_by = ?4 \
+     WHERE id = ?3 AND bucket_id = ?1 AND key = ?2 AND state = 'deleted'";
+
 const OWE_TOMBSTONE: &str =
     "INSERT INTO key_floors(bucket_id, key, floor_id, unpublished) VALUES (?1, ?2, ?3, 1) \
          ON CONFLICT(bucket_id, key) DO UPDATE SET \
@@ -174,5 +206,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (GUARD_COPIED, "TTT"),
         (GUARD_GENERATION, "TTT"),
         (OWE_TOMBSTONE, "TTT"),
+        (GUARD_OWED, "TTTT"),
+        (DELETED_BY, "TTTT"),
     ])
 }

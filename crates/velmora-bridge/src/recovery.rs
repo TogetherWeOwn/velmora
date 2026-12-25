@@ -8,7 +8,7 @@
 //! | Blob key | Record | Written |
 //! |---|---|---|
 //! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
-//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch; for a delete of one generation after it, before the answer |
+//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch; for a delete of one generation a [`HeldTombstone`] before it, and the tombstone after it |
 //! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST; a plan that replaces another, before its release |
 //! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
 //!
@@ -55,9 +55,10 @@
 //!
 //! - **Record before commit.** The catalogue publishes a generation
 //!   only against a [`Recorded`], and only [`write_generation`] makes
-//!   one, after the record is stored. A delete of one generation is the
-//!   exception ([`Catalog::delete_generation`]): its record comes after
-//!   the batch, so that a refused one has none.
+//!   one, after the record is stored. A delete of one generation stores
+//!   a record that deletes nothing ([`hold_tombstone`]). It is made a
+//!   tombstone after the batch, unless a replay came first and made it
+//!   void ([`decide_tombstone`]): then no late request can.
 //! - **No delete removes a record.** [`BlobStore::delete`] refuses every
 //!   key under `m/`, in the store adapter itself. The one way to remove
 //!   a record is [`discard_generation`], and it takes an
@@ -80,7 +81,8 @@ use crate::plan::StoredPlan;
 use crate::ports::{BlobMeta, BlobStore, Catalog, Kek};
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, Bucket, BucketId, ExtentId, ExtentRow,
-    ExtentState, GenerationId, GenerationRow, GenerationState, Result, SafetyState, UnixMs,
+    ExtentState, GenerationDelete, GenerationId, GenerationRow, GenerationState, Result,
+    SafetyState, UnixMs,
 };
 
 pub const RECORD_PREFIX: &str = "m/";
@@ -106,6 +108,9 @@ const SEGMENT_NAME: &str = "seg/";
 
 const RECORD_VERSION: u32 = 1;
 pub const SEGMENTED_VERSION: u32 = 2;
+/// A Worker that does not know it reports the record as unreadable and
+/// applies nothing.
+const HELD_VERSION: u32 = 2;
 /// Most segments one head names: a head with more is malformed, and a
 /// writer never makes one. Every reader has to get through all the
 /// segments of a head in one go (the recovery copy before it sends the
@@ -598,6 +603,27 @@ pub struct Tombstone {
     pub bucket_id: String,
     pub key: String,
     pub deleted_at: i64,
+}
+
+/// What is under the name of a tombstone while its delete is not decided:
+/// the delete of one generation stores it before its batch. It deletes
+/// nothing. One compare-and-swap ends it, as a [`Tombstone`] or `void`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTombstone {
+    pub v: u32,
+    pub id: String,
+    pub bucket_id: String,
+    pub key: String,
+    pub deleted_at: i64,
+    pub generation: String,
+    pub void: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TombstoneRecord {
+    Applies(Tombstone),
+    Held(HeldTombstone),
+    Void,
 }
 
 /// `m/rk/<access_key_id>`: the key was revoked. A catalogue export made
@@ -1289,6 +1315,78 @@ pub async fn write_tombstone<C: Catalog, B: BlobStore, K: Kek>(
     catalog.settle_floor(bucket, key, id).await
 }
 
+/// Stores `held` under the name of its tombstone. Its catalogue batch
+/// runs only after this returned `Ok`.
+pub async fn hold_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    layout: &Layout,
+    delete: &GenerationDelete,
+    id: &GenerationId,
+    now: UnixMs,
+) -> Result<()> {
+    let name = layout.tombstone_key(id);
+    let record = HeldTombstone {
+        v: HELD_VERSION,
+        id: id.as_str().to_owned(),
+        bucket_id: delete.bucket.as_str().to_owned(),
+        key: delete.key.clone(),
+        deleted_at: now.0,
+        generation: delete.generation.as_str().to_owned(),
+        void: false,
+    };
+    let bucket = &delete.bucket;
+    match store_record(safety, kek, &name, bucket, id.as_str(), &record, None).await? {
+        Some(_) => Ok(()),
+        None => Err(ERR_RECORD),
+    }
+}
+
+/// Ends a held tombstone: as one that `applies`, or void. Of all who try,
+/// the store lets one through and the others get its answer, so a late
+/// request cannot revive what a replay made void. `false`: it is void, or
+/// there is none. After an error it is not known: ask again.
+pub async fn decide_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    id: &GenerationId,
+    applies: bool,
+) -> Result<bool> {
+    for layout in Layout::all() {
+        let name = layout.tombstone_key(id);
+        let Some(seen) = safety.tag(&name).await? else {
+            continue;
+        };
+        let held = match read_tombstone_record(safety, kek, &name).await? {
+            Some(TombstoneRecord::Held(held)) => held,
+            Some(TombstoneRecord::Applies(_)) => return Ok(true),
+            Some(TombstoneRecord::Void) | None => return Ok(false),
+        };
+        let bucket = &BucketId::new(held.bucket_id.clone());
+        let (id, seen) = (id.as_str(), Some(seen.as_str()));
+        let stored = if applies {
+            let record = Tombstone {
+                v: RECORD_VERSION,
+                id: held.id,
+                bucket_id: held.bucket_id,
+                key: held.key,
+                deleted_at: held.deleted_at,
+            };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        } else {
+            let record = HeldTombstone { void: true, ..held };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        };
+        if stored.is_some() {
+            return Ok(applies);
+        }
+        // Somebody else ended it, and that is for good.
+        let ended = read_tombstone_record(safety, kek, &name).await?;
+        return Ok(matches!(ended, Some(TombstoneRecord::Applies(_))));
+    }
+    Ok(false)
+}
+
 pub struct NewTombstone<'a> {
     pub key: &'a str,
     pub id: GenerationId,
@@ -1519,6 +1617,36 @@ pub async fn read_tombstone<B: BlobStore, K: Kek>(
         Some(t) if !names(name, RecordKind::Tombstone, &t.id) => Err(ERR_RECORD),
         _ => Ok(record),
     }
+}
+
+pub async fn read_tombstone_record<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+) -> Result<Option<TombstoneRecord>> {
+    let Some(sealed) = safety.get(name, None).await? else {
+        return Ok(None);
+    };
+    let plain = open_manifest(kek, name, &sealed)?;
+    let record = match record_version(&plain) {
+        Some(RECORD_VERSION) => serde_json::from_slice(&plain).map(TombstoneRecord::Applies),
+        Some(HELD_VERSION) => serde_json::from_slice(&plain).map(TombstoneRecord::Held),
+        Some(_) => return Err(ERR_VERSION),
+        None => return Err(ERR_RECORD),
+    };
+    let record = record.map_err(|_| ERR_RECORD)?;
+    let id = match &record {
+        TombstoneRecord::Applies(t) => &t.id,
+        TombstoneRecord::Held(t) => &t.id,
+        TombstoneRecord::Void => return Err(ERR_RECORD),
+    };
+    if !names(name, RecordKind::Tombstone, id) {
+        return Err(ERR_RECORD);
+    }
+    Ok(Some(match record {
+        TombstoneRecord::Held(t) if t.void => TombstoneRecord::Void,
+        other => other,
+    }))
 }
 
 #[derive(Debug, Default)]

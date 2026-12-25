@@ -1534,8 +1534,12 @@ npx wrangler d1 execute <db> --remote --command \
 
 A delete of a `Generation` (DeleteObjects) that ended after its batch and
 before its tombstone was stored leaves the same mark. The object is
-deleted in the catalogue and not in the records. Settling the key as
-below stores a record above it.
+deleted in the catalogue, its record is only held, and a rebuild brings
+the object back. So its bytes stay while the key is marked:
+`GC_MODE=full` stops at any marked key, and `GC_MODE=disposable` passes
+over the extents of every deleted object of a marked key and looks at
+them again an hour later. The client's same request sent again ends
+this, and so does settling the key as below.
 
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
@@ -1794,8 +1798,16 @@ a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
 A key of DeleteObjects with a `Generation` has no such residual: it is
-answered `NotImplemented`, and its tombstone is stored only after its
-batch deleted the object.
+answered `NotImplemented`, and what it can leave is a held record.
+
+**Held records.** Under `m/del/` there are also records of version 2, from
+deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
+generation"). They delete nothing. A replay ends each one it meets, as a
+tombstone or as void, so it writes to the safety bucket. Do not replay
+with a Worker from before them: it lists them as `unreadable`, applies
+none and ends none, and a request that still runs could then store its
+tombstone after that replay. The default margin of one hour before the
+restore point covers every request that can still run.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are

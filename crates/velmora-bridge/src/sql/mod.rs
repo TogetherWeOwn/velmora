@@ -823,6 +823,14 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<bool> {
         generation_delete::delete(self, delete, before, now).await
     }
+    async fn owe_tombstone(
+        &self,
+        delete: &GenerationDelete,
+        owed: &GenerationId,
+        next: &GenerationId,
+    ) -> Result<bool> {
+        generation_delete::owe(self, delete, owed, next).await
+    }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>> {
         objects::key_heads(self, bucket, keys).await
     }

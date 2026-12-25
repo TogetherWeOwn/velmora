@@ -38,8 +38,8 @@ separate headers and not part of this.
 - A write that is refused leaves no published generation, no object
   row and no recovery record: a replay of the recovery records does not
   bring it back. A refused DeleteObject leaves no tombstone that deletes
-  anything, and a refused delete of a `Generation` leaves no tombstone
-  at all.
+  anything. A refused delete of a `Generation` leaves nothing, or, after a
+  race, a held record, which no replay applies.
 - A write whose condition does not hold when it is first looked at
   leaves nothing at all. One that loses its key during the request
   (a race) can leave the internal marker of the newest id of the key
@@ -171,7 +171,7 @@ Answers per key, the first that applies:
 | `DestinationChanged` | the object of that upload is not the current one at that bucket and key: it was replaced or deleted, or the upload is unknown, open, or of another bucket or key |
 | `NoSuchKey` | the source has no object |
 | `PreconditionFailed` | the source is another object by now |
-| `SlowDown`, `ServiceUnavailable`, `InternalError` | send the request again, see below |
+| `SlowDown`, `ServiceUnavailable`, `InternalError` | the outcome is not known: send the same request again, see below |
 
 For the whole request, with no key deleted:
 
@@ -186,19 +186,44 @@ For the whole request, with no key deleted:
   is D1. A catalogue that cannot do this sends no
   `x-kofra-generation` either, so a client can tell beforehand.
 
-The order of the record and the catalogue differs from every other
-delete: the batch comes first, the tombstone after it, the answer last.
-A delete that is refused, or that ends before its batch, therefore has no
-record that a rebuild could apply. The batch marks the key
-(`key_floors.unpublished`) and keeps the id of the tombstone it owes.
+**Its recovery record.** Every other delete stores its tombstone first,
+and a rebuild applies that tombstone whatever became of the request. This
+one stores a *held* record first, under the name of the tombstone
+(`m/del/<id>`). It deletes nothing. Then:
 
-- A request that ends between the two is not answered, or answered
-  `InternalError`. The source is gone and a rebuild from the records
-  brings it back: nothing is lost. The same request sent again stores the
-  owed tombstone and is answered `NoSuchKey`.
-- After a rebuild from the recovery records the uploads are not known
-  any more: a move begun before it is answered `DestinationChanged`,
-  and its source stays.
+1. the batch deletes the object, marks the key (`key_floors.unpublished`)
+   and keeps the id of the tombstone it owes (`generations.deleted_by`);
+2. the held record is replaced by the tombstone, on the condition that it
+   is still the held one (a compare-and-swap of the store);
+3. the mark is taken away, and the key is answered `Deleted`.
+
+A replay that meets a held record ends it before it goes on, by the same
+kind of swap: as a tombstone if the catalogue it fills holds that very
+delete, otherwise as *void*. Only one of two swaps can succeed, and a
+record that is a tombstone or void never changes again. So a request that
+was overtaken by a rebuild cannot delete what the rebuild brought back,
+however late it goes on and wherever it ends: there is nothing to clean
+up. Deletes that ended before their batch, or were refused by it, leave
+a held record that never applies.
+
+**When the outcome is not known** (one of the three codes above, or no
+answer), the source is in one of these states:
+
+- *Not deleted.* The same request sent again is judged anew.
+- *Deleted, without a tombstone yet.* The same request sent again
+  completes the record and is answered `NoSuchKey`. Until then, a rebuild
+  brings the source back, and it can be read: no collector takes its
+  bytes while the key is marked, whatever `GC_MODE` says and however long
+  it takes.
+- *Back, after such a rebuild.* A rebuild does not know the uploads of
+  before it. A move sent again is answered `DestinationChanged` and
+  its source stays, although the copy may be there as well. That answer
+  is final for this upload: look at both files, and copy again or keep
+  both. Never delete the source by its key alone instead.
+
+`Deleted`, and `NoSuchKey` for a generation this delete had removed, are
+given only once the tombstone is stored: no later rebuild brings that
+generation back.
 
 ### The answer of a long DeleteObjects
 
@@ -246,4 +271,7 @@ So DeleteObjects answers the way S3 does for long operations:
   have deleted nothing now and still take effect when the catalogue is
   rebuilt from the recovery records: the outcome of such a delete is not
   known until it is sent again and answered. A delete of a `Generation`
-  is the exception: it cannot take effect later.
+  is the exception: a rebuild applies it only if the catalogue had
+  deleted the object and the tombstone was stored in time, and otherwise
+  brings the object back. Sent again, it is judged by the catalogue as
+  it then is.

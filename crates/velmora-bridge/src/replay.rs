@@ -64,13 +64,14 @@ use crate::ports::{
     ReadAheadBlob,
 };
 use crate::recovery::{
-    read_article_plan, read_segment, read_stored_generation, read_tombstone, record_name,
-    start_after, ExtentRecord, GenerationHead, Layout, PlanRead, StoredGeneration, Unpublished,
-    GENERATION_PREFIX, MAX_SEGMENTS, OWNER_CHANGE_PREFIX, TOMBSTONE_PREFIX,
+    decide_tombstone, read_article_plan, read_segment, read_stored_generation,
+    read_tombstone_record, record_name, start_after, ExtentRecord, GenerationHead, HeldTombstone,
+    Layout, PlanRead, StoredGeneration, TombstoneRecord, Unpublished, GENERATION_PREFIX,
+    MAX_SEGMENTS, OWNER_CHANGE_PREFIX, TOMBSTONE_PREFIX,
 };
 use crate::types::{
     ArticleRow, ArticleState, BridgeError, BucketId, ByteSpan, ExtentId, ExtentPlacement,
-    ExtentRow, GenerationId, Result, UnixMs,
+    ExtentRow, GenerationDelete, GenerationId, Result, UnixMs,
 };
 
 /// How much one call does. A record costs two blob reads (the record,
@@ -974,7 +975,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             let flat = &listed.flat;
             let mut opened = None;
             for (name, _) in listed.names() {
-                match read_tombstone(store, &self.kek, name).await {
+                match read_tombstone_record(store, &self.kek, name).await {
                     Ok(Some(t)) => {
                         opened = Some(t);
                         break;
@@ -986,11 +987,20 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     Err(_) => report.unreadable.push(name.clone()),
                 }
             }
-            if let Some(t) = opened {
-                let (bucket, id) = (BucketId::new(t.bucket_id), GenerationId::new(t.id));
+            let applies = match opened {
+                Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id)),
+                Some(TombstoneRecord::Held(t)) => {
+                    self.end_held_tombstone(&t)
+                        .await?
+                        .then_some((t.bucket_id, t.key, t.id))
+                }
+                Some(TombstoneRecord::Void) | None => None,
+            };
+            if let Some((bucket, key, id)) = applies {
+                let (bucket, id) = (BucketId::new(bucket), GenerationId::new(id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(&bucket, &t.key, &id, now)
+                    .replay_tombstone(&bucket, &key, &id, now)
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1008,6 +1018,25 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         };
         let left = limits.records - names.len() as u32;
         self.replay_owner_changes(cursor, left, report).await
+    }
+
+    /// A delete whose request ended, or still runs, between its batch and
+    /// its tombstone. The catalogue this replay fills decides: the record
+    /// applies only if that delete is in it. Otherwise the object is back,
+    /// and the record is void before anything can be done on it.
+    async fn end_held_tombstone(&self, t: &HeldTombstone) -> Result<bool> {
+        let id = GenerationId::new(t.id.clone());
+        let applies = self.catalog.generation_deletes_enabled() && {
+            let delete = GenerationDelete {
+                bucket: BucketId::new(t.bucket_id.clone()),
+                key: t.key.clone(),
+                generation: GenerationId::new(t.generation.clone()),
+                copy: None,
+            };
+            let seen = self.catalog.generation_delete_state(&delete).await?;
+            seen.deleted.is_some_and(|(by, _)| by == id)
+        };
+        decide_tombstone(&self.safety, &self.kek, &id, applies).await
     }
 
     async fn replay_owner_changes(

@@ -1490,15 +1490,26 @@ pub trait Catalog {
     ) -> Result<GenerationDeleteState> {
         Err(BridgeError::NotImplemented("generation deletes"))
     }
-    /// Deletes the generation under the tombstone id `before`, in one batch
-    /// that holds every condition of `delete`. `false` = nothing changed.
-    /// Unlike the deletes above it runs before its tombstone is stored: it
-    /// leaves the mark of [`Self::unpublished_floor`] until the caller has.
+    /// Deletes the generation, in one batch with every condition of
+    /// `delete`. `false` = nothing changed. The record of `before` is only
+    /// held by then ([`crate::recovery::hold_tombstone`]), and the mark of
+    /// [`Self::unpublished_floor`] stays until it is a tombstone.
     async fn delete_generation(
         &self,
         _delete: &GenerationDelete,
         _before: &GenerationId,
         _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// The generation stays deleted, under `next` in place of `owed`, whose
+    /// record a replay made void. `false` = nothing changed: the catalogue
+    /// does not say that `owed` is still to be recorded.
+    async fn owe_tombstone(
+        &self,
+        _delete: &GenerationDelete,
+        _owed: &GenerationId,
+        _next: &GenerationId,
     ) -> Result<bool> {
         Err(BridgeError::NotImplemented("generation deletes"))
     }

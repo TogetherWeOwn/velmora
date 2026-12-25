@@ -1,7 +1,7 @@
 //! The deletes of a DeleteObjects that name one `Generation`, and with
-//! `WhileCopied` the copy a move made of it. Their tombstone is stored
-//! after the batch, so a refused delete has none that a replay applies:
-//! docs/conditional-writes.md, "Deleting one generation".
+//! `WhileCopied` the copy a move made of it. Their record is held before
+//! the batch and a tombstone only after it, by a compare-and-swap that a
+//! replay can win: docs/conditional-writes.md, "Deleting one generation".
 
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ use velmora_s3_proto::storable_key;
 use super::common::{catalog_error, owned_by, Authed};
 use super::delete::{DeleteError, CONDITIONAL_ATTEMPTS};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
-use crate::recovery::{tombstone_id, write_tombstone};
+use crate::recovery::{decide_tombstone, hold_tombstone, tombstone_id};
 use crate::types::{
     Bucket, CompletedCopy, GenerationDelete, GenerationId, KeyStatus, Precondition,
     PreconditionError, S3Response, UnixMs, UploadId,
@@ -189,11 +189,7 @@ pub(super) async fn delete_generation<
             Some(_) => {}
         }
         let now = bridge.clock.now();
-        let mut rand = [0u8; 8];
-        SystemRng
-            .fill_bytes(&mut rand)
-            .map_err(|_| DeleteError::Internal)?;
-        let tombstone = tombstone_id(now, seen.newest.as_ref().unwrap_or(id), rand);
+        let tombstone = held(bridge, &delete, seen.newest.as_ref(), now, now).await?;
         match catalog.delete_generation(&delete, &tombstone, now).await {
             Ok(true) => return record(bridge, &delete, &tombstone, now).await,
             // Not answered: it may have been applied all the same.
@@ -216,36 +212,63 @@ pub(super) async fn delete_generation<
     Err(DeleteError::Busy)
 }
 
-/// Stores the tombstone of a delete the catalogue has applied. It fails
-/// when the catalogue no longer says so: it was rebuilt meanwhile, maybe
-/// before the tombstone was there to be read.
+/// A new tombstone id above `newest`, with its record held.
+async fn held<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    delete: &GenerationDelete,
+    newest: Option<&GenerationId>,
+    now: UnixMs,
+    at: UnixMs,
+) -> Result<GenerationId, DeleteError> {
+    let mut rand = [0u8; 8];
+    SystemRng
+        .fill_bytes(&mut rand)
+        .map_err(|_| DeleteError::Internal)?;
+    let id = tombstone_id(now, newest.unwrap_or(&delete.generation), rand);
+    let layout = &bridge.cfg.records;
+    hold_tombstone(&bridge.safety, &bridge.kek, layout, delete, &id, at).await?;
+    Ok(id)
+}
+
+/// Makes the held record of a delete the catalogue has applied a tombstone.
+/// `Ok` = no rebuild brings the generation back. A record that a replay
+/// made void stays so: if the delete is in the catalogue all the same, it
+/// gets another one, and if not, the source is back and this fails.
 async fn record<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     delete: &GenerationDelete,
     tombstone: &GenerationId,
     at: UnixMs,
 ) -> Result<(), DeleteError> {
-    let mut attempt = 1;
-    while let Err(error) = write_tombstone(
-        &bridge.catalog,
-        &bridge.safety,
-        &bridge.kek,
-        &bridge.cfg.records,
-        &delete.bucket,
-        &delete.key,
-        tombstone,
-        at,
-    )
-    .await
-    {
-        if attempt == RECORD_ATTEMPTS {
-            return Err(error.into());
+    let catalog = &bridge.catalog;
+    let mut owed = tombstone.clone();
+    let mut failed = DeleteError::Internal;
+    for _ in 0..RECORD_ATTEMPTS {
+        match decide_tombstone(&bridge.safety, &bridge.kek, &owed, true).await {
+            Ok(true) => {
+                let settled = catalog.settle_floor(&delete.bucket, &delete.key, &owed);
+                match settled.await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => failed = error.into(),
+                }
+            }
+            Ok(false) => {
+                let seen = catalog.generation_delete_state(delete).await?;
+                if !seen.deleted.is_some_and(|(by, _)| by == owed) {
+                    return Err(DeleteError::Internal);
+                }
+                // An acknowledged write or delete above it covers it.
+                if seen.live.is_some() || !seen.unrecorded {
+                    return Ok(());
+                }
+                let now = bridge.clock.now();
+                let next = held(bridge, delete, seen.newest.as_ref(), now, at).await?;
+                if catalog.owe_tombstone(delete, &owed, &next).await? {
+                    owed = next;
+                }
+            }
+            Err(error) => failed = error.into(),
         }
-        attempt += 1;
     }
-    let seen = bridge.catalog.generation_delete_state(delete).await?;
-    match seen.deleted {
-        Some((by, _)) if by == *tombstone => Ok(()),
-        _ => Err(DeleteError::Internal),
-    }
+    Err(failed)
 }

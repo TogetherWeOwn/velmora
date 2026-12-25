@@ -5,6 +5,7 @@ use base64::Engine as _;
 use intent_support::*;
 use service_support::*;
 use velmora_bridge::config::{BridgeConfig, GcMode, FULL_GC_GRACE_MS};
+use velmora_bridge::recovery::{read_tombstone_record, TombstoneRecord};
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
 use velmora_bridge::*;
 
@@ -156,6 +157,20 @@ fn unrecorded(rig: &Rig) -> i64 {
     )
 }
 
+/// How many records of a delete apply in a replay, and how many are void.
+async fn tombstones(rig: &Rig) -> [usize; 2] {
+    let mut found = [0; 2];
+    for key in keys_under(rig, "m/del/") {
+        let record = read_tombstone_record(&rig.bridge.safety.inner, &rig.bridge.kek, &key);
+        match record.await.unwrap().unwrap() {
+            TombstoneRecord::Applies(_) => found[0] += 1,
+            TombstoneRecord::Void => found[1] += 1,
+            TombstoneRecord::Held(_) => {}
+        }
+    }
+    found
+}
+
 /// Loses the catalogue and rebuilds it from the recovery records.
 async fn rebuild(rig: &Rig) {
     for table in [
@@ -176,6 +191,16 @@ async fn rebuild(rig: &Rig) {
     ] {
         sql(rig, &format!("DELETE FROM {table};"));
     }
+    replay(rig).await;
+    rig.key(AKID, secret(), KeyStatus::Active).await;
+    for name in [BUCKET, OTHER] {
+        if let Some(bucket) = rig.bridge.catalog.bucket_by_name(name).await.unwrap() {
+            rig.grant(AKID, &bucket, Perm::Rw).await;
+        }
+    }
+}
+
+async fn replay(rig: &Rig) {
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     while let Some(at) = cursor {
         let mut step = rig
@@ -185,12 +210,6 @@ async fn rebuild(rig: &Rig) {
             .unwrap();
         assert!(step.unreadable.is_empty(), "{step:?}");
         cursor = step.next.take();
-    }
-    rig.key(AKID, secret(), KeyStatus::Active).await;
-    for name in [BUCKET, OTHER] {
-        if let Some(bucket) = rig.bridge.catalog.bucket_by_name(name).await.unwrap() {
-            rig.grant(AKID, &bucket, Perm::Rw).await;
-        }
     }
 }
 
@@ -601,7 +620,7 @@ async fn versioning_on_either_side_refuses_the_delete() {
                 s.delete(OTHER).await.expect_error(501, "NotImplemented");
             }
             assert!(s.kept(), "{versioned}");
-            assert!(keys_under(rig, "m/del/").is_empty(), "{versioned}");
+            assert_eq!(tombstones(rig).await[0], 0, "{versioned}");
         }
     }
 }
@@ -852,6 +871,85 @@ async fn a_move_overtaken_by_a_rebuild_never_costs_the_last_copy_once_the_copy_i
 async fn a_move_interrupted_after_a_rebuild_never_costs_the_last_copy() {
     let ends = [Trip::Stall, Trip::Fail, Trip::Lost].map(Some);
     a_late_record_is_void(&ends, false).await;
+}
+
+/// The rebuild made the record void before the batch ran, and the batch
+/// holds in the new catalogue as well: the delete gets a record of its own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delete_that_outlives_a_rebuild_is_on_record() {
+    let mut replaced = 0;
+    for n in 0.. {
+        let s = copied(OTHER).await;
+        let rig = &s.rig;
+        let entry = held(FROM, &s.source);
+        let request = start(rig, delete_req(rig, &s.signer, BUCKET, &entry));
+        let Ran::Stalled(request) = run_until(rig, request, n, Trip::Stall).await else {
+            break;
+        };
+        rebuild(rig).await;
+        rig.trip().disarm();
+        let mut answer = outcome(&request.await);
+        if answer == "InternalError" {
+            assert!(s.kept(), "call {n}");
+            tick(rig);
+            answer = outcome(&delete(rig, &s.signer, &entry).await);
+        }
+        assert!(
+            matches!(answer.as_str(), "Deleted" | "NoSuchKey"),
+            "call {n}: {answer}"
+        );
+        assert!(!s.kept() && unrecorded(rig) == 0, "call {n}: {answer}");
+        let [applies, void] = tombstones(rig).await;
+        assert_eq!(applies, 1, "call {n}");
+        replaced += void;
+        rebuild(rig).await;
+        assert!(!s.kept(), "call {n}: the delete was undone");
+    }
+    assert!(replaced > 0, "no record was void before its batch");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_beside_the_stalled_request_records_one_delete() {
+    for n in 0.. {
+        let s = copied(OTHER).await;
+        let rig = &s.rig;
+        let first = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(OTHER)));
+        let Ran::Stalled(first) = run_until(rig, first, n, Trip::Stall).await else {
+            break;
+        };
+        let second = outcome(&s.delete(OTHER).await);
+        rig.trip().disarm();
+        let first = outcome(&first.await);
+        for answer in [&first, &second] {
+            let done = matches!(answer.as_str(), "Deleted" | "NoSuchKey");
+            assert!(done, "call {n}: {first}, {second}");
+        }
+        assert_eq!(unrecorded(rig), 0, "call {n}");
+        assert_eq!(tombstones(rig).await[0], 1, "call {n}");
+        rebuild(rig).await;
+        assert!(!s.kept(), "call {n}: the delete was undone");
+    }
+}
+
+/// A restored database can hold the delete and lack its record: a replay
+/// into it completes the record and does not bring the source back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_into_a_catalogue_that_holds_the_delete_records_it() {
+    let mut owed = 0;
+    for n in 0.. {
+        let s = copied(OTHER).await;
+        let rig = &s.rig;
+        if crash(&s, n, Crash::Gone).await.is_none() {
+            break;
+        }
+        let (kept, marked) = (s.kept(), unrecorded(rig));
+        owed += marked;
+        replay(rig).await;
+        assert_eq!((s.kept(), unrecorded(rig)), (kept, 0), "call {n}");
+        rebuild(rig).await;
+        assert_eq!(s.kept(), kept, "call {n}: rebuilt");
+    }
+    assert!(owed > 0, "no crash between the batch and the record");
 }
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
