@@ -11,7 +11,7 @@ use super::intents::publish_intents;
 use super::replay::guard_no_replay;
 use super::uploads::published_stamped;
 use super::SqlCatalog;
-use crate::ports::{Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
+use crate::ports::{DeleteView, Dialect, KeyHead, PublishOutcome, Row, Sql, SqlValue};
 use crate::recovery::Recorded;
 use crate::types::{
     BackboneStatus, BridgeError, BucketId, CommitGeneration, CopyGeneration, ExtentId, ExtentRow,
@@ -651,6 +651,54 @@ pub(super) async fn key_heads<S: Sql>(
             })
         })
         .collect()
+}
+
+/// See [`crate::ports::Catalog::delete_view`]: [`DELETE_VIEW`], or
+/// [`DELETE_VIEW_VERSIONS`] where the catalogue has versioning.
+pub(super) async fn delete_view<S: Sql>(
+    c: &SqlCatalog<S>,
+    bucket: &BucketId,
+    key: &str,
+) -> Result<DeleteView> {
+    let versions = c.sql.supports_bucket_versioning();
+    let rows = c
+        .sql
+        .query(
+            if versions {
+                DELETE_VIEW_VERSIONS
+            } else {
+                DELETE_VIEW
+            },
+            &[text(bucket.as_str()), text(key)],
+        )
+        .await?;
+    let bad = || BridgeError::Sql("row decode: delete view".into());
+    let mut rows = rows.into_iter();
+    let (Some(mut row), None) = (rows.next(), rows.next()) else {
+        return Err(bad());
+    };
+    if row.len() != GENERATION_WIDTH + 4 {
+        return Err(bad());
+    }
+    let mut fields = Cols::new(row.split_off(GENERATION_WIDTH));
+    let versioning = super::versioning::status_text(fields.opt_text()?)?;
+    let replaying = fields.num::<i64>()? != 0;
+    if replaying {
+        return Ok(DeleteView {
+            versioning,
+            replaying,
+            ..DeleteView::default()
+        });
+    }
+    let live = (row[0] != SqlValue::Null).then(|| generation_row(row).map(|g| g.id));
+    let floor = fields.opt_text()?.map(GenerationId::new);
+    Ok(DeleteView {
+        versioning,
+        replaying,
+        unpublished_floor: if live.is_some() { None } else { floor },
+        live,
+        newest: fields.opt_text()?.map(GenerationId::new),
+    })
 }
 
 /// The floor of `(bucket, key)` if a generation record may exist under
@@ -1337,17 +1385,55 @@ const GUARD_ETAG: &str =
 const CLEAR_FLOOR: &str =
     "DELETE FROM key_floors WHERE bucket_id = ?1 AND key = ?2 AND floor_id <= ?3";
 
-const NEWEST_ID: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
+macro_rules! newest_id {
+    () => {
+        "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
-               WHERE bucket_id = ?1 AND key = ?2)";
+               WHERE bucket_id = ?1 AND key = ?2)"
+    };
+}
+const NEWEST_ID: &str = newest_id!();
 
-const NEWEST_ID_VERSIONS: &str = "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
+macro_rules! newest_id_versions {
+    () => {
+        "SELECT max(id) FROM (SELECT generation_id AS id FROM objects \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT floor_id FROM key_floors \
                WHERE bucket_id = ?1 AND key = ?2 \
              UNION ALL SELECT max(id) FROM generations \
-               WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1))";
+               WHERE bucket_id = ?1 AND key = ?2 AND (state = 'live' OR delete_marker = 1))"
+    };
+}
+const NEWEST_ID_VERSIONS: &str = newest_id_versions!();
+
+macro_rules! delete_view {
+    ($status:expr, $newest:expr) => {
+        concat!(
+            "SELECT ",
+            generation_cols!(),
+            ", ",
+            $status,
+            ", ",
+            super::replay::replay_active!(),
+            ", (SELECT floor_id FROM key_floors \
+               WHERE bucket_id = ?1 AND key = ?2 AND unpublished <> 0), (",
+            $newest,
+            ") FROM (SELECT 1) seed \
+             LEFT JOIN objects o ON o.bucket_id = ?1 AND o.key = ?2 \
+             LEFT JOIN generations g ON g.id = o.generation_id AND g.bucket_id = o.bucket_id"
+        )
+    };
+}
+
+/// [`delete_view`] where the catalogue has no versioning.
+const DELETE_VIEW: &str = delete_view!("NULL", newest_id!());
+
+/// [`delete_view`] where the catalogue has versioning.
+const DELETE_VIEW_VERSIONS: &str = delete_view!(
+    "(SELECT status FROM bucket_versioning WHERE bucket_id = ?1)",
+    newest_id_versions!()
+);
 
 const INSERT_EXTENT_REFERENCE_PG: &str =
     "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
@@ -1611,6 +1697,8 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (CLEAR_FLOOR, "TTT"),
         (NEWEST_ID, "TT"),
         (NEWEST_ID_VERSIONS, "TT"),
+        (DELETE_VIEW, "TT"),
+        (DELETE_VIEW_VERSIONS, "TT"),
         (INSERT_EXTENT_REFERENCE_PG, "T"),
         (ENQUEUE_POST, "TTI"),
         (GUARD_COPY_SOURCE, "TTTITI"),
