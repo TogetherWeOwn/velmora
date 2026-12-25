@@ -3954,7 +3954,10 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
 1. **t0:** the incident is declared. The newest successful automatic
    backup of `main` (one with a backup policy; manual backups taken
    for a release are skipped) is what a real recovery starts from; its start is
-   the restore point. The 50 newest generation ids are read from `main`
+   the restore point. It is the one that completed last on any page of the
+   listing. If the listing cannot be read to its end (40 pages at most), the
+   drill stops before it restores anything and says the newest backup is not
+   known. The 50 newest generation ids are read from `main`
    with `kofra_ro` (primary-key order, read only).
 2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
    two Hyperdrive configs, counts how many of the 50 generations the

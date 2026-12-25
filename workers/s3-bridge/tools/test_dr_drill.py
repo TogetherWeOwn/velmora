@@ -8,6 +8,7 @@ import copy
 import hashlib
 import hmac
 from io import StringIO
+import itertools
 import json
 import os
 from pathlib import Path
@@ -768,6 +769,7 @@ class ListingTest(unittest.TestCase):
             "every page is the first one": lambda page, answer: {
                 "data": [{"id": "id-a", "name": "a"}], "next_page": None if page == 3 else page + 1},
             "a last page before the total": lambda page, answer: {**answer, "next_page": None, "total_count": 5},
+            "an answer that is not an object": lambda page, answer: None,
         }.items():
             with self.subTest(case):
                 self.others("a", "b", "c", "d", self.ROLE)
@@ -826,6 +828,161 @@ class BackupTest(unittest.TestCase):
         for none in (None, ""):
             with self.assertRaises(SystemExit):
                 dr_drill.restore_branch(None, None, None, None, "drill-x", none, "main")
+
+
+class LatestBackupTest(unittest.TestCase):
+    """A drill restores the automatic backup that completed last, on whichever page it is, or none."""
+
+    def setUp(self):
+        patcher = patch.object(dr_drill, "https", self.https)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.ps = dr_drill.PlanetScale.__new__(dr_drill.PlanetScale)
+        self.ps.org, self.ps.db, self.ps.auth = "org", "db", "id:token"
+
+    @staticmethod
+    def backup(name, done, start="00:00:00Z", **fields):
+        return {"id": name, "state": "success", "started_at": f"2026-12-03T{start}",
+                "completed_at": f"2026-12-03T{done}", "backup_policy": {"id": "pol"}, **fields}
+
+    def https(self, host, method, url, headers, body=None):
+        path, _, query = url.partition("?")
+        self.assertEqual((host, method, path.rpartition("/branches/")[2]), (dr_drill.PS_API, "GET", "main/backups"))
+        asked = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", query)}
+        page, size = asked["page"], min(asked["per_page"], self.most)
+        self.reads.append(page)
+        total, pages = len(self.rows), max(1, -(-len(self.rows) // size))
+        answer = self.change(page, {
+            "data": self.rows[size * (page - 1):size * page], "current_page": page, "total_count": total,
+            "total_pages": pages, "next_page": page + 1 if page < pages else None})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer if isinstance(answer, tuple) else (200, json.dumps(answer).encode(), {})
+
+    def latest(self, *rows, most=2, change=lambda page, answer: answer):
+        """The id chosen when the API lists these backups in this order, `most` on a page."""
+        self.rows, self.most, self.change, self.reads = rows, most, change, []
+        return self.ps.latest_backup("main")["id"]
+
+    def test_the_last_completion_wins_in_every_order_of_the_listing(self):
+        rows = [self.backup("old", "01:00:00Z"), self.backup("mid", "07:00:00Z"), self.backup("new", "13:00:00Z"),
+                self.backup("manual", "15:00:00Z", backup_policy=None),
+                self.backup("running", "15:00:00Z", state="running", completed_at=None)]
+        for order in itertools.permutations(rows):
+            with self.subTest([row["id"] for row in order]):
+                self.assertEqual(self.latest(*order), "new")
+        full = [self.backup(f"old{i:02}", f"01:{i:02}:00Z") for i in range(25)]
+        self.assertEqual(self.latest(*full, self.backup("new", "13:00:00Z"), most=100), "new")
+        self.assertEqual(self.reads, [1, 2])
+
+    def test_a_later_backup_that_is_no_restore_point_never_wins(self):
+        for case, fields in {
+            "manual": {"backup_policy": None},
+            "pending": {"state": "pending", "started_at": None, "completed_at": None},
+            "running": {"state": "running", "completed_at": None},
+            "failed": {"state": "failed"},
+            "canceled": {"state": "canceled"},
+            "ignored": {"state": "ignored"},
+            "deleted": {"deleted_at": "2026-12-03T16:00:00Z"},
+        }.items():
+            other = self.backup("other", "15:00:00Z", **fields)
+            old, new = self.backup("old", "01:00:00Z"), self.backup("new", "13:00:00Z")
+            with self.subTest(case):
+                self.assertEqual(self.latest(other, old, new), "new")
+                self.assertEqual(self.latest(old, new, other), "new")
+                with self.assertRaisesRegex(dr_drill.DrillError, "^no successful automatic backup of main$"):
+                    self.latest(other)
+
+    def test_completions_are_compared_as_times_and_a_tie_never_follows_the_listing(self):
+        # The first of each pair wins; its id is the lower one, except where the id decides.
+        for case, first, second, ids in (
+            ("a fraction", {"done": "13:00:00.500Z"}, {"done": "13:00:00Z"}, "ab"),
+            ("an offset", {"done": "13:00:00Z"}, {"done": "14:30:00+02:00"}, "ab"),
+            ("a longer run", {"done": "13:00:00Z", "start": "11:00:00Z"},
+             {"done": "12:30:00Z", "start": "12:00:00Z"}, "ab"),
+            ("a tie, later start", {"done": "13:00:00Z", "start": "12:59:00Z"}, {"done": "13:00:00Z"}, "ab"),
+            ("a tie, two notations", {"done": "14:00:00+01:00", "start": "12:59:00Z"},
+             {"done": "13:00:00.000Z"}, "ab"),
+            ("a tie in all but the id", {"done": "13:00:00Z"}, {"done": "13:00:00Z"}, "ba"),
+        ):
+            for most in (1, 2):
+                rows = [self.backup(ids[0], **first), self.backup(ids[1], **second)]
+                with self.subTest(case, on_a_page=most):
+                    self.assertEqual([self.latest(*rows, most=most), self.latest(*rows[::-1], most=most)],
+                                     [ids[0]] * 2)
+
+    def incomplete(self):
+        """What can go wrong on page 2 of 3, when page 1 already showed a usable backup."""
+        first = [self.backup("a", "01:00:00Z"), self.backup("b", "02:00:00Z")]
+        return {case: lambda page, answer, bad=bad: bad(answer) if page == 2 else answer for case, bad in {
+            "a server error": lambda answer: (500, b"{}", {}),
+            "a refusal": lambda answer: (429, b"{}", {}),
+            "no answer in time": lambda answer: TimeoutError("timed out"),
+            "a closed connection": lambda answer: dr_drill.http.client.IncompleteRead(b"{"),
+            "a cut answer": lambda answer: (200, json.dumps(answer).encode()[:-9], {}),
+            "an empty answer": lambda answer: (200, b"", {}),
+            "an answer of null": lambda answer: None,
+            "no word on a next page": lambda answer: {k: v for k, v in answer.items() if k != "next_page"},
+            "a next page that is this one": lambda answer: {**answer, "next_page": 2},
+            "a next page that skips one": lambda answer: {**answer, "next_page": 4},
+            "an end before the last page": lambda answer: {**answer, "next_page": None},
+            "an end before the total": lambda answer: {**answer, "next_page": None, "total_pages": 2},
+            "a total that changes": lambda answer: {**answer, "total_count": 5},
+            "the first page again": lambda answer: {**answer, "data": first},
+            "another page": lambda answer: {**answer, "current_page": 1},
+            "no rows": lambda answer: {**answer, "data": None},
+            "a row without an id": lambda answer: {**answer, "data": [{}, {}]},
+        }.items()}
+
+    def test_a_listing_not_read_to_its_end_names_no_backup(self):
+        rows = [self.backup(name, f"0{i}:00:00Z") for i, name in enumerate("abcdef", 1)]
+        self.assertEqual(self.latest(*rows), "f")
+        for case, change in self.incomplete().items():
+            with self.subTest(case):
+                with self.assertRaisesRegex(dr_drill.DrillError, "newest automatic backup of main is not known"):
+                    self.latest(*rows, change=change)
+                self.assertEqual(self.reads, [1, 2])
+
+    def test_an_answer_that_is_not_an_object_names_no_backup_on_any_page(self):
+        old, new = self.backup("old", "01:00:00Z"), self.backup("new", "02:00:00Z")
+        self.assertEqual(self.latest(old, new, most=1), "new")
+        for at in (1, 2):
+            for body in (None, [], [{"data": []}], "bad", "", 1, 0, True, False):
+                with self.subTest(page=at, body=body):
+                    with self.assertRaisesRegex(dr_drill.DrillError,
+                                                f"main is not known.*page {at}: the answer is not an object$"):
+                        self.latest(old, new, most=1, change=lambda page, answer: body if page == at else answer)
+                    self.assertEqual(self.reads, list(range(1, at + 1)))
+
+    def test_the_search_reads_up_to_the_page_limit_and_says_when_more_follow(self):
+        rows = [self.backup(f"id{i:02}", f"01:{i:02}:00Z") for i in range(dr_drill.MAX_PAGES + 1)]
+        within = list(range(1, dr_drill.MAX_PAGES + 1))
+        self.assertEqual(self.latest(*rows[:-1], most=1), rows[-2]["id"])
+        self.assertEqual(self.reads, within)
+        with self.assertRaisesRegex(dr_drill.DrillError, "is not known.*more than 40 pages"):
+            self.latest(*rows, most=1)
+        self.assertEqual(self.reads, within)
+
+    def test_no_branch_is_restored_when_the_newest_backup_is_not_known(self):
+        self.rows, self.most, self.reads = [self.backup(name, "01:00:00Z") for name in "abcdef"], 2, []
+        args = SimpleNamespace(production_branch="main", safety_bucket="s", cache_bucket="c", keep=False)
+        for command, case in itertools.product((dr_drill.cmd_rehearse, dr_drill.cmd_drill),
+                                               ("a server error", "an answer of null")):
+            self.change = self.incomplete()[case]
+            with self.subTest(command.__name__, case=case), tempfile.TemporaryDirectory() as work, \
+                 patch.dict(os.environ, {"VELMORA_DRILL_PRODUCTION": "yes"}), \
+                 patch.multiple(dr_drill, preflight=unittest.mock.DEFAULT, prepare=unittest.mock.DEFAULT,
+                                start=unittest.mock.DEFAULT, restore_branch=unittest.mock.DEFAULT,
+                                read_secret_file=unittest.mock.DEFAULT, teardown=unittest.mock.DEFAULT,
+                                log=unittest.mock.DEFAULT) as fakes:
+                state = dr_drill.State(work)
+                state.fact(stamp="x")
+                fakes["start"].return_value = (state, self.ps, None)
+                with self.assertRaisesRegex(dr_drill.DrillError, "newest automatic backup of main is not known"):
+                    command(args)
+                fakes["restore_branch"].assert_not_called()
+                fakes["teardown"].assert_called_once()
+                self.assertNotIn("backup_point", json.dumps(state.data))
 
 
 class ArgsTest(unittest.TestCase):

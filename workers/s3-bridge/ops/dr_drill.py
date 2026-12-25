@@ -262,6 +262,8 @@ class PlanetScale:
         """The rows of a listing, one page at a time."""
         def read(page):
             answer = self.answer("GET", f"{path}?per_page={size}&page={page}")
+            if not isinstance(answer, dict):
+                raise DrillError(f"PlanetScale {path}, page {page}: the answer is not an object")
             following = answer.get("next_page", 0)  # null on the last page
             if following not in (None, page + 1):
                 raise DrillError(f"PlanetScale {path}, page {page}: the next page is not said")
@@ -295,14 +297,23 @@ class PlanetScale:
         return branch
 
     def latest_backup(self, branch):
+        """The automatic backup of `branch` that completed last. The API states no order for the
+        listing, so every page is read, and a listing not read to its end names no backup."""
         # Automatic backups only (they carry the backup policy that made
         # them): a manual one, taken for a release, say, is not what a real
         # recovery would start from and would shorten the window measured.
-        for backups in self.pages(f"branches/{branch}/backups", 25):  # newest first
-            done = [b for b in backups if usable_backup(b)]
-            if done:
-                return max(done, key=lambda b: b.get("completed_at") or "")
-        raise DrillError(f"no successful automatic backup of {branch}")
+        try:
+            done = [b for backups in self.pages(f"branches/{branch}/backups", 25)
+                    for b in backups if usable_backup(b)]
+        except (DrillError, OSError, http.client.HTTPException, ValueError) as why:
+            raise DrillError(f"the newest automatic backup of {branch} is not known, "
+                             f"as its backups were not all read: {why}") from why
+        if not done:
+            raise DrillError(f"no successful automatic backup of {branch}")
+        # Compared as times: as text, "00.5Z" sorts before "00Z". On a tie the later start (the
+        # restore point) wins, then the id, so the order of the listing never decides.
+        return max(done, key=lambda b: (*(datetime.datetime.fromisoformat(b[k])
+                                          for k in ("completed_at", "started_at")), b["id"]))
 
     def backup_create(self, branch):
         return self.call("POST", f"branches/{branch}/backups", {})
