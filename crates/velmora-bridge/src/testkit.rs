@@ -708,7 +708,7 @@ pub struct StoredBlob {
 /// stores nothing (an existing blob under the key is left untouched).
 #[derive(Default)]
 pub struct MemBlobStore {
-    blobs: RefCell<BTreeMap<String, StoredBlob>>,
+    blobs: Rc<RefCell<BTreeMap<String, StoredBlob>>>,
     gets: Cell<u64>,
     got: RefCell<Vec<String>>,
     refuse_puts: Cell<bool>,
@@ -720,6 +720,14 @@ pub struct MemBlobStore {
 impl MemBlobStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Another handle on the same blobs: one bucket that two Workers bind.
+    pub fn same_bucket(&self) -> Self {
+        MemBlobStore {
+            blobs: Rc::clone(&self.blobs),
+            ..Self::default()
+        }
     }
 
     pub fn contains(&self, key: &str) -> bool {

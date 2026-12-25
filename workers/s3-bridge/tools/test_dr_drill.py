@@ -379,6 +379,47 @@ class ReplayTest(unittest.TestCase):
                                 step=lambda *a: (200, report(next=None), 0))
             self.assertIsNone(dr_drill.State(work).data["facts"]["replay_exit"])
 
+    def test_a_read_only_replay_goes_on_only_on_a_worker_that_says_so(self):
+        first = report(next=cursor(), read_only=True, undecided_deletes=2)
+        last = report(next=None, read_only=True)
+        silent = report(next=None)
+        for answers, code, pending in (([(200, first, 0), (200, last, 0)], 0, 2),
+                                       ([(200, first, 0), (200, silent, 0)], 1, 2),
+                                       ([(200, silent, 0)], 1, 0),
+                                       ([(400, {"error": "InvalidArgument"}, 0)], 1, 0)):
+            with self.subTest(answers=answers), tempfile.TemporaryDirectory() as work:
+                token = Path(work) / "admin.token"
+                token.write_text("t\n")
+                sent, calls = [], iter(answers)
+
+                def step(token, host, body, deadline):
+                    sent.append(body)
+                    return next(calls)
+                result = dr_drill.replay(dr_drill.State(work), "h", token, 5, step=step, read_only=True)
+                self.assertEqual((result[0], result[1]["undecided_deletes"]), (code, pending))
+                self.assertEqual([body.get("read_only") for body in sent], [True] * len(answers))
+
+    def test_a_read_only_replay_links_on_the_branch_it_leaves_closed(self):
+        piece, version = "x_" + "1" * 26, "g_" + "2" * 29
+        held = report(held_missing_total=1, held_missing=[piece], next=None, read_only=True)
+        cut = report(held_missing_total=1, held_missing=[piece], next=cursor(), read_only=True)
+        for answers, restore, linked in (([held, held], "replaying", 1), ([held, held], "complete", 0),
+                                         ([held, cut, report()], "replaying", 0)):
+            rows = ["catalogue|drill-1", f"restore|{restore}", f"extent|{piece}",
+                    f"link|{piece}|{version}|live|t_owner"]
+            found = dr_drill.subprocess.CompletedProcess([], 0, "\n".join(rows), "")
+            with self.subTest(restore=restore, linked=linked), tempfile.TemporaryDirectory() as work, \
+                 patch.object(dr_drill, "psql", return_value=found):
+                state = dr_drill.State(work)
+                state.fact(stamp="1")
+                (Path(work) / "admin.token").write_text("t\n")
+                calls, real = iter(answers), dr_drill.replay
+                with patch.object(dr_drill, "replay", side_effect=lambda *a, **k: real(
+                        *a, step=lambda *x: (200, next(calls), 0), **k)):
+                    with self.assertRaises(dr_drill.DrillError):
+                        dr_drill.replay_to_end(state, "h", 5, pg={}, read_only=True)
+                self.assertEqual(state.data["facts"]["replay_links"]["linked"], linked)
+
     def test_pieces_link_only_on_this_runs_ended_catalogue(self):
         piece, version = "x_" + "1" * 26, "g_" + "2" * 29
         branch = {"catalogue": "drill-1", "restore": "complete"}
@@ -989,6 +1030,80 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check()
 
+    def test_a_drill_worker_on_a_production_bucket_cannot_write_there(self):
+        safety = "velmora-safety-of-production"
+        args = ["velmora-drill-x", "h.example", "/r", "hw", "hr", safety, "cache", ["q1", "q2"]]
+        rest = ["3", "drill-12031936ab12cd34ef56"]
+        with patch.object(dr_drill, "production_buckets", return_value={safety}):
+            for maintenance in ("restore", "off"):
+                with self.assertRaisesRegex(dr_drill.DrillError, "read-only"):
+                    dr_drill.drill_config(*args, maintenance, *rest)
+            with self.assertRaisesRegex(dr_drill.DrillError, "maintenance"):
+                dr_drill.drill_config(*args, "off", *rest, read_only=True)
+            config = dr_drill.drill_config(*args, "restore", *rest, read_only=True)
+        self.assertEqual(config["vars"]["SAFETY_READ_ONLY"], "on")
+
+    def drill(self, module, restore_state="replaying"):
+        """Runs `drill` with every outside call replaced. Returns what it deployed and replayed."""
+        backup = {"id": "b", "started_at": "2026-12-01T00:00:00Z"}
+        sampled = "g_" + "2" * 29
+        done = lambda out: dr_drill.subprocess.CompletedProcess([], 0, out, "")
+
+        def psql(pg, sql, check=True):
+            return done(restore_state if "restore_state" in sql else "1" if "count(*)" in sql else sampled)
+
+        def replay_to_end(state, host, since, margin=None, pg=None, **how):
+            seen["replay"] = how
+            state.fact(replay_counts={"undecided_deletes": 3})
+        seen = {"started": False, "report": None}
+        with tempfile.TemporaryDirectory() as work:
+            release = Path(work) / "release"
+            release.mkdir()
+            (release / "entry.js").write_bytes(b"entry")
+            (release / ("a" * 40 + "-index_bg.wasm")).write_bytes(module)
+            state = dr_drill.State(work)
+            state.fact(stamp="12031936ab12cd34ef56")
+            args = SimpleNamespace(
+                safety_bucket="production-safety", cache_bucket="stage-cache", release=str(release),
+                expect_digest=None, production_branch="main", pg_ro="ro", check_generations=1,
+                kek_file="k", keep=False)
+            ps = SimpleNamespace(latest_backup=lambda branch: backup)
+
+            def start(args):
+                seen["started"] = True
+                return state, ps, None
+            stubs = dict(
+                preflight=lambda args: None, start=start, prepare=lambda *a: {"id": "p"},
+                read_secret_file=lambda f: {"PGUSER": "ro.p"}, psql=psql,
+                restore_branch=lambda *a, **k: {}, wire_branch=lambda *a, **k: ({}, {}, {"w": "w", "r": "r"}),
+                isolate_catalogue=lambda *a: None, drop_access_keys=lambda *a: None,
+                migrate_and_arm=lambda *a: None, drill_resources=lambda *a: (["q1", "q2"], "w", "h"),
+                verify_release=lambda *a: None, worker_secrets=lambda *a: ("t", "3"),
+                deploy=lambda state, config, secrets: seen.update(vars=config["vars"]),
+                wait_http=lambda *a: None, check_fenced=lambda *a: None, replay_to_end=replay_to_end,
+                report=lambda state: seen.update(report=dict(state.data["facts"])), teardown=lambda *a: None,
+                production_buckets=lambda: {"production-safety"})
+            with patch.dict(os.environ, {"VELMORA_DRILL_PRODUCTION": "yes"}), \
+                 patch.multiple(dr_drill, **stubs):
+                try:
+                    dr_drill.cmd_drill(args)
+                except dr_drill.DrillError as error:
+                    seen["error"] = str(error)
+        return seen
+
+    def test_the_production_drill_is_read_only_and_leaves_its_branch_closed(self):
+        seen = self.drill(b"..SAFETY_READ_ONLY..")
+        self.assertNotIn("error", seen)
+        self.assertEqual((seen["vars"]["SAFETY_READ_ONLY"], seen["vars"]["MAINTENANCE"]), ("on", "restore"))
+        self.assertEqual(seen["replay"], {"read_only": True})
+        self.assertEqual(seen["report"]["undecided_deletes"], 3)
+        self.assertIn("restore_state", self.drill(b"..SAFETY_READ_ONLY..", "complete")["error"])
+
+    def test_a_release_without_the_read_only_mode_is_refused_before_a_run_starts(self):
+        seen = self.drill(b"an older module")
+        self.assertIn("SAFETY_READ_ONLY", seen["error"])
+        self.assertFalse(seen["started"])
+
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
                                        "safety", "cache", ["q1", "q2"], "restore", "3",
@@ -999,6 +1114,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(v["CATALOG_BACKEND"], "pg")
         self.assertEqual(v["VELMORA_KEK_ACTIVE"], "3")
         self.assertNotIn("PERMITS", v)
+        self.assertNotIn("SAFETY_READ_ONLY", v)
         for flag in ("GC_MODE", "GC_ORPHANS", "INTENT_SWEEP"):
             self.assertEqual(v[flag], "off")
         self.assertIn("nntp.invalid", v["NNTP_PROVIDERS"])

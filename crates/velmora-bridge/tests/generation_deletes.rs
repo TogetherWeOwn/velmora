@@ -7,10 +7,11 @@ use std::rc::Rc;
 use base64::Engine as _;
 use intent_support::*;
 use service_support::*;
-use velmora_bridge::config::{BridgeConfig, GcMode, FULL_GC_GRACE_MS};
+use velmora_bridge::config::{BridgeConfig, GcMode, Maintenance, FULL_GC_GRACE_MS};
 use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::recovery::{read_tombstone_record, TombstoneRecord};
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
+use velmora_bridge::testkit::StoredBlob;
 use velmora_bridge::*;
 
 const OTHER: &str = "attic";
@@ -977,6 +978,107 @@ async fn a_replay_into_a_catalogue_that_holds_the_delete_records_it() {
         assert_eq!(s.kept(), kept, "call {n}: rebuilt");
     }
     assert!(owed > 0, "no crash between the batch and the record");
+}
+
+/// A drill's Worker: production's bucket and a catalogue of its own.
+fn drill_on(rig: &Rig) -> Rig {
+    let mut cfg = small_config();
+    cfg.maintenance = Maintenance::Restore;
+    let mut drill = rig_with_selected(NoNntp, cfg);
+    let bridge = Rc::get_mut(&mut drill.bridge).expect("no request in flight");
+    bridge.safety.inner = rig.bridge.safety.inner.same_bucket();
+    drill
+}
+
+fn bucket_of(rig: &Rig) -> Vec<(String, StoredBlob)> {
+    let safety = &rig.bridge.safety;
+    let keys = safety.keys().into_iter();
+    keys.map(|key| (key.clone(), safety.stored(&key).unwrap()))
+        .collect()
+}
+
+/// The backup is from before the move, so its catalogue has the source and
+/// knows no delete. Whatever it reads, the move beside it goes on as if
+/// there had been no drill.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drill_beside_a_paused_move_writes_nothing() {
+    let (mut wrote, mut pending) = (Vec::new(), 0);
+    for n in 0.. {
+        let s = copied(OTHER).await;
+        let rig = &s.rig;
+        let drill = drill_on(rig);
+        replay(&drill).await;
+        assert!(is_live(&drill, &s.source), "the backup has the source");
+        let request = start(rig, delete_req(rig, &s.signer, BUCKET, &s.entry(OTHER)));
+        let Ran::Stalled(request) = run_until(rig, request, n, Trip::Stall).await else {
+            assert!(n > 8, "{n} calls");
+            break;
+        };
+        let (records, before) = (tombstones(rig).await, bucket_of(rig));
+        let is_held = keys_under(rig, "m/del/").len() > records.iter().sum::<usize>();
+        pending += usize::from(is_held);
+        replay(&drill).await;
+        let puts = drill.bridge.safety.puts.borrow().len();
+        if puts > 0 || bucket_of(rig) != before {
+            wrote.push(n);
+        }
+        assert_eq!(is_live(&drill, &s.source), records[0] == 0, "call {n}");
+        rig.trip().disarm();
+        assert_eq!(outcome(&request.await), "Deleted", "call {n}");
+        assert_eq!(unrecorded(rig), 0, "call {n}");
+        if wrote.is_empty() {
+            assert_eq!(tombstones(rig).await, [1, 0], "call {n}");
+        }
+        rebuild(rig).await;
+        assert!(!s.kept(), "call {n}: the delete was undone");
+        let to = path(OTHER, TO);
+        let read = rig.call(&s.signer, Method::Get, &to, &[], &[], b"");
+        let copy = read.await;
+        assert!(copy.status == 200 && copy.body == small(1), "call {n}");
+    }
+    assert!(pending > 0, "no drill met a held record");
+    assert!(wrote.is_empty(), "a drill wrote at calls {wrote:?}");
+}
+
+/// The backup is from after the batch and before the record: the drill's
+/// catalogue holds the delete, and it is still not the drill's to record.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drill_on_a_backup_that_holds_the_delete_writes_nothing() {
+    let (mut wrote, mut owed) = (Vec::new(), 0);
+    for n in 0.. {
+        let mut s = copied(OTHER).await;
+        if crash(&s, n, Crash::Gone).await.is_none() {
+            break;
+        }
+        let (kept, marked) = (s.kept(), unrecorded(&s.rig));
+        owed += marked;
+        let before = bucket_of(&s.rig);
+        set_drill(&mut s.rig, true);
+        replay(&s.rig).await;
+        if bucket_of(&s.rig) != before {
+            wrote.push(n);
+            continue;
+        }
+        assert_eq!((s.kept(), unrecorded(&s.rig)), (kept, marked), "call {n}");
+        set_drill(&mut s.rig, false);
+        tick(&s.rig);
+        let again = outcome(&s.delete(OTHER).await);
+        assert!(matches!(again.as_str(), "Deleted" | "NoSuchKey"), "{again}");
+        assert_eq!(unrecorded(&s.rig), 0, "call {n}");
+        rebuild(&s.rig).await;
+        assert!(!s.kept(), "call {n}: the delete was undone");
+    }
+    assert!(owed > 0, "no crash between the batch and the record");
+    assert!(wrote.is_empty(), "a drill wrote at calls {wrote:?}");
+}
+
+fn set_drill(rig: &mut Rig, on: bool) {
+    let bridge = Rc::get_mut(&mut rig.bridge).expect("no request in flight");
+    bridge.cfg.maintenance = if on {
+        Maintenance::Restore
+    } else {
+        Maintenance::Off
+    };
 }
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
