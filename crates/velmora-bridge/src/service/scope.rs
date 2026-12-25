@@ -5,6 +5,7 @@
 use velmora_s3_proto::{ErrorCode, Headers, Target};
 
 use super::admin::SECRET_LEN;
+use super::Route;
 use crate::entry::SCOPED_KEY_PREFIX;
 use crate::types::{Bucket, S3Request, UnixMs};
 
@@ -51,7 +52,6 @@ pub(super) fn allowed_bucket<'a>(
     headers: &Headers,
     now: UnixMs,
 ) -> Result<&'a str, ErrorCode> {
-    use super::{classify, lists_v2, Route};
     use velmora_mgmt_types::wire::{KeyOperations, KeyScope};
     use ErrorCode::AccessDenied;
 
@@ -67,10 +67,14 @@ pub(super) fn allowed_bucket<'a>(
 
     let multipart = scope.operations == KeyOperations::Multipart;
     let list = scope.operations != KeyOperations::Objects;
-    let listing = match classify(&req.method, &req.raw_target) {
-        Route::GetObject { .. } | Route::PutObject { .. } | Route::DeleteObject { .. } => false,
-        Route::ListObjects { .. } if list && lists_v2(&req.raw_target) => true,
-        Route::ListMultipartUploads { .. } if multipart => true,
+    let path = match super::classify(&req.method, &req.raw_target) {
+        Route::GetObject { .. } | Route::PutObject { .. } | Route::DeleteObject { .. } => {
+            object_path(target)?
+        }
+        Route::ListObjects { .. } if list && super::lists_v2(&req.raw_target) => {
+            list_prefix(target)?
+        }
+        Route::ListMultipartUploads { .. } if multipart => list_prefix(target)?,
         Route::HeadObject { .. }
         | Route::CreateMultipartUpload { .. }
         | Route::UploadPart { .. }
@@ -78,18 +82,9 @@ pub(super) fn allowed_bucket<'a>(
         | Route::AbortMultipartUpload { .. }
             if multipart =>
         {
-            false
+            object_path(target)?
         }
         _ => return Err(AccessDenied),
-    };
-    let path = if listing {
-        let mut prefixes = target.query().iter().filter(|(name, _)| name == b"prefix");
-        match (prefixes.next(), prefixes.next()) {
-            (Some((_, value)), None) => value.as_slice(),
-            _ => return Err(AccessDenied),
-        }
-    } else {
-        target.key.as_deref().ok_or(AccessDenied)?.as_bytes()
     };
     if scope
         .prefixes
@@ -99,5 +94,61 @@ pub(super) fn allowed_bucket<'a>(
         Ok(id)
     } else {
         Err(AccessDenied)
+    }
+}
+
+pub(super) fn check_grant(
+    prefixes: &crate::crypto::GrantPrefixes,
+    bucket: Option<&Bucket>,
+    req: &S3Request,
+    target: &Target,
+    headers: &Headers,
+) -> Result<(), ErrorCode> {
+    use ErrorCode::AccessDenied;
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let id = bucket.ok_or(AccessDenied)?.id.as_str();
+    let Some(prefix) = prefixes.get(id) else {
+        return Ok(());
+    };
+    // A copy needs a second path check. Bulk delete and bucket operations
+    // have no single object path to authorize.
+    if headers.get("x-amz-copy-source").is_some() {
+        return Err(AccessDenied);
+    }
+    let path = match super::classify(&req.method, &req.raw_target) {
+        Route::ListObjects { .. } | Route::ListMultipartUploads { .. } => list_prefix(target)?,
+        Route::GetObject { .. }
+        | Route::PutObject { .. }
+        | Route::DeleteObject { .. }
+        | Route::HeadObject { .. }
+        | Route::CreateMultipartUpload { .. }
+        | Route::UploadPart { .. }
+        | Route::ListParts { .. }
+        | Route::CompleteMultipartUpload { .. }
+        | Route::AbortMultipartUpload { .. } => object_path(target)?,
+        _ => return Err(AccessDenied),
+    };
+    if path.starts_with(prefix.as_bytes()) {
+        Ok(())
+    } else {
+        Err(AccessDenied)
+    }
+}
+
+fn object_path(target: &Target) -> Result<&[u8], ErrorCode> {
+    target
+        .key
+        .as_deref()
+        .map(str::as_bytes)
+        .ok_or(ErrorCode::AccessDenied)
+}
+
+fn list_prefix(target: &Target) -> Result<&[u8], ErrorCode> {
+    let mut prefixes = target.query().iter().filter(|(name, _)| name == b"prefix");
+    match (prefixes.next(), prefixes.next()) {
+        (Some((_, value)), None) => Ok(value),
+        _ => Err(ErrorCode::AccessDenied),
     }
 }

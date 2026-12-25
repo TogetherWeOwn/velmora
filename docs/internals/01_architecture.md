@@ -118,7 +118,7 @@ order:
 1. Check the downloaded modules against the build digest.
 2. Deploy the private telemetry collector.
 3. Deploy `velmora-s3` to production and smoke it; a failed smoke rolls back to the
-   version before.
+   version before, but only while the new version is confirmed to serve alone.
 
 `deploy-alerts` follows when the active alerts version differs from the checked-out
 revision, then `deploy-console` promotes `apps/console`, and a `deploy / production`

@@ -144,6 +144,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
     };
+    let sent = |out: &Response| request_log::bytes_out(&method, out.body(), length(out.headers()));
     let bytes_in = length(req.headers());
     let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
     // A sub-request of a large GET is this Worker calling itself: the
@@ -172,7 +173,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get("cf-ray")
         .ok()
         .flatten()
-        .filter(|ray| !ray.is_empty())
+        .and_then(|ray| velmora_bridge::ray_id(&ray).map(str::to_owned))
         .unwrap_or_else(|| {
             use worker::js_sys::{Date, Math};
             velmora_bridge::local_request_id(
@@ -235,7 +236,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -277,7 +278,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -352,7 +353,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             colo: &colo,
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
             bytes_in,
-            bytes_out: length(out.headers()),
+            bytes_out: sent(&out),
             s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
             copy,
         },
@@ -746,6 +747,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             if report.rolled_back {
                 console_error!(
                     "dispatch: the catalogue is behind its rollback stamp; writes are refused until a replay has ended"
+                );
+            }
+            if report.write_fence {
+                console_error!(
+                    "dispatch: the write fence stands; writes are refused until it is lifted"
                 );
             }
             if report.stamp_failed {

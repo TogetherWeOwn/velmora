@@ -33,6 +33,7 @@ pub struct Plane<'a, C, B> {
     pub catalog: &'a C,
     pub safety: &'a B,
     pub maintenance: Maintenance,
+    pub grant_prefix_writes: bool,
     pub presign: Option<&'a crate::config::BridgeConfig>,
     pub meter: Option<&'a dyn super::usage::Meter>,
 }

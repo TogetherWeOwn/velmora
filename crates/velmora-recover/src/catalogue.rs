@@ -65,6 +65,8 @@ pub struct ObjectResult {
     pub checksum_warning: Option<&'static str>,
     pub unmapped: bool,
     pub extents: usize,
+    /// Extents found verified in the destination and not fetched again.
+    pub reused_extents: usize,
 }
 
 impl Catalogue {
@@ -166,17 +168,16 @@ impl Catalogue {
             .all(|r| !self.extent(&r.id).articles.is_empty())
     }
 
-    fn open_bucket(
-        &self,
-        kek: &impl Kek,
-        selected: &Selection<'_>,
-    ) -> Result<DataKey, &'static str> {
+    fn open_bucket(&self, kek: &impl Kek, selected: &Selection<'_>) -> Result<DataKey, String> {
         if !self.recoverable(selected.object) {
-            return Err("object is not recoverable: extent has no usable Usenet plan");
+            return Err("object is not recoverable: extent has no usable Usenet plan".into());
         }
         let b = selected.bucket;
+        if kek.version(b.kek_version).is_none() {
+            return Err(format!("the key file has no KEK version {}", b.kek_version));
+        }
         crypto::unwrap_bdk(kek, b.kek_version, &b.id, &b.wrapped)
-            .map_err(|_| "bucket data key authentication failed")
+            .map_err(|_| "bucket data key authentication failed".into())
     }
 
     pub async fn restore(
@@ -208,14 +209,17 @@ impl Catalogue {
             checksum: checksums.full.as_ref(),
             extents: &checks,
         })?;
+        let mut reused = 0;
         for (ordinal, reference) in object.extents.iter().enumerate() {
-            if !out.verified(ordinal)? {
+            if out.verified(ordinal)? {
+                reused += 1;
+            } else {
                 let plaintext = open_extent(source, &bdk, self.extent(&reference.id)).await?;
                 out.write_verified(ordinal, plaintext.as_slice())?;
             }
         }
         let unmapped = out.is_unmapped();
-        Ok(result(object, &checksums, out.finish()?, unmapped))
+        Ok(result(object, &checksums, out.finish()?, unmapped, reused))
     }
 
     pub async fn check(
@@ -235,7 +239,7 @@ impl Catalogue {
         let md5 = hash
             .finish(checksums.md5)
             .ok_or("whole-object integrity check failed")?;
-        Ok(result(object, &checksums, md5, false))
+        Ok(result(object, &checksums, md5, false, 0))
     }
 }
 
@@ -292,6 +296,7 @@ fn result(
     checksums: &SelectedChecksums,
     md5: [u8; 16],
     unmapped: bool,
+    reused_extents: usize,
 ) -> ObjectResult {
     ObjectResult {
         md5: hex(&md5),
@@ -307,6 +312,7 @@ fn result(
         checksum_warning: checksums.warning,
         unmapped,
         extents: object.extents.len(),
+        reused_extents,
     }
 }
 

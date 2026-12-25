@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use service_support::*;
 use velmora_bridge::metrics::RequestObservation;
+use velmora_bridge::testkit::TestKek;
 use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-list";
@@ -274,6 +275,51 @@ async fn tokens_are_bound_to_their_listing() {
         .await
         .expect_error(400, "InvalidArgument");
     }
+}
+
+fn rotate<N: NntpConnector + 'static>(rig: &mut Rig<N>, active: u32, held: &[u32]) {
+    let keys: Vec<(u32, [u8; 32])> = held.iter().map(|&v| (v, [0x11 * v as u8; 32])).collect();
+    Rc::get_mut(&mut rig.bridge)
+        .expect("no request is running")
+        .kek = TestKek::with_versions(active, &keys);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_goes_on_after_the_encryption_key_rotates() {
+    let mut rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let keys: Vec<String> = (0..6).map(|i| format!("p/{i}")).collect();
+    put_all(&rig, &signer, &keys).await;
+    let query = [("prefix", "p/"), ("max-keys", "2")];
+    let next = |token| [query[0], query[1], ("continuation-token", token)];
+
+    let first = page(&list(&rig, &signer, BUCKET, &query).await);
+    let by_v1 = first.token.unwrap();
+    rotate(&mut rig, 2, &[1, 2]);
+    let second = page(&list(&rig, &signer, BUCKET, &next(&by_v1)).await);
+    let by_v2 = second.token.unwrap();
+    rotate(&mut rig, 4, &[1, 2, 4]);
+    let third = page(&list(&rig, &signer, BUCKET, &next(&by_v2)).await);
+    assert!(!third.truncated);
+    assert_eq!([first.keys, second.keys, third.keys].concat(), keys);
+
+    let mut forged = by_v1.clone().into_bytes();
+    forged[8] = if forged[8] == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).unwrap();
+    list(&rig, &signer, BUCKET, &next(&forged))
+        .await
+        .expect_error(400, "InvalidArgument");
+    let other_prefix = [("prefix", "q/"), ("continuation-token", by_v1.as_str())];
+    list(&rig, &signer, BUCKET, &other_prefix)
+        .await
+        .expect_error(400, "InvalidArgument");
+
+    // Version 2 signed the second token, so a ring without it must refuse that token.
+    rotate(&mut rig, 4, &[1, 4]);
+    list(&rig, &signer, BUCKET, &next(&by_v2))
+        .await
+        .expect_error(400, "InvalidArgument");
+    page(&list(&rig, &signer, BUCKET, &next(&by_v1)).await);
 }
 
 #[tokio::test(flavor = "current_thread")]

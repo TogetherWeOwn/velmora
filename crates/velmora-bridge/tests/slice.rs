@@ -2019,7 +2019,9 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     while let Some(at) = cursor {
         let mut report = rig
             .bridge
-            .replay_step(at)
+            .catalog
+            .sql
+            .in_replay(rig.bridge.replay_step(at))
             .await
             .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
         published += report.published;
@@ -2082,7 +2084,9 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     while let Some(at) = cursor {
         let mut report = rig
             .bridge
-            .replay_step(at)
+            .catalog
+            .sql
+            .in_replay(rig.bridge.replay_step(at))
             .await
             .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
         published += report.published;
@@ -2148,7 +2152,9 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         while let Some(at) = cursor {
             let mut report = rig
                 .bridge
-                .replay_step(at)
+                .catalog
+                .sql
+                .in_replay(rig.bridge.replay_step(at))
                 .await
                 .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
             damaged = report.damaged_total;
@@ -2236,7 +2242,9 @@ async fn rebuild_from_usenet(packed_plans: &str) {
         while let Some(at) = cursor {
             let mut report = rig
                 .bridge
-                .replay_step(at)
+                .catalog
+                .sql
+                .in_replay(rig.bridge.replay_step(at))
                 .await
                 .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
             expect_eq(s, "unreadable", Vec::<String>::new(), report.unreadable);
@@ -2394,7 +2402,9 @@ async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
     while let Some(at) = cursor {
         let mut report = rig
             .bridge
-            .replay_step(at)
+            .catalog
+            .sql
+            .in_replay(rig.bridge.replay_step(at))
             .await
             .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
         published += report.published;
@@ -2752,7 +2762,9 @@ async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     while let Some(at) = cursor {
         let mut report = rig
             .bridge
-            .replay_step(at)
+            .catalog
+            .sql
+            .in_replay(rig.bridge.replay_step(at))
             .await
             .unwrap_or_else(|e| fail(s, "Bridge::replay_step", "Ok", e));
         expect(

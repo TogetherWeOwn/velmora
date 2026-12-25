@@ -605,6 +605,32 @@ async fn read_conditions() {
     .expect_error(412, "PreconditionFailed");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn read_conditions_take_an_etag_without_its_quotes() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
+    let bare = md5_etag(b"payload").trim_matches('"').to_owned();
+    let other = "00000000000000000000000000000000";
+
+    let resp = get(&rig, &signer, "k", &[("if-match", &bare)]).await;
+    resp.expect(200);
+    assert_eq!(resp.body, b"payload");
+    let ranged = [("if-match", bare.as_str()), ("range", "bytes=0-2")];
+    let resp = get(&rig, &signer, "k", &ranged).await;
+    resp.expect(206);
+    assert_eq!(resp.body, b"pay");
+    get(&rig, &signer, "k", &[("if-match", other)])
+        .await
+        .expect_error(412, "PreconditionFailed");
+    get(&rig, &signer, "k", &[("if-none-match", &bare)])
+        .await
+        .expect(304);
+    get(&rig, &signer, "k", &[("if-none-match", other)])
+        .await
+        .expect(200);
+}
+
 fn cache_controls(resp: &Resp) -> Vec<&str> {
     resp.headers
         .iter()

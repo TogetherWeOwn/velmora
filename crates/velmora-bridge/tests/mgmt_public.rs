@@ -157,6 +157,7 @@ async fn v1_and_admin_with_a_valid_token_are_refused_on_every_public_path() {
             catalog: &rig.bridge.catalog,
             safety: &rig.bridge.safety,
             maintenance: rig.bridge.cfg.maintenance,
+            grant_prefix_writes: false,
             presign: None,
             meter: None,
         };

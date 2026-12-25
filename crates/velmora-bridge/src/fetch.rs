@@ -958,6 +958,21 @@ pub enum ColdFetch {
     Unrecoverable,
 }
 
+/// How a cold read that asked for the articles of a byte range first ended.
+pub(crate) enum RangeRead {
+    /// The ciphertext with only those articles in place. Each was compared
+    /// with the SHA-256 of its plan row, but nothing with the digest of the
+    /// extent. The other bytes mean nothing: never open or store them.
+    Part(Vec<u8>),
+    /// No connection was to be had, so nothing was asked for.
+    Unasked,
+    Whole(ColdFetch),
+}
+
+/// The articles that hold a byte range, and whether the extent is to be
+/// stored after all, asked once they are here.
+type RangeFirst<'f> = (core::ops::Range<usize>, LocalBoxFuture<'f, bool>);
+
 /// Bytes one socket of a cold read holds beside the extent it fills: the
 /// wire text of the article it is reading. An article's wire text is its
 /// payload plus the yEnc overhead of a few percent; the buffer that
@@ -1080,6 +1095,35 @@ struct Board {
     providers: usize,
     turn: u64,
     waiting: Vec<core::task::Waker>,
+    /// While set, only these articles are given out. The first one that is
+    /// not intact clears it, and the sockets go on with all the others.
+    first: Option<core::ops::Range<usize>>,
+    /// Sockets that log in before they take one of these.
+    logins: usize,
+}
+
+/// Held by a socket while it logs in without an article.
+struct EarlyLogin<'b>(&'b core::cell::RefCell<Board>);
+
+impl<'b> EarlyLogin<'b> {
+    fn begin(board: &'b core::cell::RefCell<Board>) -> Option<Self> {
+        let mut b = board.borrow_mut();
+        b.first.as_ref()?;
+        b.logins += 1;
+        Some(EarlyLogin(board))
+    }
+}
+
+impl Drop for EarlyLogin<'_> {
+    fn drop(&mut self) {
+        let mut b = self.0.borrow_mut();
+        b.logins -= 1;
+        let woken = b.turned();
+        drop(b);
+        for socket in woken {
+            socket.wake();
+        }
+    }
 }
 
 impl Board {
@@ -1094,16 +1138,30 @@ impl Board {
             providers,
             turn: 0,
             waiting: Vec::new(),
+            first: None,
+            logins: 0,
         }
     }
 
+    /// Whether the articles asked for first are all here.
+    fn first_done(&self) -> bool {
+        let here = |first: core::ops::Range<usize>| self.have[first].iter().all(|have| *have);
+        self.first.clone().is_some_and(here)
+    }
+
+    /// Whether a socket reads, or logs in to read.
     fn reading(&self) -> bool {
-        self.taken.iter().any(|taken| *taken)
+        self.logins > 0 || self.taken.iter().any(|taken| *taken)
     }
 
     #[must_use]
     fn give_back(&mut self, article: usize) -> Vec<core::task::Waker> {
         self.taken[article] = false;
+        self.turned()
+    }
+
+    #[must_use]
+    fn turned(&mut self) -> Vec<core::task::Waker> {
         self.turn += 1;
         core::mem::take(&mut self.waiting)
     }
@@ -1118,7 +1176,7 @@ impl Board {
 
     fn take(&mut self, provider: usize, wanted: impl Fn(usize) -> bool) -> Option<usize> {
         let free = |b: &Board, a: usize| !b.taken[a] && b.open(a, provider) && wanted(a);
-        let all = 0..self.have.len();
+        let all = self.first.clone().unwrap_or(0..self.have.len());
         let next = all
             .clone()
             .find(|&a| free(self, a) && self.asks(a, provider) == 0)
@@ -1680,6 +1738,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let mut offered = vec![false; order.len() * plan.len()];
         'phases: for &phase in phases {
             loop {
+                if board.borrow().first_done() {
+                    break 'phases;
+                }
                 let work: Vec<usize> = {
                     let decision = eligibility.decision();
                     let b = board.borrow();
@@ -1772,18 +1833,33 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 ProviderSession::close_all(other).await;
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
-                    let provider = index(session);
+                    let provider = index(session).filter(|&i| out[i].is_none());
+                    // Counted here, before any socket looks for the others.
+                    let login = provider.and_then(|_| EarlyLogin::begin(board));
                     async move {
-                        let Some(provider) = provider.filter(|&i| out[i].is_none()) else {
+                        let Some(provider) = provider else {
                             return Ok(Pace::default());
                         };
-                        read_shared(session, provider, plan, board, stats, |a| {
+                        read_shared(session, provider, plan, board, stats, login, |a| {
                             offered[provider * plan.len() + a]
                         })
                         .await
                     }
                 }))
                 .await;
+                if board.borrow().first_done() {
+                    // Nothing was lost, so only logins failed. That is no strike
+                    // while another login of the provider works.
+                    let connected = self.sessions.iter().filter(|s| s.connected());
+                    let works: Vec<_> = connected.filter_map(index).collect();
+                    for s in &mut self.sessions {
+                        if index(s).is_some_and(|i| works.contains(&i)) {
+                            s.health = s.health.filter(|health| health.is_ok());
+                        }
+                    }
+                } else {
+                    board.borrow_mut().first = None;
+                }
                 let mut live = Vec::with_capacity(self.sessions.len());
                 let mut dead = Vec::new();
                 let mut stops: Vec<(usize, Stop)> = Vec::new();
@@ -2098,6 +2174,38 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         stored: StoredPlan,
         first_eligible_at: UnixMs,
     ) -> Result<ColdFetch> {
+        let read = self.read_extent(extent, stored, first_eligible_at, None);
+        match read.await? {
+            RangeRead::Whole(read) => Ok(read),
+            RangeRead::Unasked => Ok(ColdFetch::Busy),
+            RangeRead::Part(_) => Ok(ColdFetch::Unavailable),
+        }
+    }
+
+    /// [`Self::fetch_at`] that asks for `articles` first. When all of them
+    /// are intact and `fills` says the extent is not to be stored, that is
+    /// the read. At the first that is not, the same sockets go on with the
+    /// rest: a loss costs one wait more, and is asked for again after them.
+    pub(crate) async fn fetch_range(
+        &mut self,
+        extent: &ExtentRow,
+        articles: core::ops::Range<usize>,
+        first_eligible_at: UnixMs,
+        fills: LocalBoxFuture<'_, bool>,
+    ) -> Result<RangeRead> {
+        let catalog = self.catalog;
+        let stored = self.between_reads(catalog.stored_plan(&extent.id)).await?;
+        self.read_extent(extent, stored, first_eligible_at, Some((articles, fills)))
+            .await
+    }
+
+    async fn read_extent(
+        &mut self,
+        extent: &ExtentRow,
+        stored: StoredPlan,
+        first_eligible_at: UnixMs,
+        first: Option<RangeFirst<'_>>,
+    ) -> Result<RangeRead> {
         let drill = self.drill;
         let plan = &stored.rows[..];
         let size =
@@ -2108,7 +2216,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 row.idx == idx && row.cipher_offset == span.start && row.cipher_len == span.len
             });
         if plan.is_empty() || !planned {
-            return Ok(ColdFetch::Unavailable);
+            return Ok(RangeRead::Whole(ColdFetch::Unavailable));
         }
 
         let now = self.clock.now();
@@ -2142,6 +2250,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         };
         let starts = spans.iter().map(|span| span.start as usize).collect();
         let mut board = core::cell::RefCell::new(Board::new(size, starts, desk.order.len()));
+        let (articles, fills) = first.unzip();
+        board.get_mut().first = articles.filter(|a| !a.is_empty() && a.end <= plan.len());
         let all = vec![true; plan.len()];
         let eligibility = Eligibility {
             first: first_eligible_at,
@@ -2149,6 +2259,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         };
         let read = self.read_rows(&mut desk, &readers, &eligibility, plan, &all, &board);
         Box::pin(read).await?;
+        if let Some(fills) = fills.filter(|_| board.get_mut().first_done()) {
+            if !self.between_reads(fills).await {
+                self.stats.borrow_mut().extents += 1;
+                return Ok(RangeRead::Part(board.into_inner().cipher));
+            }
+            board.get_mut().first = None;
+            let rest = self.read_rows(&mut desk, &readers, &eligibility, plan, &all, &board);
+            Box::pin(rest).await?;
+        }
         let data = board.get_mut();
         if data.have.iter().any(|have| !have) {
             let end = desk.short(&readers, plan, data, &eligibility);
@@ -2159,7 +2278,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             // could be asked) is not known to be lost.
             let answered = |article: usize| (0..data.providers).any(|i| data.asks(article, i) > 0);
             if !(0..plan.len()).all(|a| data.have[a] || answered(a)) {
-                return Ok(end);
+                return Ok(match end {
+                    ColdFetch::Busy if data.first.is_some() => RangeRead::Unasked,
+                    end => RangeRead::Whole(end),
+                });
             }
             let lost = Lost {
                 stored: &stored,
@@ -2168,19 +2290,19 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             };
             let rebuild = self.rebuild(extent, lost, &mut desk, &readers, &eligibility);
             if let Some(end) = Box::pin(rebuild).await? {
-                return Ok(end);
+                return Ok(RangeRead::Whole(end));
             }
         }
         let board = board.into_inner();
         let cipher = board.cipher;
         if sha256(&cipher) != extent.cipher_sha256 {
-            return Ok(ColdFetch::Unavailable);
+            return Ok(RangeRead::Whole(ColdFetch::Unavailable));
         }
         let mut stats = self.stats.borrow_mut();
         stats.rebuilt += board.have.iter().filter(|have| !**have).count() as u32;
         stats.extents += 1;
         drop(stats);
-        Ok(ColdFetch::Filled(cipher))
+        Ok(RangeRead::Whole(ColdFetch::Filled(cipher)))
     }
 }
 
@@ -2239,11 +2361,30 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
     plan: &[ArticleRow],
     board: &core::cell::RefCell<Board>,
     stats: &core::cell::RefCell<ColdStats>,
+    login: Option<EarlyLogin<'_>>,
     wanted: impl Fn(usize) -> bool,
 ) -> core::result::Result<Pace, Stop> {
     let mut wire = Vec::new();
     let mut reconnects = core::mem::take(&mut session.broke_early);
     let mut pace = Pace::default();
+    // Once one of these is lost, no socket is to wait for more than that.
+    if let Some(login) = login {
+        // Tried as often as with an article in hand: one failure is no strike.
+        let health = session.health.filter(|health| health.is_ok());
+        loop {
+            session.keep(None).await?;
+            match session.session().await {
+                Ok(_) => break,
+                Err(Stop::Session(BridgeError::Nntp(_))) if reconnects < MAX_READ_RECONNECTS => {
+                    reconnects += 1;
+                }
+                Err(stop) => return Err(stop),
+            }
+        }
+        session.health = health;
+        session.keep(None).await?;
+        drop(login);
+    }
     loop {
         let Some(article) = board.borrow_mut().take(provider, &wanted) else {
             // Nothing is free for this provider. While another socket
@@ -2294,6 +2435,9 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
         }
         let mut b = board.borrow_mut();
         let slot = article * b.providers + provider;
+        if !matches!(read, Ok(Checked::Wire)) {
+            b.first = None;
+        }
         match read? {
             Checked::Wire => {
                 let start = b.starts[article];
@@ -2306,6 +2450,7 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
                         .borrow_mut()
                         .count(&session.provider.id, row.cipher_len);
                 } else {
+                    b.first = None;
                     b.asks[slot] = MISSING_ASKS;
                     stats.borrow_mut().refetch(&session.provider.id);
                 }

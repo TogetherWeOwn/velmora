@@ -284,6 +284,7 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
             }
             page.push(VersionRow {
                 version_id: row.version_id().to_owned(),
+                position: row.id.as_str().to_owned(),
                 key: row.key,
                 is_latest: latest,
                 delete_marker: row.delete_marker,
@@ -332,7 +333,7 @@ async fn start<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
     };
     let (below, passed) = match VersionRef::parse(marker).ok_or_else(invalid_version)? {
         VersionRef::Id(id) => {
-            let passed = null.is_some_and(|n| n > id);
+            let passed = null.is_some_and(|n| n >= id);
             (Some(id), passed)
         }
         VersionRef::Null => (null, true),

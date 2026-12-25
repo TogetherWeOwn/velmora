@@ -32,6 +32,7 @@ thread_local! {
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
     static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
+    static BEFORE_LOGIN: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
@@ -54,6 +55,11 @@ pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
 /// Holds back a provider's pipelined presence requests.
 pub fn before_ask(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
     BEFORE_ASK.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+/// Holds back a provider's logins.
+pub fn before_login(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_LOGIN.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -93,6 +99,7 @@ struct Slow {
     clock: FixedClock,
     ms: i64,
     calls: Vec<(&'static str, UnixMs)>,
+    ended: usize,
     budget: Option<usize>,
 }
 
@@ -103,7 +110,8 @@ fn begin(slow: &RefCell<Option<Slow>>, what: &'static str) {
 }
 
 fn end(slow: &RefCell<Option<Slow>>) {
-    if let Some(slow) = slow.borrow().as_ref() {
+    if let Some(slow) = slow.borrow_mut().as_mut() {
+        slow.ended += 1;
         if slow.budget.is_none_or(|n| slow.calls.len() <= n) {
             slow.clock.advance_ms(slow.ms);
         }
@@ -116,6 +124,7 @@ impl TcpConnector {
             clock: clock.clone(),
             ms,
             calls: Vec::new(),
+            ended: 0,
             budget: None,
         });
     }
@@ -133,6 +142,11 @@ impl TcpConnector {
     pub fn calls(&self) -> Vec<(&'static str, UnixMs)> {
         let slow = self.slow.borrow();
         slow.as_ref().map(|s| s.calls.clone()).unwrap_or_default()
+    }
+    /// Whether every call that began has ended.
+    pub fn idle(&self) -> bool {
+        let slow = self.slow.borrow();
+        slow.as_ref().is_none_or(|s| s.calls.len() == s.ended)
     }
     pub fn peak(&self) -> u32 {
         self.peak.get()
@@ -312,6 +326,10 @@ impl NntpConnector for TcpConnector {
     async fn connect(&self, p: &ProviderConfig, _permit: &Permit) -> Result<CountedSession> {
         note_event("connect");
         self.dialed.borrow_mut().push(p.id.clone());
+        let wait = BEFORE_LOGIN.with(|g| g.borrow_mut().as_mut().and_then(|g| g(&p.id)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
         if !p.proxies.is_empty() {
             return Err(BridgeError::Nntp(velmora::Error::Io(
                 velmora::socks5::proxy_failure(
@@ -1531,7 +1549,11 @@ impl Catalog for MemCatalog {
     async fn owner_change_forget(&self, _: &str, _: Option<u64>) -> Result<()> {
         unused()
     }
-    async fn replay_owner_change(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
+    async fn replay_owner_change(
+        &self,
+        _: UnixMs,
+        _: &reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
         unused()
     }
     async fn live_object(
@@ -1678,6 +1700,7 @@ impl Catalog for MemCatalog {
     }
     async fn replay_extents(
         &self,
+        _: UnixMs,
         _: &Bucket,
         _: &[velmora_bridge::replay::ReplayExtent],
         _: UnixMs,
@@ -1740,6 +1763,7 @@ impl Catalog for MemCatalog {
     }
     async fn replay_tombstone(
         &self,
+        _: UnixMs,
         _: &BucketId,
         _: &str,
         _: &GenerationId,
@@ -1747,11 +1771,15 @@ impl Catalog for MemCatalog {
     ) -> Result<bool> {
         unused()
     }
+    async fn replay_floor(&self, _: UnixMs, _: &BucketId, _: &str, _: &GenerationId) -> Result<()> {
+        unused()
+    }
     async fn replay_damaged(&self, _: u32) -> Result<(u64, Vec<GenerationId>)> {
         unused()
     }
     async fn replay_publish(
         &self,
+        _: UnixMs,
         _: &GenerationRow,
         _: &[velmora_bridge::ExtentPlacement],
         _: UnixMs,

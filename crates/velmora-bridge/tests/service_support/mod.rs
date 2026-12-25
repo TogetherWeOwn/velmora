@@ -236,6 +236,8 @@ pub struct Blobs {
     pub fail_gets: RefCell<Option<(String, u32)>>,
     pub fail_head: RefCell<Option<String>>,
     pub lose_after_get: RefCell<Option<String>>,
+    /// The next streamed read of this key ends halfway.
+    pub cut_stream: RefCell<Option<String>>,
 }
 
 pub type PieceHook = Box<dyn FnMut(usize)>;
@@ -481,6 +483,19 @@ impl BlobStore for Blobs {
             self.inner.lose(key);
         }
         answer
+    }
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let Some(mut bytes) = self.get(key, Some(span)).await? else {
+            return Ok(None);
+        };
+        let cut = self
+            .cut_stream
+            .borrow_mut()
+            .take_if(|cut| cut.as_str() == key);
+        if cut.is_some() {
+            bytes.truncate(bytes.len() / 2);
+        }
+        Ok(Some(testkit::streamed_blob(bytes)))
     }
     async fn get_for_read_ahead(
         &self,
@@ -1125,6 +1140,11 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
+    /// See [`velmora_bridge::testkit::RusqliteSql::in_replay`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.bridge.catalog.sql.inner.in_replay(step).await
+    }
+
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
         self.bucket_owned(name, disposable, LEGACY_OWNER).await
     }
