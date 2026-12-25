@@ -1812,7 +1812,17 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }))
                 .await;
-                if !board.borrow().first_done() {
+                if board.borrow().first_done() {
+                    // Nothing was lost, so only logins failed. That is no strike
+                    // while another login of the provider works.
+                    let connected = self.sessions.iter().filter(|s| s.connected());
+                    let works: Vec<_> = connected.filter_map(index).collect();
+                    for s in &mut self.sessions {
+                        if index(s).is_some_and(|i| works.contains(&i)) {
+                            s.health = s.health.filter(|health| health.is_ok());
+                        }
+                    }
+                } else {
                     board.borrow_mut().first = None;
                 }
                 let mut live = Vec::with_capacity(self.sessions.len());
@@ -2324,12 +2334,19 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
     // Once one of these is lost, no socket is to wait for more than that.
     let early = board.borrow().first.is_some();
     if early {
-        session.keep(None).await?;
-        match session.session().await {
-            Ok(_) => {}
-            Err(Stop::Session(_)) => reconnects += 1,
-            Err(stop) => return Err(stop),
+        // Tried as often as with an article in hand: one failure is no strike.
+        let health = session.health.filter(|health| health.is_ok());
+        loop {
+            session.keep(None).await?;
+            match session.session().await {
+                Ok(_) => break,
+                Err(Stop::Session(BridgeError::Nntp(_))) if reconnects < MAX_READ_RECONNECTS => {
+                    reconnects += 1;
+                }
+                Err(stop) => return Err(stop),
+            }
         }
+        session.health = health;
     }
     loop {
         let Some(article) = board.borrow_mut().take(provider, &wanted) else {

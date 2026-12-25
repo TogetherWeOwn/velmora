@@ -32,6 +32,7 @@ thread_local! {
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
     static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
+    static BEFORE_LOGIN: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
@@ -54,6 +55,11 @@ pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
 /// Holds back a provider's pipelined presence requests.
 pub fn before_ask(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
     BEFORE_ASK.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+/// Holds back a provider's logins.
+pub fn before_login(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_LOGIN.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -312,6 +318,10 @@ impl NntpConnector for TcpConnector {
     async fn connect(&self, p: &ProviderConfig, _permit: &Permit) -> Result<CountedSession> {
         note_event("connect");
         self.dialed.borrow_mut().push(p.id.clone());
+        let wait = BEFORE_LOGIN.with(|g| g.borrow_mut().as_mut().and_then(|g| g(&p.id)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
         if !p.proxies.is_empty() {
             return Err(BridgeError::Nntp(velmora::Error::Io(
                 velmora::socks5::proxy_failure(

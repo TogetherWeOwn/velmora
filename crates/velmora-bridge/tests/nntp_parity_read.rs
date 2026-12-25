@@ -2509,3 +2509,60 @@ async fn a_range_read_counts_an_outage_once_for_each_try() {
     }
     assert_eq!(tries.get(), 4);
 }
+
+/// The first provider has the article read when the second one's first login
+/// fails. Three such reads cool the second one only when it is down.
+#[tokio::test]
+async fn a_login_a_range_read_did_not_need_is_no_strike_unless_the_provider_is_down() {
+    // Connections of each provider, logins of one of them that fail, cooling.
+    for (conns, fails, cools) in [(1, 1, false), (2, 3, false), (1, 3, true)] {
+        let read = deferred_with(TEN, false, true, None, |cfg| {
+            cfg.cold_sockets = 2 * conns;
+            for p in &mut cfg.providers {
+                (p.pool, p.pool_max_conns) = (None, None);
+            }
+        })
+        .await;
+        let (bridge, nntp) = (&read.cold.svc.bridge, &read.cold.nntp);
+        let (first, fail) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+        before_login({
+            let (asked, first, fail) = (read.asked.clone(), first.clone(), fail.clone());
+            move |id| {
+                if id != "p1" {
+                    return None;
+                }
+                let (asked, fail, first) = (asked.clone(), fail.clone(), first.replace(false));
+                Some(Box::pin(async move {
+                    while asked.borrow().is_empty() || (first && !fail.get()) {
+                        tokio::task::yield_now().await;
+                    }
+                }))
+            }
+        });
+        for _ in 0..3 {
+            let sql = "UPDATE extents SET last_read_at = created_at - 1";
+            bridge.catalog.sql.inner.fixture_script(sql).unwrap();
+            read.asked.borrow_mut().clear();
+            first.set(true);
+            fail.set(false);
+            nntp.servers[1].drop_next_logins(0).await;
+            let others = bridge.nntp.connects_to("p1") + conns as usize - 1;
+            let failing = async {
+                while read.asked.borrow().is_empty() || bridge.nntp.connects_to("p1") < others {
+                    tokio::task::yield_now().await;
+                }
+                nntp.servers[1].drop_next_logins(fails).await;
+                fail.set(true);
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = read.expect(2 * ARTICLE, 4_096) => {}
+                () = failing => unreachable!(),
+            }
+        }
+        let now = bridge.clock.now();
+        let load = bridge.catalog.provider_load(now).await.unwrap();
+        let load = load.iter().find(|l| l.provider_id == "p1").unwrap();
+        assert_eq!(load.cooldown_until > now, cools, "{conns} {fails}");
+    }
+}
