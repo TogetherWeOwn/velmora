@@ -283,8 +283,10 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 ```
 
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
-(`rw` or `ro`) on the bucket. A second call may repeat the permission
-or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
+(`rw` or `ro`) on the bucket. A path limit that the key still keeps for
+the bucket applies again ("Restricting a managed S3 grant to a path"
+below). A second call may repeat the permission or widen it from `ro` to
+`rw`. It never narrows it: `rw` to `ro`
 answers `409 GrantNarrowingRefused` and changes nothing. A grant never
 crosses owners: a bucket whose owner is not the key's principal
 answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
@@ -368,8 +370,9 @@ could create the new format fenced throughout that transition.
 Only set the Worker variable `MGMT_GRANT_PREFIXES = "on"` once every
 reader and rollback target understands the envelope and every writer
 preserves the limits. This includes retries and reconciliation. Turning
-it off blocks new prefix grants and grant changes on restricted keys.
-Existing reads, enforcement, renames and revocation continue to work.
+it off blocks new prefix grants and grant changes on keys that hold a
+restricted grant. Existing reads, enforcement, renames and revocation
+continue to work.
 
 Use the private management entrypoint. In the grant list of
 `POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
@@ -385,8 +388,23 @@ access. The admin interface shows only bucket permissions.
 List objects or multipart uploads with exactly one `prefix` at or below
 the allowed path. Unfiltered inventory requires a separately authorized
 observer. Use single-object deletes. The restricted grant refuses bulk
-delete, copy and bucket operations. Read-only and temporary key limits
-still apply. Expiry and IP limits on individual grants remain unsupported.
+delete, copy and bucket operations. One restricted grant also refuses
+ListBuckets for the whole key, whatever its other grants. Read-only and
+temporary key limits still apply. Expiry and IP limits on individual
+grants remain unsupported.
+
+Moving a bucket to another owner or deleting it drops its grants, not
+their path limits. The key keeps such a limit until its next grant
+change, which leaves exactly the limits it names. Until then the
+management response does not show the limit and ListBuckets stays
+refused. Sending the remaining grant list again clears it, also while
+prefix writes are off.
+
+A grant put back through the admin interface in the meantime is held to
+the old limit, although that interface answers only the permission. The
+management response then shows the prefix. To give the whole bucket, send
+a grant list without the bucket, then one that names it without a prefix
+and with a confirmed token.
 
 The prefix map is authenticated with the signing secret in a versioned
 envelope. A Worker that predates this format cannot serve the affected

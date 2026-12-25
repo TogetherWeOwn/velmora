@@ -39,6 +39,9 @@ pub(crate) struct MgmtKey {
     pub(crate) name: Option<String>,
     pub(crate) seq: u64,
     pub(crate) grants: Vec<MgmtGrant>,
+    /// Every limit the wrap holds. One can outlive its grant: a bucket's
+    /// move or deletion drops the grant alone.
+    pub(crate) limits: crate::crypto::GrantPrefixes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +74,6 @@ pub(crate) struct KeyChange<'a> {
 
 fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
     let mut keys: Vec<MgmtKey> = Vec::new();
-    let mut prefixes = crate::crypto::GrantPrefixes::new();
     for row in rows {
         let mut c = Cols::new(row);
         let id = c.text()?;
@@ -83,7 +85,7 @@ fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
         let bucket_name = c.opt_text()?;
         let perm = c.opt_text()?;
         if keys.last().is_none_or(|k| k.id != id) {
-            prefixes = c
+            let limits = c
                 .opt_blob()?
                 .as_deref()
                 .map(crate::crypto::parse_prefixes)
@@ -97,13 +99,14 @@ fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
                 name,
                 seq,
                 grants: Vec::new(),
+                limits,
             });
         }
         if let (Some(bucket_id), Some(perm), Some(key)) = (bucket_id, perm, keys.last_mut()) {
             let perm = Perm::parse(&perm)
                 .ok_or_else(|| BridgeError::Sql("mgmt key: unknown perm".into()))?;
             key.grants.push(MgmtGrant {
-                prefix: prefixes.remove(&bucket_id),
+                prefix: key.limits.get(&bucket_id).cloned(),
                 bucket_id,
                 bucket_name,
                 perm,
@@ -230,6 +233,7 @@ impl<S: Sql> SqlCatalog<S> {
             seq: c.num()?,
             created_at: c.ms()?,
             grants: Vec::new(),
+            limits: Default::default(),
         }))
     }
 

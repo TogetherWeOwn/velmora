@@ -341,6 +341,7 @@ async fn create<S: Sql, B: BlobStore, K: Kek>(
         name: input.name.clone(),
         seq: 1,
         grants,
+        limits: prefixes.clone(),
     };
     let without = serde_json::to_vec(&wire::KeyCreated {
         key: key_answer(&key)?,
@@ -448,7 +449,7 @@ async fn update<S: Sql, B: BlobStore, K: Kek>(
     let same_name = input.name.is_none() || input.name == current.name;
     let same_grants = list
         .as_ref()
-        .is_none_or(|l| *l == current_list && prefixes == old);
+        .is_none_or(|l| *l == current_list && prefixes == current.limits);
     if same_name && same_grants {
         return json(200, &key_answer(&current)?);
     }
@@ -491,7 +492,7 @@ async fn update<S: Sql, B: BlobStore, K: Kek>(
         ..current.clone()
     };
     let body = key_answer(&changed)?;
-    let rewrap = if list.is_some() && old != prefixes {
+    let rewrap = if list.is_some() && current.limits != prefixes {
         let row = store(catalog.access_key(akid).await)?.ok_or(Code::KeyNotFound)?;
         let new = store(bind_prefixes(kek, &row, &prefixes))?;
         Some((row.secret_wrapped, new))
