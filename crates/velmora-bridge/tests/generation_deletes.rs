@@ -772,6 +772,69 @@ async fn a_delete_sent_again_after_a_crash_is_on_record() {
     }
 }
 
+/// The answer of a move is lost, or it is interrupted, and the copy is
+/// changed before it is sent again: `DestinationChanged` whether the first
+/// one deleted the source or not. It deletes nothing, and a delete that
+/// was applied is on record by then.
+async fn a_changed_copy_says_nothing_of(how: Crash) {
+    for rebuilt in [false, true] {
+        for what in [Change::ReplacedBySameBytes, Change::Deleted] {
+            let (mut kept_seen, mut gone_seen, mut owed_seen) = (0, 0, 0);
+            for n in 0.. {
+                let s = copied(OTHER).await;
+                let rig = &s.rig;
+                let Some(first) = crash(&s, n, how).await else {
+                    break;
+                };
+                owed_seen += unrecorded(rig);
+                if rebuilt {
+                    rebuild(rig).await;
+                }
+                tick(rig);
+                change(&s, OTHER, TO, what).await;
+                let kept = s.kept();
+                let before = live(rig);
+                let at = format!("{how:?} at {n}, rebuilt: {rebuilt}, {what:?}, first {first:?}");
+                assert_eq!(
+                    outcome(&s.delete(OTHER).await),
+                    "DestinationChanged",
+                    "{at}"
+                );
+                assert_eq!(live(rig), before, "{at}");
+                assert_eq!(unrecorded(rig), 0, "{at}");
+                let status = if kept { 200 } else { 404 };
+                let source = get(rig, &s.signer, FROM).await;
+                source.expect(status);
+                assert!(!kept || source.body == small(1), "{at}: the source");
+                *(if kept { &mut kept_seen } else { &mut gone_seen }) += 1;
+                rebuild(rig).await;
+                assert_eq!(live(rig), before, "{at}: rebuilt after the retry");
+            }
+            let at = format!("{how:?}, rebuilt: {rebuilt}, {what:?}");
+            assert!(
+                kept_seen > 0 && gone_seen > 0,
+                "{at}: {kept_seen}, {gone_seen}"
+            );
+            assert_eq!(owed_seen > 0, how == Crash::Gone, "{at}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_changed_copy_says_nothing_of_a_delete_that_was_interrupted() {
+    a_changed_copy_says_nothing_of(Crash::Gone).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_changed_copy_says_nothing_of_a_delete_that_failed() {
+    a_changed_copy_says_nothing_of(Crash::Failed).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_changed_copy_says_nothing_of_a_delete_that_was_not_answered() {
+    a_changed_copy_says_nothing_of(Crash::Unanswered).await;
+}
+
 /// R2 takes one put a second of a name, and a held record is replaced at once.
 #[tokio::test(flavor = "current_thread")]
 async fn a_store_that_paces_its_puts_costs_a_wait_and_no_answer() {

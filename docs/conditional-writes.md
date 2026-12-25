@@ -168,7 +168,7 @@ Answers per key, the first that applies:
 | Code | Meaning |
 | --- | --- |
 | `AccessDenied` | the access key may not use the destination bucket, or there is no such bucket; the two are not told apart |
-| `DestinationChanged` | the object of that upload is not the current one at that bucket and key: it was replaced or deleted, or the upload is unknown, open, or of another bucket or key |
+| `DestinationChanged` | the object of that upload is not the current one at that bucket and key: it was replaced or deleted, or the upload is unknown, open, or of another bucket or key. It is judged before the source, so it does not say whether the source is there; see below for a request sent again |
 | `NoSuchKey` | the source has no object |
 | `PreconditionFailed` | the source is another object by now |
 | `SlowDown`, `ServiceUnavailable`, `InternalError` | the outcome is not known: send the same request again, see below |
@@ -218,21 +218,35 @@ requests they belong to, and never opens its catalogue for writes.
 answer), the source is in one of these states:
 
 - *Not deleted.* The same request sent again is judged anew.
+- *Deleted, and only the answer was lost.* The same request sent again
+  is answered `NoSuchKey` while the copy is there, and
+  `DestinationChanged` when the destination was changed or the catalogue
+  rebuilt since.
 - *Deleted, without a tombstone yet.* The same request sent again
-  completes the record and is answered `NoSuchKey`. Until then, a rebuild
-  brings the source back, and it can be read: no collector takes its
-  bytes while the key is marked, whatever `GC_MODE` says and however long
-  it takes. A Worker from before held records does not keep that promise:
-  see "Rollback floor" in `workers/s3-bridge/ops/README.md`.
+  completes the record and is answered in the same way. Until then, a
+  rebuild brings the source back, and it can be read: no collector takes
+  its bytes while the key is marked, whatever `GC_MODE` says and however
+  long it takes. A Worker from before held records does not keep that
+  promise: see "Rollback floor" in `workers/s3-bridge/ops/README.md`.
 - *Back, after such a rebuild.* A rebuild does not know the uploads of
   before it. A move sent again is answered `DestinationChanged` and
-  its source stays, although the copy may be there as well. That answer
-  is final for this upload: look at both files, and copy again or keep
-  both. Never delete the source by its key alone instead.
+  the source stays, although the copy may be there as well.
 
-`Deleted`, and `NoSuchKey` for a generation this delete had removed, are
-given only once the tombstone is stored: no later rebuild brings that
-generation back.
+**`DestinationChanged` on a request sent again proves nothing about the
+delete sent before it.** It says that this request deleted nothing, and
+that the upload's copy is not what is at the destination (or that the
+catalogue does not know the upload any more). The earlier delete can have
+succeeded, its answer be lost, and the destination be replaced or deleted
+before the retry: then the source is gone. So never report the source as
+kept on this answer. Read both keys first, and compare the
+`x-kofra-generation` of the source with the one the request named. The
+answer is final for this upload: what is right to do next, copy again or
+keep both, depends on what is there. Never delete the source by its key
+alone instead.
+
+`Deleted`, and `NoSuchKey` or `DestinationChanged` for a generation this
+delete had removed, are given only once the tombstone is stored: no later
+rebuild brings that generation back.
 
 ### The answer of a long DeleteObjects
 
