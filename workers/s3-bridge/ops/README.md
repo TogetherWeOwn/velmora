@@ -205,7 +205,9 @@ Limits to know:
      still to be read;
   3. run the replay again from the same `since_ms`: it makes the bucket
      of the records and publishes them, and `other_bucket` is empty;
-  4. turn `MAINTENANCE` off, make new access keys for the bucket
+  4. turn `MAINTENANCE` off, during a hold on the safety copies only as
+     "Deploying another setting during a hold" says, under "Scrub". Then
+     make new access keys for the bucket
      (`POST /_admin/keys`, or grant an existing key with
      `POST /_admin/keys/<id>/grants`) and give them to the clients:
      grants are not in the records.
@@ -2697,15 +2699,31 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 2. *Deploy* that one change. Do not change a setting of the hold in the same deploy.
 3. *After.* Read the deployed settings again, whatever the run says. A run that is no longer at the tip of `main` skips its deploy and is still green, and a run that fails can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
 4. **Stop when the age or `EVICTION` is not as before, or cannot be read.** The hold may be off, and jobs that started since work without it. Do not go on with the work, and send no `arm` and no `undo`:
-   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy.
+   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy. When more than one version takes traffic, the deploy job refuses to run: first do what "When traffic is split" says, below.
    - Begin again with step 2 of the hold: check the settings, wait, and check every copy that the work depends on. The jobs from the gap are older jobs now.
    - Report the gap, also when every copy passes. Go on only when Engineering has agreed.
 
    When only the setting you changed is not as meant, the hold still stands. Find out why, and begin again with 1.
 
+*When traffic is split.* While more than one version takes traffic, the deploy job stops with "active deployment is not a single version at 100%; refusing to deploy" and the settings stay as they are. A version without the hold goes on working without it, however small its share is. So give one version all the traffic by hand:
+
+1. Read the deployed settings. Choose among the versions they list, which take traffic already:
+   - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
+   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy; the one with the longest age. This is no hold. It only lets the deploy job run.
+2. Give it all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
+
+   ```sh
+   npx wrangler rollback '<version id>' --env=""
+   ```
+
+   This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, answer no, take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
+3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, deploy at once: the hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
+
+Then go on with 4: wait, check every copy, and report the gap. Report the split too, because you ended it.
+
 There is one exception. When writes must stop at once, as for a restore of the database, deploy `MAINTENANCE = "restore"` first. No job that starts under it releases or deletes a copy, so make the comparison after it, and put the hold right before `MAINTENANCE` goes back to `off`.
 
-After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it: deploy the older code with the settings of the hold.
+After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it, except to end a split (above): deploy the older code with the settings of the hold.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 

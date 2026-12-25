@@ -249,7 +249,8 @@ GC_ORPHANS = "on"
 #     A loss confirmed by the same check after SCRUB_CONFIRM_SECS re-pins the extent from verified bytes and sends
 #     it back to verify. Repair-source reads do not complete any scheduled check. See src/scrub.rs.
 #     Turning it on or off, or changing which backbones count, follows the durability fence in ops/README.md
-#     (Scrub): EVICTION paused and SCRUB_REPAIRS_PER_RUN at 0, a 16-minute wait, the change, then both back. Not set here.
+#     (Scrub): EVICTION paused and SCRUB_REPAIRS_PER_RUN at 0, a 16-minute wait, the change, then the repairs back,
+#     and EVICTION only if the fence set the pause itself and no hold needs it now. Not set here.
 #   EVICTION (on): on | paused. Paused: the dispatcher starts no hot-tier drain and a queued eviction step does
 #     nothing, and /_admin/evict is refused. For the durability fence and to hold every safety copy for a time
 #     (both in ops/README.md); the tier may sit over its cap meanwhile. Not set here.
