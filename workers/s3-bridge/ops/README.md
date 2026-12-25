@@ -2317,6 +2317,15 @@ ahead of it (a later phase, a later record, another restore point)
 answers 400, so no part of the records can be left out; a cursor that
 is behind repeats a step, which changes nothing.
 
+It also keeps what the replay was started as. A replay of a drill
+(`read_only`) steps over held records, so nothing but a drill goes on from
+its cursors, and a drill goes on from no cursor of a restore: both answer
+409, whatever the request and the Worker's variables say. In
+`restore_state` such a replay has a `reached_phase` below -50 (100 less
+than the phase it is in). It is never `complete`. Only a new restore,
+begun with `since_ms`, ends that. A Worker from before this rule finds
+every cursor of a drill ahead of the replay and answers 400.
+
 ## A GET above GET_FANOUT_BYTES
 
 One invocation has `cpu_ms` of CPU (300 s), and every byte of a GET is
@@ -4046,7 +4055,8 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
 Worker takes writes on the branch, so it can never be put in service with
 deletes undecided. The last step of a restore (`complete`, writes open
 again) is what the rehearsal proves, not this drill. To use such a branch
-after all, run a whole restore on it.
+after all, run a whole restore on it, from the first call (`since_ms`): the
+catalogue refuses a Worker that goes on from the drill's cursor.
 
 The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
 the archived module and stops before it creates anything when it is not

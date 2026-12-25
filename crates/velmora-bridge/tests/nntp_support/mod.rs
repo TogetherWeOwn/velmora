@@ -1697,6 +1697,13 @@ impl Catalog for MemCatalog {
     ) -> Result<std::result::Result<UnixMs, UnixMs>> {
         unused()
     }
+    async fn restore_begin_read_only(
+        &self,
+        _: UnixMs,
+        _: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        unused()
+    }
     async fn restore_finish(
         &self,
         _: UnixMs,
@@ -1735,6 +1742,7 @@ impl Catalog for MemCatalog {
         &self,
         _: UnixMs,
         _: &velmora_bridge::replay::ReplayMark,
+        _: bool,
     ) -> Result<()> {
         unused()
     }

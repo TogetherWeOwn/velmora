@@ -19,7 +19,7 @@
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. The catalogue keeps which of the two a replay is, and a cursor of the other kind is refused (`409`). With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/replan` `{action, extents: [{extent, generation, plan_rev, cipher_sha256[, live_at]}]}` | `200` `{action, rows}`, a row per extent named (8 at most) with its `outcome`: `inspect` changes nothing, `arm` gives a dead scrub repair that no provider can post its attempts again for a fresh article plan, `undo` puts the replaced plan back while the safety copy is held, for the activation `live_at` that `inspect` reports ([`crate::replan`]); `409` `ReplanRecoveryOff` for `arm` while `SCRUB_REPLAN_RECOVERY` is 0; `400` for more rows than it allows |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
@@ -734,6 +734,20 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                 .await
                 .or_internal()?
                 .ok_or_else(earlier)?;
+            // The catalogue also knows what the replay was started as.
+            // One that may not write steps over held records: a restore
+            // behind it would end with deletes undecided.
+            if progress.read_only != read_only {
+                return Err(fail(
+                    409,
+                    "OperationAborted",
+                    if read_only {
+                        "This cursor is of a restore. A drill cannot go on with it: start one with since_ms."
+                    } else {
+                        "This cursor is of a drill (read_only), which leaves deletes undecided. Start a restore with since_ms."
+                    },
+                ));
+            }
             if !cursor.follows(&progress) {
                 return Err(fail(
                     400,
@@ -754,10 +768,13 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             forget_revoked_keys(bridge).await.or_internal()?;
             // From here until the last step, the catalogue refuses
             // writes, whatever MAINTENANCE says.
-            let run = bridge
-                .catalog
-                .restore_begin(from, bridge.clock.now())
-                .await
+            let now = bridge.clock.now();
+            let begun = if read_only {
+                bridge.catalog.restore_begin_read_only(from, now).await
+            } else {
+                bridge.catalog.restore_begin(from, now).await
+            };
+            let run = begun
                 .or_internal()?
                 .map_err(|unfinished| {
                     json_response(
@@ -848,7 +865,7 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         // from here and no further.
         Some(next) => bridge
             .catalog
-            .restore_advance(run, &next.mark())
+            .restore_advance(run, &next.mark(), read_only)
             .await
             .or_internal()?,
         // Only the replay that is recorded as under way is ended: the

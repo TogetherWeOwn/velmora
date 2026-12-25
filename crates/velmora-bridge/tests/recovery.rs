@@ -2805,7 +2805,7 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
         after: "m/gen/zzzz".into(),
         extent: 9,
     };
-    catalog.restore_advance(run, &back).await.unwrap();
+    catalog.restore_advance(run, &back, false).await.unwrap();
     assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(reached));
 
     let mut body = json!({ "cursor": next });

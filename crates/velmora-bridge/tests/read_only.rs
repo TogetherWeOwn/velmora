@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use velmora_bridge::config::Maintenance;
 use velmora_bridge::ports::StreamMeta;
 use velmora_bridge::read_only::{Guarded, ERR_READ_ONLY};
+use velmora_bridge::replay::{ReplayCursor, ReplayMark, ReplayPhase, RestoreProgress};
 use velmora_bridge::testkit::{MemBlobStore, StoredBlob};
 use velmora_bridge::*;
 
@@ -298,4 +299,92 @@ async fn a_drill_never_moves_a_restore_on() {
     assert_eq!(restore_state(&s.drill), ["complete"]);
     assert!(s.blobs() != s.before, "the restore settled nothing");
     assert_eq!(s.write().await, 200);
+}
+
+/// Below the route: the catalogue itself ends and moves only what it was
+/// told to at the start, and a build from before the mode, which reads the
+/// place as it is, finds every cursor ahead of it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_catalogue_keeps_what_a_replay_was_started_as() {
+    let rig = rig_selected();
+    let catalog = &rig.bridge.catalog;
+    let since = UnixMs(5);
+    let run = catalog.restore_begin_read_only(since, rig.now()).await;
+    let run = run.unwrap().unwrap();
+    let cursor = |phase| ReplayCursor {
+        phase,
+        run_ms: run.0,
+        ..ReplayCursor::start(since)
+    };
+    let known = |phase: i16, after: &str, extent, read_only| RestoreProgress {
+        since,
+        reached: Some(ReplayMark {
+            phase,
+            after: after.to_owned(),
+            extent,
+        }),
+        ended: false,
+        read_only,
+    };
+    let start = ReplayCursor::start(since);
+    let first = known(start.mark().phase, &start.after, start.extent, true);
+    assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(first));
+    for phase in [
+        ReplayPhase::Manifests,
+        ReplayPhase::Tombstones,
+        ReplayPhase::Held,
+    ] {
+        let mark = cursor(phase).mark();
+        catalog.restore_advance(run, &mark, true).await.unwrap();
+        let reached = catalog.restore_progress(run).await.unwrap().unwrap();
+        assert!(reached.read_only && cursor(phase).follows(&reached));
+
+        let stored = column(&rig, "SELECT '' || reached_phase FROM restore_state");
+        let old = known(stored[0].parse().unwrap(), &mark.after, mark.extent, false);
+        for asked in [
+            ReplayPhase::Disables,
+            ReplayPhase::Tenants,
+            ReplayPhase::Manifests,
+            phase,
+        ] {
+            assert!(!cursor(asked).follows(&old), "{asked:?} from {stored:?}");
+        }
+        // A step of the other kind moves nothing, and the end ends nothing.
+        let ahead = ReplayMark { extent: 7, ..mark };
+        catalog.restore_advance(run, &ahead, false).await.unwrap();
+        let ended = catalog
+            .restore_finish(run, rig.now(), 1, None, "main")
+            .await;
+        assert!(!ended.unwrap(), "{phase:?}");
+        assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(reached));
+        assert_eq!(
+            column(&rig, "SELECT '' || counter FROM rollback_stamp"),
+            [""; 0]
+        );
+        assert!(catalog.restore_pending().await.unwrap());
+    }
+
+    // What the drill has reached bounds the restore that follows it.
+    let later = catalog.restore_begin(UnixMs(6), rig.now()).await.unwrap();
+    assert_eq!(later, Err(since));
+    let real = catalog
+        .restore_begin(since, rig.now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(real > run);
+    assert_eq!(catalog.restore_progress(run).await.unwrap(), None);
+    let progress = catalog.restore_progress(real).await.unwrap().unwrap();
+    assert!(!progress.read_only && progress.reached.is_none());
+    let ahead = cursor(ReplayPhase::Held).mark();
+    catalog.restore_advance(real, &ahead, true).await.unwrap();
+    assert_eq!(
+        catalog.restore_progress(real).await.unwrap(),
+        Some(progress)
+    );
+    let ended = catalog
+        .restore_finish(real, rig.now(), 1, None, "main")
+        .await;
+    assert!(ended.unwrap());
+    assert!(!catalog.restore_pending().await.unwrap());
 }

@@ -1945,8 +1945,18 @@ pub trait Catalog {
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>>;
+    /// As [`Self::restore_begin`], for a replay that may not write: the
+    /// catalogue records that in the same batch, and
+    /// [`Self::restore_finish`] never ends this replay. Only a new one
+    /// that is not read-only opens the catalogue again.
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>>;
     /// The replay with the mark `run` ran to its end. `false` = another
-    /// replay was started since; that one is not ended by this.
+    /// replay was started since, or this one may not write: neither is
+    /// ended by this.
     /// In the same batch the rollback stamp is made level: the counter
     /// becomes at least `stamp` (the newest stamp object) and a recorded
     /// rollback is cleared. Only the call that ends the replay does
@@ -2007,8 +2017,9 @@ pub trait Catalog {
     /// has come. `None` = `run` is not the replay that was started last.
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>>;
     /// The replay with the mark `run` has come as far as `next`. Never
-    /// moves the place backwards.
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()>;
+    /// moves the place backwards, and moves nothing if `read_only` is not
+    /// what the replay was started as.
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()>;
     /// Applies a tombstone record in a replay: raises the floor of the
     /// key to `id`, then retires the live generation if its id sorts
     /// before `id`. `true` = a generation was retired.

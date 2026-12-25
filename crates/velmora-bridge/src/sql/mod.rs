@@ -1303,7 +1303,14 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>> {
-        replay::restore_begin(self, since, now).await
+        replay::restore_begin(self, since, now, false).await
+    }
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        replay::restore_begin(self, since, now, true).await
     }
     async fn restore_finish(
         &self,
@@ -1363,8 +1370,8 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>> {
         replay::restore_progress(self, run).await
     }
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()> {
-        replay::restore_advance(self, run, next).await
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()> {
+        replay::restore_advance(self, run, next, read_only).await
     }
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)> {
         replay::replay_damaged(self, limit).await

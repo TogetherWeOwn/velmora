@@ -191,6 +191,9 @@ pub struct RestoreProgress {
     /// The replay has ended: the catalogue no longer refuses writes or
     /// orphan claims for it.
     pub ended: bool,
+    /// Started by a Worker that may not write ([`crate::read_only`]). It
+    /// steps over held records, so no other replay goes on from it.
+    pub read_only: bool,
 }
 
 impl ReplayCursor {
