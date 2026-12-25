@@ -726,7 +726,9 @@ async fn stage_replay_orphan(c: &SqlCatalog<TestSql>, b: &Bucket) -> (ExtentId, 
     use velmora_bridge::replay::ReplayExtent;
     let source = extent(b, 200);
     let stranded = c
-        .replay_extents(
+        .sql
+        .in_replay(c.replay_extents(
+            UnixMs(0),
             b,
             &[ReplayExtent {
                 row: source.clone(),
@@ -736,7 +738,7 @@ async fn stage_replay_orphan(c: &SqlCatalog<TestSql>, b: &Bucket) -> (ExtentId, 
                 safety_present: true,
             }],
             NOW,
-        )
+        ))
         .await
         .unwrap();
     assert!(stranded.is_empty());
@@ -789,7 +791,7 @@ async fn replay_marker_refuses_orphan_claims_in_both_orders() {
         }];
         let gc = [gc];
         let claim = || c.gc_orphan_claim(&gc, now, cutoff);
-        let replay = || c.replay_publish(&gen, &placements, now);
+        let replay = || c.replay_publish(mark, &gen, &placements, now);
         let ((claimed, status), published) = if replay_first {
             let published = replay().await;
             (claim().await, published)
@@ -828,7 +830,10 @@ async fn without_the_replay_marker_an_earlier_claim_can_leave_a_damaged_object()
         plain_offset: 0,
     }];
     assert_eq!(
-        c.replay_publish(&gen, &placements, now).await.unwrap(),
+        c.sql
+            .in_replay(c.replay_publish(UnixMs(0), &gen, &placements, now))
+            .await
+            .unwrap(),
         ReplayPublish::Published
     );
     let (head, extents) = c.live_object(&b.id, &gen.key).await.unwrap().unwrap();
@@ -846,7 +851,9 @@ async fn orphan_scan_claim_and_finish_persist_the_gc_decision() {
     let b = bucket(&c, 6).await;
     let source = extent(&b, 223);
     let prepared = c
-        .replay_extents(
+        .sql
+        .in_replay(c.replay_extents(
+            UnixMs(0),
             &b,
             &[ReplayExtent {
                 row: source.clone(),
@@ -856,7 +863,7 @@ async fn orphan_scan_claim_and_finish_persist_the_gc_decision() {
                 safety_present: true,
             }],
             NOW,
-        )
+        ))
         .await
         .unwrap();
     assert!(prepared.is_empty());
@@ -968,7 +975,8 @@ async fn replay_closes_the_posting_pipeline_when_safety_is_absent() {
             safety_present: false,
         };
         assert!(c
-            .replay_extents(&b, &[replay], p.now)
+            .sql
+            .in_replay(c.replay_extents(UnixMs(0), &b, &[replay], p.now))
             .await
             .unwrap()
             .is_empty());

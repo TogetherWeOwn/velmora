@@ -1571,19 +1571,29 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
 }
 
-#[tokio::test]
-async fn slot_rows_and_several_gates_keep_the_limits_together() {
+#[tokio::main(flavor = "current_thread")]
+async fn slot_rows_and_gates_storms(cases: &[(u32, u64)]) -> u32 {
     let mut gates_took = 0;
-    for shards in [2, 3] {
-        for seed in 1..=12u64 {
-            let taken = storm(
-                &[(PermitMode::Catalog, 1), (PermitMode::Gate, shards)],
-                seed,
-            )
-            .await;
-            gates_took += taken[1];
-        }
+    for &(shards, seed) in cases {
+        let kinds = [(PermitMode::Catalog, 1), (PermitMode::Gate, shards)];
+        gates_took += storm(&kinds, seed).await[1];
     }
+    gates_took
+}
+
+#[test]
+fn slot_rows_and_several_gates_keep_the_limits_together() {
+    let cases: Vec<(u32, u64)> = [2, 3]
+        .into_iter()
+        .flat_map(|shards| (1..=12).map(move |seed| (shards, seed)))
+        .collect();
+    let gates_took: u32 = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(6)
+            .map(|cases| scope.spawn(move || slot_rows_and_gates_storms(cases)))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
     assert!(gates_took > 0, "the gates never took charge");
 }
 

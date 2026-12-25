@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 
-use crate::ports::{BlobMeta, BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{
+    BlobMeta, BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector,
+};
 use crate::types::{BridgeError, BucketId, ExtentId, Result, UnixMs};
 
 pub const STAMP_PREFIX: &str = "rs/";
@@ -214,6 +216,54 @@ where
             Advance::Checked => Err(BridgeError::Invalid(MOVING)),
             Advance::RolledBack => Err(ERR_ROLLED_BACK),
         }
+    }
+
+    /// The mark of the write fence, if it stands: the mark of a rollback,
+    /// set on purpose. Every write of a client checks for it under the
+    /// writer lock (issue #570). None stands behind the rollback stamp:
+    /// the database brought it back, and writes can have followed it.
+    pub async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        let Some(mark) = self.catalog.write_fence().await? else {
+            return Ok(None);
+        };
+        let row = self.stamp_row().await?;
+        Ok((!self.stamp_ahead(row.counter).await?).then_some(mark))
+    }
+
+    /// Raises the write fence and answers with its mark, or with that of
+    /// the fence that stands. `None` = refused: the catalogue is behind
+    /// its rollback stamp, or a replay has not ended.
+    pub async fn raise_write_fence(&self) -> Result<Option<UnixMs>> {
+        // The second round finds the fence that another call raised.
+        for _ in 0..2 {
+            let rolled_back = self.catalogue_rolled_back().await?;
+            if let Some(mark) = self.write_fence().await? {
+                return Ok(Some(mark));
+            }
+            if rolled_back {
+                return Ok(None);
+            }
+            if let Guard::Applied(mark) = self
+                .catalog
+                .raise_write_fence(self.clock.now(), &self.cfg.catalogue_id)
+                .await?
+            {
+                return Ok(Some(mark));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `true` = this call took the fence with this mark down, and it
+    /// stood without a break since it was raised. `false` = it does not
+    /// stand, and nothing changed. A second call gets that too: a write
+    /// can have committed since the first one.
+    pub async fn lift_write_fence(&self, mark: UnixMs) -> Result<bool> {
+        let row = self.stamp_row().await?;
+        if self.stamp_ahead(row.counter).await? {
+            return Ok(false);
+        }
+        Ok(self.catalog.lift_write_fence(mark).await? == Guard::Applied(()))
     }
 
     async fn stamp_time(&self, counter: u64) -> Result<UnixMs> {

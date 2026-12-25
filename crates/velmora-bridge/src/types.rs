@@ -41,6 +41,9 @@ pub enum BridgeError {
     /// records is under way, and the batch wrote nothing. A distinct
     /// failure, so the caller knows the reason without reading it again.
     CatalogueClosed,
+    /// A write of a replay came after that replay had ended, or after a
+    /// later one had taken its place. Its batch wrote nothing.
+    ReplayOver,
     /// The customer quota check rejected the transaction.
     CustomerQuota(CustomerQuotaRefusal),
     NotImplemented(&'static str),
@@ -67,6 +70,9 @@ impl fmt::Display for BridgeError {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
             BridgeError::CatalogueClosed => {
                 f.write_str("the catalogue takes no create while a replay is under way")
+            }
+            BridgeError::ReplayOver => {
+                f.write_str("the replay this write belongs to is no longer under way")
             }
             BridgeError::CustomerQuota(reason) => f.write_str(match reason {
                 CustomerQuotaRefusal::BucketLimit => "customer bucket limit reached",
@@ -1782,6 +1788,7 @@ pub struct DispatchReport {
     pub redrive_failed: bool,
     pub evict_failed: bool,
     pub rolled_back: bool,
+    pub write_fence: bool,
     pub stamp_failed: bool,
     pub sweeps_enqueued: u32,
     pub sweep_failed: bool,

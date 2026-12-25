@@ -1358,9 +1358,12 @@ async fn completes_five_tib_with_the_same_order_in_recovery_and_catalogue() {
          DELETE FROM generations; DELETE FROM key_floors;",
     );
     let replayed = rig
-        .bridge
-        .catalog
-        .replay_publish(&head.generation(), &placements, rig.now())
+        .in_replay(rig.bridge.catalog.replay_publish(
+            UnixMs(0),
+            &head.generation(),
+            &placements,
+            rig.now(),
+        ))
         .await
         .unwrap();
     assert_eq!(replayed, velmora_bridge::replay::ReplayPublish::Published);

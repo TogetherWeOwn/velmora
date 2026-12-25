@@ -211,6 +211,10 @@ impl ReplayCursor {
         }
     }
 
+    fn run(&self) -> UnixMs {
+        UnixMs(self.run_ms)
+    }
+
     pub fn follows(&self, progress: &RestoreProgress) -> bool {
         let reached = match &progress.reached {
             Some(mark) => mark.clone(),
@@ -885,7 +889,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     safety_present,
                 });
             }
-            for extent in self.catalog.replay_extents(&bucket, &chunk, now).await? {
+            let run = cursor.run();
+            for extent in self
+                .catalog
+                .replay_extents(run, &bucket, &chunk, now)
+                .await?
+            {
                 let named = Layout::all().iter().any(|l| {
                     let name = l.article_key(&extent);
                     report.unreadable.contains(&name)
@@ -917,7 +926,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 };
                 match self
                     .catalog
-                    .replay_publish(&generation, &placements, now)
+                    .replay_publish(cursor.run(), &generation, &placements, now)
                     .await?
                 {
                     ReplayPublish::Published => report.published += 1,
@@ -927,11 +936,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         // on the key from now on sorts after the record,
                         // also if its data is found again.
                         self.catalog
-                            .raise_floor(
+                            .replay_floor(
+                                cursor.run(),
                                 &generation.bucket_id,
                                 &generation.key,
                                 &generation.id,
-                                true,
                             )
                             .await?;
                         report.damaged_unpublished.push(RecordRef {
@@ -1006,18 +1015,17 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     report.undecided_deletes += 1;
                     None
                 }
-                Some(TombstoneRecord::Held(t)) => {
-                    self.end_held_tombstone(&t)
-                        .await?
-                        .then_some((t.bucket_id, t.key, t.id))
-                }
+                Some(TombstoneRecord::Held(t)) => self
+                    .end_held_tombstone(cursor.run(), &t)
+                    .await?
+                    .then_some((t.bucket_id, t.key, t.id)),
                 Some(TombstoneRecord::Void) | None => None,
             };
             if let Some((bucket, key, id)) = applies {
                 let (bucket, id) = (BucketId::new(bucket), GenerationId::new(id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(&bucket, &key, &id, now)
+                    .replay_tombstone(cursor.run(), &bucket, &key, &id, now)
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1073,7 +1081,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             if !below {
                 match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
                     Ok(Some(change)) => {
-                        if self.catalog.replay_owner_change(&change).await? {
+                        if self
+                            .catalog
+                            .replay_owner_change(cursor.run(), &change)
+                            .await?
+                        {
                             report.owner_changes += 1;
                         }
                     }
