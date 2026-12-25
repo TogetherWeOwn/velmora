@@ -4,7 +4,8 @@
 //! listing has a delimiter; the protocol crate folds common prefixes and
 //! renders the page. Continuation tokens are tagged
 //! with a key derived from the active KEK, so a token is only good for
-//! the listing that issued it.
+//! the listing that issued it. A token tagged under an earlier KEK that
+//! the ring still holds is accepted, so a rotation does not end a listing.
 
 use std::rc::Rc;
 
@@ -17,10 +18,14 @@ use crate::config::Maintenance;
 use crate::crypto::list_token_key;
 use crate::metrics::{FailureStage, Fault, RequestObservation};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
-use crate::types::{ListQuery, S3Request, S3Response};
+use crate::types::{KekBytes, ListQuery, S3Request, S3Response};
 
 const QUERY_BUDGET: u32 = 200;
 const TOKEN_LABEL: &[u8] = b"velmora/list-objects-v2/token-key/v1";
+
+fn tag_key(kek: &KekBytes) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(list_token_key(kek).mac(TOKEN_LABEL))
+}
 
 pub(super) async fn list_buckets<
     C: Catalog,
@@ -100,7 +105,8 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
     let Some(bucket) = &authed.bucket else {
         return Err(s3_error(ErrorCode::InvalidRequest));
     };
-    let token_key = Zeroizing::new(list_token_key(bridge.kek.active().1).mac(TOKEN_LABEL));
+    let (active, kek) = bridge.kek.active();
+    let token_key = tag_key(kek);
     let mut list_type = authed
         .target
         .query()
@@ -112,7 +118,13 @@ async fn objects<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         return Err(s3_error(ErrorCode::InvalidRequest));
     }
     let mut page = match version {
-        Some(b"2") => ListObjectsV2::parse(&authed.target, &token_key[..]),
+        Some(b"2") => ListObjectsV2::parse(&authed.target, &token_key[..]).or_else(|refused| {
+            (1..active)
+                .rev()
+                .filter_map(|version| bridge.kek.version(version))
+                .find_map(|kek| ListObjectsV2::parse(&authed.target, &tag_key(kek)[..]).ok())
+                .ok_or(refused)
+        }),
         None => ListObjectsV2::parse_v1(&authed.target),
         Some(_) => {
             observed.mark_fault(FailureStage::Plan, Fault::named("UnsupportedListType"));
