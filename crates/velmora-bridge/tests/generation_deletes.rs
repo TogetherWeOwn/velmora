@@ -1,10 +1,14 @@
 mod intent_support;
 mod service_support;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use base64::Engine as _;
 use intent_support::*;
 use service_support::*;
 use velmora_bridge::config::{BridgeConfig, GcMode, FULL_GC_GRACE_MS};
+use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::recovery::{read_tombstone_record, TombstoneRecord};
 use velmora_bridge::replay::{ReplayCursor, ReplayLimits};
 use velmora_bridge::*;
@@ -765,6 +769,29 @@ async fn a_delete_sent_again_after_a_crash_is_on_record() {
         // One failure is made good by the request itself.
         assert_eq!(unrecorded_seen > 0, how == Crash::Gone, "{how:?}");
     }
+}
+
+/// R2 takes one put a second of a name, and a held record is replaced at once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_store_that_paces_its_puts_costs_a_wait_and_no_answer() {
+    let mut s = copied(OTHER).await;
+    let bridge = Rc::get_mut(&mut s.rig.bridge).expect("no request in flight");
+    let (clock, waited) = (bridge.clock.clone(), Rc::new(Cell::new(0)));
+    let waits = (clock.clone(), waited.clone());
+    let budget = ByteBudget::new(bridge.cfg.inflight_budget_bytes);
+    bridge.budget = budget.with_sleeper(Rc::new(move |ms| {
+        waits.0.advance_ms(i64::from(ms));
+        waits.1.set(waits.1.get() + ms);
+        Box::pin(async {})
+    }));
+    s.rig.bridge.safety.pace_puts_on(&clock);
+    assert_eq!(outcome(&s.delete(OTHER).await), "Deleted");
+    assert!(waited.get() >= 1000 && waited.get() < 3000, "{waited:?}");
+    assert_eq!(unrecorded(&s.rig), 0);
+    let before = live(&s.rig);
+    rebuild(&s.rig).await;
+    assert_eq!(live(&s.rig), before);
+    assert!(!s.kept());
 }
 
 #[tokio::test(flavor = "current_thread")]
