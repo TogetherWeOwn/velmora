@@ -484,15 +484,18 @@ impl World {
         found.join("; ")
     }
 
-    /// Says what `ops/catalog-check.sh` would.
+    async fn check_step(&self, request: Value) -> Value {
+        let resp = self.admin(Method::Post, "/restore/check", request).await;
+        serde_json::from_slice(&resp.expect(200).body).unwrap()
+    }
+
+    /// Says what one pass of `ops/catalog-check.sh` would.
     async fn check(&self) -> Checked {
         let mut request = json!({});
         let mut said = Checked::default();
         let mut seen = 0;
         loop {
-            let resp = self.admin(Method::Post, "/restore/check", request).await;
-            resp.expect(200);
-            let step: Value = serde_json::from_slice(&resp.body).unwrap();
+            let step = self.check_step(request).await;
             said.whole += step["whole"].as_u64().unwrap();
             seen += step["whole"].as_u64().unwrap();
             for (list, files) in [
@@ -911,6 +914,56 @@ async fn only_bytes_that_were_read_count_as_whole() {
     assert_eq!(w.check().await, found(0, vec![], album()));
     w.bridge().cfg.providers.clear();
     assert_eq!(w.check().await, found(0, vec![], album()));
+}
+
+/// #642. The other extents would read as lost if they were read again.
+#[tokio::test(flavor = "current_thread")]
+async fn after_an_outage_only_the_unresolved_extents_are_read_again() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let other = usenet_without_articles().await;
+    let mut second = w.rig.bridge.cfg.providers[0].clone();
+    second.id = "p1".to_owned();
+    second.backbone = "beta".to_owned();
+    second.port = 1;
+    w.bridge().cfg.providers.push(second);
+    w.seed_permits().await;
+
+    let mut hidden = w.album_articles(1);
+    w.usenet.set_hidden(hidden.clone()).await;
+    let first = w.check_step(json!({})).await;
+    assert_eq!((&first["whole"], &first["lost"]), (&json!(2), &json!([])));
+    let left = first["unresolved"][0]["extent"].as_str().unwrap();
+    assert_eq!(first["again"]["only"], json!([left]));
+
+    hidden = w.album_articles(0);
+    hidden.extend(w.album_articles(2));
+    w.usenet.set_hidden(hidden).await;
+    w.bridge().cfg.providers[1].port = other.addr().port();
+    w.rig.bridge.clock.advance_secs(3_600);
+    let again = json!({ "cursor": first["again"] });
+    let whole = json!({ "unchecked_total": 3, "whole": 1, "lost": [], "unresolved": [],
+        "next": null, "again": null });
+    assert_eq!(w.check_step(again.clone()).await, whole);
+    let all = w.check_step(json!({})).await;
+    assert_eq!(all["lost"].as_array().unwrap().len(), 2);
+
+    // Reading again does not help while a provider is switched off.
+    w.bridge().cfg.providers[1].enabled = false;
+    let off = w.check_step(json!({})).await;
+    assert_eq!(off["unresolved"].as_array().unwrap().len(), 2);
+    assert_eq!(off["again"], Value::Null);
+
+    let many = json!({ "cursor": { "run_ms": again["cursor"]["run_ms"], "only": vec!["x"; 17] } });
+    let many = w.admin(Method::Post, "/restore/check", many).await;
+    assert_eq!(many.status, 400);
+    w.replay(0).await;
+    let late = w.admin(Method::Post, "/restore/check", again).await;
+    assert_eq!(late.status, 409);
 }
 
 #[tokio::test(flavor = "current_thread")]

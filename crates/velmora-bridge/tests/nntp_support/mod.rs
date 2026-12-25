@@ -1765,6 +1765,9 @@ impl Catalog for MemCatalog {
     async fn replay_unchecked_page(&self, _: &str, _: u32) -> Result<Vec<ExtentRow>> {
         unused()
     }
+    async fn replay_unchecked_among(&self, _: &[String]) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
     async fn extent_files(
         &self,
         _: &ExtentId,

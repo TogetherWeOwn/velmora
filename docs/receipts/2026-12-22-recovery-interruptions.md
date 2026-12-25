@@ -14,7 +14,7 @@ remains open: #547. Two others, #546 and #548, were fixed afterwards.
 cargo test -p velmora-recover --features recovery-cli --test interruption_494
 ```
 
-19 tests pass and 1 is ignored. The ignored one asserts the right result for the
+20 tests pass and 1 is ignored. The ignored one asserts the right result for the
 open gap, and fails today:
 
 ```sh

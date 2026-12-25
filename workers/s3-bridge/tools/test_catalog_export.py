@@ -1828,7 +1828,7 @@ class CatalogueReplayScript(unittest.TestCase):
         return base
 
     @classmethod
-    def answering(cls, answers, whole=None):
+    def answering(cls, answers, whole=None, bodies=None):
         """Answers each call with the next report; `None` is a 500."""
         whole = whole or cls.report
         left = iter(answers)
@@ -1838,7 +1838,9 @@ class CatalogueReplayScript(unittest.TestCase):
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if bodies is not None:
+                    bodies.append(json.loads(body))
                 fields = next(left)
                 data = json.dumps({} if fields is None else whole(**fields)).encode()
                 self.send_response(500 if fields is None else 200)
@@ -1969,6 +1971,62 @@ class CatalogueReplayScript(unittest.TestCase):
         found = json.loads(result.stdout)
         self.assertEqual(found["lost_files"], extent("a")["files"])
         self.assertEqual(found["lost_files_unlisted"], 4)
+
+    def test_a_check_asks_again_only_for_what_a_provider_failed_to_answer(self):
+        def step(**fields):
+            return dict(dict(whole=0, lost=[], unresolved=[], next=None, again=None), **fields)
+
+        def extents(*names):
+            return [{"extent": n, "files_total": 1,
+                     "files": [{"id": f"g-{n}", "bucket": "b", "key": n}]} for n in names]
+
+        def only(names):
+            return {"run_ms": 7, "only": list(names)}
+
+        def run(*answers):
+            bodies = []
+            worker = self.answering(answers, step, bodies)
+            result, slept = self.run_replay(worker, script=("catalog-check.sh",))
+            return result, slept, [b.get("cursor") for b in bodies]
+
+        names = [f"x{n:02}" for n in range(20)]
+        more = {"run_ms": 7, "after": "x15"}
+        pages = [
+            dict(unchecked_total=30, whole=0, unresolved=extents(*names[:16]), again=only(names[:16]), next=more),
+            dict(unchecked_total=30, whole=10, unresolved=extents(*names[16:]), again=only(names[16:])),
+        ]
+        # The first call of a round runs out of time after 6 extents, and one fails again.
+        result, slept, asked = run(
+            *pages,
+            dict(whole=5, unresolved=extents("x03"), again=only(["x03"]), next=only(names[6:16])),
+            dict(unchecked_total=30, whole=10),
+            dict(unchecked_total=30, whole=4),
+            dict(unchecked_total=30, whole=1))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(asked, [None, more, only(names[:16]), only(names[6:16]), only(names[16:]), only(["x03"])])
+        self.assertEqual(slept, ["35", "35"])
+        found = json.loads(result.stdout)
+        self.assertEqual((found["whole"], found["unresolved"]), (30, []))
+        self.assertNotIn("again", found)
+
+        one = dict(unchecked_total=2, whole=1, unresolved=extents("a"), again=only("a"))
+        still = dict(one, whole=0)
+        for answers, code, said in (
+            ([one, dict(unchecked_total=2, lost=extents("a"))], 2, "files are lost"),
+            ([one, *[still] * 6], 4, "may be lost"),
+            ([one, dict(unchecked_total=2)], 1, "does not match"),
+            ([one, dict(unchecked_total=3, whole=1)], 1, "does not match"),
+            ([one, *[None] * 6], 4, "stays unresolved"),
+            ([dict(one, again=None)], 4, "may be lost"),
+        ):
+            with self.subTest(answers=answers):
+                result, _, asked = run(*answers)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(said, result.stderr)
+                self.assertEqual(len(asked), len(answers))
+                self.assertTrue(all(c == only("a") for c in asked[1:]))
+                left = [e["extent"] for e in json.loads(result.stdout)["unresolved"]]
+                self.assertEqual(left, ["a"] if code == 4 else [])
 
     def test_a_real_5xx_is_still_sent_again_after_a_wait(self):
         flaky = self.answering([None, dict(unchecked_total=0)])

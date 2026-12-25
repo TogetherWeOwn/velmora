@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::replay::RecordRef;
+use crate::types::ExtentId;
 use serde::Serialize;
 
 const PAGE: u32 = 16;
@@ -20,12 +21,12 @@ pub(super) struct CheckBody {
     cursor: Option<CheckCursor>,
 }
 
+/// `run_ms` is the replay that the check belongs to. A later one ends it.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckCursor {
-    /// The replay that this check belongs to. A later one ends the check.
-    run_ms: i64,
-    after: String,
+#[serde(untagged, deny_unknown_fields)]
+enum CheckCursor {
+    After { run_ms: i64, after: String },
+    Only { run_ms: i64, only: Vec<String> },
 }
 
 #[derive(Serialize)]
@@ -49,6 +50,9 @@ struct CheckReport {
     /// busy or failed.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
+    /// The `unresolved` ones whose read failed. Of the others every
+    /// provider that this Worker may read from has answered.
+    again: Option<CheckCursor>,
 }
 
 pub(super) async fn check<
@@ -71,18 +75,25 @@ pub(super) async fn check<
         .ok_or_else(|| refused("No replay has run to its end. Run it first."))?;
     still_covers(bridge, run).await?;
     let first = body.cursor.is_none();
-    let after = match body.cursor {
-        Some(cursor) if cursor.run_ms != run.0 => {
-            return Err(refused(
-                "This cursor is of a check before the last replay. Start again without one.",
-            ));
+    let cursor = body.cursor.unwrap_or(CheckCursor::After {
+        run_ms: run.0,
+        after: String::new(),
+    });
+    let (CheckCursor::After { run_ms, .. } | CheckCursor::Only { run_ms, .. }) = &cursor;
+    if *run_ms != run.0 {
+        return Err(refused(
+            "This cursor is of a check before the last replay. Start again without one.",
+        ));
+    }
+    let extents = match &cursor {
+        CheckCursor::After { after, .. } => bridge.catalog.replay_unchecked_page(after, PAGE).await,
+        CheckCursor::Only { only, .. } if only.len() > PAGE as usize => {
+            let why = "A call reads at most 16 named extents.";
+            return Err(fail(400, "InvalidArgument", why));
         }
-        Some(cursor) => cursor.after,
-        None => String::new(),
-    };
-
-    let page = bridge.catalog.replay_unchecked_page(&after, PAGE);
-    let extents = page.await.or_internal()?;
+        CheckCursor::Only { only, .. } => bridge.catalog.replay_unchecked_among(only).await,
+    }
+    .or_internal()?;
     let until = bridge.clock.now().plus_ms(CALL_MS);
     let mut reader = bridge.drill_reader(bridge.cfg.cold_sockets).or_internal()?;
     let mut reads = Vec::with_capacity(extents.len());
@@ -104,17 +115,32 @@ pub(super) async fn check<
 
     let providers = &bridge.cfg.providers;
     let all_asked = !providers.is_empty() && providers.iter().all(|p| p.enabled && p.read);
-    let last = reads.last().map(|(id, _)| id.as_str().to_owned());
-    let more = reads.len() < extents.len() || extents.len() == PAGE as usize;
+    let only = |only: Vec<String>| {
+        let run_ms = run.0;
+        (!only.is_empty()).then_some(CheckCursor::Only { run_ms, only })
+    };
+    let name = |id: &ExtentId| id.as_str().to_owned();
+    let unread = &extents[reads.len()..];
+    let next = match cursor {
+        CheckCursor::Only { .. } => only(unread.iter().map(|e| name(&e.id)).collect()),
+        CheckCursor::After { run_ms, .. } => {
+            let more = !unread.is_empty() || extents.len() == PAGE as usize;
+            let last = reads.last().filter(|_| more);
+            last.map(|(id, _)| CheckCursor::After {
+                run_ms,
+                after: name(id),
+            })
+        }
+    };
+    let failed = reads.iter().filter(|(_, read)| read.is_err());
+    let again = only(failed.map(|(id, _)| name(id)).collect());
     let mut report = CheckReport {
         unchecked_total: None,
         whole: 0,
         lost: Vec::new(),
         unresolved: Vec::new(),
-        next: last.filter(|_| more).map(|after| CheckCursor {
-            run_ms: run.0,
-            after,
-        }),
+        next,
+        again,
     };
     for (extent, read) in reads {
         let list = match read {

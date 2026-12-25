@@ -461,6 +461,17 @@ pub(super) async fn replay_unchecked_page<S: Sql>(
     rows.into_iter().map(extent_row).collect()
 }
 
+pub(super) async fn replay_unchecked_among<S: Sql>(
+    c: &SqlCatalog<S>,
+    extents: &[String],
+) -> Result<Vec<ExtentRow>> {
+    let asked =
+        serde_json::to_string(extents).map_err(|e| BridgeError::Sql(format!("extent ids: {e}")))?;
+    let sql = c.sql.dialect().pick(UNCHECKED_AMONG, UNCHECKED_AMONG_PG);
+    let rows = c.sql.query(sql, &[SqlValue::Text(asked)]).await?;
+    rows.into_iter().map(extent_row).collect()
+}
+
 pub(super) async fn extent_files<S: Sql>(
     c: &SqlCatalog<S>,
     extent: &ExtentId,
@@ -1338,6 +1349,19 @@ const LIST_UNCHECKED: &str = concat!(
     unchecked!(),
     " AND e.id > ?1 ORDER BY e.id LIMIT ?2"
 );
+const UNCHECKED_AMONG: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id IN (SELECT value FROM json_each(?1)) ORDER BY e.id"
+);
+const UNCHECKED_AMONG_PG: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id IN (SELECT value FROM jsonb_array_elements_text(?1::jsonb) AS j(value)) \
+       ORDER BY e.id"
+);
 
 const EXTENT_FILES: &str = "SELECT g.id, b.name, g.key, COUNT(*) OVER () \
      FROM generation_extents ge JOIN generations g ON g.id = ge.generation_id \
@@ -1636,6 +1660,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (LIST_DAMAGED.to_owned(), vec![I]),
         (COUNT_UNCHECKED.to_owned(), vec![]),
         (LIST_UNCHECKED.to_owned(), vec![T, I]),
+        (UNCHECKED_AMONG_PG.to_owned(), vec![T]),
         (EXTENT_FILES.to_owned(), vec![T, I]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
