@@ -69,11 +69,12 @@
 //!   delete acknowledged after it.
 
 use futures_util::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
 
-use crate::crypto::{open_manifest, seal_manifest};
+use crate::crypto::{open_manifest, seal_manifest_from};
 use crate::plan::StoredPlan;
 use crate::ports::{BlobMeta, BlobStore, Catalog, Kek};
 use crate::types::{
@@ -116,6 +117,10 @@ pub const SEGMENTED_VERSION: u32 = 2;
 /// segment (the writer does).
 pub const MAX_SEGMENTS: usize = 192;
 pub(crate) const SEGMENT_EXTENTS: usize = 4_096;
+/// Room for the JSON of one [`ExtentRecord`] and its comma, and for the
+/// rest of a generation record without the text a client chose.
+const EXTENT_JSON_BYTES: usize = 576;
+const HEAD_JSON_BYTES: usize = 1024;
 
 const ERR_RECORD: BridgeError = BridgeError::Invalid("recovery record is malformed");
 const ERR_VERSION: BridgeError = BridgeError::Invalid("recovery record version is unknown");
@@ -689,6 +694,60 @@ impl GenerationManifest {
     }
 }
 
+/// The JSON of a [`GenerationManifest`], written straight from the rows:
+/// one [`ExtentRecord`] is made at a time, so a record of 10,000 extents
+/// is not held a second time next to them.
+#[derive(Serialize)]
+struct GenerationDocument<'a> {
+    v: u32,
+    bucket: BucketRecord,
+    generation: GenerationRecord,
+    #[serde(serialize_with = "extent_records")]
+    extents: &'a [ExtentRow],
+}
+
+fn extent_records<S: Serializer>(
+    rows: &&[ExtentRow],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(rows.len()))?;
+    for row in *rows {
+        let record = ExtentRecord::from_row(row).map_err(serde::ser::Error::custom)?;
+        seq.serialize_element(&record)?;
+    }
+    seq.end()
+}
+
+impl<'a> GenerationDocument<'a> {
+    /// Refuses what [`GenerationManifest::new`] refuses.
+    fn new(bucket: &Bucket, generation: &GenerationRow, extents: &'a [ExtentRow]) -> Result<Self> {
+        if generation.bucket_id != bucket.id
+            || usize::try_from(generation.extent_count).ok() != Some(extents.len())
+            || !extents.iter().all(ExtentRecord::has_row)
+        {
+            return Err(ERR_RECORD);
+        }
+        Ok(Self {
+            v: RECORD_VERSION,
+            bucket: BucketRecord::from_row(bucket),
+            generation: GenerationRecord::from_row(generation),
+            extents,
+        })
+    }
+
+    /// The length of the JSON, or a little more. Text of a client is
+    /// counted twice, for the escapes.
+    fn room(&self) -> usize {
+        let g = &self.generation;
+        let text = [&g.key, &g.etag, &g.content_json, &g.user_meta_json]
+            .into_iter()
+            .chain(&g.checksum_json)
+            .map(String::len)
+            .sum::<usize>();
+        HEAD_JSON_BYTES + 2 * text + self.extents.len() * EXTENT_JSON_BYTES
+    }
+}
+
 impl BucketRecord {
     fn from_row(bucket: &Bucket) -> Self {
         Self {
@@ -763,6 +822,11 @@ impl ExtentRecord {
             cipher_sha256: e.cipher_sha256.to_vec(),
             created_at: e.created_at.0,
         })
+    }
+
+    /// Whether [`ExtentRecord::from_row`] can make a record of `e`.
+    fn has_row(e: &ExtentRow) -> bool {
+        e.seq.is_some() && e.plain_offset.is_some() && e.wrapped_file_key.is_some()
     }
 
     fn has_digests(&self) -> bool {
@@ -975,8 +1039,30 @@ pub(crate) async fn write<B: BlobStore, K: Kek, R: Serialize>(
     subject: &str,
     record: &R,
 ) -> Result<()> {
-    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
-    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
+    let sealed = seal_record(kek, name, record, 0)?;
+    put_sealed(safety, name, bucket, subject, sealed).await
+}
+
+/// `record` as it is stored at `name`: its JSON, sealed in the one buffer
+/// it was written to. `room` is the length of the JSON to expect.
+fn seal_record<K: Kek, R: Serialize>(
+    kek: &K,
+    name: &str,
+    record: &R,
+    room: usize,
+) -> Result<Vec<u8>> {
+    seal_manifest_from(kek, name, room, &mut SystemRng, |out| {
+        serde_json::to_writer(out, record).map_err(|_| ERR_RECORD)
+    })
+}
+
+async fn put_sealed<B: BlobStore>(
+    safety: &B,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    sealed: Vec<u8>,
+) -> Result<()> {
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
@@ -1010,9 +1096,7 @@ async fn store_record<B: BlobStore, K: Kek, R: Serialize>(
     record: &R,
     seen: Option<&str>,
 ) -> Result<Option<[u8; 32]>> {
-    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
-    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
-    drop(plain);
+    let sealed = seal_record(kek, name, record, 0)?;
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
@@ -1082,22 +1166,16 @@ pub async fn write_generation_laps<C: Catalog, B: BlobStore, K: Kek>(
     extents: &[ExtentRow],
     lap: &mut dyn FnMut(&'static str),
 ) -> Result<Recorded> {
-    let record = GenerationManifest::new(bucket, generation, extents)?;
+    let record = GenerationDocument::new(bucket, generation, extents)?;
     catalog
         .raise_floor(&bucket.id, &generation.key, &generation.id, true)
         .await?;
     lap("floor");
     let quota_fence = catalog.capture_quota_replay_fence().await?;
     let name = layout.generation_key(&generation.id);
-    write(
-        safety,
-        kek,
-        &name,
-        &bucket.id,
-        generation.id.as_str(),
-        &record,
-    )
-    .await?;
+    let sealed = seal_record(kek, &name, &record, record.room())?;
+    drop(record);
+    put_sealed(safety, &name, &bucket.id, generation.id.as_str(), sealed).await?;
     lap("record");
     Ok(Recorded {
         generation: generation.id.clone(),
@@ -1551,4 +1629,113 @@ pub async fn read_article_plan<B: BlobStore, K: Kek>(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::sql::SqlCatalog;
+    use crate::testkit::{MemBlobStore, TestKek, TestSql};
+
+    const CREATED: UnixMs = UnixMs(1_700_000_000_000);
+
+    fn extent(seq: u32) -> ExtentRow {
+        ExtentRow {
+            id: ExtentId::new(format!("x_0000018bcfe56800{seq:016x}")),
+            bucket_id: BucketId::new("b_0123456789abcdef"),
+            generation_id: None,
+            state: ExtentState::Staged,
+            seq: Some(seq),
+            plain_offset: Some(u64::from(seq) * 16_777_216),
+            plain_size: 16_777_216,
+            cipher_size: 16_781_312,
+            media_header: vec![seq as u8; 56],
+            key_mode: 1,
+            wrapped_file_key: Some(vec![seq as u8; 73]),
+            plain_md5: [seq as u8; 16],
+            plain_sha256: [seq as u8; 32],
+            cipher_sha256: [seq as u8; 32],
+            safety_state: SafetyState::Held,
+            article_count: None,
+            plan_rev: 0,
+            last_verified_at: None,
+            release_evidence: None,
+            released_at: None,
+            created_at: CREATED,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_record_is_written_from_its_rows_in_one_buffer() {
+        let mut extents: Vec<ExtentRow> = (0..10_000).map(extent).collect();
+        let bucket = Bucket {
+            id: BucketId::new("b_0123456789abcdef"),
+            name: "vault".into(),
+            owner: "o_1".into(),
+            bdk_wrapped: vec![0x42; 73],
+            kek_version: 1,
+            disposable: false,
+            created_at: CREATED,
+        };
+        let generation = GenerationRow {
+            id: GenerationId::new("g_0000018bcfe5680000000000000000ff"),
+            bucket_id: bucket.id.clone(),
+            key: "dir/a \"large\" file.bin".into(),
+            state: GenerationState::Live,
+            size: 10_000 * 16_777_216,
+            etag: "\"0123456789abcdef0123456789abcdef-10000\"".into(),
+            checksum_json: Some("{\"algorithm\":\"SHA256\"}".into()),
+            content_json: "{\"type\":\"application/octet-stream\"}".into(),
+            user_meta_json: format!("{{\"note\":\"{}\"}}", "\\n".repeat(1_000)),
+            extent_count: 10_000,
+            created_at: CREATED,
+            retired_at: None,
+        };
+        let catalog = SqlCatalog::new(TestSql::with_schema().unwrap());
+        catalog.create_bucket(&bucket).await.unwrap();
+        let (safety, kek, layout) = (MemBlobStore::new(), TestKek::new(), Layout::flat());
+
+        let before = heap::mark();
+        write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await
+        .unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        let name = layout.generation_key(&generation.id);
+        let sealed = safety.stored(&name).unwrap().bytes;
+        let manifest = GenerationManifest::new(&bucket, &generation, &extents).unwrap();
+        assert!(
+            *open_manifest(&kek, &name, &sealed).unwrap() == serde_json::to_vec(&manifest).unwrap(),
+            "the record is not the JSON of its manifest"
+        );
+        assert!(
+            grew < sealed.len() * 5 / 4,
+            "a record of {} bytes took {grew} bytes of heap",
+            sealed.len()
+        );
+
+        safety.lose(&name);
+        extents[9_999].wrapped_file_key = None;
+        let refused = write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(safety.keys().is_empty());
+    }
 }
