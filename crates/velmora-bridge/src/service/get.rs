@@ -285,7 +285,7 @@ fn remembered(now: UnixMs, extent: &ExtentId, from_cache: bool, copies: Option<R
     })
 }
 
-async fn stamp_read<C, B, N, J, K, T>(
+pub(super) async fn stamp_read<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentRow,
     from_cache: bool,
@@ -392,8 +392,8 @@ fn count_miss(now: UnixMs, piece: &Piece) {
     });
 }
 
-struct Piece {
-    extent: ExtentRow,
+pub(super) struct Piece {
+    pub(super) extent: ExtentRow,
     copies: Option<R2Copies>,
     /// When the extent was read before this read, as the lookup found it.
     read_at: Option<UnixMs>,
@@ -555,6 +555,23 @@ fn pieces(extents: Vec<ReadExtent>, start: u64, len: u64) -> Option<Vec<Piece>> 
         expect = ext_end;
     }
     (covered == len).then_some(out)
+}
+
+impl Piece {
+    /// The plaintext bytes of the extent to read.
+    pub(super) fn range(&self) -> core::ops::Range<u64> {
+        self.off..self.off + self.len
+    }
+}
+
+/// [`pieces`] of the source of a copy, whose rows come without counts.
+pub(super) fn copy_pieces(extents: Vec<ExtentRow>, start: u64, len: u64) -> Option<Vec<Piece>> {
+    let uncounted = |row| ReadExtent {
+        row,
+        copies: None,
+        last_read_at: None,
+    };
+    pieces(extents.into_iter().map(uncounted).collect(), start, len)
 }
 
 /// Marks an object response `no-transform` so the edge in front of the
@@ -1607,15 +1624,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let extents = extents
-        .into_iter()
-        .map(|row| ReadExtent {
-            row,
-            copies: None,
-            last_read_at: None,
-        })
-        .collect();
-    let todo = pieces(extents, start, len).ok_or_else(internal)?;
+    let todo = copy_pieces(extents, start, len).ok_or_else(internal)?;
     // A cold extent comes back whole and needs twice its size while it
     // does, and more if articles of it are lost and rebuilt from its
     // parity. Beside the pieces already held that can be more than the
@@ -1807,7 +1816,7 @@ where
 /// counted copies before the cold path: an extent with neither goes to
 /// Usenet without two R2 misses. Without the counts both stores are
 /// read, the safety copy first only for a held extent.
-fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
+pub(super) fn stores(state: SafetyState, copies: Option<R2Copies>) -> (Vec<bool>, Vec<bool>) {
     let pinned = matches!(state, SafetyState::Held | SafetyState::Releasing);
     match copies {
         None if state == SafetyState::Held => (vec![false, true], Vec::new()),

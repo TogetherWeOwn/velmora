@@ -462,7 +462,9 @@ async fn put_sliced<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
             return Err(match e {
                 SliceError::Ingress(e) => e.response(),
                 SliceError::Proto(e) => s3_error(e),
-                SliceError::Internal => local_fault(observed, "SliceInternal"),
+                SliceError::Internal | SliceError::SourceUnread => {
+                    local_fault(observed, "SliceInternal")
+                }
                 SliceError::Store(fault) => {
                     observed.mark_fault(Stage::R2, fault);
                     internal()
