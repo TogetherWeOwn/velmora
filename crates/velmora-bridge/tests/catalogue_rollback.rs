@@ -189,16 +189,13 @@ async fn view(rig: &Rig) -> String {
         said.push("level");
     }
     let mut out = format!("catalogue: {}\n", said.join(", "));
+    let wrong: String = secret().chars().rev().collect();
     for (who, id, key) in [
         ("owner", OWNER, secret()),
         ("reader", READER, secret()),
         ("revoked", REVOKED, secret()),
         ("later", LATER, secret()),
-        (
-            "wrong secret",
-            OWNER,
-            "invented-and-wrong-secret-0000000000000",
-        ),
+        ("wrong secret", OWNER, wrong.as_str()),
     ] {
         let may = may(rig, &Signer::new(id, key)).await;
         out += &format!("{who}: {may}\n");
