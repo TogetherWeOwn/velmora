@@ -284,6 +284,83 @@ test("renames, additions, test=false, required-features, collisions, and empty s
   assert.throws(() => plan(missingPkg, "bridge-native", 2), /unknown package velmora-s3-proto/);
 });
 
+test("feature resolution handles target-gated workspace deps and implicit optional dep features", () => {
+  const mk = (depTarget, features, optDeps) =>
+    makeWorkspace([
+      {
+        name: "velmora-s3-proto",
+        features: { extra: [] },
+        targets: [{ name: "velmora_s3_proto", kind: ["lib"] }],
+      },
+      {
+        name: "velmora-bridge",
+        features,
+        dependencies: optDeps ?? [
+          {
+            name: "velmora-s3-proto",
+            path: "/w/velmora-s3-proto",
+            kind: null,
+            optional: false,
+            uses_default_features: true,
+            features: ["extra"],
+            target: depTarget,
+          },
+        ],
+        targets: [
+          { name: "velmora_bridge", kind: ["lib"] },
+          { name: "always_on", kind: ["test"] },
+          { name: "needs_kit", kind: ["test"], req: ["kit"] },
+        ],
+      },
+    ]);
+
+  const winOnly = mk("cfg(windows)", {});
+  assert.equal(resolveFeatures(winOnly, winOnly.packages, []).get("velmora-s3-proto").has("extra"), false);
+
+  const wasmOnly = mk('cfg(target_arch = "wasm32")', {});
+  assert.equal(resolveFeatures(wasmOnly, wasmOnly.packages, []).get("velmora-s3-proto").has("extra"), false);
+
+  const linuxOn = mk('cfg(not(target_arch = "wasm32"))', {});
+  assert.equal(resolveFeatures(linuxOn, linuxOn.packages, []).get("velmora-s3-proto").has("extra"), true);
+
+  const unknownCfg = mk('cfg(target_feature = "avx2")', {});
+  assert.throws(() => resolveFeatures(unknownCfg, unknownCfg.packages, []), /unsupported target cfg/);
+
+  const optDep = [
+    {
+      name: "velmora-s3-proto",
+      rename: "kit",
+      path: "/w/velmora-s3-proto",
+      kind: null,
+      optional: true,
+      uses_default_features: true,
+      features: [],
+      target: null,
+    },
+  ];
+  const implicit = mk(null, { default: ["bundle"], bundle: ["kit/extra"], kit: ["dep:kit"] }, optDep);
+  const explicit = mk(null, { default: ["bundle"], bundle: ["kit", "kit/extra"], kit: ["dep:kit"] }, optDep);
+  const suppressed = mk(null, { default: ["bundle"], bundle: ["dep:kit", "kit/extra"] }, optDep);
+  const weak = mk(null, { default: ["bundle"], bundle: ["kit?/extra"], kit: ["dep:kit"] }, optDep);
+
+  assert.deepEqual(
+    plan(implicit, "bridge-native", 2).flatMap((s) => s.files).sort(),
+    ["always_on", "needs_kit"],
+  );
+  assert.deepEqual(
+    plan(implicit, "bridge-native", 2).flatMap((s) => s.files).sort(),
+    plan(explicit, "bridge-native", 2).flatMap((s) => s.files).sort(),
+  );
+  assert.deepEqual(
+    plan(suppressed, "bridge-native", 1).flatMap((s) => s.files).sort(),
+    ["always_on"],
+  );
+  assert.deepEqual(
+    plan(weak, "bridge-native", 1).flatMap((s) => s.files).sort(),
+    ["always_on"],
+  );
+});
+
 test("workflow validation refuses duplicate shards, missing shard 1, stale skips, and retry collisions", () => {
   const ciText = readFileSync(CI_PATH, "utf8");
   const mutate = (from, to) => {

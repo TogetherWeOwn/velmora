@@ -44,9 +44,58 @@ const JOBS = {
   },
 };
 
-const hasFeature = (pkg, feat) =>
-  Object.prototype.hasOwnProperty.call(pkg.features ?? {}, feat) ||
-  (pkg.dependencies ?? []).some((d) => d.optional && (d.rename ?? d.name) === feat);
+const hasFeature = (pkg, feat) => Object.prototype.hasOwnProperty.call(pkg.features ?? {}, feat);
+
+function splitCfgArgs(text) {
+  const parts = [];
+  let depth = 0;
+  let inString = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"' && text[i - 1] !== "\\") inString = !inString;
+    else if (!inString && ch === "(") depth += 1;
+    else if (!inString && ch === ")") depth -= 1;
+    else if (!inString && depth === 0 && ch === ",") {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function evalLinuxCfg(expr, raw) {
+  const s = expr.trim();
+  if (s === "unix") return true;
+  if (s === "windows") return false;
+  const kv = /^(\w+)\s*=\s*"([^"]*)"$/.exec(s);
+  if (kv) {
+    if (kv[1] === "target_os") return kv[2] === "linux";
+    if (kv[1] === "target_family") return kv[2] === "unix";
+    if (kv[1] === "target_arch" && kv[2] === "wasm32") return false;
+    throw new Error(`unsupported target cfg predicate ${s} in ${raw}`);
+  }
+  const fn = /^(not|all|any)\(([\s\S]*)\)$/.exec(s);
+  if (fn) {
+    const args = splitCfgArgs(fn[2]);
+    if (fn[1] === "not") {
+      if (args.length !== 1) throw new Error(`malformed not() in ${raw}`);
+      return !evalLinuxCfg(args[0], raw);
+    }
+    if (fn[1] === "all") return args.every((a) => evalLinuxCfg(a, raw));
+    return args.some((a) => evalLinuxCfg(a, raw));
+  }
+  throw new Error(`unsupported target cfg ${raw}`);
+}
+
+function targetMatchesLinuxHost(target) {
+  if (target == null) return true;
+  const match = /^cfg\(([\s\S]*)\)$/.exec(target.trim());
+  if (!match) throw new Error(`unsupported dependency target ${target}`);
+  return evalLinuxCfg(match[1], target);
+}
 
 function resolveFeatures(metadata, selected, featureSpecs) {
   const byName = new Map(metadata.packages.map((p) => [p.name, p]));
@@ -96,7 +145,14 @@ function resolveFeatures(metadata, selected, featureSpecs) {
       const pkg = byName.get(pkgName);
       const isRoot = roots.has(pkgName);
       const wsDeps = (pkg.dependencies ?? []).filter(
-        (d) => d.path != null && byName.has(d.name) && (d.kind == null || (isRoot && d.kind === "dev")),
+        (d) =>
+          d.path != null &&
+          byName.has(d.name) &&
+          (d.kind == null || (isRoot && d.kind === "dev")) &&
+          targetMatchesLinuxHost(d.target),
+      );
+      const optionalDepKeys = new Set(
+        (pkg.dependencies ?? []).filter((d) => d.optional).map((d) => d.rename ?? d.name),
       );
       for (const dep of wsDeps) {
         if (!dep.optional) activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
@@ -119,6 +175,9 @@ function resolveFeatures(metadata, selected, featureSpecs) {
             const [rawKey, depFeat] = item.split("/");
             const weak = rawKey.endsWith("?");
             const key = weak ? rawKey.slice(0, -1) : rawKey;
+            if (!weak && optionalDepKeys.has(key) && hasFeature(pkg, key)) {
+              enable(pkgName, key);
+            }
             for (const dep of wsDeps) {
               if ((dep.rename ?? dep.name) !== key) continue;
               if (!weak) activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
