@@ -260,9 +260,9 @@ impl<S: Sql> SqlCatalog<S> {
 
     /// The PG writer lock serializes this batch with every other mint.
     pub(crate) async fn create_internal_key(&self, row: &AccessKeyRow) -> Result<Guard<()>> {
-        guarded(
-            self,
-            vec![
+        match self
+            .sql
+            .batch_unserialized(vec![
                 (GUARD_ACTIVE_TENANT, vec![text(&row.principal)]),
                 (
                     GUARD_NO_ACTIVE_INTERNAL_KEY,
@@ -272,9 +272,13 @@ impl<S: Sql> SqlCatalog<S> {
                     ],
                 ),
                 create_key_stmt(row),
-            ],
-        )
-        .await
+            ])
+            .await
+        {
+            Ok(_) => Ok(Guard::Applied(())),
+            Err(BridgeError::GuardFailed) => Ok(Guard::Lost),
+            Err(e) => Err(e),
+        }
     }
 }
 
