@@ -1916,7 +1916,8 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
             }
             *charge = Some(taken);
         }
-        let read = match bridge.catalog.stored_plan(&extent.id).await {
+        let plan = bridge.catalog.stored_plan(&extent.id);
+        let read = match reader.between_reads(plan).await {
             Ok(plan) if plan.rows.iter().any(|a| a.state != ArticleState::Posted) => {
                 // The room this try was given for a rebuild goes back
                 // now, not when the drill has closed its sessions.

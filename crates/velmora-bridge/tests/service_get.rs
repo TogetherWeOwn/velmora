@@ -1,7 +1,7 @@
 mod nntp_support;
 mod service_support;
 
-use nntp_support::{TcpConnector, PASS, USER};
+use nntp_support::{before_quit, TcpConnector, PASS, USER};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -1313,6 +1313,19 @@ async fn cold_rig_with(max_conns: u32, sleeper: Option<Sleeper>) -> Cold {
 }
 
 async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<Spawner>) -> Cold {
+    cold_rig_from(
+        |p| vec![ProviderConfig { max_conns, ..p }],
+        sleeper,
+        spawner,
+    )
+    .await
+}
+
+async fn cold_rig_from(
+    providers: impl FnOnce(ProviderConfig) -> Vec<ProviderConfig>,
+    sleeper: Option<Sleeper>,
+    spawner: Option<Spawner>,
+) -> Cold {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
     server_cfg.missing_ids.clear();
@@ -1324,9 +1337,7 @@ async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<S
         },
     );
     let server = TestNntpServer::spawn(server_cfg).await;
-    let mut p = provider(&server);
-    p.max_conns = max_conns;
-    let cfg = config(vec![p]);
+    let cfg = config(providers(provider(&server)));
     let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
     if let Some(sleeper) = sleeper {
         budget = budget.with_sleeper(sleeper);
@@ -1929,12 +1940,96 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT 0 AS packed").await;
+    stalled_lookup_closes_connections("SELECT 0 AS packed", false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
+    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_slot_request_closes_the_previous_extents_connections() {
+    stalled_lookup_closes_connections("UPDATE provider_permits SET token = token + 1", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_is_dropped_without_a_goodbye() {
+    stalled_lookup_closes_connections("SELECT 0 AS packed", true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_plan_lookup_closes_a_drills_connection() {
+    let cold = cold_rig_on(2, Some(short_idle_sleeper()), None).await;
+    let rig = &cold.rig;
+    let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+    cold_parts(&cold, "plan", &parts, &[], &[]).await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.stall_query_matching
+        .set(Some(("SELECT 0 AS packed", 1)));
+    let drill = Rc::clone(&rig.bridge).handle(S3Request {
+        method: Method::Post,
+        raw_target: format!("/_admin/drill/{BUCKET}/plan"),
+        headers: vec![(
+            "authorization".into(),
+            format!("Bearer {}", rig.bridge.cfg.admin_token.expose()),
+        )],
+        body: Body::Empty,
+    });
+    let closed = async {
+        eventually("the second lookup stalls", || {
+            sql.stall_query_matching.get().is_none()
+        })
+        .await;
+        eventually("the idle connection is closed", || {
+            rig.bridge.nntp.live() == 0
+        })
+        .await;
+    };
+    tokio::select! {
+        _ = drill => panic!("the drill ended without its second lookup"),
+        () = closed => {}
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_between_extents_closes_every_connection() {
+    let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+    let mut quit = Some(quit);
+    before_quit(move |provider| {
+        let quit = (provider == "p1").then(|| quit.take()).flatten()?;
+        Some(Box::pin(async move { quit.await.unwrap() }))
+    });
+    slow_goodbye_closes_connections(COOL_P1, Some(goodbye)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_within_an_extent_closes_every_connection() {
+    slow_goodbye_closes_connections(
+        "UPDATE provider_permits SET token = token + 1 WHERE provider_id = 'p1'",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_in_use_next_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(Renewal::Works).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_fails_once_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(Renewal::FailsOnce).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_hangs_is_closed_during_a_goodbye() {
+    idle_through_a_goodbye(Renewal::Hangs).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_does_not_wait_for_a_renewal() {
+    idle_through_a_goodbye(Renewal::TooLate).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2017,22 +2112,218 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
     local.run_until(test).await;
 }
 
-async fn stalled_lookup_closes_connections(stalled: &'static str) {
+fn short_idle_sleeper() -> Sleeper {
+    timed_sleeper(|ms| match ms {
+        PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
+        _ => 200,
+    })
+}
+
+const COOL_P1: &str =
+    "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
+     VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
+     DO UPDATE SET cooldown_until = excluded.cooldown_until";
+
+fn one_connection_each(p: ProviderConfig) -> Vec<ProviderConfig> {
+    let p0 = ProviderConfig { max_conns: 1, ..p };
+    let p1 = ProviderConfig {
+        id: "p1".into(),
+        post: false,
+        ..p0.clone()
+    };
+    vec![p0, p1]
+}
+
+#[derive(PartialEq)]
+enum Renewal {
+    Works,
+    FailsOnce,
+    Hangs,
+    /// Hangs, and begins when the slot has run out.
+    TooLate,
+}
+
+/// The second extent is read from p0 alone, and p0's idle time ends while
+/// p1 says goodbye. No slot can be had, except once a renewal that hangs is
+/// given up: then the first request for one fails.
+async fn idle_through_a_goodbye(renewal: Renewal) {
+    const TAKE: &str = "UPDATE provider_permits SET token = token + 1";
+    const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
+    const IDLE_MS: u32 = (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let sleeper = timed_sleeper(|ms| match ms {
-            PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
-            _ => 200,
+        let idle = Rc::new(tokio::sync::Notify::new());
+        let idled = Rc::clone(&idle);
+        let given_up = Rc::new(tokio::sync::Notify::new());
+        let limit = Rc::clone(&given_up);
+        let hangs = Rc::new(Cell::new(false));
+        let hung = Rc::clone(&hangs);
+        let pauses = Rc::new(Cell::new(0));
+        let paused = Rc::clone(&pauses);
+        let timers = timed_sleeper(move |ms| match ms {
+            1_000 => {
+                paused.set(paused.get() + 1);
+                1
+            }
+            _ => 60_000,
         });
-        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let sleeper: Sleeper = Rc::new(move |ms| match ms {
+            IDLE_MS => {
+                let idled = Rc::clone(&idled);
+                Box::pin(async move { idled.notified().await })
+            }
+            _ if hung.get() && ms == READ_RENEW_SECS * 1000 => {
+                let limit = Rc::clone(&limit);
+                Box::pin(async move { limit.notified().await })
+            }
+            _ => timers(ms),
+        });
+        let cold = cold_rig_from(one_connection_each, Some(sleeper), Some(local_spawner())).await;
         let rig = &cold.rig;
-        let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+        let parts = [pattern(135, 1_500_000), pattern(136, 300_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, COOL_P1.to_owned()));
+        let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+        let leaving = Rc::new(Cell::new(false));
+        let mut p1 = Some((Rc::clone(&leaving), async move { quit.await.unwrap() }));
+        before_quit(move |provider| {
+            let (leaving, quit) = (provider == "p1").then(|| p1.take()).flatten()?;
+            leaving.set(true);
+            Some(Box::pin(quit))
+        });
+
+        let target = path(BUCKET, "goodbye");
+        let req = cold
+            .signer
+            .sign(rig.now(), Method::Get, &target, &[], &[], Vec::new());
+        let bridge = Rc::clone(&rig.bridge);
+        let answer = tokio::task::spawn_local(async move {
+            Resp::collect(bridge.handle(req.into_request()).await).await
+        });
+        eventually("p1 says goodbye", || leaving.get()).await;
+        let failing = match renewal {
+            Renewal::FailsOnce => RENEW,
+            _ => TAKE,
+        };
+        *sql.fail_matching.borrow_mut() = Some((failing, 0));
+        if matches!(renewal, Renewal::Hangs | Renewal::TooLate) {
+            hangs.set(true);
+            sql.hang_exec_matching.set(Some(RENEW));
+        }
+        rig.bridge.clock.advance_ms(match renewal {
+            Renewal::TooLate => i64::from(READ_PERMIT_SECS) * 1000,
+            _ => IDLE_MS.into(),
+        });
+        idle.notify_waiters();
+        match renewal {
+            Renewal::Works => goodbye.send(()).unwrap(),
+            Renewal::FailsOnce => {
+                eventually("p0 is to renew again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = Some((TAKE, 0));
+                goodbye.send(()).unwrap();
+            }
+            Renewal::Hangs | Renewal::TooLate => {
+                if renewal == Renewal::Hangs {
+                    given_up.notify_one();
+                }
+                eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
+                given_up.notify_one();
+                sql.hang_exec_matching.set(None);
+                hangs.set(false);
+                goodbye.send(()).unwrap();
+                eventually("a slot is asked for again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = None;
+            }
+        }
+
+        let answer = answer.await.unwrap();
+        answer.expect(200);
+        assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
+        assert!(answer.body == parts.concat());
+        assert_eq!(rig.bridge.nntp.live(), 0);
+        assert_eq!(rig.bridge.budget.in_use(), 0);
+    };
+    local.run_until(test).await;
+}
+
+/// `scene` costs p1 its connection before the second extent is read. The
+/// first slot given back then stalls, and p1 says `goodbye` when told to.
+async fn slow_goodbye_closes_connections(
+    scene: &str,
+    goodbye: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let sleeper = Some(short_idle_sleeper());
+        let cold = cold_rig_from(one_connection_each, sleeper, Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(133, 1_500_000), pattern(134, 1_500_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, scene.to_owned()));
+        let bridge = Rc::downgrade(&rig.bridge);
+        rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+            let bridge = bridge.upgrade().unwrap();
+            assert_eq!(bridge.nntp.live(), 2, "both providers are connected");
+            bridge.clock.advance_ms(i64::from(READ_RENEW_SECS) * 1000);
+            let stalled = "UPDATE provider_permits SET lease_until = 0";
+            bridge.catalog.sql.stall_exec_matching.set(Some(stalled));
+        })));
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "goodbye"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        eventually("a slot given back stalls", || {
+            sql.stall_exec_matching.get().is_none()
+        })
+        .await;
+        if let Some(goodbye) = goodbye {
+            assert_eq!(rig.bridge.nntp.live(), 1, "p1 has not said goodbye");
+            goodbye.send(()).unwrap();
+        }
+        eventually("every connection is closed", || rig.bridge.nntp.live() == 0).await;
+        drop(body);
+    };
+    local.run_until(test).await;
+}
+
+/// `outlived`: the slots run out before the lookup, and no goodbye ends.
+async fn stalled_lookup_closes_connections(stalled: &'static str, outlived: bool) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let cold = cold_rig_on(2, Some(short_idle_sleeper()), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(131, 300_000), pattern(132, 1_500_000)];
         let extents = cold_parts(&cold, "plan", &parts, &[], &[]).await;
         for extent in &extents {
             count_copies(rig, extent, false, false).await;
         }
         let sql = &rig.bridge.catalog.sql;
         sql.stall_query_matching.set(Some((stalled, 1)));
+        if outlived {
+            let bridge = Rc::downgrade(&rig.bridge);
+            rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+                before_quit(|_| Some(Box::pin(std::future::pending())));
+                let clock = &bridge.upgrade().unwrap().clock;
+                clock.advance_ms(i64::from(READ_PERMIT_SECS) * 1000);
+            })));
+        }
         let req = cold.signer.sign(
             rig.now(),
             Method::Get,

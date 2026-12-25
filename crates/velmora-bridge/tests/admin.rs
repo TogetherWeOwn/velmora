@@ -1250,6 +1250,10 @@ fn drill_sleeper(
 ) -> impl FnOnce(FixedClock) -> Sleeper {
     move |clock| {
         Rc::new(move |ms| {
+            if ms == 1_000 {
+                clock.advance_ms(1_000);
+                return Box::pin(async {});
+            }
             if !(COLD_POLL_MS..=COLD_POLL_MS + COLD_JITTER_MS).contains(&ms) {
                 return Box::pin(std::future::pending());
             }
@@ -1924,13 +1928,17 @@ async fn a_drill_over_several_sockets_outlives_a_broken_session() {
 
 #[tokio::test]
 async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
-    for part in ["FROM articles", "SET lease_until = ?5"] {
+    // One renewal is asked for as many times as it has seconds.
+    for (part, once) in [
+        ("FROM articles", 1),
+        ("SET lease_until = ?5", READ_RENEW_SECS),
+    ] {
         for heals in [true, false] {
             let polls = Rc::new(Cell::new(0u32));
             let fx = drill_fx(&polls, |_| Rc::new(|_| Box::pin(async {}))).await;
             let (_, whole) = drill_object(&fx).await;
             let fail = &fx.bridge.catalog.sql.fail;
-            *fail.borrow_mut() = Some((part, if heals { 1 } else { u32::MAX }));
+            *fail.borrow_mut() = Some((part, if heals { once } else { u32::MAX }));
             let r = fx.post("/drill/scratch/k").await;
             let left = fail.borrow_mut().take().map(|f| f.1);
             match heals {

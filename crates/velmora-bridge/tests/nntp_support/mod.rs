@@ -31,12 +31,14 @@ thread_local! {
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
+    static BEFORE_QUIT: RefCell<Option<BeforeQuit>> = const { RefCell::new(None) };
     static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
 type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
+type BeforeQuit = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 type BeforeAsk = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
 pub fn post_starts() -> Vec<(String, String)> {
@@ -49,6 +51,10 @@ pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'sta
 
 pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
     BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+pub fn before_quit(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_QUIT.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 /// Holds back a provider's pipelined presence requests.
@@ -300,6 +306,10 @@ impl NntpSession for CountedSession {
         }
     }
     async fn quit(mut self) {
+        let wait = BEFORE_QUIT.with(|g| g.borrow_mut().as_mut().and_then(|f| f(&self.provider)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
         if let Some(client) = self.inner.take() {
             NntpSession::quit(client).await;
         }
@@ -402,6 +412,7 @@ pub struct MemCatalog {
     pub renewed_at: RefCell<Vec<UnixMs>>,
     pub renew_hangs: Cell<bool>,
     pub renew_takes: RefCell<Option<(FixedClock, i64)>>,
+    pub acquire_takes: RefCell<Option<(FixedClock, i64)>>,
     pub permit_renewed_at: RefCell<Vec<UnixMs>>,
     pub lease_renewed_at: RefCell<Vec<UnixMs>>,
     pub mark_batches: Cell<u32>,
@@ -1210,6 +1221,9 @@ impl Catalog for MemCatalog {
         note_event("acquire");
         if let Some((clock, ms)) = self.slow_next_acquire.take() {
             clock.advance_ms(ms);
+        }
+        if let Some((clock, ms)) = self.acquire_takes.borrow().as_ref() {
+            clock.advance_ms(*ms);
         }
         self.acquires.set(self.acquires.get() + 1);
         if matches!(self.fail_asks.get(), Some((n, true)) if self.loads.get() >= n) {

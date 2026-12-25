@@ -8,7 +8,7 @@
 
 use core::cell::Cell;
 
-use futures_util::future::{join_all, select, Either, LocalBoxFuture};
+use futures_util::future::{join, join_all, maybe_done, select, Either, LocalBoxFuture};
 use velmora::rng::{FillRandom, SystemRng};
 use velmora::rs::{reconstruct, DataShard, ParityShard};
 use velmora::transport::is_article_limit_error;
@@ -21,7 +21,7 @@ use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
     NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_SLACK_SECS,
+    READ_RENEW_SECS, READ_SLACK_SECS,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -202,26 +202,47 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             return Ok(());
         }
         self.kept = None;
+        // After a timer that fired late the permit may have run out, or run
+        // out during the renewal. No socket is kept open past its end.
+        if self.permit.class.renew_secs().is_some() && self.ms_until_last(0) == 0 {
+            self.session = None;
+        }
+        let left = match self.session {
+            Some(_) => self.ms_until_last(0),
+            None => u32::MAX,
+        };
         if let Some(lease) = lease {
             if !self.catalog.renew(lease, now).await? {
                 return Err(Stop::Fenced);
             }
         }
-        let renewed = {
-            let renewal = self.catalog.renew_permit(&self.permit, now);
+        let (now, renewed) = {
+            let (catalog, permit) = (self.catalog, &self.permit);
+            let renew = |now| async move { (now, catalog.renew_permit(permit, now).await) };
             match (self.permit.class.renew_secs(), &self.timer) {
                 (Some(secs), Some(sleep)) => {
-                    let renewal = core::pin::pin!(renewal);
-                    let limit = core::pin::pin!(async { sleep(secs * 1000).await });
+                    // An error is no refusal: the permit still runs.
+                    let renewal = core::pin::pin!(async {
+                        let mut renewed = renew(now).await;
+                        for _ in 1..PERMIT_TRIES {
+                            if renewed.1.is_ok() {
+                                break;
+                            }
+                            sleep(ASK_AGAIN_MS).await;
+                            renewed = renew(self.clock.now()).await;
+                        }
+                        renewed
+                    });
+                    let limit = core::pin::pin!(async { sleep(left.min(secs * 1000)).await });
                     match select(renewal, limit).await {
                         Either::Left((renewed, _)) => renewed,
                         // Given up. If it lands after all, the slot is
                         // extended once and then released or left to
                         // expire: nothing here counts on it.
-                        Either::Right(_) => Ok(false),
+                        Either::Right(_) => (now, Ok(false)),
                     }
                 }
-                _ => renewal.await,
+                _ => renew(now).await,
             }
         };
         // The new expiry counts from `now`. A renewal that took too long
@@ -300,12 +321,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
     }
 
     pub(crate) fn idle_ms(&self) -> u32 {
-        let life = i64::from(
-            self.permit
-                .class
-                .permit_secs()
-                .saturating_sub(QUIT_SECS + READ_SLACK_SECS),
-        ) * 1000;
+        self.ms_until_last(QUIT_SECS + READ_SLACK_SECS)
+    }
+
+    /// Time until the permit has only its last `secs` to run.
+    fn ms_until_last(&self, secs: u32) -> u32 {
+        let life = i64::from(self.permit.class.permit_secs().saturating_sub(secs)) * 1000;
         let left = self
             .held_from
             .0
@@ -352,9 +373,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         let (catalog, clock) = (first.catalog, first.clock);
         let mut sessions = sessions;
         join_all(sessions.iter_mut().map(|session| async move {
-            if let Some(open) = session.session.take() {
-                open.quit().await;
-            }
+            session.say_goodbye().await;
         }))
         .await;
         let ended = join_all(sessions.into_iter().map(|session| {
@@ -378,10 +397,17 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         }
     }
 
-    pub(crate) async fn finish(mut self) -> Health {
-        if let Some(session) = self.session.take() {
-            session.quit().await;
+    /// Drops the socket instead when the permit could end before the
+    /// goodbye does, as it can after a timer that fired late.
+    async fn say_goodbye(&mut self) {
+        let in_time = self.ms_until_last(QUIT_SECS) > 0;
+        if let Some(open) = self.session.take().filter(|_| in_time) {
+            open.quit().await;
         }
+    }
+
+    pub(crate) async fn finish(mut self) -> Health {
+        self.say_goodbye().await;
         // A failed release is safe: the permit expires on its own.
         self.freed = self.catalog.release_permit(&self.permit).await.is_ok();
         if self.freed {
@@ -390,6 +416,11 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         self.health
     }
 }
+
+/// How often a read makes a permit call that fails, one second apart: an
+/// outage of the catalogue may be shorter than the time a renewal has anyway.
+const PERMIT_TRIES: u32 = READ_RENEW_SECS;
+const ASK_AGAIN_MS: u32 = 1_000;
 
 pub(crate) type Health = Option<core::result::Result<(), ProviderFault>>;
 
@@ -1388,7 +1419,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         ProviderSession::close_all(core::mem::take(&mut self.sessions)).await;
     }
 
-    async fn between_reads<F: core::future::Future>(&mut self, f: F) -> F::Output {
+    /// Waits for `f` while the sessions sit open, and ends them once they
+    /// have idled for [`Self::idle_ms`]. `f` is polled meanwhile: it may
+    /// be the goodbye of other sessions, whose sockets must close too.
+    pub(crate) async fn between_reads<F: core::future::Future>(&mut self, f: F) -> F::Output {
         let mut f = core::pin::pin!(f);
         if let (Some(timer), Some(ms)) = (self.timer.clone(), self.idle_ms()) {
             match select(f.as_mut(), timer(ms)).await {
@@ -1398,10 +1432,53 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                     return out;
                 }
-                Either::Right(_) => self.hang_up().await,
+                Either::Right(_) => return join(f, self.hang_up()).await.0,
             }
         }
         f.await
+    }
+
+    /// Ends `rest` while the other sessions sit open. Those are read next,
+    /// so the first time their idle time ends they are renewed, not ended.
+    /// Only once: a goodbye is over long before their idle time ends again.
+    async fn close_rest(&mut self, rest: Vec<ProviderSession<'a, C, N, T>>) {
+        if rest.is_empty() {
+            return;
+        }
+        let mut closing = core::pin::pin!(maybe_done(ProviderSession::close_all(rest)));
+        let mut lost = Vec::new();
+        // The renewal of a background permit has no time limit.
+        let timer = self.timer.clone().filter(|_| !self.background);
+        if let (Some(timer), Some(ms)) = (timer, self.idle_ms()) {
+            let idled = matches!(select(closing.as_mut(), timer(ms)).await, Either::Right(_));
+            if idled || self.idle_ms() == Some(0) {
+                lost = match select(Box::pin(self.renew_open()), closing.as_mut()).await {
+                    Either::Left((lost, _)) => lost,
+                    Either::Right(((), renewing)) => renewing.await,
+                };
+            }
+        }
+        self.stats.borrow_mut().broken += lost.len() as u32;
+        let lost = lost.into_iter().map(|(session, _)| session).collect();
+        self.between_reads(join(closing, ProviderSession::close_all(lost)))
+            .await;
+    }
+
+    /// Renews every open session and takes out those that lost their slot.
+    async fn renew_open(&mut self) -> Vec<(ProviderSession<'a, C, N, T>, Stop)> {
+        let kept = join_all(
+            self.sessions
+                .iter_mut()
+                .map(|s| -> Kept<'_> { Box::pin(s.keep(None)) }),
+        )
+        .await;
+        let mut lost = Vec::new();
+        for (n, kept) in kept.into_iter().enumerate().rev() {
+            if let Err(stop) = kept {
+                lost.push((self.sessions.remove(n), stop));
+            }
+        }
+        lost
     }
 
     pub(crate) fn sockets(&self) -> u32 {
@@ -1444,24 +1521,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         full: &'s mut [bool],
     ) -> LocalBoxFuture<'s, bool> {
         Box::pin(async move {
-            let kept = join_all(
-                self.sessions
-                    .iter_mut()
-                    .map(|s| -> Kept<'_> { Box::pin(s.keep(None)) }),
-            )
-            .await;
             let mut lost = Vec::new();
             let mut fatal = false;
-            for (n, kept) in kept.into_iter().enumerate().rev() {
-                if let Err(stop) = kept {
-                    fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
-                    let session = self.sessions.remove(n);
-                    free_pool_slot(session.provider, order, full);
-                    lost.push(session);
-                }
+            for (session, stop) in self.renew_open().await {
+                fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
+                free_pool_slot(session.provider, order, full);
+                lost.push(session);
             }
             self.stats.borrow_mut().broken += lost.len() as u32;
-            ProviderSession::close_all(lost).await;
+            self.close_rest(lost).await;
             fatal
         })
     }
@@ -1513,7 +1581,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 ended.push(session);
             }
             self.stats.borrow_mut().broken += ended.len() as u32;
-            ProviderSession::close_all(ended).await;
+            self.close_rest(ended).await;
             fatal
         })
     }
@@ -1527,6 +1595,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         retry_slot: &mut [SlotRetry],
     ) -> Result<()> {
         let drill = self.drill;
+        let mut failing = None;
+        let mut tries = 0;
         loop {
             // A drill opens several connections on one account at once,
             // and an account that refuses the login would refuse each of
@@ -1573,7 +1643,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 };
                 let idle = self.sessions.swap_remove(idle);
                 free_pool_slot(idle.provider, order, full);
-                idle.close().await;
+                self.close_rest(vec![idle]).await;
             }
             let need = self.sockets - self.sessions.len();
             let mut asked: Vec<usize> = Vec::with_capacity(need);
@@ -1589,7 +1659,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
             }
             let began = self.clock.now();
-            let opened = join_all(asked.iter().map(|&i| {
+            let holder = self.holder.clone();
+            let opening = join_all(asked.iter().map(|&i| {
                 let class = match (self.background, class_of(drill, order[i])) {
                     (true, PermitClass::Read) => PermitClass::Background,
                     (_, class) => class,
@@ -1600,10 +1671,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     self.clock,
                     order[i],
                     class,
-                    &self.holder,
+                    &holder,
                 )
-            }))
-            .await;
+            }));
+            let open = !self.sessions.is_empty();
+            let opened = self.between_reads(opening).await;
+            let hung_up = open && self.sessions.is_empty();
             self.stats.borrow_mut().open_ms += self.clock.now().0 - began.0;
             let mut failed = None;
             let mut first = Vec::new();
@@ -1625,8 +1698,17 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
             }
+            let mut pause = None;
             if let Some(e) = failed {
-                return Err(e);
+                tries += 1;
+                let from: UnixMs = *failing.get_or_insert(began);
+                let spent = self.clock.now().0 - from.0 >= i64::from(READ_RENEW_SECS) * 1000;
+                match &self.timer {
+                    Some(sleep) if !self.background && !spent && tries < PERMIT_TRIES => {
+                        pause = Some(sleep(ASK_AGAIN_MS));
+                    }
+                    _ => return Err(e),
+                }
             }
             if !first.is_empty() && self.first_logins(&first, order, out, full).await {
                 return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
@@ -1642,6 +1724,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 {
                     out[i] = Some(Out::Busy);
                 }
+            }
+            if let Some(pause) = pause {
+                self.between_reads(pause).await;
+                continue;
+            }
+            // Another round could end these sessions too, and so on for as
+            // long as the catalogue is this slow: read with what there is.
+            if hung_up {
+                return Ok(());
             }
         }
     }
@@ -1736,7 +1827,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         }
                         free_pool_slot(s.provider, order, full);
                     }
-                    ProviderSession::close_all(other).await;
+                    self.close_rest(other).await;
                     if let Err(e) = self.staff(order, &work, out, full, retry_slot).await {
                         failure = Some(e);
                         break 'phases;
@@ -1769,7 +1860,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &other {
                     free_pool_slot(s.provider, order, full);
                 }
-                ProviderSession::close_all(other).await;
+                self.close_rest(other).await;
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
                     let provider = index(session);
@@ -1809,7 +1900,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &dead {
                     free_pool_slot(s.provider, order, full);
                 }
-                ProviderSession::close_all(dead).await;
                 let mut fatal = false;
                 for (i, stop) in stops {
                     fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
@@ -1822,10 +1912,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         });
                     }
                 }
-                if fatal {
-                    failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
-                    break 'phases;
-                }
                 for i in 0..order.len() {
                     full[i] &= !slow.iter().any(|s| s.provider.id == order[i].id);
                 }
@@ -1835,7 +1921,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 for s in &slow {
                     free_pool_slot(s.provider, order, full);
                 }
-                ProviderSession::close_all(slow).await;
+                // In one wait, so that no open session is out of its sight,
+                // and after `held` was asked: it may end the live ones.
+                dead.append(&mut slow);
+                self.close_rest(dead).await;
+                if fatal {
+                    failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
+                    break 'phases;
+                }
             }
         }
         match failure {
@@ -2130,7 +2223,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        ProviderSession::close_all(gone).await;
+        self.close_rest(gone).await;
 
         let mut desk = Desk {
             drill,
