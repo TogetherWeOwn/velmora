@@ -2709,15 +2709,15 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 
 1. Read the deployed settings. Choose among the versions they list, which take traffic already:
    - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
-   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy; the one with the longest age. This is no hold. It only lets the deploy job run.
+   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy; the one with the longest age. When more than one is paused, take the paused one that also has the recorded age, if there is one: under the other, copies that are due become `released`, and `undo` no longer works for them. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
 2. Give it all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
 
    ```sh
    npx wrangler rollback '<version id>' --env=""
    ```
 
-   This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, answer no, take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
-3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, deploy at once: the hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
+   This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, type `n` (Enter means yes), take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
+3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. From step 2 on the deploy job can run again, and a deploy ends the hold while one of them is wrong. So let no other merge to `main` in until both are right. Put the variable right first, because the merge that puts the file right deploys too. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, deploy at once: the hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
 
 Then go on with 4: wait, check every copy, and report the gap. Report the split too, because you ended it.
 
