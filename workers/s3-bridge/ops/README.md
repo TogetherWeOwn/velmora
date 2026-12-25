@@ -1748,9 +1748,10 @@ A restore from an older export, backup, or retained branch (one more
 than 30 days old, outside the normal procedure while collection is
 on) can list parts that have already been collected. The replay counts
 the ones nothing can need in `held_dropped_total`, and a collected part
-that an open upload lists in `held_missing_total`, but not every such
-part: one that the replay itself marked `deleted` (a lingering record
-of a failed completion named it) is in neither. So after such a
+that an open upload lists in `held_missing_total`, also one that the
+replay itself marked `deleted` (a lingering record of a failed
+completion named it). A completion refuses a part marked `deleted`
+(`InvalidPart`), but not one whose row still says `held`. So after such a
 restore keep writes and collection off, and abort every upload that is
 open in the restored catalogue (`SELECT id FROM uploads WHERE state =
 'open'`, served by `uploads_open`) before reopening writes; clients

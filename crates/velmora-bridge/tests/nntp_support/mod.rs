@@ -1692,6 +1692,9 @@ impl Catalog for MemCatalog {
     async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
         unused()
     }
+    async fn lost_parts(&self, _: u32) -> Result<(u32, Vec<ExtentId>)> {
+        unused()
+    }
     async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
         unused()
     }

@@ -469,6 +469,24 @@ pub(super) async fn held_extents<S: Sql>(
     Ok(ids)
 }
 
+pub(super) async fn lost_parts<S: Sql>(
+    c: &SqlCatalog<S>,
+    limit: u32,
+) -> Result<(u32, Vec<ExtentId>)> {
+    let rows = c
+        .sql
+        .query(LOST_PARTS, &[SqlValue::Int(i64::from(limit))])
+        .await?;
+    let mut total = 0;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut r = super::uploads::Cols::new(row);
+        ids.push(ExtentId::new(r.text()?));
+        total = r.num()?;
+    }
+    Ok((total, ids))
+}
+
 const BEGIN_ATTEMPTS: u32 = 4;
 
 pub(super) async fn restore_begin<S: Sql>(
@@ -1371,6 +1389,16 @@ const REPLAY_HELD_PAGE: &str =
     "SELECT id FROM extents WHERE id > ?1 AND safety_state IN ('held', 'releasing') \
              ORDER BY id LIMIT ?2";
 
+// Driven by the open uploads: no index holds the `deleted` extents.
+const LOST_PARTS: &str = "SELECT e.id, COUNT(*) OVER () FROM \
+       (SELECT p.extent_id FROM uploads u CROSS JOIN upload_parts p \
+         WHERE u.state = 'open' AND p.upload_id = u.id \
+        UNION ALL SELECT x.extent_id FROM uploads u CROSS JOIN upload_part_extents x \
+         WHERE u.state = 'open' AND x.upload_id = u.id) l \
+       CROSS JOIN extents e \
+      WHERE e.id = l.extent_id AND e.state = 'staged' AND e.safety_state = 'deleted' \
+      ORDER BY e.id LIMIT ?1";
+
 const REPLAY_STATE: &str =
     "SELECT started_at, state = 'complete', since_ms FROM restore_state WHERE id = 1";
 
@@ -1576,6 +1604,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
             vec![T, I, I, B, B, B, I],
         ),
         (REPLAY_HELD_PAGE.to_owned(), vec![T, I]),
+        (LOST_PARTS.to_owned(), vec![I]),
         (REPLAY_STATE.to_owned(), vec![]),
         (GUARD_REPLAY_WINDOW.to_owned(), vec![I]),
         (PRUNE_WRITE_INTENTS.to_owned(), vec![T]),

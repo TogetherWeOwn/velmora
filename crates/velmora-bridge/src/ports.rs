@@ -1903,6 +1903,9 @@ pub trait Catalog {
         now: UnixMs,
     ) -> Result<Vec<ExtentId>>;
     async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>>;
+    /// The staged extents that an open upload lists and whose pinned copy
+    /// a replay found gone (`deleted`): how many, and the first `limit`.
+    async fn lost_parts(&self, limit: u32) -> Result<(u32, Vec<ExtentId>)>;
     /// A replay starts: writes are refused until [`Self::restore_finish`].
     /// `Ok` = the mark of this replay: later than that of every replay
     /// before it. `Err` = refused: a replay from the restore point in
