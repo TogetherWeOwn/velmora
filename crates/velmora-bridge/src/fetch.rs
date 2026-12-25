@@ -2323,9 +2323,10 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
     let mut wire = Vec::new();
     let mut reconnects = core::mem::take(&mut session.broke_early);
     let mut pace = Pace::default();
-    // The others must not wait for a login once one of these is lost.
+    // Once one of these is lost, no socket is to wait for more than that.
     let early = board.borrow().first.is_some();
     if early {
+        session.keep(None).await?;
         match session.session().await {
             Ok(_) => {}
             Err(Stop::Session(_)) => reconnects += 1,

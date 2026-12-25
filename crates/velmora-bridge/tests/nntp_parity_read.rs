@@ -2075,6 +2075,34 @@ async fn a_range_with_a_lost_article_goes_on_with_the_rest_at_once() {
         .expect("the rest waits for the range");
 }
 
+/// One connection reads the range while the other waits. After the loss
+/// neither has to ask the catalogue anything before its next article.
+#[tokio::test]
+async fn a_range_with_a_lost_article_reads_the_rest_without_the_catalogue() {
+    let sleeper: Sleeper = Rc::new(|_| Box::pin(std::future::pending()));
+    let read = deferred(true, Some(sleeper)).await;
+    read.cold.nntp.server().hide(&read.data[5].message_id).await;
+    let bridge = Rc::clone(&read.cold.svc.bridge);
+    let data: Vec<_> = read.data.iter().map(|row| row.message_id.clone()).collect();
+    let trips = Rc::new(RefCell::new(Vec::new()));
+    before_body({
+        let trips = Rc::clone(&trips);
+        move |_, id| {
+            if data.iter().any(|row| row == id) {
+                let sql = &bridge.catalog.sql;
+                trips.borrow_mut().push(sql.round_trips.get());
+            }
+            None
+        }
+    });
+
+    read.expect(5 * ARTICLE, 4_096).await;
+
+    let trips = trips.borrow();
+    assert_eq!(trips.len(), 11);
+    assert!(trips.iter().all(|at| *at == trips[0]), "{trips:?}");
+}
+
 #[tokio::test]
 async fn a_range_is_served_when_only_other_articles_are_lost() {
     for with_parity in [false, true] {
