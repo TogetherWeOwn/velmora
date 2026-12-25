@@ -4193,8 +4193,11 @@ the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
 (`crypto.rs` `wrap_secret`). The secret of a key the admin or management
 plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
 scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
-1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
-of another form is `missing_wrapped_key`. One the ledger
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A key
+with path limits holds 0x02, the limits and 0x00 before its wrap. A wrap
+of another form is `missing_wrapped_key`. The report does not compare
+the limits themselves: read them back through the management plane
+(`GET /v1/tenants/<t>/keys/<k>`). One the ledger
 never confirmed is `missing_from_ledger.key`. A revocation is
 confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row

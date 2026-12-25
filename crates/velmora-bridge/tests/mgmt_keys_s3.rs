@@ -411,6 +411,18 @@ async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
     rig.call(&signer, Method::Delete, &object, &[], &[], b"")
         .await
         .expect_error(403, "AccessDenied");
+    // The path is judged before the upload is read.
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
+    let part = [("partNumber", "1"), ("uploadId", &"0".repeat(32))];
+    for (name, status, code) in [
+        (OBJECT, 403, "AccessDenied"),
+        ("2026/private/a", 500, "InternalError"),
+    ] {
+        rig.call(&signer, Method::Put, &path(BUCKET, name), &part, &[], b"p")
+            .await
+            .expect_error(status, code);
+    }
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
     grants[0]["prefix"] = json!("2026/");
     let refused = mgmt(&rig, "PATCH", &key, STD, "parent", update(2, &grants)).await;
     assert_eq!(refused.status, 403);
