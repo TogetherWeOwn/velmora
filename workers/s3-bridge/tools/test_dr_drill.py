@@ -606,19 +606,67 @@ class LateListingTest(unittest.TestCase):
                     self.assert_open(state, self.teardown(state), name, f"{kind}-1")
                     self.assertEqual(provider.deleted, [])
 
-    def test_a_definite_refusal_leaves_nothing_to_look_for(self):
-        for make, kind, name in ((self.pools, "hyperdrive", self.POOL), (self.queues, "queue", self.QUEUE)):
-            for status in (400, 401, 403, 422):
+    def test_a_real_refusal_is_looked_up_once_and_ends_clean(self):
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
                 with self.subTest(kind=kind, status=status):
                     provider = FakeCloudflare(f"refused:{status}")
                     state, cf = self.run_with(provider)
-                    other = provider.put(kind, name)
+                    unrelated = provider.put(kind, "other-name")
                     self.assertIsNone(self.attempt(make, state, cf))
-                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     log = self.teardown(state)
                     self.assert_done(log)
+                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     self.assertNotIn(name, [e.get("name") for e in log])
-                    self.assertEqual((provider.created, provider.lists, list(provider.held)), ([name], 0, [other]))
+                    self.assert_later_teardowns_finish(provider, state, name, unrelated)
+                    self.assertEqual((provider.created, provider.lists, provider.deleted), ([name], 1, []))
+
+    def test_a_refused_create_whose_name_is_listed_stays_open(self):
+        """Carried out after all, or another owner's: the listing does not
+        show which, so the id is named and nothing is deleted."""
+        self.assertEqual(sorted(dr_drill.REFUSALS), [400, 401, 403, 422])
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for step, others in (("lost", 0), ("lost", 1), ("refused", 1)):
+                    with self.subTest(kind=kind, status=status, step=step, others=others):
+                        provider = FakeCloudflare(f"{step}:{status}")
+                        state, cf = self.run_with(provider)
+                        for _ in range(others):
+                            provider.put(kind, name)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        held = list(provider.held)
+                        self.assertEqual(len(held), others + (step == "lost"))
+                        for lookups in (1, 2):
+                            log = self.teardown(state)
+                            self.assert_open(state, log, name, *held)
+                            self.assertIn("its create was refused", log[-2]["failures"][0])
+                            self.assertEqual((provider.lists, list(provider.held)), (lookups, held))
+                        provider.held.clear()
+                        self.assert_open(state, self.teardown(state), name, *held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+
+    def test_a_refusal_is_not_closed_before_a_whole_listing_was_read(self):
+        def interrupted(rows):
+            raise KeyboardInterrupt
+        for make, kind, name in self.both():
+            for step in ("lost", "refused"):
+                with self.subTest(kind=kind, step=step):
+                    provider = FakeCloudflare(f"{step}:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    provider.listing = b"<html></html>"
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name)
+                    self.assertIn("; seen so far: none; listed now: unknown", log[-2]["failures"][0])
+                    provider.listing, provider.shown = None, interrupted
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.teardown(state)
+                    provider.shown = lambda rows: rows
+                    if step == "lost":
+                        self.assert_open(state, self.teardown(state), name, f"{kind}-1")
+                    else:
+                        self.assert_later_teardowns_finish(provider, state, name)
+                    self.assertEqual(provider.deleted, [])
 
     def test_the_record_holds_no_password_or_login(self):
         for step in ("ok", "lost", "killed"):
