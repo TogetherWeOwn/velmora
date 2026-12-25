@@ -1593,10 +1593,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         out: &mut [Option<Out>],
         full: &mut [bool],
         retry_slot: &mut [SlotRetry],
+        until: UnixMs,
     ) -> Result<()> {
         let drill = self.drill;
         let mut failing = None;
         let mut tries = 0;
+        let mut rounds_lost = 0;
         loop {
             // A drill opens several connections on one account at once,
             // and an account that refuses the login would refuse each of
@@ -1655,8 +1657,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
             }
-            if !asked.is_empty() && !self.sessions.is_empty() && self.renew_all(order, full).await {
-                return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
+            if !asked.is_empty() && !self.sessions.is_empty() {
+                let held = self.sessions.len();
+                if self.renew_all(order, full).await {
+                    return Err(BridgeError::Sql(CATALOGUE_FAILED.into()));
+                }
+                rounds_lost += u32::from(self.sessions.len() < held);
             }
             let began = self.clock.now();
             let holder = self.holder.clone();
@@ -1731,7 +1737,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             }
             // Another round could end these sessions too, and so on for as
             // long as the catalogue is this slow: read with what there is.
-            if hung_up {
+            // One round of slow renewals may be a single stall, and more
+            // are waited out for as long as a slot is ([`COLD_WAIT_MS`]).
+            let waited = rounds_lost > 1 && self.clock.now() >= until;
+            if hung_up || waited && !self.sessions.is_empty() {
                 return Ok(());
             }
         }
@@ -1759,6 +1768,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let stats = std::rc::Rc::clone(&self.stats);
         let stats = &*stats;
         let mut failure = None;
+        let until = eligibility.first.plus_ms(i64::from(COLD_WAIT_MS));
         // A drill has a third: its answer says whether Usenet has the
         // object, so before it says no, every reader is asked for what is
         // still missing, whatever retention it states. (A reader past its
@@ -1828,7 +1838,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         free_pool_slot(s.provider, order, full);
                     }
                     self.close_rest(other).await;
-                    if let Err(e) = self.staff(order, &work, out, full, retry_slot).await {
+                    if let Err(e) = self.staff(order, &work, out, full, retry_slot, until).await {
                         failure = Some(e);
                         break 'phases;
                     }
@@ -2658,7 +2668,14 @@ mod tests {
         let mut full = [false, false];
         let mut retry = [SlotRetry::Pending, SlotRetry::Normal];
         reader
-            .staff(&order, &[1, 1], &mut out, &mut full, &mut retry)
+            .staff(
+                &order,
+                &[1, 1],
+                &mut out,
+                &mut full,
+                &mut retry,
+                clock.now(),
+            )
             .await
             .unwrap();
         assert_eq!(
