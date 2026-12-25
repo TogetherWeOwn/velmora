@@ -1,4 +1,4 @@
-"""Run pg_inventory's comparison in the native engine, when that engine is really ours.
+"""Run pg_inventory's comparison in the native engine built from this checkout.
 
 `crates/velmora-inventory` compares the same facts faster. Its exit code alone proves nothing: any
 program can exit 0. So this accepts a report only from a binary that
@@ -6,6 +6,8 @@ program can exit 0. So this accepts a report only from a binary that
 - answers a fresh nonce with the digest of this checkout's rules (pg_inventory.py, pg_catalog.py) and
   of its own sources, before it is given any input or connection file, and
 - ends its report with a digest of that nonce, its exit code and the report itself.
+
+That catches a wrong, old or broken program. It does not catch one written to forge these digests.
 
 Anything else returns None and pg_inventory.py does the whole comparison itself: no binary, one that
 cannot run, another program, an old build, a crash, a cut report. So does a refusal (exit 1), so that

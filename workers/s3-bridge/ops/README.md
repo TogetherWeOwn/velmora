@@ -4012,18 +4012,22 @@ A native engine makes this faster and is optional. Build it once per
 checkout with `cargo build --locked --release -p velmora-inventory`;
 `pg_inventory.py` then finds it in `target/release`, or at
 `VELMORA_INVENTORY_BIN`. Set `VELMORA_INVENTORY_ENGINE=python` to leave
-it out. Its report counts only after it proves that it was built from
-this checkout and finished this run. Python does the comparison in
-every other case:
+it out. Its report counts only if it answers with the digest of this
+checkout's sources and ends its report with a digest of this run. That
+catches a wrong, old or broken program, not one written to forge the
+answer, so use only a binary you built yourself. Python does the
+comparison in every other case:
 
 - An engine that is present but cannot run, is another program or an old
   build, or does not finish its report: one note on stderr says so.
 - An engine that runs and refuses (exit 1): nothing says so. Stdout,
   stderr and exit are what Python alone gives; the run only takes
-  longer. It refuses inputs Python refuses, and also what it leaves to
-  psql: a login it cannot finish, verify-full TLS without
-  `PGSSLROOTCERT` or with `~/.postgresql/root.crl`, and a
-  `PGCONNECT_TIMEOUT` of 0.
+  longer. It refuses the inputs Python refuses, and also:
+  - rare forms in the input files, such as a negative number or a
+    carriage return without a newline, and byte totals past 64 bits;
+  - what it leaves to psql: a login it cannot finish, verify-full TLS
+    without `PGSSLROOTCERT` or with `~/.postgresql/root.crl`,
+    `PGSSLROOTCERT=system`, and a `PGCONNECT_TIMEOUT` of 0.
 
 The engine gives each login, from name lookup to the server's first
 ready message, half of `PGCONNECT_TIMEOUT` and at most 2 s. psql then
