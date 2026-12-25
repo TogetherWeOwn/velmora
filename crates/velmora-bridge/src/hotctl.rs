@@ -311,7 +311,7 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     let reads = (rates.hit + rates.miss.iter().sum::<f64>()) / EXTENT_BYTES as f64;
     let horizon = f64::from(cfg.horizon_h);
     let active = rates.hit + sum_between(rates, 0., horizon) + rates.miss[FIRST];
-    let hit = (active > 0.).then(|| rates.hit / active);
+    let hit = (active > 0.).then_some(rates.hit / active);
     d.tau_h = Some(tau);
     d.rho_gib_h = Some(rho / GIB);
     d.reads_day = Some(reads);

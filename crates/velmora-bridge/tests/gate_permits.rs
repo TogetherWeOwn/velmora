@@ -2071,11 +2071,11 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     w.opens.set(0);
 
     w.stall.set(true);
-    let mut release = Box::pin(c.release_permit(&first));
+    let mut release = std::pin::pin!(c.release_permit(&first));
     for _ in 0..4 {
         assert!(step(release.as_mut()).is_pending());
     }
-    let mut one = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut one = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(one.as_mut()).is_pending());
     }
@@ -2087,7 +2087,7 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!(w.sessions(name), 0);
     w.stall.set(true);
     assert!(step(one.as_mut()).is_pending());
-    let mut two = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut two = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(two.as_mut()).is_pending());
         assert!(step(one.as_mut()).is_pending());
@@ -2150,7 +2150,7 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     let name = "permits:all:0";
     let a = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     w.late.set(true);
-    let mut more = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut more = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(more.as_mut()).is_pending());
     }
