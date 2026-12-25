@@ -856,7 +856,6 @@ impl FailSql {
             let _hanging = Reading(&self.hanging_execs);
             return std::future::pending().await;
         }
-        self.interleave(sql);
         let call = self.trip.guard(sql_down, sent);
         if self
             .stall_exec_matching
