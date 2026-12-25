@@ -1,7 +1,14 @@
-use std::collections::BTreeMap;
-use velmora::rng::SystemRng;
-use velmora_bridge::{crypto::seal_manifest, ports::Kek, recovery, types::KekBytes};
-use velmora_kit::{build_entries, cross_check, eligible_record, BuildAnnotations, Entry};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+};
+use velmora::rng::{FillRandom, SystemRng};
+use velmora_bridge::{
+    config::KekRing, crypto::seal_manifest, ports::Kek, recovery, types::KekBytes,
+};
+use velmora_kit::{build_entries, cross_check, eligible_record, BuildAnnotations, Entry, Error};
 
 struct Key(KekBytes);
 impl Kek for Key {
@@ -298,6 +305,127 @@ fn authenticated_live_generation_needs_its_bucket_escrow_version() {
             &BuildAnnotations::default()
         )
         .unwrap_err(),
-        velmora_kit::Error::Authentication
+        Error::MissingKek(2)
     );
+}
+
+const OLDER: &str = "m/g_00000000000010000000000000000";
+const NEWER: &str = "m/g_00000000000020000000000000000";
+
+fn ring(active: u32, keys: &[(u32, u8)]) -> KekRing {
+    let keys = keys.iter().map(|&(v, byte)| (v, KekBytes::new([byte; 32])));
+    KekRing::from_keys(active, keys.collect()).unwrap()
+}
+
+/// A bucket made under KEK version 1, with one file stored before the rotation
+/// to version 2 and one after it.
+fn rotated_records() -> BTreeMap<String, Vec<u8>> {
+    let seal = |name: &str, key: &str, kek: &KekRing| {
+        let plain = serde_json::to_vec(&generation(&name[2..], key)).unwrap();
+        let sealed = seal_manifest(kek, name, &plain, &mut SystemRng).unwrap();
+        (name.to_owned(), sealed)
+    };
+    [
+        seal(OLDER, "before", &ring(1, &[(1, 19)])),
+        seal(NEWER, "after", &ring(2, &[(2, 20)])),
+    ]
+    .into()
+}
+
+#[test]
+fn a_missing_key_version_is_named_but_a_wrong_key_or_damage_is_not() {
+    let build = |records: &BTreeMap<String, Vec<u8>>, kek: &KekRing| {
+        let get = |name: &str| Ok(records.get(name).cloned());
+        let names = records.keys().cloned();
+        build_entries(names, get, kek, &BuildAnnotations::default()).map(|_| ())
+    };
+    let records = rotated_records();
+    let both = ring(2, &[(1, 19), (2, 20)]);
+    assert_eq!(build(&records, &both), Ok(()));
+    assert_eq!(
+        build(&records, &ring(2, &[(2, 20)])),
+        Err(Error::MissingKek(1))
+    );
+    assert_eq!(
+        build(&records, &ring(1, &[(1, 19)])),
+        Err(Error::MissingKek(2))
+    );
+    assert_eq!(
+        build(&records, &ring(2, &[(1, 99), (2, 20)])),
+        Err(Error::Authentication)
+    );
+    let mut planned = records.clone();
+    planned.remove(NEWER);
+    let name = "m/art/x_1";
+    let plan = seal_manifest(&ring(2, &[(2, 20)]), name, b"{}", &mut SystemRng).unwrap();
+    planned.insert(name.to_owned(), plan);
+    assert_eq!(
+        build(&planned, &ring(1, &[(1, 19)])),
+        Err(Error::MissingKek(2))
+    );
+    for at in [0, 40] {
+        let mut damaged = records.clone();
+        damaged.get_mut(OLDER).unwrap()[at] ^= 1;
+        assert_eq!(build(&damaged, &both), Err(Error::Authentication), "{at}");
+    }
+}
+
+#[test]
+fn the_build_command_names_the_missing_key_version_and_writes_no_index() {
+    let mut id = [0; 8];
+    SystemRng.fill_bytes(&mut id).unwrap();
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("velmora-kit-build-{}", u64::from_be_bytes(id)));
+    fs::create_dir_all(root.join("m")).unwrap();
+    let records = rotated_records();
+    for (name, sealed) in &records {
+        fs::write(root.join(name), sealed).unwrap();
+    }
+    let names: Vec<_> = records.keys().collect();
+    fs::write(root.join("names"), serde_json::to_vec(&names).unwrap()).unwrap();
+    fs::write(root.join("annotations"), "{}").unwrap();
+
+    let line =
+        |v: u32, group: &str, end: &str| format!("VELMORA_KEK_{v}={}{end}\n", group.repeat(10));
+    let (one, two) = (line(1, "ExMT", "ExM="), line(2, "FBQU", "FBQ="));
+    let missing = |v| {
+        let or = "or the active version given is lower";
+        format!("velmora-kit: the key input has no KEK version {v}, {or}\n")
+    };
+    for (active, keys, refused) in [
+        ("2", two.clone(), missing(1)),
+        ("1", one.clone(), missing(2)),
+        ("1", format!("{one}{two}"), missing(2)),
+        (
+            "2",
+            format!("{}{two}", line(1, "FBQU", "FBQ=")),
+            "velmora-kit: recovery kit authentication failed\n".to_owned(),
+        ),
+        ("2", format!("{one}{two}"), String::new()),
+    ] {
+        let mut build = Command::new(env!("CARGO_BIN_EXE_velmora-kit"))
+            .current_dir(&root)
+            .args(["build", "kit-1", active])
+            .arg(&root)
+            .args(["names", "annotations", "index"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = build.stdin.take().unwrap();
+        stdin.write_all(keys.as_bytes()).unwrap();
+        drop(stdin);
+        let done = build.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8(done.stderr).unwrap(), refused);
+        assert_eq!(done.status.code(), Some(i32::from(!refused.is_empty())));
+        assert_eq!(root.join("index").exists(), refused.is_empty());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            3 + usize::from(refused.is_empty())
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
 }
