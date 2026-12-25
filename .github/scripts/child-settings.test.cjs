@@ -347,6 +347,12 @@ class Analyzer(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
 
+    def _param_binding(self, default):
+        if default is None:
+            return ("other",)
+        binding = self.binding_for_expr(default)
+        return ("maybe_none",) if binding in NULLABLE else binding
+
     def _visit_args_and_scope(self, args):
         for expr in [*args.defaults, *(d for d in args.kw_defaults if d is not None)]:
             self.visit(expr)
@@ -358,9 +364,9 @@ class Analyzer(ast.NodeVisitor):
         offset = len(pos_args) - len(args.defaults)
         for idx, arg in enumerate(pos_args):
             default = args.defaults[idx - offset] if idx >= offset else None
-            param_scope[arg.arg] = ("maybe_none",) if default is not None and self.is_nullable_env(default) else ("other",)
+            param_scope[arg.arg] = self._param_binding(default)
         for arg, default in zip(args.kwonlyargs, args.kw_defaults):
-            param_scope[arg.arg] = ("maybe_none",) if default is not None and self.is_nullable_env(default) else ("other",)
+            param_scope[arg.arg] = self._param_binding(default)
         for extra in (args.vararg, args.kwarg):
             if extra is not None:
                 param_scope[extra.arg] = ("other",)
@@ -577,6 +583,31 @@ test("offline synthetic child proves env=None and direct run import inherit a fa
       `from os import environ\nimport subprocess, sys\nsubprocess.run(${childCmd}, env=dict(environ), check=True)\n`,
       "whole-environ",
     ],
+    [
+      "positional default subprocess=subprocess without env=",
+      `import subprocess, sys\ndef launch(subprocess=subprocess):\n    subprocess.run(${childCmd}, check=True)\nlaunch()\n`,
+      "missing-env",
+    ],
+    [
+      "positional default run=subprocess.run without env=",
+      `import subprocess, sys\ndef launch(run=subprocess.run):\n    run(${childCmd}, check=True)\nlaunch()\n`,
+      "missing-env",
+    ],
+    [
+      "keyword-only default runner=subprocess.run without env=",
+      `import subprocess, sys\ndef launch(*, runner=subprocess.run):\n    runner(${childCmd}, check=True)\nlaunch()\n`,
+      "missing-env",
+    ],
+    [
+      "aliased default runner bound to local alias without env=",
+      `from subprocess import run as exec_cmd\nimport sys\ndef launch(runner=exec_cmd):\n    fn = runner\n    fn(${childCmd}, check=True)\nlaunch()\n`,
+      "missing-env",
+    ],
+    [
+      "keyword-only default runner=subprocess.run with env=None",
+      `import subprocess, sys\ndef launch(*, runner=subprocess.run):\n    runner(${childCmd}, env=None, check=True)\nlaunch()\n`,
+      "none-env",
+    ],
   ];
 
   const emptyControl = `import subprocess, sys\nsubprocess.run(${childCmd}, env={}, check=True)\n`;
@@ -586,12 +617,20 @@ test("offline synthetic child proves env=None and direct run import inherit a fa
   const directImportNamedControl =
     `from subprocess import run\nimport os, sys\n` +
     `run(${childCmd}, env={${JSON.stringify(NAMED_KEY)}: os.environ[${JSON.stringify(NAMED_KEY)}]}, check=True)\n`;
+  const defaultEmptyControl =
+    `import subprocess, sys\n` +
+    `def launch(run=subprocess.run):\n    run(${childCmd}, env={}, check=True)\nlaunch()\n`;
+  const defaultKwonlyAliasedNamedControl =
+    `from subprocess import run as exec_cmd\nimport os, sys\n` +
+    `def launch(*, runner=exec_cmd):\n    fn = runner\n    fn(${childCmd}, env={${JSON.stringify(NAMED_KEY)}: os.environ[${JSON.stringify(NAMED_KEY)}]}, check=True)\nlaunch()\n`;
 
   const byPath = findingsByPath([
     ...unsafeFixtures.map(([path, text]) => ({ path, text })),
     { path: "empty_control.py", text: emptyControl },
     { path: "named_control.py", text: namedControl },
     { path: "direct_named_control.py", text: directImportNamedControl },
+    { path: "default_empty_control.py", text: defaultEmptyControl },
+    { path: "default_kwonly_aliased_named_control.py", text: defaultKwonlyAliasedNamedControl },
   ]);
 
   for (const [label, fixture, expectedCode] of unsafeFixtures) {
@@ -603,20 +642,26 @@ test("offline synthetic child proves env=None and direct run import inherit a fa
     assert.ok(findings[0].message.includes(ALLOWLIST_HINT), `${label}: ${findings[0].message}`);
   }
 
-  const emptyReceived = runSyntheticParent(emptyControl, parentEnv);
-  assert.equal(FAKE_SENTINEL in emptyReceived, false, "empty env control must not inherit fake sentinel");
-  assert.equal(NAMED_KEY in emptyReceived, false, "empty env control must not inherit named setting");
-  assert.deepEqual(byPath.get("empty_control.py"), []);
+  for (const [path, fixture] of [
+    ["empty_control.py", emptyControl],
+    ["default_empty_control.py", defaultEmptyControl],
+  ]) {
+    const received = runSyntheticParent(fixture, parentEnv);
+    assert.equal(FAKE_SENTINEL in received, false, `${path}: empty env control must not inherit fake sentinel`);
+    assert.equal(NAMED_KEY in received, false, `${path}: empty env control must not inherit named setting`);
+    assert.deepEqual(byPath.get(path), [], path);
+  }
 
-  const namedReceived = runSyntheticParent(namedControl, parentEnv);
-  assert.equal(FAKE_SENTINEL in namedReceived, false, "named env control must not inherit fake sentinel");
-  assert.equal(namedReceived[NAMED_KEY], parentEnv[NAMED_KEY], "named env control must pass only the named setting");
-  assert.deepEqual(byPath.get("named_control.py"), []);
-
-  const directReceived = runSyntheticParent(directImportNamedControl, parentEnv);
-  assert.equal(FAKE_SENTINEL in directReceived, false, "direct import with named env must not inherit fake sentinel");
-  assert.equal(directReceived[NAMED_KEY], parentEnv[NAMED_KEY]);
-  assert.deepEqual(byPath.get("direct_named_control.py"), []);
+  for (const [path, fixture] of [
+    ["named_control.py", namedControl],
+    ["direct_named_control.py", directImportNamedControl],
+    ["default_kwonly_aliased_named_control.py", defaultKwonlyAliasedNamedControl],
+  ]) {
+    const received = runSyntheticParent(fixture, parentEnv);
+    assert.equal(FAKE_SENTINEL in received, false, `${path}: named env control must not inherit fake sentinel`);
+    assert.equal(received[NAMED_KEY], parentEnv[NAMED_KEY], `${path}: named env control must pass only the named setting`);
+    assert.deepEqual(byPath.get(path), [], path);
+  }
 });
 
 test("syntax-aware checks catch aliases, nested calls, nullable env expressions, os launchers, and syntax errors without string or comment false positives", () => {
@@ -624,6 +669,11 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
     ["aliased subprocess module", 'import subprocess as sp\nsp.run(["tool"], check=True)\n', "missing-env"],
     ["aliased Popen import", 'from subprocess import Popen as spawn\nspawn(["tool"])\n', "missing-env"],
     ["local alias of subprocess.run", 'import subprocess\nrunner = subprocess.run\nrunner(["tool"])\n', "missing-env"],
+    ["positional-only default run=subprocess.run", 'import subprocess\ndef f(run=subprocess.run, /):\n    run(["tool"])\n', "missing-env"],
+    ["keyword-only default module alias", 'import subprocess as sp\ndef f(*, mod=sp):\n    mod.run(["tool"])\n', "missing-env"],
+    ["nested default propagation", 'import subprocess\ndef outer(runner=subprocess.run):\n    def inner(fn=runner):\n        fn(["tool"])\n', "missing-env"],
+    ["lambda default run=subprocess.run", 'import subprocess\n(lambda run=subprocess.run: run(["tool"]))()\n', "missing-env"],
+    ["default always-inherits launcher", 'import os\ndef f(run=os.system):\n    run("true")\n', "always-inherits"],
     ["conditional import of run used after branch", 'if flag:\n    from subprocess import run\nrun(["tool"])\n', "missing-env"],
     ["truthy module check preserves subprocess binding", 'import subprocess\nif subprocess:\n    subprocess.run(["tool"])\n', "missing-env"],
     ["nested env= in inner call", 'import subprocess\nsubprocess.run(build_cmd(env="staging"), check=True)\n', "missing-env"],
@@ -664,6 +714,7 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
     ["single-key reads on imported environ", 'from os import environ\nok = "PATH" in environ\nval = environ.get("PATH", "")\nv2 = environ["PATH"]\n'],
     ["os.environ and subprocess.run inside comments and strings", '# never pass os.environ directly\nmsg = "subprocess.run([\'tool\']) os.environ"\n'],
     ["shadowed local parameter named run", 'from subprocess import run\ndef f(run):\n    run(["not-subprocess"])\n'],
+    ["shadowed keyword-only parameter without default", 'from subprocess import run\ndef f(*, run):\n    run(["not-subprocess"])\n'],
     ["guarded env=None default reassigned before call", 'import subprocess\ndef f(env=None):\n    if env is None:\n        env = {}\n    subprocess.run(["tool"], env=env)\n'],
     ["guarded env is not None branch", 'import subprocess\ndef f(env=None):\n    if env is not None:\n        subprocess.run(["tool"], env=env)\n'],
     ["guarded ternary coalescing None to empty dict", 'import subprocess\ndef f(env=None):\n    subprocess.run(["tool"], env={} if env is None else env)\n    subprocess.run(["tool"], env=env if env is not None else {})\n'],
