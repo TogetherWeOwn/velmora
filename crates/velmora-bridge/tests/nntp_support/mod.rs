@@ -1777,6 +1777,9 @@ impl Catalog for MemCatalog {
     async fn replay_damaged(&self, _: u32) -> Result<(u64, Vec<GenerationId>)> {
         unused()
     }
+    async fn replay_unchecked(&self) -> Result<u64> {
+        unused()
+    }
     async fn replay_publish(
         &self,
         _: UnixMs,

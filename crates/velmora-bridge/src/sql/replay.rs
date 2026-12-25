@@ -428,11 +428,7 @@ pub(super) async fn replay_damaged<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
 ) -> Result<(u64, Vec<GenerationId>)> {
-    let count = c.sql.query(COUNT_DAMAGED, &[]).await?;
-    let count = match count.first().map(Vec::as_slice) {
-        Some([SqlValue::Int(n)]) => u64::try_from(*n).unwrap_or(0),
-        _ => return Err(BridgeError::Sql("row decode: damaged count".into())),
-    };
+    let count = count(c, COUNT_DAMAGED).await?;
     let rows = c
         .sql
         .query(LIST_DAMAGED, &[SqlValue::Int(i64::from(limit))])
@@ -445,6 +441,18 @@ pub(super) async fn replay_damaged<S: Sql>(
         }
     }
     Ok((count, ids))
+}
+
+pub(super) async fn replay_unchecked<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
+    count(c, COUNT_UNCHECKED).await
+}
+
+async fn count<S: Sql>(c: &SqlCatalog<S>, sql: &str) -> Result<u64> {
+    let bad = || BridgeError::Sql("row decode: replay count".into());
+    match c.sql.query(sql, &[]).await?.first().map(Vec::as_slice) {
+        Some([SqlValue::Int(n)]) => u64::try_from(*n).map_err(|_| bad()),
+        _ => Err(bad()),
+    }
 }
 
 pub(super) async fn held_extents<S: Sql>(
@@ -1270,6 +1278,14 @@ const LIST_DAMAGED: &str = concat!(
     " ORDER BY o.generation_id LIMIT ?1"
 );
 
+/// Whether an extent has a plan makes no difference: without one it is
+/// damage, which `damaged!` finds for current objects only.
+const COUNT_UNCHECKED: &str = "SELECT COUNT(*) FROM extents e \
+     WHERE e.safety_state = 'deleted' \
+       AND EXISTS (SELECT 1 FROM generation_extents ge \
+         JOIN generations g ON g.id = ge.generation_id \
+         WHERE ge.extent_id = e.id AND g.state = 'live')";
+
 const UNREAD_PLAN_SIZES: &str = "SELECT e.id, length(e.plan) FROM json_each(?1) j \
                    CROSS JOIN extents e ON e.id = json_extract(j.value,'$[0]') \
                   WHERE +e.safety_state = 'deleted' AND e.plan IS NOT NULL";
@@ -1559,6 +1575,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (LEVEL_STAMP_PG.to_owned(), vec![I, I, T, I]),
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),
+        (COUNT_UNCHECKED.to_owned(), vec![]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
         (COUNT_MATCHED_PLACEMENTS_PG.to_owned(), vec![T, T]),

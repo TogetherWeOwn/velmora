@@ -313,6 +313,12 @@ pub struct ReplayReport {
     pub held_dropped_total: u32,
     pub damaged_total: u64,
     pub damaged: Vec<String>,
+    /// Extents of the versions in service with no pinned copy, whenever
+    /// their records were replayed. A plan record is written before the
+    /// first POST, so it does not show that their articles exist. Only
+    /// the last call counts them; no other may read as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked_total: Option<u64>,
     pub twins: Vec<String>,
     pub unreadable: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -1211,6 +1217,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         let (total, ids) = self.catalog.replay_damaged(DAMAGED_LISTED).await?;
         report.damaged_total = total;
         report.damaged = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        report.unchecked_total = Some(self.catalog.replay_unchecked().await?);
         Ok(None)
     }
 }

@@ -136,6 +136,7 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.twins.extend(step.twins);
     total.damaged_total = step.damaged_total;
     total.damaged = step.damaged;
+    total.unchecked_total = step.unchecked_total;
 }
 
 async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport, u32) {
@@ -1936,6 +1937,7 @@ async fn restore_route_runs_only_in_maintenance() {
     }
 
     let mut body = json!({ "since_ms": 0 });
+    let mut passed = Value::Null;
     let (mut published, mut deleted, mut calls) = (0, 0, 0);
     loop {
         calls += 1;
@@ -1947,13 +1949,23 @@ async fn restore_route_runs_only_in_maintenance() {
         assert!(!r.text().contains("\"key\""));
         if report["next"].is_null() {
             assert_eq!(report["damaged_total"], 0);
+            assert_eq!(report["unchecked_total"], 0);
             break;
         }
+        assert_eq!(report.get("unchecked_total"), None);
         assert_eq!(restore_state(&restoring), ["replaying"]);
         body = json!({ "cursor": report["next"] });
+        if passed.is_null() {
+            passed = body.clone();
+        }
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!((published, deleted, calls), (2, 1, 3));
+
+    let late = admin(&restoring, "/restore", passed).await;
+    let late: Value = serde_json::from_slice(&late.expect(200).body).unwrap();
+    assert_eq!(late["next"], Value::Null);
+    assert_eq!(late.get("unchecked_total"), None, "it counted nothing");
 
     let first = admin(&restoring, "/restore", json!({ "since_ms": 0 })).await;
     first.expect(200);
