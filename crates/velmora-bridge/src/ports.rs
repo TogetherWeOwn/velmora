@@ -2000,13 +2000,15 @@ pub trait Catalog {
     async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()>;
     /// Applies a tombstone record in a replay: raises the floor of the
     /// key to `id`, then retires the live generation if its id sorts
-    /// before `id`. `true` = a generation was retired.
+    /// before `id`. `true` = a generation was retired. A delete marker
+    /// gets `deleted_at` as its time, as the delete gave it.
     async fn replay_tombstone(
         &self,
         run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
+        deleted_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool>;
     /// [`Self::raise_floor`] for a record that a replay found damaged and

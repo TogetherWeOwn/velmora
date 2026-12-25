@@ -1750,6 +1750,7 @@ impl Catalog for MemCatalog {
         _: &str,
         _: &GenerationId,
         _: UnixMs,
+        _: UnixMs,
     ) -> Result<bool> {
         unused()
     }

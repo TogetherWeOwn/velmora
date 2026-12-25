@@ -831,6 +831,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
+        deleted_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool> {
         let floor = vec![
@@ -841,7 +842,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         // On a bucket with versioning configured (a restored branch) the
         // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
-            return versioning::replay_marker(self, run, bucket, key, id, now).await;
+            return versioning::replay_marker(self, run, bucket, key, (id, deleted_at), now).await;
         }
         recovery::delete_object_before(self, bucket, key, id, None, now, Some(run)).await
     }
