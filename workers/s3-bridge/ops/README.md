@@ -220,7 +220,10 @@ Limits to know:
   moment still says `held` for the extent, and a replay from the restore
   point does not read records that old. The replay checks every `held`
   row against the store at its end and counts the ones without a copy
-  in `held_missing_total`; a replay from `0` sets them right.
+  in `held_missing_total`; a replay from `0` sets them right. It does
+  not clear the collected parts of an upload that is open in a copy more
+  than 30 days old (Restore step 2): the ones in this total stay in it
+  until the upload is aborted ("After a restore" below).
 - A part that left its upload and whose copy `GC_ORPHANS` took after
   the restore point also still says `held`. Nothing can read it again
   (no object or copy adopted it, no open upload lists it, and no write
@@ -229,7 +232,10 @@ Limits to know:
   that an upload was begun on is), so the replay
   counts it in `held_dropped_total` instead, and it does not stop the
   restore. The collector closes its row once it runs again, 31 days
-  after the replay ended ("After a restore" below).
+  after the replay ended ("After a restore" below). The replay can also
+  mark the row `deleted`, when the record of a failed completion names
+  the part and the key had an older object. Neither total counts such a
+  part once no open upload lists it.
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
@@ -538,7 +544,17 @@ older Worker cannot enforce it on a direct replay call.
 
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
-2. Bring the database back, one of:
+2. Check the age of the copy: the time since its restore point. This
+   procedure is for a copy that is at most 30 days old. An older export,
+   backup or retained branch can list upload parts that `GC_ORPHANS` has
+   collected since ("After a restore" below). Step 4 has a separate rule
+   for such an old copy. A new, empty database is not an old copy.
+
+   `GC_ORPHANS = "off"` must be live by now, for a copy of any age
+   (rule 1 of "After a restore"). Turning it off does not make an old
+   copy an ordinary one.
+
+   Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
    - Export: find the newest complete export with
@@ -616,19 +632,38 @@ older Worker cannot enforce it on a direct replay call.
         `CATALOG_PG_R` (reads), at the restored branch, the same branch
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
-        records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0: a `409` with
-        `tenant_conflicts`, or any damage, stops the procedure with
-        maintenance on. One exception: when the replay exits with
+        records do not open without it), then step 4 from `T`. Step 4
+        can take two replays. The first is from `T`. The second is from
+        `0`: step 4 asks for it when the first ends with
+        `held_missing_total` above 0, and always, after the abort, for
+        a copy more than 30 days old. These rules decide whether to go
+        on:
+        - The last replay that step 4 asks for must end with exit
+          status 0. For a copy more than 30 days old that is never the
+          one from `T`: exit status 0 there, with `held_missing_total`
+          0, does not end step 4.
+        - `held_missing_total` above 0 gives exit status 2. After the
+          first replay that alone is no reason to stop: go on as step 4
+          says for the age of the copy. After the last replay it stops
+          the procedure with maintenance on.
+        - Anything else stops the procedure with maintenance on, after
+          the first replay as after the last: a `409` with
+          `tenant_conflicts`, exit status 3, or any other damage.
+
+        One exception, for both replays: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
-        `held_missing_total`, `damaged_total` and `other_bucket_total`
-        are 0 and the only list that is not empty is
+        `damaged_total` and `other_bucket_total` are 0,
+        `held_missing_total` is 0 too if this is the last replay, and
+        the only list that is not empty, apart from `held_missing`, is
         `damaged_unpublished`, go on after resolving
         every entry as that list's notes say (above): the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
         writes left. Record each entry and its resolution. An entry
-        whose write was acknowledged is data loss: stop.
+        whose write was acknowledged is data loss: stop. Resolve the
+        entries of the first replay before the abort and before the
+        second replay. The second can leave them out, so its exit
+        status 0 does not resolve them.
      7. After step 4 and before step 6: for each tenant created after
         `T`, its reference has its row
         (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
@@ -655,8 +690,21 @@ older Worker cannot enforce it on a direct replay call.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
    lists before going on.
+   - If the copy is more than 30 days old, always replay twice.
+     `held_missing_total` does not decide this: it can be 0 while parts
+     of an open upload are gone. When the first replay, from the copy's
+     restore point, has run to its end, always do both, with writes and
+     collection still off:
+     1. Abort every open upload, as "After a restore" below says.
+     2. Run the replay again from restore point `0`. Do not go on to
+        step 5 until this replay ends with `held_missing_total` 0.
+
+     A total above 0 in the first replay is no reason to stop before the
+     abort. All other rules for damage, and the rule for exit status 3,
+     hold for both replays.
    - Replay from the copy's restore point first: its end checks every
-     `held` row against the store. Run it again from restore point `0`
+     `held` row against the store. For a copy at most 30 days old (step
+     2), leave its uploads open, and run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
      record, so it takes longer; it is always correct. A copy older than
      `SAFETY_MIN_AGE_SECS` is likely to need it, and with the shipped 0 a
@@ -1746,19 +1794,28 @@ the rollback check did not report:
 
 A restore from an older export, backup, or retained branch (one more
 than 30 days old, outside the normal procedure while collection is
-on) can list parts that have already been collected. The replay counts
-the ones nothing can need in `held_dropped_total`, and a collected part
-that an open upload lists in `held_missing_total`, also one that the
-replay itself marked `deleted` (a lingering record of a failed
-completion named it). A completion refuses a part marked `deleted`
-(`InvalidPart`), but not one whose row still says `held`. So after such a
-restore keep writes and collection off, and abort every upload that is
-open in the restored catalogue (`SELECT id FROM uploads WHERE state =
-'open'`, served by `uploads_open`) before reopening writes; clients
-start those uploads again. The
-public AbortMultipartUpload answers `SlowDown` in restore maintenance,
-and a client that completes the upload once writes are open would get
-an object whose bytes are gone. As the migration role, in one
+on) can list parts that have already been collected. How the replay
+counts such a part depends on its row:
+
+- `held`: in `held_missing_total` while an open upload lists it, and in
+  `held_dropped_total` once nothing can need it.
+- `deleted`, which the replay itself sets when the lingering record of a
+  failed completion names the part. If the key had an older object, the
+  part is in `held_missing_total` while an open upload lists it, and in
+  neither total after the abort. If the key had none, the replay takes
+  the part into the object of that record, and neither total counts it
+  while the upload is open.
+
+A completion refuses a part marked `deleted` (`InvalidPart`), but not
+one whose row still says `held`: once writes are open, a client that
+completes such an upload gets an object whose bytes are gone, in place
+of the one the key had. Only the abort prevents that. So after such a
+restore keep writes and collection off. When the first replay of Restore
+step 4 has ended, abort every upload that is open in the restored
+catalogue (`SELECT id FROM uploads WHERE state = 'open'`, served by
+`uploads_open`) before reopening writes, also when `held_missing_total`
+is 0; clients start those uploads again. The public AbortMultipartUpload
+answers `SlowDown` in restore maintenance. As the migration role, in one
 transaction per upload (`<id>` the upload id, `<now>` the time in Unix
 milliseconds), run the batch the abort runs. Each statement acts only
 while the upload is still open, so running it again changes nothing:
@@ -1781,9 +1838,14 @@ UPDATE uploads SET state = 'aborted', revision = revision + 1
 COMMIT;
 ```
 
-Then run the replay again: those parts count in `held_dropped_total`,
-and `held_missing_total` must be 0. A client that completes the upload
-later gets `NoSuchUpload`.
+Then, with writes and collection still off, run the replay again from
+`0`. `held_missing_total` must be 0 before writes reopen; while it is
+not, stay in maintenance and find out what still needs the parts listed
+in `held_missing`. A collected part of an aborted upload now counts in
+`held_dropped_total` if its row says `held`. One that the replay marked
+`deleted` on a key with an older object is in neither total, so a
+`held_dropped_total` of 0 does not mean that the abort failed. A client
+that completes an aborted upload later gets `NoSuchUpload`.
 A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 
