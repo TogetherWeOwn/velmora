@@ -2632,6 +2632,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "velmora-inventory"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "libc",
+ "log",
+ "memchr",
+ "native-tls",
+ "openssl",
+ "postgres-native-tls",
+ "postgres-protocol",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "velmora-kit"
 version = "0.1.0"
 dependencies = [
