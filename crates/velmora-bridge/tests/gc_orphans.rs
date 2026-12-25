@@ -438,8 +438,7 @@ impl T {
             let limits = ReplayLimits::default();
             let mut step = self
                 .rig
-                .bridge
-                .replay_step_within(at, limits)
+                .in_replay(self.rig.bridge.replay_step_within(at, limits))
                 .await
                 .unwrap();
             cursor = step.next.take();

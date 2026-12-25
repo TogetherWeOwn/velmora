@@ -211,8 +211,7 @@ async fn lose_and_replay(rig: &Rig) -> Signer {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
         let mut step = rig
-            .bridge
-            .replay_step_within(at, ReplayLimits::default())
+            .in_replay(rig.bridge.replay_step_within(at, ReplayLimits::default()))
             .await
             .unwrap();
         assert!(

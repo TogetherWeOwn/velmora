@@ -316,6 +316,7 @@ async fn unreadable_plans<S: Sql>(
 
 pub(super) async fn replay_extents<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     bucket: &Bucket,
     extents: &[ReplayExtent],
     now: UnixMs,
@@ -410,11 +411,11 @@ pub(super) async fn replay_extents<S: Sql>(
             ));
         }
         if stmts.len() >= BATCH_STATEMENTS {
-            c.sql.batch(core::mem::take(&mut stmts)).await?;
+            replay_batch(c, run, core::mem::take(&mut stmts)).await?;
         }
     }
     if !stmts.is_empty() {
-        c.sql.batch(stmts).await?;
+        replay_batch(c, run, stmts).await?;
     }
     Ok(unreadable
         .into_iter()
@@ -724,6 +725,29 @@ pub(super) fn guard_no_replay() -> Stmt {
     (GUARD_NO_REPLAY, Vec::new())
 }
 
+/// Every write of a replay goes through here: a call can outlive its
+/// replay and would write by records that are gone since. The check, the
+/// begin and end of a replay and the write fence share the writer lock.
+/// `Lost` = another guard of `stmts` refused the batch.
+pub(super) async fn replay_batch<S: Sql>(
+    c: &SqlCatalog<S>,
+    run: UnixMs,
+    mut stmts: Vec<Stmt>,
+) -> Result<Guard<()>> {
+    stmts.insert(0, (GUARD_REPLAY_UNDER_WAY, vec![ms(run)]));
+    let done = guarded(c, stmts).await?;
+    if done == Guard::Lost {
+        let under_way = c
+            .sql
+            .query_after_refusal(REPLAY_UNDER_WAY, &[ms(run)])
+            .await?;
+        if under_way.is_empty() {
+            return Err(BridgeError::ReplayOver);
+        }
+    }
+    Ok(done)
+}
+
 pub(super) async fn restore_progress<S: Sql>(
     c: &SqlCatalog<S>,
     run: UnixMs,
@@ -967,6 +991,7 @@ async fn has_older<S: Sql>(
 /// live when this generation was refused may be deleted by then.
 pub(super) async fn replay_publish<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     g: &GenerationRow,
     placements: &[ExtentPlacement],
     now: UnixMs,
@@ -1069,9 +1094,9 @@ pub(super) async fn replay_publish<S: Sql>(
     if versions {
         stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
     }
-    match c.sql.batch(stmts).await {
-        Ok(_) => Ok(ReplayPublish::Published),
-        Err(BridgeError::GuardFailed) => {
+    match replay_batch(c, run, stmts).await? {
+        Guard::Applied(()) => Ok(ReplayPublish::Published),
+        Guard::Lost => {
             // Which guard refused it. Nothing else writes during a
             // replay, so the catalogue is as the batch found it.
             if has_older(c, g, true).await? && has_lost_extent(c, &values).await? {
@@ -1080,7 +1105,6 @@ pub(super) async fn replay_publish<S: Sql>(
                 Ok(ReplayPublish::Refused)
             }
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -1202,6 +1226,18 @@ const GUARD_REPLAY_RUN: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
 
 const GUARD_REPLAY_RUN_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                    (SELECT started_at FROM restore_state WHERE id = 1) IS DISTINCT FROM ?1";
+
+macro_rules! replay_under_way {
+    () => {
+        "SELECT 1 FROM restore_state WHERE id = 1 AND started_at = ?1 AND state = 'replaying'"
+    };
+}
+const REPLAY_UNDER_WAY: &str = replay_under_way!();
+const GUARD_REPLAY_UNDER_WAY: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (",
+    replay_under_way!(),
+    ")"
+);
 
 const LEVEL_STAMP: &str = "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
                  SELECT 1, ?1, ?3, NULL WHERE EXISTS (SELECT 1 FROM restore_state \
@@ -1518,6 +1554,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (DROP_PASSES_FOR_ADDENDUM_PG.to_owned(), vec![T, B, B, I]),
         (REPLACE_ADDENDUM_PG.to_owned(), vec![T, B, B, I, B, I]),
         (GUARD_REPLAY_RUN_PG.to_owned(), vec![I]),
+        (REPLAY_UNDER_WAY.to_owned(), vec![I]),
+        (GUARD_REPLAY_UNDER_WAY.to_owned(), vec![I]),
         (LEVEL_STAMP_PG.to_owned(), vec![I, I, T, I]),
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),

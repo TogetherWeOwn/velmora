@@ -1289,6 +1289,7 @@ pub trait Catalog {
     /// catalogue holds it already, or it was withdrawn.
     async fn replay_owner_change(
         &self,
+        run: UnixMs,
         change: &crate::reassign::OwnerChangeRecorded,
     ) -> Result<bool>;
 
@@ -1881,7 +1882,10 @@ pub trait Catalog {
     /// whose extent the catalogue does not say is deleted stays open.
     async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
-    // recovery replay (DESIGN §A.8); every call is idempotent
+    // recovery replay (DESIGN §A.8); every call is idempotent. Each write
+    // names its replay by the mark `run` that `restore_begin` gave. The
+    // batch that writes checks that this replay is still under way, or it
+    // is `BridgeError::ReplayOver` and nothing is written.
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe>;
     /// Makes the bucket, the extents (new ones staged, without a
     /// generation) and their article plans exist, and records a pinned
@@ -1893,6 +1897,7 @@ pub trait Catalog {
     /// give, so that their plan stays unreadable.
     async fn replay_extents(
         &self,
+        run: UnixMs,
         bucket: &Bucket,
         extents: &[ReplayExtent],
         now: UnixMs,
@@ -1998,11 +2003,21 @@ pub trait Catalog {
     /// before `id`. `true` = a generation was retired.
     async fn replay_tombstone(
         &self,
+        run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
         now: UnixMs,
     ) -> Result<bool>;
+    /// [`Self::raise_floor`] for a record that a replay found damaged and
+    /// did not publish.
+    async fn replay_floor(
+        &self,
+        run: UnixMs,
+        bucket: &BucketId,
+        key: &str,
+        id: &GenerationId,
+    ) -> Result<()>;
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
@@ -2011,6 +2026,7 @@ pub trait Catalog {
     /// published on a key that has an older generation.
     async fn replay_publish(
         &self,
+        run: UnixMs,
         g: &GenerationRow,
         placements: &[ExtentPlacement],
         now: UnixMs,

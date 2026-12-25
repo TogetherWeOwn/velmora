@@ -862,8 +862,19 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
         return Ok(ok(&value));
     }
-    let report = match bridge.replay_step(cursor).await {
+    let report = match bridge.replay_step(cursor.clone()).await {
         Ok(report) => report,
+        // Another call ended the replay, or a later one took its place,
+        // while this call was under way. What it had left to write was
+        // refused. It gets the answer of a call that comes now.
+        Err(BridgeError::ReplayOver) => {
+            let again = RestoreBody {
+                since_ms: None,
+                margin_ms: None,
+                cursor: Some(cursor),
+            };
+            return Box::pin(restore(bridge, again)).await;
+        }
         Err(BridgeError::Invalid(why)) if matches!(crate::replay::ERR_NO_TENANT_STATE, BridgeError::Invalid(w) if w == why) =>
         {
             // Nothing is recorded: the replay goes on on a build that
