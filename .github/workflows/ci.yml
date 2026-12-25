@@ -579,6 +579,7 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      VELMORA_TEST_PG_SOCKET_URL: postgresql://postgres@%2Ftmp%2Fvelmora-pg/velmora_test?sslmode=disable
     services: &postgres
       postgres:
         image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
@@ -589,6 +590,9 @@ jobs:
           POSTGRES_INITDB_ARGS: -c fsync=off -c full_page_writes=off -c synchronous_commit=off
         ports:
           - 5432/tcp
+        # The socket skips Docker's port proxy, which each statement crosses twice.
+        volumes:
+          - /tmp/velmora-pg:/var/run/postgresql
         options: >-
           --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U postgres -d velmora_test"
@@ -687,6 +691,7 @@ jobs:
               --test sql_hot --test multipart --test conditional_writes --test usage
     env:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      VELMORA_TEST_PG_SOCKET_URL: postgresql://postgres@%2Ftmp%2Fvelmora-pg/velmora_test?sslmode=disable
     services: *postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

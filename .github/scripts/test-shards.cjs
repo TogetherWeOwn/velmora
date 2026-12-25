@@ -12,12 +12,12 @@ const native = {
   nntp_parity_read: 7, recovery_segmented: 7, rs_parity: 7, nntp_post_parallel: 6, recovery_segment_boundary: 6,
 };
 const postgres = {
-  scrub: 365, pg_transport_diff: 330, hot_tier: 187, gate_permits: 85, sql_objects: 72, conditional_writes: 71,
-  recovery: 54, delete_objects_batch: 53, jobs: 50, intent_sweep: 42,
-  pg_usage_counters: 55, recovery_copy: 36, pg_w1_transport: 34, recovery_segment_boundary: 32,
-  recovery_segmented: 31, sql_permits: 27, sql_read: 25, service_list: 25, sliced_parts: 22,
-  gc_orphans: 20, sliced_put: 19, slice: 16, sql_publish: 16, pg_single_sync: 14, usage: 14,
-  service_get: 13, sql_outbox: 10, nntp_verify_light: 10,
+  // Measured again on 2026-12-25.
+  scrub: 210, hot_tier: 105, gate_permits: 58, jobs: 47, recovery: 45, sliced_parts: 31, recovery_copy: 31,
+  intent_sweep: 29, service_list: 26, pg_usage_counters: 25, recovery_segmented: 24, sliced_put: 23,
+  sql_objects: 22, recovery_segment_boundary: 20, pg_transport_diff: 20, slice: 17, service_get: 16,
+  delete_objects_batch: 13, sql_publish: 11, sql_read: 11, conditional_writes: 11, pg_w1_transport: 10,
+  sql_permits: 10, sql_outbox: 9, nntp_verify_light: 8, multipart: 8, pg_single_sync: 7, gc_orphans: 7,
 };
 const UNLISTED = 4;
 
