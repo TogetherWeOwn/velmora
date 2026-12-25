@@ -313,7 +313,19 @@ def cmd_request_lookup(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _key_unused(url: str, key_id: str, secret: str) -> CheckResult:
+    """A probe PUT must not replace an object, so anything but a 404 refuses the key."""
+    head = AdminClient(url).request("HEAD", url, headers=sign_s3_headers("HEAD", url, b"", key_id, secret))
+    detail = {
+        200: "an object is already there and the probe would replace it, so pick an unused key",
+        404: "no object there",
+    }.get(head.status, "could not check that the key is unused")
+    return CheckResult("target_key_unused", head.status == 404, f"HEAD {urllib.parse.urlsplit(url).path} -> HTTP {head.status}: {detail}")
+
+
 def cmd_put_timing(args: argparse.Namespace) -> int:
+    url = args.base_url.rstrip("/") + args.object_path
+
     def pre_check(ctx: dict) -> list[CheckResult]:
         checks = [
             CheckResult("target_path_valid", args.object_path.startswith("/"), f"path={args.object_path}"),
@@ -323,16 +335,20 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
             kid, sec = read_s3_creds(args.s3_creds_file) if args.s3_creds_file else ("", "")
             ctx["s3_creds"] = (kid, sec)
             checks.append(CheckResult("s3_creds_loaded", bool(kid and sec), "0600 S3 SigV4 credentials required"))
+            if all(c.ok for c in checks):
+                checks.append(_key_unused(url, kid, sec))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
-            return [ActionRecord(f"PUT {args.object_path}", False, "planned SigV4 x-kofra-timing probe + cleanup DELETE")]
+            cleanup = "the object is kept" if args.keep_object else "then DELETE it"
+            plan = f"planned: refuse if an object is already there, PUT {args.bytes} bytes with x-kofra-timing, {cleanup}"
+            return [ActionRecord(f"PUT {args.object_path}", False, f"{plan}. A dry run does not check the key")]
         kid, sec = ctx["s3_creds"]
         client = AdminClient(args.base_url)
-        url = args.base_url.rstrip("/") + args.object_path
         payload = b"t" * args.bytes
         put_headers = sign_s3_headers("PUT", url, payload, kid, sec, extra={"x-kofra-timing": "1"})
+        ctx["put_sent"] = True
         t0 = time.monotonic()
         resp = client.request("PUT", url, raw_body=payload, headers=put_headers)
         wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -345,7 +361,7 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
             if m:
                 hops[m.group(1)] = float(m.group(2))
         ctx["timing"] = {"wall_ms": wall_ms, "server_timing": st, "hops": hops}
-        actions = [ActionRecord(f"PUT {args.object_path}", True, f"wall_ms={wall_ms}", data=ctx["timing"])]
+        actions = ctx["_actions"] = [ActionRecord(f"PUT {args.object_path}", True, f"wall_ms={wall_ms}", data=ctx["timing"])]
         if not args.keep_object:
             del_headers = sign_s3_headers("DELETE", url, b"", kid, sec)
             dresp = client.request("DELETE", url, headers=del_headers)
@@ -354,13 +370,17 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
         return actions
 
     def post_check(ctx: dict) -> list[CheckResult]:
-        checks = [CheckResult("server_timing_parsed", bool(ctx.get("timing", {}).get("hops")), f"hops={ctx.get('timing', {}).get('hops')}")]
+        # The entry point times every answer, so only the handler's own total shows that the probe header worked.
+        hops = ctx.get("timing", {}).get("hops") or {}
+        checks = [CheckResult("server_timing_parsed", "total" in hops, f"hops={hops}")]
         if not args.keep_object:
             checks.append(CheckResult("test_object_cleaned", ctx.get("cleanup_status") in (200, 204), f"DELETE HTTP {ctx.get('cleanup_status')}"))
         return checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
-        return RollbackPlan(command=f"DELETE {args.base_url}{args.object_path}", notes="Disposable probe object is deleted automatically.")
+        if not ctx.get("put_sent"):
+            return RollbackPlan(command="Nothing was written; no rollback required.")
+        return RollbackPlan(command=f"DELETE {url}", notes="Disposable probe object is deleted automatically unless --keep-object is set.")
 
     code, report = run_procedure(
         "ops_observe.py put-timing",
@@ -858,11 +878,15 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
                 checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
             else:
                 kid, sec = read_s3_creds(args.s3_creds_file)
-                payload = b"over-quota"
-                sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec)
-                r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
-                ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
-                checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}"))
+                unused = _key_unused(args.over_quota_put_url, kid, sec)
+                checks.append(unused)
+                if unused.ok:
+                    payload = b"over-quota"
+                    sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec)
+                    r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
+                    ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
+                    stored = "; the PUT was accepted, so delete the test object" if r.status == 200 else ""
+                    checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -1046,7 +1070,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("put-timing", help="Measure PutObject Server-Timing hops with SigV4 and x-kofra-timing: 1.")
     sp.add_argument("--base-url", required=True)
-    sp.add_argument("--object-path", required=True)
+    sp.add_argument(
+        "--object-path",
+        required=True,
+        help="Unused /<bucket>/<key>. The probe writes and then deletes it, and refuses a key that holds an object.",
+    )
     sp.add_argument("--s3-creds-file", help="0600 file with ACCESS_KEY_ID and SECRET_ACCESS_KEY.")
     sp.add_argument("--bytes", type=int, default=1024)
     sp.add_argument("--keep-object", action="store_true")

@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -22,6 +25,7 @@ OPS_DIR = Path(__file__).resolve().parent
 PYTHON = sys.executable
 sys.path.insert(0, str(OPS_DIR))
 import ops_observe  # noqa: E402
+import ops_scrub  # noqa: E402
 
 
 def _write_0600(path: Path, text: str) -> Path:
@@ -88,6 +92,9 @@ class Group2StandIn:
         self.fail_ro_mint = False
         self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
         self.minted_secret = secrets.token_hex(20)
+        self.objects: dict[str, bytes] = {}
+        self.object_calls: list[str] = []
+        self.head_status: int | None = None
         self.replan_outcome = "ready"
         self.replan_step = "live"
         self.drill_mode = "proven"
@@ -152,21 +159,31 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
             else:
                 self._send(404, {"error": "not_found"})
 
+        def do_HEAD(self) -> None:
+            st.object_calls.append("HEAD")
+            if not self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "):
+                self._send(403, b"")
+            else:
+                self._send(st.head_status or (200 if self.path in st.objects else 404), b"")
+
         def do_PUT(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            n = int(self.headers.get("Content-Length", "0"))
-            if n:
-                self.rfile.read(n)
+            payload = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             auth = self.headers.get("Authorization", "")
             # S3 object paths require SigV4 (never Bearer); bucket creation takes Bearer.
             if parsed.path.count("/") >= 2:
-                if not auth.startswith("AWS4-HMAC-SHA256 "):
+                # The Worker also refuses a Content-Type that is not signed.
+                signed = re.fullmatch(r"AWS4-HMAC-SHA256 .*SignedHeaders=([^,]+), Signature=\w+", auth)
+                if not signed or ("Content-Type" in self.headers and "content-type" not in signed.group(1).split(";")):
                     self._send(403, "<Error><Code>AccessDenied</Code></Error>")
                     return
                 if parsed.path == "/over-quota/key":
                     self._send(403, "<Error><Code>StorageQuotaExceeded</Code></Error>")
-                elif self.headers.get("x-kofra-timing") == "1":
-                    self._send(200, b"", {"Server-Timing": "auth;dur=1.2, blob;dur=8.4, commit;dur=3.1, total;dur=12.7"})
+                    return
+                st.object_calls.append("PUT")
+                st.objects[parsed.path] = payload
+                if self.headers.get("x-kofra-timing") == "1":
+                    self._send(200, b"", {"Server-Timing": "auth;dur=1.2, blob;dur=8.4, commit;dur=3.1, total;dur=12.7", "server-timing": "entry;dur=13"})
                 else:
                     self._send(200, b"")
             else:
@@ -186,6 +203,8 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
                 if not auth.startswith("AWS4-HMAC-SHA256 "):
                     self._send(403, "<Error><Code>AccessDenied</Code></Error>")
                     return
+                st.object_calls.append("DELETE")
+                st.objects.pop(parsed.path, None)
                 self._send(204, b"")
             else:
                 if not auth.startswith("Bearer "):
@@ -459,6 +478,11 @@ class Group2OpsTest(unittest.TestCase):
         rc, rep = _run_cli("ops_scrub.py", ["hold-status", "--serving-versions-json", str(ver_f), "--elapsed-since-deploy-secs", "1000", "--check-end-hold"])
         self.assertEqual(rc, 2)
         self.assertIn("#570", rep["error"])
+        no_versions = self.tmp / "no_versions.json"
+        no_versions.write_text("[]", encoding="utf-8")
+        rc, rep = _run_cli("ops_scrub.py", ["hold-status", "--serving-versions-json", str(no_versions), "--elapsed-since-deploy-secs", "1000"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(rep["error"], "versions_loaded: versions=0")
 
         # Durability fence + VL015 invalid index drop.
         rc, _ = _run_cli("ops_scrub.py", ["fence-check", "--step", "2", "--serving-version-json", str(ver_f), "--elapsed-secs", "960"])
@@ -530,7 +554,7 @@ class Group2OpsTest(unittest.TestCase):
 
         rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", "/probe/t1", "--s3-creds-file", str(s3_creds)])
         self.assertEqual(rc, 0)
-        self.assertEqual(rep["actions"][0]["data"]["hops"]["commit"], 3.1)
+        self.assertEqual(rep["actions"][0]["data"]["hops"], {"auth": 1.2, "blob": 8.4, "commit": 3.1, "total": 12.7, "entry": 13.0})
         self.assertNotIn(self.state.sigv4_seed, json.dumps(rep))
 
         wasm_path = self.tmp / "unstripped.wasm"
@@ -557,6 +581,13 @@ class Group2OpsTest(unittest.TestCase):
         )
         rc, _ = _run_cli("ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(ledger_f), "--over-quota-put-url", f"{self.url}/over-quota/key", "--s3-creds-file", str(s3_creds)])
         self.assertEqual(rc, 0)
+
+        over_quota = ["--over-quota-put-url", f"{self.url}/customer/kept", "--s3-creds-file", str(s3_creds)]
+        self.state.objects["/customer/kept"] = b"customer bytes"
+        rc, rep = _run_cli("ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(ledger_f), *over_quota])
+        self.assertEqual(rc, 2)
+        self.assertIn("an object is already there", rep["error"])
+        self.assertEqual(self.state.objects["/customer/kept"], b"customer bytes")
 
         rc, _ = _run_cli("ops_observe.py", ["recovery-site-refused-post", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--extent-id", "x_1"])
         self.assertEqual(rc, 0)
@@ -1201,6 +1232,200 @@ class Group2OpsTest(unittest.TestCase):
         )
         self.assertEqual(proc_a.returncode, 1)
         self.assertFalse(rep_a["ok"])
+
+    def test_put_timing_refuses_a_key_that_holds_an_object(self) -> None:
+        creds = _write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+        args = ["put-timing", "--base-url", self.url, "--s3-creds-file", str(creds), "--object-path"]
+        self.state.objects["/customer/report.pdf"] = b"customer bytes"
+        rc, rep = _run_cli("ops_observe.py", [*args, "/customer/report.pdf"])
+        self.assertEqual(rc, 2)
+        self.assertIn("an object is already there", rep["error"])
+        self.assertNotIn("DELETE", rep["rollback"]["command"])
+        self.assertEqual(self.state.object_calls, ["HEAD"])
+        self.assertEqual(self.state.objects, {"/customer/report.pdf": b"customer bytes"})
+
+        # A key that could not be checked is refused as well.
+        self.state.head_status = 503
+        rc, rep = _run_cli("ops_observe.py", [*args, "/probe/t1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("HTTP 503: could not check", rep["error"])
+        self.assertNotIn("PUT", self.state.object_calls)
+        self.state.head_status = None
+
+        rc, rep = _run_cli("ops_observe.py", [*args, "/probe/t1", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("refuse if an object is already there", rep["actions"][0]["detail"])
+        self.state.object_calls.clear()
+        rc, rep = _run_cli("ops_observe.py", [*args, "/probe/t1"])
+        self.assertEqual(rc, 0, rep)
+        self.assertEqual(self.state.object_calls, ["HEAD", "PUT", "DELETE"])
+        self.assertEqual(self.state.objects, {"/customer/report.pdf": b"customer bytes"})
+
+    def _start_replan(self, reply: Callable[[str, str, dict], tuple[int, object] | None]) -> str:
+        """Serve POSTs with reply(path, query, body). None drops the connection without an answer."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parsed = urllib.parse.urlsplit(self.path)
+                answer = reply(parsed.path, parsed.query, json.loads(raw) if raw else {})
+                if answer is None:
+                    self.close_connection = True
+                    return
+                out = json.dumps(answer[1]).encode("utf-8")
+                self.send_response(answer[0])
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}"
+
+    def _replan_args(self, action: str, url: str, extents: list[str], uses: list[dict], **target: object) -> list[str]:
+        """Arguments for replan-batch, with a psql that knows these uses of one replaced extent."""
+        state = {"extent": "x_1", "generation": "g_1", "stage": "release", "plan_rev": 2, "safety_state": "held", "scrub_result": "repairing", "cipher_sha256": "c" * 64}
+        psql = self.tmp / "replan_psql.py"
+        psql.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"print({json.dumps(uses)!r} if 'FROM generation_extents' in sys.argv[-1] else {json.dumps([state])!r})\n",
+            encoding="utf-8",
+        )
+        psql.chmod(0o755)
+        targets = self.tmp / "replan_targets.json"
+        targets.write_text(json.dumps([{"extent": e, "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, **target} for e in extents]), encoding="utf-8")
+        held = self.tmp / "replan_version.json"
+        held.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+        files = ["--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(psql), "--targets-json", str(targets), "--serving-version-json", str(held)]
+        return ["replan-batch", "--action", action, "--base-url", url, *files, "--retry-delay-s", "0"]
+
+    @staticmethod
+    def _uses(count: int, size: int = 100) -> list[dict]:
+        base = {"extent": "x_1", "bucket": "b1", "size": size, "seq": 0, "is_current": True, "first": 0, "last": size - 1, "plain_sha256": "a" * 64}
+        return [{**base, "key": f"k{n}", "generation": f"g_{n}"} for n in range(1, count + 1)]
+
+    def _start_drill(self, plan: Callable[[int, str], str], size: int = 100) -> tuple[str, list[str]]:
+        """plan(nth drill, key) says: ok, lost, 503, mismatch or malformed."""
+        calls: list[str] = []
+
+        def reply(path: str, query: str, _body: dict) -> tuple[int, object] | None:
+            if path == "/_admin/replan":
+                return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 5}]}
+            key = path.rsplit("/", 1)[1]
+            calls.append(f"{key}?{query}")
+            what = plan(len(calls), key)
+            if what == "lost":
+                return None
+            if what in ("503", "malformed"):
+                return (503, {}) if what == "503" else (200, [1])
+            first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+            ok = {"source": "nntp", "extents": 1, "generation": f"g_{key[1:]}", "size": size, "range": {"first": first, "last": last}, "rebuilt": 0}
+            return 200, {**ok, "plaintext_sha256": "a" * 64, "running": {"bytes": last + 1}, "state": f"s{last}", "match": what != "mismatch"}
+
+        return self._start_replan(reply), calls
+
+    def test_prove_uses_counts_a_lost_answer_and_keeps_its_record(self) -> None:
+        def on_third(what: str) -> Callable[[int, str], str]:
+            return lambda _n, key: what if key == "k3" else "ok"
+
+        for label, plan, want_rc, want in (
+            # want: (verdict, attempts, mismatches) of every use in the report.
+            ("one lost answer", lambda n, _key: "lost" if n == 3 else "ok", 0, [("proven", 1, 0), ("proven", 1, 0), ("proven", 2, 0)]),
+            ("never an answer", on_third("lost"), 1, [("proven", 1, 0), ("proven", 1, 0), ("no_answer_exhausted", 5, 0)]),
+            ("lost and 503 mixed", lambda n, _key: {1: "lost", 2: "503", 3: "lost", 4: "503"}.get(n, "ok"), 0, [("proven", 5, 0), ("proven", 1, 0), ("proven", 1, 0)]),
+            ("malformed answer", on_third("malformed"), 1, [("proven", 1, 0), ("proven", 1, 0), ("stopped_without_verdict", 1, 0)]),
+            ("mismatch, then no answer", lambda n, _key: "mismatch" if n == 1 else "lost", 1, [("no_answer_exhausted", 5, 1)]),
+            ("mismatch on the last attempt only", lambda n, _key: "mismatch" if n == 5 else "lost", 1, [("unconfirmed_mismatch", 5, 1)]),
+        ):
+            with self.subTest(label):
+                url, _calls = self._start_drill(plan)
+                rc, rep = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url, ["x_1"], self._uses(3)))
+                self.assertEqual(rc, want_rc, rep["error"])
+                uses = rep["actions"][0]["data"]["uses"]
+                self.assertEqual([(u["verdict"], u["attempts"], u["mismatches"]) for u in uses], want)
+                self.assertFalse(any(u["undo_authorized"] for u in uses))
+                self.assertEqual(rep["actions"][0]["data"]["all_proven"], want_rc == 0)
+
+    def test_prove_uses_reports_finished_uses_after_ctrl_c(self) -> None:
+        url, _calls = self._start_drill(lambda _n, key: "503" if key == "k3" else "ok")
+        args = [*self._replan_args("prove-uses", url, ["x_1"], self._uses(3)), "--retry-delay-s", "600"]
+        out = io.StringIO()
+        # Ctrl-C reaches the command in its wait for the next attempt.
+        with mock.patch.object(ops_scrub.time, "sleep", side_effect=KeyboardInterrupt), contextlib.redirect_stdout(out):
+            try:
+                rc = ops_scrub.main(args)
+            except KeyboardInterrupt:
+                self.fail("Ctrl-C ended the command without a report")
+        rep = json.loads(out.getvalue())
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["error"], "interrupted before the end")
+        self.assertEqual([u["verdict"] for u in rep["actions"][0]["data"]["uses"]], ["proven", "proven", "stopped_without_verdict"])
+
+    def test_prove_full_repeats_a_range_without_an_answer(self) -> None:
+        chunk = 16 * 1024 * 1024
+        size = 5 * chunk
+        for label, lost, want_rc, want_verdict, want_bytes in (
+            ("one lost answer", (4,), 0, "proven", size),
+            ("never an answer", range(4, 99), 1, "no_answer_exhausted", 3 * chunk),
+        ):
+            with self.subTest(label):
+                url, calls = self._start_drill(lambda n, _key, lost=lost: "lost" if n in lost else "ok", size)
+                rc, rep = _run_cli("ops_scrub.py", self._replan_args("prove-full", url, ["x_1"], self._uses(1, size)))
+                self.assertEqual(rc, want_rc, rep["error"])
+                version = rep["actions"][0]["data"]["versions"][0]
+                self.assertEqual((version["verdict"], version["bytes_matched"]), (want_verdict, want_bytes))
+                self.assertEqual(calls[3], f"k1?range={3 * chunk}-{4 * chunk - 1}&state=s{3 * chunk - 1}")
+                self.assertEqual(calls[3], calls[4])
+
+    def test_a_drill_outwaits_the_server(self) -> None:
+        src = OPS_DIR.parents[2] / "crates/velmora-bridge/src"
+        cold_wait = re.search(r"const COLD_WAIT_MS: u32 = ([\d_]+);", (src / "fetch.rs").read_text(encoding="utf-8"))
+        min_part = re.search(r"const MIN_PART_BYTES: u64 = 5 \* 1024 \* 1024;", (src / "service/multipart.rs").read_text(encoding="utf-8"))
+        assert cold_wait and min_part, "the limits moved; check DRILL_SECS_PER_EXTENT and MIN_PART_BYTES in ops_scrub.py"
+        wait_s = int(cold_wait.group(1)) / 1000
+        client = mock.Mock()
+        for span, extents in ((100, 1), (16 * 1024 * 1024, 5)):
+            ops_scrub._drill(client, "/_admin/drill/b1/k1", span)
+            self.assertGreater(client.request.call_args.kwargs["timeout"], wait_s * extents)
+
+    def test_an_interrupted_arm_or_undo_is_recorded_and_can_be_repeated(self) -> None:
+        extents = ["x_1", "x_2", "x_3"]
+        uses = [{**self._uses(1)[0], "extent": e, "key": e} for e in extents]
+        armed: set[str] = set()
+        broken = True
+
+        def reply(_path: str, _query: str, body: dict) -> tuple[int, object] | None:
+            # As arm_row in replan.rs: rows go one after another, and an armed one answers "running".
+            rows = []
+            for ext in (t["extent"] for t in body["extents"]):
+                if body["action"] == "arm" and broken and ext == "x_3":
+                    return 500, {"error": "InternalError"}
+                rows.append({"extent": ext, "outcome": "running" if ext in armed else "ready" if body["action"] == "inspect" else "armed"})
+                if body["action"] == "arm":
+                    armed.add(ext)
+            return 200, {"action": body["action"], "rows": rows}
+
+        args = self._replan_args("arm", self._start_replan(reply), extents, uses)
+        rc, rep = _run_cli("ops_scrub.py", args)
+        self.assertEqual((rc, armed), (1, {"x_1", "x_2"}))
+        self.assertFalse(rep["actions"][0]["applied"])
+        self.assertEqual(rep["actions"][0]["data"], {"action": "arm", "http_status": 500, "outcome_verified": False, "extents": extents})
+        broken = False
+        rc, rep = _run_cli("ops_scrub.py", args)
+        self.assertEqual(rc, 0, rep["error"])
+        self.assertEqual(rep["actions"][0]["detail"], "armed 1 row(s), 2 already running")
+        self.assertEqual(armed, set(extents))
+
+        # The undo reaches the server and its answer is lost.
+        rc, rep = _run_cli("ops_scrub.py", self._replan_args("undo", self._start_replan(lambda *_: None), ["x_1"], uses[:1], live_at=5))
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["actions"][0]["data"], {"action": "undo", "http_status": None, "outcome_verified": False, "extents": ["x_1"]})
+        self.assertIn("can be sent again", rep["actions"][0]["detail"])
 
 
 if __name__ == "__main__":

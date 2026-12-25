@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,10 @@ class OpsRefusal(Exception):
 
 class OpsFailure(Exception):
     """Raised when an action or post-check fails."""
+
+
+class NoAnswer(OpsFailure):
+    """Raised when a request got no complete answer. The server may still have done it."""
 
 
 @dataclass
@@ -178,6 +183,9 @@ def sign_s3_headers(
     ts = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     day = ts[:8]
     headers = {"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": ts}
+    if method == "PUT":
+        # urllib adds a Content-Type to a body that has none, and the Worker refuses one that is not signed.
+        headers["content-type"] = "application/octet-stream"
     for k, v in (extra or {}).items():
         headers[k.lower()] = v
     names = sorted(headers)
@@ -255,6 +263,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
+def _joined_headers(message: http.client.HTTPMessage) -> dict[str, str]:
+    """A repeated field is one list: the Worker and its entry point each send a Server-Timing."""
+    return {name.lower(): ", ".join(message.get_all(name) or []) for name in message}
+
+
 class AdminClient:
     """Minimal stdlib HTTP client for Velmora /_admin/*, /v1/*, and S3 endpoints."""
 
@@ -282,6 +295,7 @@ class AdminClient:
         raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         retry_statuses: tuple[int, ...] = (),
+        timeout: float | None = None,
     ) -> HttpResponse:
         url = path if path.startswith(("http://", "https://")) else f"{self.base_url}{path}"
         parsed_url = urllib.parse.urlsplit(url)
@@ -303,10 +317,10 @@ class AdminClient:
         for attempt in range(attempts):
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             try:
-                with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
+                with _NO_REDIRECT_OPENER.open(req, timeout=timeout or self.timeout) as resp:
                     return HttpResponse(
                         status=resp.status,
-                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        headers=_joined_headers(resp.headers),
                         body=resp.read(),
                     )
             except urllib.error.HTTPError as exc:
@@ -316,7 +330,7 @@ class AdminClient:
                     body = b""
                 resp = HttpResponse(
                     status=exc.code,
-                    headers={k.lower(): v for k, v in exc.headers.items()},
+                    headers=_joined_headers(exc.headers),
                     body=body,
                 )
                 if exc.code in retry_statuses and attempt + 1 < attempts:
@@ -331,7 +345,7 @@ class AdminClient:
                     if self.retry_delay_s > 0:
                         time.sleep(self.retry_delay_s)
                     continue
-                raise OpsFailure(f"HTTP {method} {path} transport error: {detail}") from exc
+                raise NoAnswer(f"HTTP {method} {path} transport error: {detail}") from exc
         raise OpsFailure(f"HTTP {method} {path} failed after retries: {last_exc}")
 
     def get_json(self, path: str, *, expected: tuple[int, ...] = (200,)) -> tuple[int, object]:
@@ -495,18 +509,18 @@ def run_procedure(
             return EXIT_FAILED, report
         report.ok = True
         return EXIT_OK, report
-    except OpsRefusal as exc:
-        if ctx.get("_actions"):
-            report.actions.extend(ctx["_actions"])
-        report.error = str(exc)
+    except (Exception, KeyboardInterrupt) as exc:
+        # However the command stops, the report keeps what was done and the way back.
+        report.actions.extend(ctx.get("_actions") or [])
         report.rollback = rollback_builder(ctx)
-        return EXIT_REFUSED, report
-    except OpsFailure as exc:
-        if ctx.get("_actions"):
-            report.actions.extend(ctx["_actions"])
-        report.error = str(exc)
-        report.rollback = rollback_builder(ctx)
-        return EXIT_FAILED, report
+        if isinstance(exc, (OpsRefusal, OpsFailure)):
+            report.error = str(exc)
+        elif isinstance(exc, KeyboardInterrupt):
+            report.error = "interrupted before the end"
+        else:
+            traceback.print_exc()
+            report.error = f"unexpected {type(exc).__name__}: {exc}"
+        return EXIT_REFUSED if isinstance(exc, OpsRefusal) else EXIT_FAILED, report
 
 
 def emit_report(code: int, report: StepReport) -> int:

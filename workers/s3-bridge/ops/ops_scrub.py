@@ -16,6 +16,8 @@ from ops_lib import (  # noqa: E402
     ActionRecord,
     AdminClient,
     CheckResult,
+    HttpResponse,
+    NoAnswer,
     OpsFailure,
     OpsRefusal,
     PsqlRunner,
@@ -32,6 +34,9 @@ JOB_MAX_AGE_SECS = 16 * 60
 REPLAN_ROLLBACK_WAIT_SECS = 15 * 60
 MAX_REPLAN_BATCH = 8
 MAX_PROOF_ATTEMPTS = 5
+# A drill answers after its last read and can wait 40 s for each extent (COLD_WAIT_MS in fetch.rs).
+DRILL_SECS_PER_EXTENT = 60.0
+MIN_PART_BYTES = 5 * 1024 * 1024
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ALLOWED_SCRUB_INDEXES = {
     "extents_scrub_pending",
@@ -175,6 +180,7 @@ def cmd_hold_status(args: argparse.Namespace) -> int:
         versions = json.loads(Path(args.serving_versions_json).read_text(encoding="utf-8"))
         if isinstance(versions, dict):
             versions = [versions]
+        checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
         all_held = True
         for idx, v in enumerate(versions, 1):
             vvars = _extract_vars(v)
@@ -394,12 +400,27 @@ def _replan_call(
     retry: bool = False,
     partial_actions: list[ActionRecord] | None = None,
 ) -> dict:
+    record = ActionRecord(
+        f"POST /_admin/replan ({action})",
+        False,
+        "no verified answer; some rows may be done. The same command can be sent again",
+        data={
+            "action": action,
+            "http_status": None,
+            "outcome_verified": False,
+            "extents": [str(t.get("extent", "")) for t in extents],
+        },
+    )
+    if partial_actions is not None:
+        # Recorded before it is sent: a lost answer or Ctrl-C must not hide that rows may have changed.
+        partial_actions.append(record)
     resp = client.request(
         "POST",
         "/_admin/replan",
         json_body={"action": action, "extents": extents},
         retry_statuses=(500, 503) if retry else (),
     )
+    record.data["http_status"] = resp.status
     if resp.status != 200:
         raise OpsFailure(f"POST /_admin/replan ({action}) returned HTTP {resp.status}: {resp.text()[:240]}")
     try:
@@ -417,21 +438,19 @@ def _replan_call(
                 raise OpsFailure(f"POST /_admin/replan ({action}) row[{idx}] missing string 'outcome'")
         return body
     except OpsFailure:
-        if partial_actions is not None:
-            partial_actions.append(
-                ActionRecord(
-                    f"POST /_admin/replan ({action})",
-                    False,
-                    "HTTP 200 received with malformed response body; outcome unverified, inspect server state before retrying",
-                    data={
-                        "action": action,
-                        "http_status": 200,
-                        "outcome_verified": False,
-                        "extents": [str(t.get("extent", "")) for t in extents],
-                    },
-                )
-            )
+        record.detail = "HTTP 200 received with malformed response body; outcome unverified, inspect server state before retrying"
         raise
+
+
+def _drill(client: AdminClient, path: str, span: int) -> HttpResponse | None:
+    """One drill attempt. None is what the manual calls no answer: a 503, or none at all."""
+    # Only the last part of an upload is below 5 MiB, so this is the most extents the range can touch.
+    extents = span // MIN_PART_BYTES + 2
+    try:
+        resp = client.request("POST", path, timeout=DRILL_SECS_PER_EXTENT * extents)
+    except NoAnswer:
+        return None
+    return None if resp.status == 503 else resp
 
 
 def cmd_replan_batch(args: argparse.Namespace) -> int:
@@ -523,8 +542,11 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
         insp = _replan_call(client, "inspect", targets)
         ctx["inspect"] = insp
         if action == "arm":
-            not_ready = [r["extent"] for r in insp.get("rows", []) if r.get("outcome") != "ready"]
-            checks.append(CheckResult("all_targets_ready", not not_ready, "all ready" if not not_ready else f"not_ready={not_ready}"))
+            # An armed row answers "running" and a second arm leaves it alone, so an interrupted arm can be repeated.
+            running = [r["extent"] for r in insp["rows"] if r["outcome"] == "running"]
+            not_ready = [r["extent"] for r in insp["rows"] if r["outcome"] not in ("ready", "running")]
+            detail = f"already_running={running}" if running else "all ready"
+            checks.append(CheckResult("all_targets_ready", not not_ready, detail if not not_ready else f"not_ready={not_ready}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -540,7 +562,9 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
                 return [ActionRecord("POST /_admin/replan (arm)", False, f"would arm {len(targets)} row(s)")]
             res = _replan_call(client, "arm", targets, retry=True, partial_actions=ctx.setdefault("_actions", []))
             ctx["arm_result"] = res
-            return [ActionRecord("POST /_admin/replan (arm)", True, f"armed {len(targets)} row(s)", data=res)]
+            outcomes = [r["outcome"] for r in res["rows"]]
+            detail = f"armed {outcomes.count('armed')} row(s), {outcomes.count('running')} already running"
+            return [ActionRecord("POST /_admin/replan (arm)", "armed" in outcomes, detail, data=res)]
         if action == "undo":
             if dry_run:
                 return [ActionRecord("POST /_admin/replan (undo)", False, f"would undo {len(targets)} row(s)")]
@@ -659,17 +683,32 @@ def _run_prove_uses(
     matched_any_under_live_at: dict[tuple[str, int], bool] = {}
     results: list[dict] = []
     all_proven = True
+    record: dict[str, object] = {"all_proven": False, "uses": results, "extents_checked": extent_ids, "transient_mismatches": []}
+    action = ActionRecord("prove-uses 4-part drill", True, f"stopped before all {len(recorded_uses)} use(s) had a verdict", data=record)
+    # Filled in as the work goes on, so the report has the finished uses however the command stops.
+    ctx["_actions"] = [action]
 
     for use in recorded_uses:
         ext = use["extent"]
         target = by_target[ext]
         attempts = 0
         mismatches = 0
-        verdict = "unproven"
+        verdict = "stopped_without_verdict"
         undo_authorized = False
+        entry: dict[str, object] = {
+            "extent": ext,
+            "generation": use["generation"],
+            "seq": use["seq"],
+            "attempts": attempts,
+            "mismatches": mismatches,
+            "verdict": verdict,
+            "undo_authorized": undo_authorized,
+        }
+        results.append(entry)
 
         while attempts < MAX_PROOF_ATTEMPTS:
             attempts += 1
+            entry["attempts"] = attempts
             insp_before = _replan_call(client, "inspect", [target])["rows"][0]
             case, expected_safety = _classify_settled(insp_before, target)
             uses_before = psql.query_json_rows(_uses_sql([ext]))
@@ -690,8 +729,8 @@ def _run_prove_uses(
             path = f"/_admin/drill/{urllib.parse.quote(use['bucket'], safe='')}/{urllib.parse.quote(use['key'], safe='')}"
             if int(use["size"]) > 0:
                 path += f"?range={int(use['first'])}-{int(use['last'])}"
-            resp = client.request("POST", path)
-            if resp.status == 503:
+            resp = _drill(client, path, int(use["last"]) - int(use["first"]) + 1)
+            if resp is None:
                 if attempts < MAX_PROOF_ATTEMPTS and retry_delay_s > 0:
                     time.sleep(retry_delay_s)
                 verdict = "no_answer_exhausted"
@@ -744,10 +783,15 @@ def _run_prove_uses(
 
             if body.get("match") is False or (body.get("match") is True and HEX64_RE.match(digest)):
                 mismatches += 1
+                entry["mismatches"] = mismatches
                 if mismatches == 1 and attempts < MAX_PROOF_ATTEMPTS:
                     continue
-                verdict = "confirmed_mismatch"
                 all_proven = False
+                if mismatches == 1:
+                    # No attempt is left to confirm it, and one mismatch never takes a plan back.
+                    verdict = "unconfirmed_mismatch"
+                    break
+                verdict = "confirmed_mismatch"
                 if is_new_plan and live_at is not None and not matched_any_under_live_at.get((ext, live_at)):
                     undo_authorized = True
                 break
@@ -757,30 +801,19 @@ def _run_prove_uses(
 
         if verdict != "proven":
             all_proven = False
-        entry: dict[str, object] = {
-            "extent": ext,
-            "generation": use["generation"],
-            "seq": use["seq"],
-            "attempts": attempts,
-            "mismatches": mismatches,
-            "verdict": verdict,
-            "undo_authorized": undo_authorized,
-        }
+        entry["verdict"] = verdict
+        entry["undo_authorized"] = undo_authorized
         if verdict == "proven" and mismatches > 0:
             entry["transient_mismatch"] = True
             entry["warning"] = "attempt mismatched before matching; report this case"
-        results.append(entry)
         if not all_proven:
             break
 
-    transient = [r["extent"] for r in results if r.get("transient_mismatch")]
-    ctx["proof_verdict"] = {
-        "all_proven": all_proven,
-        "uses": results,
-        "extents_checked": extent_ids,
-        "transient_mismatches": transient,
-    }
-    return [ActionRecord("prove-uses 4-part drill", True, f"all_proven={all_proven}", data=ctx["proof_verdict"])]
+    record["all_proven"] = all_proven
+    record["transient_mismatches"] = [r["extent"] for r in results if r.get("transient_mismatch")]
+    ctx["proof_verdict"] = record
+    action.detail = f"all_proven={all_proven}"
+    return [action]
 
 
 def _run_prove_full(
@@ -796,9 +829,23 @@ def _run_prove_full(
     versions: dict[tuple[str, str, str, int], list[dict]] = {}
     for u in recorded_uses:
         versions.setdefault((u["bucket"], u["key"], u["generation"], int(u["size"])), []).append(u)
-    results = []
+    results: list[dict] = []
     all_proven = True
+    record: dict[str, object] = {"all_proven": False, "versions": results}
+    action = ActionRecord("prove-full contiguous drill", True, f"stopped before all {len(versions)} version(s) had a verdict", data=record)
+    ctx["_actions"] = [action]
     for (bucket, key, gen, size), v_uses in versions.items():
+        verdict = "stopped_without_verdict"
+        entry: dict[str, object] = {
+            "bucket": bucket,
+            "generation": gen,
+            "size": size,
+            "bytes_matched": 0,
+            "proven": False,
+            "verdict": verdict,
+            "undo_authorized": False,
+        }
+        results.append(entry)
         v_extents = sorted({u["extent"] for u in v_uses})
         # Part 1: Before checks for every repaired extent in this version.
         before_states: dict[str, tuple[list[dict], dict]] = {}
@@ -815,6 +862,7 @@ def _run_prove_full(
                 or u_now != [u for u in recorded_uses if u["extent"] == ext]
                 or not _pg_matches_before(st_rows[0], insp, t, case, expected_safety)
             ):
+                verdict = "state_changed_before"
                 ok_ver = False
                 break
             before_states[ext] = (u_now, st_rows[0])
@@ -833,12 +881,13 @@ def _run_prove_full(
                 path += "?" + "&".join(params)
             resp = None
             for attempt in range(MAX_PROOF_ATTEMPTS):
-                resp = client.request("POST", path)
-                if resp.status != 503:
+                resp = _drill(client, path, last - pos + 1)
+                if resp is not None:
                     break
                 if attempt + 1 < MAX_PROOF_ATTEMPTS and retry_delay_s > 0:
                     time.sleep(retry_delay_s)
             if resp is None or resp.status != 200:
+                verdict = "no_answer_exhausted" if resp is None else f"unexpected_http_{resp.status}"
                 ok_ver = False
                 break
             body = json_object(resp.json(), label=f"POST {path}")
@@ -864,10 +913,12 @@ def _run_prove_full(
                 or run_bytes != expected_bytes
                 or (state_tok_raw is not None and not isinstance(state_tok_raw, str))
             ):
+                verdict = "range_not_proven"
                 ok_ver = False
                 break
             state_tok = state_tok_raw
             pos = expected_bytes
+            entry["bytes_matched"] = pos
             if size == 0:
                 break
 
@@ -877,14 +928,17 @@ def _run_prove_full(
                 u_after = psql.query_json_rows(_uses_sql([ext]))
                 st_after = psql.query_json_rows(_extent_state_sql(ext))
                 if u_after != u_before or not st_after or not _state_unchanged(st_before, st_after[0]):
+                    verdict = "state_changed_after"
                     ok_ver = False
                     break
 
-        if not ok_ver:
-            all_proven = False
-        results.append({"bucket": bucket, "generation": gen, "size": size, "proven": ok_ver, "undo_authorized": False})
-    ctx["proof_verdict"] = {"all_proven": all_proven, "versions": results}
-    return [ActionRecord("prove-full contiguous drill", True, f"all_proven={all_proven}", data=ctx["proof_verdict"])]
+        all_proven = all_proven and ok_ver
+        entry["proven"] = ok_ver
+        entry["verdict"] = "proven" if ok_ver else verdict
+    record["all_proven"] = all_proven
+    ctx["proof_verdict"] = record
+    action.detail = f"all_proven={all_proven}"
+    return [action]
 
 
 def build_parser() -> argparse.ArgumentParser:
