@@ -283,16 +283,18 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 ```
 
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
-(`rw` or `ro`) on the bucket. A second call may repeat the permission
-or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
+(`rw` or `ro`) on the bucket. A path limit that the key still keeps for
+the bucket applies again ("Restricting a managed S3 grant to a path"
+below). A second call may repeat the permission or widen it from `ro` to
+`rw`. It never narrows it: `rw` to `ro`
 answers `409 GrantNarrowingRefused` and changes nothing. A grant never
 crosses owners: a bucket whose owner is not the key's principal
 answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
 in the statement that stores the grant, so a reassignment that commits
 at the same time cannot leave one behind; minting a key with
 `POST /_admin/keys` answers the same for a bucket of another owner, and
-then leaves the new key without that grant). The only way
-to reduce a key's access is to revoke it (and mint a new one), because
+then leaves the new key without that grant). On the admin interface,
+to reduce a key's access, revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
 client that holds one key and creates buckets uses this to open each
@@ -356,6 +358,60 @@ step 2). Start the replay (`since_ms`) and run it to its end on builds
 with the tenancy catalogue: a build without it begins at the objects
 and restores no tenant state, and it answers `409` to a cursor within
 the tenant state, recording nothing.
+
+### Restricting a managed S3 grant to a path
+
+Prefix writes default off. First verify the catalogue has no restricted
+keys if any serving or automatic rollback version predates prefix support.
+Check the wrapped format across all keys, including disabled ones. Stop
+on unknown formats or an incomplete inventory. Keep all writers that
+could create the new format fenced throughout that transition.
+
+Only set the Worker variable `MGMT_GRANT_PREFIXES = "on"` once every
+reader and rollback target understands the envelope and every writer
+preserves the limits. This includes retries and reconciliation. Turning
+it off blocks new prefix grants and grant changes on keys that hold a
+restricted grant. Existing reads, enforcement, renames and revocation
+continue to work.
+
+Use the private management entrypoint. In the grant list of
+`POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
+`{"bucket_id":"<id>","access":"rw","prefix":"team/reports/"}`.
+Use a relative slash-ended prefix of at most 1,024 UTF-8 bytes, without
+control characters, empty components, `.` or `..`. Omission on a new
+grant gives the whole bucket. Send the full replacement list and current
+`if_seq` on a grant change. A retained restricted grant must include its
+prefix even with a confirmed token. An explicit parent or sibling prefix
+requires confirmation. Read back the management response and check signed
+access. The admin interface shows only bucket permissions.
+
+List objects or multipart uploads with exactly one `prefix` at or below
+the allowed path. Unfiltered inventory requires a separately authorized
+observer. Use single-object deletes. The restricted grant refuses bulk
+delete, copy and bucket operations. One restricted grant also refuses
+ListBuckets for the whole key, whatever its other grants. Read-only and
+temporary key limits still apply. Expiry and IP limits on individual
+grants remain unsupported.
+
+Moving a bucket to another owner or deleting it drops its grants, not
+their path limits. The key keeps such a limit until its next grant
+change, which leaves exactly the limits it names. Until then the
+management response does not show the limit and ListBuckets stays
+refused. Sending the remaining grant list again clears it, also while
+prefix writes are off.
+
+A grant put back through the admin interface in the meantime is held to
+the old limit, although that interface answers only the permission. The
+management response then shows the prefix. To give the whole bucket, send
+a grant list without the bucket, then one that names it without a prefix
+and with a confirmed token.
+
+The prefix map is authenticated with the signing secret in a versioned
+envelope. A Worker that predates this format cannot serve the affected
+key, including its other grants. Never roll back to such a build with
+restricted records present. If compatibility is uncertain, fence affected
+clients and writers, drain work and roll forward with the catalogue intact.
+Check signed reads and sibling denials before reopening.
 
 ## Moving buckets and keys to a tenant
 
@@ -538,6 +594,12 @@ older Worker cannot enforce it on a direct replay call.
 
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
+   Before bringing back an older catalogue, identify every key narrowed
+   since the restore point from independent history covering all writers,
+   including direct management calls. Revoke those keys on the current
+   catalogue with `DELETE /_admin/keys/<id>` under maintenance and verify
+   their independent `SAFETY` records at `m/rk/<id>`. Maintenance serves
+   reads. Keep callers fenced if history or records are incomplete.
 2. Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
@@ -692,27 +754,12 @@ older Worker cannot enforce it on a direct replay call.
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
 
-   Key grant changes and renames made through the management plane
-   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
-   whatever brought the database back (D1 Time Travel, an export, or a
-   PostgreSQL point-in-time restore). They are catalogue rows only, with
-   no recovery record, so each key has its
-   grants and name as of the restore point, and a narrowing made after
-   it is wide again (a revoke is not lost: its `m/rk/` record removes the
-   key in step 4). Before this step, list every key update after the
-   restore point from `kofra-api`'s audit log. Then either:
-   - re-apply them right after this step, before anything else on the
-     management plane: send each key's latest grant list and name again,
-     with the key's current `seq` as `if_seq`. A narrowed key has its old
-     access from this step until its update is sent again; or
-   - for no such window, revoke each key narrowed after the restore point
-     right after step 1, before the database is brought back, with
-     `DELETE /_admin/keys/<id>` (served under maintenance), and have
-     `kofra-api` issue its holder a replacement. Reads are served under
-     maintenance, but its revocation record refuses the key from then on,
-     whatever the restored catalogue holds, and step 4 deletes the key.
-     Revoked any later, a narrowed key can read with its old grants from
-     the moment the Worker serves the restored catalogue until its revoke.
+   Grant edits and renames have no recovery record. Step 4 removes the
+   keys revoked in step 1. Keep external callers fenced while a prefix-aware
+   issuer restores the intended access with replacement keys. Reconcile
+   other changes from independent history using the current `seq` as
+   `if_seq`. Verify revoked IDs, grant readback, permitted bytes and denied
+   sibling access before resuming traffic.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
@@ -4407,8 +4454,11 @@ the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
 (`crypto.rs` `wrap_secret`). The secret of a key the admin or management
 plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
 scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
-1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
-of another form is `missing_wrapped_key`. One the ledger
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A key
+with path limits holds 0x02, the limits and 0x00 before its wrap. A wrap
+of another form is `missing_wrapped_key`. The report does not compare
+the limits themselves: read them back through the management plane
+(`GET /v1/tenants/<t>/keys/<k>`). One the ledger
 never confirmed is `missing_from_ledger.key`. A revocation is
 confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row
