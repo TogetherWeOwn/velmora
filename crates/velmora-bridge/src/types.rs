@@ -235,6 +235,12 @@ impl GenerationId {
     pub fn parse(s: &str) -> Option<Self> {
         hex_digits(s.strip_prefix("g_")?, 29).then(|| GenerationId(s.to_owned()))
     }
+
+    /// `g_` and 29 zeros. No delete held to it deletes anything: a client
+    /// asks with it whether the copy of an upload is in its place.
+    pub fn is_zero(&self) -> bool {
+        self.0.bytes().skip(2).all(|b| b == b'0')
+    }
 }
 
 impl ExtentId {

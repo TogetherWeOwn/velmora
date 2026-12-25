@@ -188,7 +188,9 @@ pub(super) async fn delete_generation<
         }
         match &seen.live {
             None => return Err(PreconditionError::NoSuchKey.into()),
-            Some(live) if live != id => return Err(PreconditionError::Failed.into()),
+            Some(live) if live != id || id.is_zero() => {
+                return Err(PreconditionError::Failed.into())
+            }
             Some(_) => {}
         }
         let now = bridge.clock.now();

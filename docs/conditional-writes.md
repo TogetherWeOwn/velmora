@@ -173,6 +173,14 @@ Answers per key, the first that applies:
 | `PreconditionFailed` | the source is another object by now |
 | `SlowDown`, `ServiceUnavailable`, `InternalError` | the outcome is not known: send the same request again, see below |
 
+**To ask without deleting**, name the generation `g_` and 29 zeros. No
+object is stored under it, and a delete held to it never deletes: also if
+a restored record brought an object with that id, the answer is
+`PreconditionFailed`. So with `WhileCopied` it only asks whether the
+upload's own object is in its place: `DestinationChanged` says no (or not
+known, after a rebuild), `NoSuchKey` and `PreconditionFailed` say yes. A
+Worker from before this rule treats the id as any other.
+
 For the whole request, with no key deleted:
 
 - `400` when an id is malformed, an element is empty, missing, unknown or
