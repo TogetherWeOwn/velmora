@@ -516,6 +516,50 @@ async fn multipart(rig: &Rig, signer: &Signer, key: &str, bytes: &[u8]) -> (Stri
     (id, xml)
 }
 
+/// S3 lets the last part of an upload be empty. Such a version is copied
+/// and restored as any other is.
+#[tokio::test(flavor = "current_thread")]
+async fn copy_reads_a_version_that_ends_with_an_empty_part() {
+    let (rig, _, signer) = enabled_rig().await;
+    let target = path(BUCKET, "src");
+    let bytes = vec![7u8; 5 * 1024 * 1024];
+    let (id, xml) = multipart(&rig, &signer, "src", &bytes).await;
+    let query = [("partNumber", "2"), ("uploadId", id.as_str())];
+    let tail = rig
+        .call(&signer, Method::Put, &target, &query, &[], b"")
+        .await;
+    tail.expect(200);
+    let end = "</CompleteMultipartUpload>";
+    let part = format!(
+        "<Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>{end}",
+        tail.header("etag").unwrap()
+    );
+    let query = [("uploadId", id.as_str())];
+    let xml = xml.replace(end, &part);
+    let done = rig
+        .call(&signer, Method::Post, &target, &query, &[], xml.as_bytes())
+        .await;
+    done.expect(200);
+    let v1 = version(&done);
+    put(&rig, &signer, "src", b"newer").await;
+
+    let source = format!("/{BUCKET}/src?versionId={v1}");
+    for key in ["dst", "src"] {
+        let copied = rig
+            .call(
+                &signer,
+                Method::Put,
+                &path(BUCKET, key),
+                &[],
+                &[("x-amz-copy-source", source.as_str())],
+                b"",
+            )
+            .await;
+        copied.expect(200);
+        assert!(get(&rig, &signer, key, &[]).await.body == bytes, "{key}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn complete_answers_with_its_version_also_when_retried() {
     let (rig, _, signer) = enabled_rig().await;
