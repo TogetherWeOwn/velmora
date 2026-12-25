@@ -2092,10 +2092,8 @@ where
             }
             PublishOutcome::Refused(record) => {
                 // Nothing was published under this id, so its record
-                // must not publish it in a replay either. Best effort: a
-                // record left behind replays as a PUT that failed, and
-                // under everything that follows it on the key, which
-                // the floor raised for it holds to a later id.
+                // must not publish it in a replay either. While the record
+                // stays, the answer is `500` and never a refusal.
                 let discarded = discard_unless_present(bridge, &generation, record).await;
                 // Refused as well when a replay started after this
                 // request passed the gate.
