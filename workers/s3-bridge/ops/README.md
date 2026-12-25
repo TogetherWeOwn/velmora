@@ -620,8 +620,8 @@ older Worker cannot enforce it on a direct replay call.
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
         records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0, or with 4 and every
-        unchecked extent accounted for (see step 4): a `409` with
+        step 4 must end with exit status 0, or with 4 followed by a
+        `catalog-check.sh` that ends with 0: a `409` with
         `tenant_conflicts`, or any damage, stops the procedure with
         maintenance on. One exception: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
@@ -662,13 +662,29 @@ older Worker cannot enforce it on a direct replay call.
    lists before going on. Exit status 4 means that no damage was found,
    but `unchecked_total` extents in service have no pinned copy, and a
    replay cannot tell whether their articles were ever posted. A file
-   among them may be lost. Keep maintenance on until each of them has
-   been read back whole from Usenet; a GET that the cache answers proves
-   nothing. After most restores of records this is the usual end, because
-   a copy is released once its articles are verified. Running the replay
-   again, also from a later restore point, does not clear it. The same
-   holds after status 2 or 3 while `unchecked_total` is above 0: those
-   statuses take the place of 4, and the script still prints the number.
+   among them may be lost. After most restores of records this is the
+   usual end, because a copy is released once its articles are verified.
+   Running the replay again, also from a later restore point, does not
+   clear it. The same holds after status 2 or 3 while `unchecked_total`
+   is above 0: those statuses take the place of 4, and the script still
+   prints the number. Keep maintenance on and run
+   `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-check.sh <base-url>`. It
+   reads each of those extents back from Usenet, so it takes as long as
+   downloading them, and it changes no file. Its exit status:
+   - 0: every one was read back whole. Go on.
+   - 1: the check did not finish. Run it again.
+   - 2: `lost_files` names the files that are lost: every configured
+     provider was asked, and the parity does not cover what is missing.
+     Settle each one before step 6. Of an extent that more than 100
+     versions share, `lost_files_unlisted` counts the ones not named.
+   - 4: nothing is known to be lost, but the files under `unresolved`
+     could not be read now, or a configured provider is disabled or only
+     posts and was not asked. This is not a success. Bring the providers
+     back and run it again.
+
+   The check starts from the first extent each time, and a replay that is
+   started later ends it. An extent that is `released` in the catalogue
+   has the evidence of its verification there, and is not read again.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every

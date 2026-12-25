@@ -2024,6 +2024,17 @@ pub trait Catalog {
     /// The number of extents of live generations, kept versions too, whose
     /// pinned copy is gone without evidence that their articles were read.
     async fn replay_unchecked(&self) -> Result<u64>;
+    /// Those extents, in the order of their ids: the first `limit` after `after`.
+    async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>>;
+    /// The live generations that use an extent: their number, and the
+    /// first `limit` by name.
+    async fn extent_files(
+        &self,
+        extent: &ExtentId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::replay::RecordRef>)>;
+    /// The mark of the replay that was started last, if it has ended.
+    async fn replay_ended(&self) -> Result<Option<UnixMs>>;
     /// Publishes the generation over the extents `replay_extents` left.
     /// A generation with an extent that has no copy anywhere is not
     /// published on a key that has an older generation.

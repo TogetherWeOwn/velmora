@@ -1787,7 +1787,7 @@ class CatalogueReplayScript(unittest.TestCase):
         self.assertIn("damage diagnostics may be incomplete", result.stderr)
         self.assertEqual(json.loads(result.stdout.split("\n", 1)[1])["damaged_unpublished"], [])
 
-    def run_replay(self, handler, retries="1"):
+    def run_replay(self, handler, retries="1", script=("catalog-replay.sh", "0")):
         """Runs the real script against `handler` on loopback; `sleep` is a
         stub that records each call."""
         with tempfile.TemporaryDirectory() as directory:
@@ -1807,8 +1807,8 @@ class CatalogueReplayScript(unittest.TestCase):
                 worker.start()
                 try:
                     result = subprocess.run(
-                        ["bash", ROOT / "ops" / "catalog-replay.sh",
-                         f"http://127.0.0.1:{server.server_port}", "0"],
+                        ["bash", ROOT / "ops" / script[0],
+                         f"http://127.0.0.1:{server.server_port}", *script[1:]],
                         capture_output=True, text=True, env=env, timeout=120,
                     )
                 finally:
@@ -1828,8 +1828,9 @@ class CatalogueReplayScript(unittest.TestCase):
         return base
 
     @classmethod
-    def answering(cls, answers):
+    def answering(cls, answers, whole=None):
         """Answers each call with the next report; `None` is a 500."""
+        whole = whole or cls.report
         left = iter(answers)
 
         class Worker(BaseHTTPRequestHandler):
@@ -1839,7 +1840,7 @@ class CatalogueReplayScript(unittest.TestCase):
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
                 fields = next(left)
-                data = json.dumps({} if fields is None else cls.report(**fields)).encode()
+                data = json.dumps({} if fields is None else whole(**fields)).encode()
                 self.send_response(500 if fields is None else 200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -1934,6 +1935,40 @@ class CatalogueReplayScript(unittest.TestCase):
 
         worker = self.answering([None, dict(unchecked_total=3)])
         self.assertEqual(self.run_replay(worker)[0].returncode, 3)
+
+    def test_only_a_check_that_read_everything_whole_exits_clean(self):
+        def step(**fields):
+            return dict(dict(whole=0, lost=[], unresolved=[], next=None), **fields)
+
+        def extent(name, total=1):
+            return {"extent": f"x-{name}", "files_total": total,
+                    "files": [{"id": f"g-{name}", "bucket": "b", "key": name}]}
+
+        more = {"run_ms": 1, "after": "x"}
+        first = dict(unchecked_total=3, whole=2, next=more)
+        for answers, code, said in (
+            ([dict(unchecked_total=0)], 0, "read back whole"),
+            ([first, dict(unchecked_total=3, whole=1)], 0, "read back whole"),
+            ([first, None, dict(unchecked_total=3, whole=1)], 0, "read back whole"),
+            ([first, dict(unchecked_total=3, lost=[extent("a")])], 2, "files are lost"),
+            ([first, dict(unchecked_total=3, unresolved=[extent("a")])], 4, "may be lost"),
+            ([dict(unchecked_total=2, lost=[extent("a")], unresolved=[extent("b")])], 2, "files are lost"),
+            ([first, dict(unchecked_total=3)], 1, "does not match"),
+            ([first, dict(unchecked_total=4, whole=1)], 1, "does not match"),
+            ([dict(whole=1)], 1, "does not match"),
+            ([dict(unchecked_total=0, lost=None)], 1, "no whole answer"),
+            ([None] * 6, 1, "answered 500"),
+        ):
+            with self.subTest(answers=answers):
+                result, _ = self.run_replay(self.answering(answers, step), script=("catalog-check.sh",))
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(said, result.stderr)
+
+        twice = [dict(unchecked_total=2, lost=[extent("a"), extent("a", 5)])]
+        result, _ = self.run_replay(self.answering(twice, step), script=("catalog-check.sh",))
+        found = json.loads(result.stdout)
+        self.assertEqual(found["lost_files"], extent("a")["files"])
+        self.assertEqual(found["lost_files_unlisted"], 4)
 
     def test_a_real_5xx_is_still_sent_again_after_a_wait(self):
         flaky = self.answering([None, dict(unchecked_total=0)])

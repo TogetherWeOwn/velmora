@@ -20,6 +20,7 @@
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
 //! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore/check` `{}` or `{cursor}` | `200` with `next` and, for a page of the extents that the last replay left unchecked, how many were read back whole from Usenet and which are `lost` or `unresolved`, with their files; `409` unless `MAINTENANCE=restore` and the last replay has ended |
 //! | `GET /_admin/write-fence` | `200` `{fence}`: the mark of the write fence that stands, or `null` ([`crate::stamp`]) |
 //! | `POST /_admin/write-fence` `{action: "raise"}` or `{action: "lift", fence}` | `raise`: `200` `{fence}` with the mark of the fence, the same one while it stands; `409` unless `MAINTENANCE=restore`, during a replay, or behind the rollback stamp. `lift`: `200` `{lifted}` only to the call that takes the fence with that mark down, which then stood without a break since it was raised; `409` `WriteFenceLost` to any other, a second one with the same mark included, and nothing changes |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
@@ -58,6 +59,8 @@
 //! it (as it does not have a key minted after the export), a widening
 //! (`ro` to `rw`) made after the export is lost the same way, and a
 //! replay brings neither back.
+
+mod check;
 
 use std::rc::Rc;
 
@@ -449,6 +452,17 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             }
             restore(bridge, body).await
         }
+        "/restore/check" if post => {
+            if bridge.cfg.maintenance != Maintenance::Restore {
+                return Err(fail(
+                    409,
+                    "NotInMaintenance",
+                    "A restore is checked only while MAINTENANCE=restore.",
+                ));
+            }
+            let body: check::CheckBody = read_json(bridge, req).await?;
+            check::check(bridge, body).await
+        }
         "/write-fence" if get => {
             let fence = bridge.write_fence().await.or_internal()?;
             Ok(ok(&json!({ "fence": fence })))
@@ -471,7 +485,7 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
         }
         "/status" | "/gc-dry-run" | "/buckets" | "/keys" | "/restore" | "/pack-plans"
         | "/replan" | "/ops-snapshot" | "/usage/buckets" | "/cost" | "/usage/recount"
-        | "/usage/off" | "/write-fence" => Err(wrong_method()),
+        | "/usage/off" | "/write-fence" | "/restore/check" => Err(wrong_method()),
         _ => Err(not_found()),
     }
 }
@@ -754,6 +768,27 @@ struct RestoreBody {
     cursor: Option<ReplayCursor>,
 }
 
+/// Refuses if the catalogue was rolled back since the replay `run`: that
+/// replay does not cover it.
+async fn still_covers<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    run: crate::types::UnixMs,
+) -> Admin<()> {
+    let level = bridge.stamp_level(run).await.or_internal()?;
+    if level.is_none() || bridge.stamp_row().await.or_internal()?.rolled_back {
+        return Err(rolled_back());
+    }
+    Ok(())
+}
+
+fn rolled_back() -> S3Response {
+    fail(
+        409,
+        "OperationAborted",
+        "The catalogue was rolled back after this replay started. Start a new replay with since_ms.",
+    )
+}
+
 async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     body: RestoreBody,
@@ -823,13 +858,6 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         _ => return Err(bad()),
     };
     let run = crate::types::UnixMs(cursor.run_ms);
-    let rolled_back = || {
-        fail(
-            409,
-            "OperationAborted",
-            "The catalogue was rolled back after this replay started. Start a new replay with since_ms.",
-        )
-    };
     if ended {
         // A cursor of a replay that has ended publishes nothing and
         // writes nothing: the catalogue no longer refuses writes or
@@ -845,14 +873,7 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         //
         // First, as at the end of a replay: if the catalogue was rolled
         // back since, that replay does not cover it.
-        bridge
-            .stamp_level(run)
-            .await
-            .or_internal()?
-            .ok_or_else(rolled_back)?;
-        if bridge.stamp_row().await.or_internal()?.rolled_back {
-            return Err(rolled_back());
-        }
+        still_covers(bridge, run).await?;
         let report = if cursor.phase == ReplayPhase::Held {
             bridge.replay_step(cursor).await.or_internal()?
         } else {
