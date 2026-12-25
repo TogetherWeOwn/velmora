@@ -190,7 +190,8 @@ def copy_data(pg, key, sqlite, source, receipt):
                     with cur.copy(f"COPY {ident(table)} ({idents(dest)}) FROM STDIN (FORMAT BINARY)") as copy:
                         copy.set_types([PG_TYPES[dtype] for dtype in dest.values()])
                         for row in rows:
-                            copy.write_row(row)
+                            if table != 'grants':
+                                copy.write_row(row)
                 except Exception as error:
                     code = getattr(error, "sqlstate", None)
                     raise Failure(f"COPY {table} failed ({code or type(error).__name__})") from None
