@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { register } from "node:module";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -160,6 +161,32 @@ test("a throw is answered as S3 does, with the ray ID it is logged under", async
       assert.ok(!JSON.stringify(line).includes(fragment), "a request fragment is in the record");
   assert.equal(lines[2].cfRay, null);
   assert.equal(lines[1].bytesOut, 0);
+});
+
+// The Rust side runs the same vectors (crates/velmora-bridge/tests/ingress.rs).
+test("a thrown request reads its ray ID as the Rust Worker does", async () => {
+  const vectors = JSON.parse(readFileSync(new URL("./ray-ids.json", import.meta.url), "utf8"));
+  const lines = [];
+  const original = console.log;
+  console.log = (line) => lines.push(line);
+  try {
+    for (const { cfRay, id } of vectors) {
+      const req = new Request("https://s3.test/b/k", {
+        headers: { "cf-ray": cfRay, "x-stub-throw": "1" },
+      });
+      Object.defineProperty(req, "cf", { value: { colo: "CDG" } });
+      const out = await new entry.default(ctx, env).fetch(req);
+      const given = out.headers.get("x-amz-request-id");
+      if (id === null) assert.match(given, /^[0-9a-f]{19}-local$/, cfRay);
+      else assert.equal(given, id, cfRay);
+      const record = lines.at(-1);
+      assert.equal(record.requestId, given, cfRay);
+      assert.equal(record.cfRay, id === null ? null : `${id}-CDG`, cfRay);
+    }
+  } finally {
+    console.log = original;
+  }
+  assert.equal(lines.length, vectors.length);
 });
 
 test("queue and scheduled reach the Rust Worker unchanged", () => {

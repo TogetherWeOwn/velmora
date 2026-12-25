@@ -1419,6 +1419,26 @@ fn record_names_the_operation_and_hashes_the_bucket() {
     );
 }
 
+/// The vectors `workers/s3-bridge/test/entry.test.mjs` runs on `entry.mjs`.
+#[test]
+fn ray_id_reads_the_same_values_as_the_entry_module() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../workers/s3-bridge/test/ray-ids.json")).unwrap();
+    assert!(vectors.iter().any(|v| v["id"].is_string()));
+    for v in &vectors {
+        let value = v["cfRay"].as_str().unwrap();
+        assert_eq!(velmora_bridge::ray_id(value), v["id"].as_str(), "{value:?}");
+    }
+    let answer = ingress::Answer {
+        colo: "CDG",
+        ..Default::default()
+    };
+    let id = velmora_bridge::ray_id("a634c543b84792ce-CDG").unwrap();
+    let r = record_json("GET", "/b/k", id, 200, &answer);
+    assert_eq!(r["requestId"], "a634c543b84792ce");
+    assert_eq!(r["cfRay"], "a634c543b84792ce-CDG");
+}
+
 #[test]
 fn record_error_class_is_the_s3_code_or_the_status() {
     let mut answer = ingress::Answer {

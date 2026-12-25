@@ -172,7 +172,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get("cf-ray")
         .ok()
         .flatten()
-        .filter(|ray| !ray.is_empty())
+        .and_then(|ray| velmora_bridge::ray_id(&ray).map(str::to_owned))
         .unwrap_or_else(|| {
             use worker::js_sys::{Date, Math};
             velmora_bridge::local_request_id(

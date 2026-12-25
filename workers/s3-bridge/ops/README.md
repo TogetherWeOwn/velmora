@@ -3203,6 +3203,8 @@ request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
 error repeats it in `<RequestId>` and `<HostId>`. A request through a service
 binding has no ray ID and gets an ID ending in `-local`. A client that quotes
 the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+A request whose `cf-ray` header has the suffix gets the ID without it; any other
+value than these two forms is no ray ID, and the request gets a `-local` ID.
 
 The fetch handler writes one JSON record per answered request
 (`src/request_log.rs`, built by `ingress::record`):
