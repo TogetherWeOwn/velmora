@@ -522,7 +522,7 @@ async fn slow_calls_never_start_on_an_old_renewal() {
     }
     assert!(calls.len() as i64 * 55_000 > i64::from(PERMIT_SECS) * 1000);
     for (what, at) in calls {
-        let fresh = renewed.iter().any(|r| (0..20_000).contains(&(at.0 - r.0)));
+        let fresh = renewed.iter().any(|r| (0..=19_999).contains(&(at.0 - r.0)));
         assert!(fresh, "{what} at {} started on an old renewal", at.0 - T0.0);
     }
     let plan = rig.plan(&s).await;
@@ -697,7 +697,10 @@ async fn a_job_without_a_slot_waits_for_one_under_its_claim() {
     assert_eq!(rig.run_post(&gone).await, JobOutcome::Ack);
 
     let waited = rig.bridge.clock.now().0 - now.0;
-    assert!((half..jobs::SLOT_WAIT_MS).contains(&waited), "{waited}");
+    assert!(
+        (half..=jobs::SLOT_WAIT_MS - 1).contains(&waited),
+        "{waited}"
+    );
     assert!(all_posted_by(&rig.plan(&gone).await, "p0"));
     assert_eq!(rig.bridge.nntp.live(), 0);
 
@@ -713,7 +716,7 @@ async fn a_job_without_a_slot_waits_for_one_under_its_claim() {
     let waited = rig.bridge.clock.now().0 - now.0;
     let poll = i64::from(jobs::SLOT_POLL_MS);
     assert!(
-        (jobs::SLOT_WAIT_MS..jobs::SLOT_WAIT_MS + poll).contains(&waited),
+        (jobs::SLOT_WAIT_MS..=jobs::SLOT_WAIT_MS + poll - 1).contains(&waited),
         "{waited}"
     );
     assert_eq!(rig.bridge.safety.gets(), reads);
@@ -802,7 +805,7 @@ async fn a_cooldown_that_begins_during_the_wait_puts_the_job_off() {
 
     assert!(matches!(out, JobOutcome::Retry { .. }), "{out:?}");
     let waited = rig.bridge.clock.now().0 - now.0;
-    assert!((10_000..half).contains(&waited), "{waited}");
+    assert!((10_000..=half - 1).contains(&waited), "{waited}");
     assert_eq!(rig.bridge.nntp.connects(), connects);
     assert_eq!(rig.bridge.safety.gets(), reads);
     let row = rig.bridge.catalog.outbox(&s.extent);
@@ -1111,6 +1114,74 @@ async fn sockets_that_failed_together_are_one_strike() {
         rig.bridge.catalog.outbox(&s.extent).last_error,
         Some(FailClass::Corrupt)
     );
+}
+
+/// A clock that went back does not say how old the claim is: another job may hold the row.
+#[tokio::test]
+async fn a_claim_made_ahead_of_the_clock_is_renewed_before_any_connect() {
+    let rig = rig(&[spec("bb0", 5)]).await;
+    let s = rig.seed(1, &marked_plaintext(PLAIN_LEN)).await;
+    let lease = rig.claim(&s, OutboxStage::Post).await;
+    let job = rig.job(&s).await;
+    rig.bridge.clock.advance_ms(-5_000);
+    rig.bridge.catalog.take_over(&s.extent);
+
+    rig.bridge.post_stage(&lease, &job).await;
+
+    assert_eq!(rig.bridge.catalog.renewals.get(), 1);
+    assert_eq!(rig.bridge.nntp.connects(), 0);
+    assert!(rig.plan(&s).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_renewal_that_ends_before_its_start_leaves_the_connects_to_the_round() {
+    let rig = rig(&[spec("bb0", 5)]).await;
+    let s = rig.seed(1, &marked_plaintext(PLAIN_LEN)).await;
+    *rig.bridge.catalog.slow_next_renewal.borrow_mut() = Some((rig.bridge.clock.clone(), -5_000));
+    let lease = rig.claim(&s, OutboxStage::Post).await;
+    let job = rig.job(&s).await;
+    rig.bridge.clock.advance_secs(20);
+
+    assert_eq!(rig.bridge.post_stage(&lease, &job).await, JobOutcome::Ack);
+
+    let events = events();
+    let first = |what| events.iter().position(|e| *e == what).expect(what);
+    assert!(first("connect") > first("plan"), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_clock_that_goes_back_between_posts_renews_before_the_next_one() {
+    let mut rig = rig(&[spec("bb0", 5)]).await;
+    rig.bridge.cfg.post_sockets = 1;
+    let s = rig.seed(1, &marked_plaintext(PLAIN_LEN)).await;
+
+    rig.run_post_and(&s, 0, 2, async || {
+        rig.bridge.catalog.take_over(&s.extent);
+        rig.bridge.clock.advance_ms(-5_000);
+    })
+    .await;
+
+    assert_eq!(rig.bridge.catalog.renewals.get(), 1);
+    let posted = rig.servers[0].posted_count().await;
+    assert!(posted < rig.plan(&s).await.len(), "{posted} posted");
+}
+
+#[tokio::test]
+async fn a_clock_that_goes_back_ends_the_wait_for_a_slot() {
+    let mut rig = rig(&[spec("bb0", 5)]).await;
+    rig.with_timer();
+    let s = rig.seed(1, &marked_plaintext(PLAIN_LEN)).await;
+    rig.take_slots(0, rig.bridge.clock.now().plus_secs(30))
+        .await;
+    let lease = rig.claim(&s, OutboxStage::Post).await;
+    let job = rig.job(&s).await;
+    rig.bridge.clock.advance_ms(-5_000);
+    let at = rig.bridge.clock.now();
+
+    let outcome = rig.bridge.post_stage(&lease, &job).await;
+
+    assert!(matches!(outcome, JobOutcome::Retry { .. }), "{outcome:?}");
+    assert_eq!(rig.bridge.clock.now(), at, "it waited for a slot");
 }
 
 #[tokio::test]

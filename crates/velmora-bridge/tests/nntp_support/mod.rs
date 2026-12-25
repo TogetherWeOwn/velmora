@@ -31,11 +31,13 @@ thread_local! {
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
+    static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
 type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
+type BeforeAsk = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
 pub fn post_starts() -> Vec<(String, String)> {
     POST_STARTS.with(|s| s.borrow().clone())
@@ -47,6 +49,11 @@ pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'sta
 
 pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
     BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+/// Holds back a provider's pipelined presence requests.
+pub fn before_ask(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_ASK.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 fn bracketed(message_id: &str) -> String {
@@ -79,6 +86,7 @@ pub struct TcpConnector {
     dialed: RefCell<Vec<String>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
+    pub delays: Rc<RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>>,
 }
 
 struct Slow {
@@ -173,6 +181,7 @@ pub struct CountedSession {
     live: Rc<Cell<u32>>,
     slow: Rc<RefCell<Option<Slow>>>,
     park: Rc<RefCell<Option<Rc<Cell<bool>>>>>,
+    delays: Rc<RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>>,
 }
 
 impl Drop for CountedSession {
@@ -279,7 +288,16 @@ impl NntpSession for CountedSession {
             begin(&self.slow, if how.is_some() { "size" } else { "stat" });
             end(&self.slow);
         }
-        NntpSession::ask_many(self.client(), message_ids, how).await
+        let wait = BEFORE_ASK.with(|g| g.borrow_mut().as_mut().and_then(|g| g(&self.provider)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
+        let delays = self.delays.borrow().clone();
+        let asked = NntpSession::ask_many(self.client(), message_ids, how);
+        match delays {
+            Some(delays) => delays.spend(delays.network_ms, asked).await,
+            None => asked.await,
+        }
     }
     async fn quit(mut self) {
         if let Some(client) = self.inner.take() {
@@ -316,6 +334,7 @@ impl NntpConnector for TcpConnector {
             live: Rc::clone(&self.live),
             slow: Rc::clone(&self.slow),
             park: Rc::clone(&self.park),
+            delays: Rc::clone(&self.delays),
         })
     }
 }
@@ -1125,10 +1144,7 @@ impl Catalog for MemCatalog {
     async fn hot_shape(&self) -> Result<velmora_bridge::HotShape> {
         unused()
     }
-    async fn hot_ghost(&self, _: &ExtentId, _: UnixMs) -> Result<()> {
-        unused()
-    }
-    async fn hot_counters_add(&self, _: u64, _: u64) -> Result<()> {
+    async fn hot_counters_add(&self, _: &velmora_bridge::hotctl::Counters) -> Result<()> {
         unused()
     }
     async fn hot_ctl_load(&self, _: &[&str]) -> Result<Vec<Option<i64>>> {

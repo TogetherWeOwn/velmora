@@ -51,6 +51,7 @@ PS_API = "api.planetscale.com"
 CF_API = "api.cloudflare.com"
 DRILL_PREFIX = "velmora-drill-"
 BRANCH_PREFIX = "drill-"
+MAX_PAGES = 40
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?")
 BRANCH_ID = re.compile(r"[a-z0-9]{8,32}")
 # Catalogue tables that carry data. A staging source copy is emptied of
@@ -181,6 +182,38 @@ def https(host, method, path, headers, body=None, timeout=60):
         conn.close()
 
 
+def every_page(name, key, read):
+    """The rows of a listing, page by page. `read(page)` gives the rows and what the API says about them:
+    the page it answered, the total of rows, the total of pages, and whether more follow (None: not said).
+
+    A drill makes a resource again, or records it as deleted, when no row names it. So a page that repeats a
+    row, or contradicts the request or an earlier page, is an error and never the end."""
+    seen, total = set(), None
+    for page in range(1, MAX_PAGES + 1):
+        rows, answered, count, pages, more = read(page)
+        if (not isinstance(rows, list)
+                or not all(isinstance(row, dict) and isinstance(row.get(key), str) for row in rows)
+                or any(said is not None and type(said) is not int for said in (answered, count, pages))):
+            raise DrillError(f"{name}, page {page}: a row or a number is unreadable")
+        total = count if total is None else total
+        new = {row[key] for row in rows} - seen
+        seen |= new
+        last = not more if more is not None else not rows or len(seen) == total
+        for wrong, why in (
+            (len(new) != len(rows), "rows are repeated"),
+            (answered not in (None, page), f"the answer is page {answered}"),
+            (count not in (None, total), f"the total went from {total} to {count}"),
+            (total is not None and (len(seen) > total or last and len(seen) < total), f"{len(seen)} of {total} rows"),
+            (pages is not None and (last and page < pages or rows and page > pages), f"the last page is {pages}"),
+        ):
+            if wrong:
+                raise DrillError(f"{name}, page {page}: {why}; cannot tell which rows are missing")
+        yield rows
+        if last:
+            return
+    raise DrillError(f"{name}: more than {MAX_PAGES} pages")
+
+
 class PlanetScaleRefused(DrillError):
     """A 4xx from the PlanetScale API: the call changed nothing."""
 
@@ -220,6 +253,23 @@ class PlanetScale:
         self.protected = set()
 
     def call(self, method, path, body=None, ok=(200, 201, 202, 204)):
+        answer = self.answer(method, path, body, ok)
+        if answer and "next_page" in answer:
+            raise DrillError(f"PlanetScale {path.split('?')[0]}: a listing can have more pages; read it with pages()")
+        return answer
+
+    def pages(self, path, size):
+        """The rows of a listing, one page at a time."""
+        def read(page):
+            answer = self.answer("GET", f"{path}?per_page={size}&page={page}")
+            following = answer.get("next_page", 0)  # null on the last page
+            if following not in (None, page + 1):
+                raise DrillError(f"PlanetScale {path}, page {page}: the next page is not said")
+            return (answer.get("data"), answer.get("current_page"), answer.get("total_count"),
+                    answer.get("total_pages"), following is not None)
+        return every_page(f"PlanetScale {path}", "id", read)
+
+    def answer(self, method, path, body=None, ok=(200, 201, 202, 204)):
         url = f"/v1/organizations/{self.org}/databases/{self.db}/{path}"
         status, data, _ = https(PS_API, method, url, {
             "Authorization": self.auth, "Accept": "application/json",
@@ -248,17 +298,11 @@ class PlanetScale:
         # Automatic backups only (they carry the backup policy that made
         # them): a manual one, taken for a release, say, is not what a real
         # recovery would start from and would shorten the window measured.
-        done = []
-        page = 1
-        for _ in range(40):  # newest first; stop at the first page holding one
-            data = self.call("GET", f"branches/{branch}/backups?per_page=25&page={page}")
-            done = [b for b in data.get("data", []) if usable_backup(b)]
-            if done or not data.get("next_page"):
-                break
-            page = data["next_page"]
-        if not done:
-            raise DrillError(f"no successful automatic backup of {branch}")
-        return max(done, key=lambda b: b.get("completed_at") or "")
+        for backups in self.pages(f"branches/{branch}/backups", 25):  # newest first
+            done = [b for b in backups if usable_backup(b)]
+            if done:
+                return max(done, key=lambda b: b.get("completed_at") or "")
+        raise DrillError(f"no successful automatic backup of {branch}")
 
     def backup_create(self, branch):
         return self.call("POST", f"branches/{branch}/backups", {})
@@ -335,18 +379,19 @@ class PlanetScale:
             raise DrillError("PlanetScale returned no usable branch host")
         return host
 
+    def roles_named(self, branch, name):
+        return [role for roles in self.pages(f"branches/{branch}/roles", 100)
+                for role in roles if role.get("name") == name]
+
     def role_delete(self, branch, role_name):
         """Drops a drill's API role on a branch by name and reads it back."""
         if not role_name.startswith("drill-host-"):
             raise DrillError(f"refusing to drop role {role_name}")
         if self.branch(branch) is None:
             return  # the role went with its branch
-        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
-        for role in roles:
-            if role.get("name") == role_name:
-                self.call("DELETE", f"branches/{branch}/roles/{role['id']}", ok=(200, 202, 204, 404))
-        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
-        if any(role.get("name") == role_name for role in roles):
+        for role in self.roles_named(branch, role_name):
+            self.call("DELETE", f"branches/{branch}/roles/{role['id']}", ok=(200, 202, 204, 404))
+        if self.roles_named(branch, role_name):
             raise DrillError(f"role {role_name} still on {branch}")
 
     def branch_wait(self, name, timeout_s=1800):
@@ -389,7 +434,22 @@ class Cloudflare:
         if not re.fullmatch(r"[0-9a-f]{32}", self.account):
             raise DrillError("invalid CLOUDFLARE_ACCOUNT_ID")
 
-    def call(self, method, path, body=None, ok=(200,), raw=False):
+    def call(self, method, path, body=None, ok=(200,)):
+        answer = self.answer(method, path, body, ok)
+        result = answer and answer.get("result", answer)
+        if isinstance(result, list):
+            raise DrillError(f"Cloudflare {path.split('?')[0]}: a listing can have more pages; read it with rows()")
+        return result
+
+    def rows(self, path, key):
+        """Every row of a listing, from all its pages. `key` names the id of a row."""
+        def read(page):
+            answer = self.answer("GET", f"{path}?per_page=100&page={page}")
+            info = answer.get("result_info") or {}
+            return answer.get("result"), info.get("page"), info.get("total_count"), info.get("total_pages"), None
+        return [row for rows in every_page(f"Cloudflare {path}", key, read) for row in rows]
+
+    def answer(self, method, path, body=None, ok=(200,)):
         status, data, _ = https(CF_API, method, f"/client/v4/accounts/{self.account}/{path}",
                                 {"Authorization": f"Bearer {self.token}",
                                  "Content-Type": "application/json"},
@@ -400,10 +460,7 @@ class Cloudflare:
             codes = re.findall(rb'"code":\s*(\d+)', data)[:3]
             raise (CloudflareBusy if status >= 500 else DrillError)(f"Cloudflare {method} {path.split('/')[0]}: HTTP {status} "
                              f"codes {[c.decode() for c in codes]}")
-        if raw:
-            return data
-        parsed = json.loads(data) if data else {}
-        return parsed.get("result", parsed)
+        return json.loads(data) if data else {}
 
     def subdomain(self):
         return self.call("GET", "workers/subdomain")["subdomain"]
@@ -448,9 +505,8 @@ class Cloudflare:
         if not name.startswith(DRILL_PREFIX):
             raise DrillError(f"refusing to look up {name}: not a drill resource")
         if kind == "hyperdrive":
-            return [c["id"] for c in self.call("GET", "hyperdrive/configs") if c["name"] == name]
-        return [q["queue_id"] for q in self.call("GET", "queues?per_page=100")
-                if q["queue_name"] == name]
+            return [c["id"] for c in self.rows("hyperdrive/configs", "id") if c["name"] == name]
+        return [q["queue_id"] for q in self.rows("queues", "queue_id") if q["queue_name"] == name]
 
     def queue_create(self, name):
         return self.create("queue", name,

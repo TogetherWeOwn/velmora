@@ -17,6 +17,7 @@ use super::auth::{authority_cols, authority_from, authority_row, AUTHORITY_WIDTH
 use super::objects::{
     bisect, generation_cols, generation_row, placed_extent, placed_extent_cols, text, Cols,
 };
+use super::replay::replay_active;
 use super::SqlCatalog;
 use crate::ports::{LiveRead, ReadExtent, ReadLookup, ReadQuery, ReadWindow, Row, Sql, SqlValue};
 use crate::types::{
@@ -186,7 +187,7 @@ fn present(cols: &[SqlValue], at: usize) -> bool {
     !matches!(cols.get(at), None | Some(SqlValue::Null))
 }
 
-fn read_extent(mut cols: Row) -> Result<ReadExtent> {
+pub(super) fn read_extent(mut cols: Row) -> Result<ReadExtent> {
     let last_read_at = Cols::new(vec![cols.pop().ok_or_else(|| bad("stamp"))?]).opt_ms()?;
     let (row, copies) = placed_extent(cols)?;
     Ok(ReadExtent {

@@ -62,7 +62,7 @@ use crate::keepalive::{Deferred, XML_DECLARATION};
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
     BlobMeta, BlobStore, Bridge, Catalog, Clock, Guard, JobSink, Kek, NntpConnector,
-    PublishOutcome, StreamMeta, UploadTarget,
+    PublishOutcome, StatusRead, StreamMeta, UploadTarget,
 };
 use crate::recovery::{id_after, write_generation, SegmentWriter, SEGMENT_EXTENTS};
 use crate::service::common::{
@@ -369,11 +369,37 @@ struct Authed {
     verified: VerifiedRequest,
     bucket: Bucket,
     key: String,
+    /// The status of the upload the request names, if it was read with the
+    /// request's authority ([`Catalog::part_authority`]).
+    upload_status: StatusRead,
 }
 
+/// [`authenticate`] of a request that does not read an upload's status
+/// with its authority.
 async fn authenticate<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
+    observed: &mut RequestObservation,
+) -> Outcome<Authed>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    authenticate_asking(bridge, req, false, observed).await
+}
+
+/// Authenticates a multipart request. With `with_status` the status of
+/// the upload it names is read in the same catalogue statement as the
+/// authority and kept in [`Authed::upload_status`]; like the replay flag,
+/// it is used only once the signature has verified.
+async fn authenticate_asking<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    req: &S3Request,
+    with_status: bool,
     observed: &mut RequestObservation,
 ) -> Outcome<Authed>
 where
@@ -413,19 +439,39 @@ where
     let mut authority = OneKey::default();
     let mut bucket = None;
     let mut replaying = None;
+    let mut upload_status = None;
     // The entry point admits one kind of key (`crate::entry`): a key of
     // the other kind is looked up as if it did not exist.
     let entry = crate::entry::Entry::of(&req.headers);
     if let Some(akid) = presented_access_key(&target, &headers).filter(|akid| entry.admits(akid)) {
+        // The limits of a scoped key are checked after this read, so it
+        // must not reach a peer's upload: that key asks once it is judged.
+        let with_status = with_status && !akid.starts_with(crate::entry::SCOPED_KEY_PREFIX);
         // Unknown and disabled keys look the same: no credential. The key,
         // the bucket, the grant and the replay flag are one catalogue
         // read; the flag is judged once the request is.
-        let (found, flag) = bridge
-            .catalog
-            .write_authority(&akid, &target.bucket)
-            .await
-            .inspect_err(observed.on_error(Stage::Auth))?;
-        replaying = Some(flag);
+        let asked = target
+            .key
+            .as_deref()
+            .filter(|key| with_status && !key.is_empty())
+            .zip(upload_id(&target).ok());
+        let found = match asked {
+            Some((key, id)) => {
+                let (found, status) = bridge
+                    .catalog
+                    .part_authority(&akid, &target.bucket, key, &id)
+                    .await
+                    .inspect_err(observed.on_error(Stage::Auth))?;
+                upload_status = status;
+                found
+            }
+            None => bridge
+                .catalog
+                .authority(&akid, &target.bucket)
+                .await
+                .inspect_err(observed.on_error(Stage::Auth))?,
+        };
+        replaying = Some(found.replaying);
         if let Some(row) = found
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
@@ -514,6 +560,7 @@ where
         verified,
         bucket,
         key,
+        upload_status,
     })
 }
 
@@ -742,7 +789,7 @@ where
     K: Kek,
     T: Clock,
 {
-    let a = authenticate(bridge, &req, observed).await?;
+    let mut a = authenticate_asking(bridge, &req, true, observed).await?;
     refuse_conditional(&a.headers)?;
     let copy = a.headers.get("x-amz-copy-source").is_some();
     if !copy && a.headers.get("x-amz-copy-source-range").is_some() {
@@ -758,13 +805,14 @@ where
     // Refuse an unknown or closed upload before the body is read or
     // anything is stored. The guarded batch below decides for real.
     // The state alone: reading the parts here would cost a row per part
-    // already uploaded, on every part.
+    // already uploaded, on every part. It came with the authority, unless
+    // the key had limits to check first.
+    let status = match a.upload_status.take() {
+        Some(read) => read,
+        None => bridge.catalog.upload_status(&target).await,
+    };
     let Some((UploadState::Open, sha256_composite)) =
-        bridge
-            .catalog
-            .upload_status(&target)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
+        status.inspect_err(observed.on_error(Stage::Lookup))?
     else {
         return Err(ErrorCode::NoSuchUpload.into());
     };

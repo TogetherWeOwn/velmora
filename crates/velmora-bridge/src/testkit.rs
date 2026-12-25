@@ -22,6 +22,13 @@ use crate::types::{
 #[cfg(feature = "testkit-pg")]
 #[path = "testkit_pg.rs"]
 mod postgres;
+
+/// Takes what this isolate's GETs counted for the hot-tier controller and
+/// have not yet sent with their hits.
+pub fn take_hot_counters() -> crate::hotctl::Counters {
+    crate::service::take_hot_counters()
+}
+
 #[cfg(all(
     test,
     feature = "testkit-pg",
@@ -46,6 +53,13 @@ pub enum TestSql {
 impl TestSql {
     pub fn postgres_selected() -> bool {
         std::env::var_os("VELMORA_TEST_PG_URL").is_some()
+    }
+
+    /// Whether each write first runs over both transports and is rolled back.
+    /// Beside another caller that compares two states of a table and changes
+    /// who comes first, so a test with callers at once has to step aside.
+    pub fn compares_transports() -> bool {
+        std::env::var_os("VELMORA_TEST_PG_DIFFERENTIAL").is_some()
     }
 
     pub fn with_schema() -> Result<Self> {
@@ -200,14 +214,65 @@ impl Sql for TestSql {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => {
-                if !stmts.is_empty() {
-                    let probe: Vec<(&str, Vec<SqlValue>)> = stmts
-                        .iter()
-                        .map(|(sql, args)| (*sql, args.clone()))
-                        .collect();
-                    Box::pin(db.differential(&probe, false)).await;
-                }
+                Box::pin(db.differential(&stmts, false)).await;
                 db.sql.batch(stmts).await
+            }
+        }
+    }
+
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        match self {
+            Self::Sqlite(db) => db.batch_unserialized(stmts).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&stmts, false)).await;
+                db.sql.batch_unserialized(stmts).await
+            }
+        }
+    }
+
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_unserialized(sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_unserialized(sql, params).await
+            }
+        }
+    }
+
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        match self {
+            Self::Sqlite(db) => db.exec_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
+                db.sql.exec_locking(table, sql, params).await
+            }
+        }
+    }
+
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        match self {
+            Self::Sqlite(db) => db.query_locking(table, sql, params).await,
+            #[cfg(feature = "testkit-pg")]
+            Self::Postgres(db) => {
+                Box::pin(db.differential(&[(sql, params.to_vec())], true)).await;
+                db.sql.query_locking(table, sql, params).await
             }
         }
     }
@@ -294,6 +359,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
 pub const MIGRATION_CUSTOMER_QUOTAS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
@@ -511,7 +578,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_CUSTOMER_QUOTAS)
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
+        self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {
@@ -714,6 +782,25 @@ impl BlobStore for MemBlobStore {
         Ok(true)
     }
 
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        let md5 = |b: &StoredBlob| format!("{:x}", md5::compute(&b.bytes));
+        Ok(self.blobs.borrow().get(key).map(md5))
+    }
+
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        if self.tag(key).await?.as_deref() != Some(seen) {
+            return Ok(false);
+        }
+        self.put(key, bytes, meta).await?;
+        Ok(true)
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         if digest != *meta.cipher_sha256 {
@@ -850,6 +937,58 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> UnixMs {
         self.now.get()
+    }
+}
+
+/// Virtual waiting time of outside calls, on a [`FixedClock`]. Calls that
+/// overlap wait together: the clock moves only once every open call waits.
+pub struct Delays {
+    clock: FixedClock,
+    pub catalogue_ms: i64,
+    pub network_ms: i64,
+    open: Cell<usize>,
+    waiting: RefCell<Vec<UnixMs>>,
+}
+
+impl Delays {
+    pub fn new(clock: &FixedClock, catalogue_ms: i64, network_ms: i64) -> Rc<Self> {
+        Rc::new(Delays {
+            clock: clock.clone(),
+            catalogue_ms,
+            network_ms,
+            open: Cell::new(0),
+            waiting: RefCell::default(),
+        })
+    }
+
+    pub async fn spend<T>(&self, ms: i64, call: impl core::future::Future<Output = T>) -> T {
+        let wake = self.clock.now().plus_ms(ms);
+        self.open.set(self.open.get() + 1);
+        let out = call.await;
+        self.waiting.borrow_mut().push(wake);
+        loop {
+            let mut yielded = false;
+            core::future::poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return core::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            })
+            .await;
+            if self.clock.now() >= wake {
+                break;
+            }
+            let waiting = self.waiting.borrow();
+            if waiting.len() == self.open.get() && waiting.iter().min() == Some(&wake) {
+                self.clock.set(wake);
+            }
+        }
+        let mut waiting = self.waiting.borrow_mut();
+        let at = waiting.iter().position(|at| *at == wake);
+        waiting.swap_remove(at.expect("this call waits"));
+        self.open.set(self.open.get() - 1);
+        out
     }
 }
 

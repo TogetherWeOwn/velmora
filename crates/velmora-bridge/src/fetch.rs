@@ -196,8 +196,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
             Some(secs) => i64::from(secs) * 1000,
         };
         let fresh = self.kept.is_some_and(|(at, leased)| {
-            (0..every).contains(&(now.0 - at.0))
-                && (leased || lease.is_none_or(|l| l.fresh_at(now)))
+            now.own_wait_under(at, every) && (leased || lease.is_none_or(|l| l.fresh_at(now)))
         });
         if fresh {
             return Ok(());
@@ -794,18 +793,21 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     }
 }
 
+/// Shared by the presence checks of a run, two of which can be asking at
+/// the same time.
 pub(crate) struct StatConfirms {
-    pub(crate) remaining: u32,
+    pub(crate) remaining: core::cell::Cell<u32>,
     pub(crate) deadline: UnixMs,
-    pub(crate) head_hits: std::collections::BTreeMap<String, u32>,
+    pub(crate) head_hits: core::cell::RefCell<std::collections::BTreeMap<String, u32>>,
 }
 
 impl StatConfirms {
-    fn take(&mut self, now: UnixMs) -> bool {
-        if self.remaining == 0 || now >= self.deadline {
+    fn take(&self, now: UnixMs) -> bool {
+        let remaining = self.remaining.get();
+        if remaining == 0 || now >= self.deadline {
             return false;
         }
-        self.remaining -= 1;
+        self.remaining.set(remaining - 1);
         true
     }
 }
@@ -815,7 +817,7 @@ impl StatConfirms {
 pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     mut rows: &[&ArticleRow],
-    confirms: &mut StatConfirms,
+    confirms: &StatConfirms,
     budget: &ByteBudget,
 ) -> core::result::Result<Option<bool>, Stop> {
     while !rows.is_empty() {
@@ -860,7 +862,7 @@ pub(crate) async fn scrub_stat<C: Catalog, N: NntpConnector, T: Clock>(
 async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
     row: &ArticleRow,
-    confirms: &mut StatConfirms,
+    confirms: &StatConfirms,
     budget: &ByteBudget,
 ) -> core::result::Result<Option<bool>, Stop> {
     // HEAD and BODY presence reads drain the bounded reply. Keep the
@@ -885,7 +887,7 @@ async fn confirm_stat_miss<C: Catalog, N: NntpConnector, T: Clock>(
         {
             if found {
                 let name = crate::verify::label(&session.provider.backbone);
-                *confirms.head_hits.entry(name).or_default() += 1;
+                *confirms.head_hits.borrow_mut().entry(name).or_default() += 1;
             }
             return Ok(Some(found));
         }

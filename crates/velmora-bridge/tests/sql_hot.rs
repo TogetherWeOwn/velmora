@@ -1,4 +1,4 @@
-use velmora_bridge::hotctl::{FIRST, HIT_KEY, MISS_KEYS, OLDER, REUSE_HOURS};
+use velmora_bridge::hotctl::{Counters, FIRST, HIT_KEY, MISS_KEYS, OLDER, REUSE_HOURS};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
 use velmora_bridge::{Catalog, ExtentId, HotShape, HotStats, SqlValue, UnixMs, MAX_SQL_PARAMS};
@@ -82,15 +82,20 @@ async fn hot_ctl_store_refuses_missing_expected_version_after_first_write() {
 async fn hot_ctl_load_preserves_order_missing_keys_and_duplicates_at_every_arity() {
     let c = SqlCatalog::new(TestSql::with_schema().unwrap());
     assert!(c.hot_ctl_load(&[]).await.unwrap().is_empty());
-    c.hot_counters_add(0, 0).await.unwrap();
+    c.hot_counters_add(&Counters::NONE).await.unwrap();
     assert_eq!(c.hot_ctl_load(&[HIT_KEY]).await.unwrap(), [None]);
     const LAST: &str = "hot_ctl_last";
     assert!(c
         .hot_ctl_store(None, &[(CAP, BYTES), (LAST, 9)])
         .await
         .unwrap());
-    c.hot_counters_add(BYTES as u64, 0).await.unwrap();
-    c.hot_counters_add(7, 0).await.unwrap();
+    for hit in [BYTES as u64, 7] {
+        let hits = Counters {
+            hit,
+            ..Counters::NONE
+        };
+        c.hot_counters_add(&hits).await.unwrap();
+    }
     let keys = [HIT_KEY, AT, CAP, HIT_KEY];
     let values = [Some(BYTES + 7), None, Some(BYTES), Some(BYTES + 7)];
     for arity in 1..=MAX_SQL_PARAMS {
@@ -116,10 +121,10 @@ async fn hot_ctl_load_preserves_order_missing_keys_and_duplicates_at_every_arity
 }
 
 #[tokio::test]
-async fn hot_ghost_adds_bytes_to_the_pre_fill_reuse_bucket() {
+async fn a_flush_adds_each_miss_to_the_bucket_of_its_reuse_age() {
     let c = setup().await;
     let now = UnixMs(1_800_000_000_000);
-    c.hot_ghost(&ExtentId::new("missing"), now).await.unwrap();
+    c.hot_counters_add(&Counters::NONE).await.unwrap();
     assert_eq!(
         c.hot_ctl_load(&MISS_KEYS).await.unwrap(),
         [None; MISS_KEYS.len()]
@@ -130,9 +135,10 @@ async fn hot_ghost_adds_bytes_to_the_pre_fill_reuse_bucket() {
         .enumerate()
         .chain([(OLDER, Some(now.0 - 721 * HOUR)), (FIRST, None)]);
     for (bucket, last_read) in cases {
-        let x = extent(&c.sql, &format!("ghost-{bucket}"), "released", 0, last_read).await;
-        c.hot_ghost(&x, now).await.unwrap();
-        c.hot_ghost(&x, now).await.unwrap();
+        let mut misses = Counters::NONE;
+        misses.add_miss(BYTES as u64, now, last_read.map(UnixMs));
+        misses.add_miss(BYTES as u64, now, last_read.map(UnixMs));
+        c.hot_counters_add(&misses).await.unwrap();
         assert_eq!(
             c.hot_ctl_load(&[MISS_KEYS[bucket]]).await.unwrap(),
             [Some(2 * BYTES)]

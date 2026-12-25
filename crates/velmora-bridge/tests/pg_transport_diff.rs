@@ -5,6 +5,8 @@ use velmora_bridge::sql::{pg_background_statements, pg_datapath_statements};
 use velmora_bridge::testkit::TestSql;
 use velmora_bridge::{SqlValue, MAX_SQL_INT};
 
+const WORKERS: usize = 4;
+
 const NASTY: &str = "it's a \\ back\\\\slash; -- $1 ?1 /* $$ E'x' \"q\" é 中 😀 \u{1}\t\n\u{7f}";
 
 fn variants(params: &[SqlValue]) -> Vec<(String, Vec<SqlValue>)> {
@@ -87,21 +89,17 @@ fn class(o: &ProbeOutcome) -> String {
     }
 }
 
-#[tokio::test]
-async fn both_transports_return_the_same_for_every_manifest_statement() {
-    if !TestSql::postgres_selected() {
-        return;
-    }
+/// Compares every statement in its own schema, and returns how many comparisons
+/// it made and what differed.
+#[tokio::main(flavor = "current_thread")]
+async fn compare<'a>(
+    statements: impl Iterator<Item = &'a (String, Vec<SqlValue>)>,
+) -> (usize, Vec<String>) {
     let db = TestSql::with_schema_unrecorded().unwrap();
     let pg = db.postgres().unwrap();
-    let manifest: Vec<(String, Vec<SqlValue>)> = pg_datapath_statements()
-        .into_iter()
-        .map(|(sql, params)| (sql.to_owned(), params))
-        .chain(pg_background_statements())
-        .collect();
     let mut differences = Vec::new();
     let mut runs = 0;
-    for (sql, params) in &manifest {
+    for (sql, params) in statements {
         let write = !is_postgres_read_only(sql);
         for (variant, values) in variants(params) {
             for (shape, collect_rows) in [
@@ -133,6 +131,32 @@ async fn both_transports_return_the_same_for_every_manifest_statement() {
             }
         }
     }
+    (runs, differences)
+}
+
+#[test]
+fn both_transports_return_the_same_for_every_manifest_statement() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let manifest: Vec<(String, Vec<SqlValue>)> = pg_datapath_statements()
+        .into_iter()
+        .map(|(sql, params)| (sql.to_owned(), params))
+        .chain(pg_background_statements())
+        .collect();
+    let manifest = &manifest;
+    let mut differences = Vec::new();
+    let mut runs = 0;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|first| scope.spawn(move || compare(manifest.iter().skip(first).step_by(WORKERS))))
+            .collect();
+        for worker in workers {
+            let (compared, different) = worker.join().unwrap();
+            runs += compared;
+            differences.extend(different);
+        }
+    });
     assert!(runs > 8_000, "{runs} comparisons");
     assert!(
         differences.is_empty(),
