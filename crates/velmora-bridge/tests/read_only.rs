@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use velmora_bridge::config::Maintenance;
 use velmora_bridge::ports::StreamMeta;
 use velmora_bridge::read_only::{Guarded, ERR_READ_ONLY};
-use velmora_bridge::testkit::MemBlobStore;
+use velmora_bridge::testkit::{MemBlobStore, StoredBlob};
 use velmora_bridge::*;
 
 #[tokio::test(flavor = "current_thread")]
@@ -98,81 +98,204 @@ fn restore_state(rig: &Rig) -> Vec<String> {
     column(rig, "SELECT state FROM restore_state")
 }
 
+/// Where the replay is, as the catalogue has it.
+fn place(rig: &Rig) -> Vec<String> {
+    let row = "state || started_at || reached_phase || reached_after || reached_extent";
+    column(rig, &format!("SELECT {row} FROM restore_state"))
+}
+
+/// A delete of a `Generation` that stopped with its record held, and an
+/// older catalogue on the same bucket that does not hold that delete.
+struct Pending {
+    drill: Rig,
+    bucket: MemBlobStore,
+    signer: Signer,
+    before: Vec<Option<StoredBlob>>,
+    granted: bool,
+    _source: Rig,
+}
+
+impl Pending {
+    async fn new() -> Self {
+        let rig = rig_selected();
+        let (_, signer) = rig.standard(BUCKET).await;
+        rig.put(&signer, BUCKET, "a", b"one").await.expect(200);
+        let head = rig.head(&signer, BUCKET, "a").await;
+        let id = head.header("x-kofra-generation").unwrap().to_owned();
+        let document =
+            format!("<Delete><Object><Key>a</Key><Generation>{id}</Generation></Object></Delete>");
+        let md5 = md5::compute(document.as_bytes()).0;
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5);
+        let delete = || {
+            let headers = [("content-md5", md5.as_str())];
+            let (target, query) = (format!("/{BUCKET}"), [("delete", "")]);
+            let body = document.clone().into_bytes();
+            signer.sign(rig.now(), Method::Post, &target, &query, &headers, body)
+        };
+        for n in 0..40 {
+            let ran = run_until(&rig, start(&rig, delete()), n, Trip::Stall).await;
+            assert!(matches!(ran, Ran::Stalled(_)), "no record was held");
+            drop(ran);
+            rig.trip().disarm();
+            if keys_under(&rig, "m/del/").len() == 1 {
+                break;
+            }
+        }
+        let mut cfg = config(Vec::new());
+        cfg.maintenance = Maintenance::Restore;
+        let mut s = Pending {
+            drill: rig_with_selected(NoNntp, cfg),
+            bucket: rig.bridge.safety.inner.same_bucket(),
+            signer,
+            before: Vec::new(),
+            granted: false,
+            _source: rig,
+        };
+        s.before = s.blobs();
+        s
+    }
+
+    /// Another Worker on the drill's catalogue.
+    fn deploy(&mut self, read_only: bool, maintenance: Maintenance) {
+        let bridge = Rc::get_mut(&mut self.drill.bridge).expect("no request in flight");
+        bridge.cfg.safety_read_only = read_only;
+        bridge.cfg.maintenance = maintenance;
+        bridge.safety.inner = self.bucket.same_bucket();
+    }
+
+    fn blobs(&self) -> Vec<Option<StoredBlob>> {
+        let keys = self.bucket.keys().into_iter();
+        keys.map(|key| self.bucket.stored(&key)).collect()
+    }
+
+    /// The status of a PUT with maintenance off.
+    async fn write(&mut self) -> u16 {
+        self.deploy(false, Maintenance::Off);
+        let drill = &self.drill;
+        if !std::mem::replace(&mut self.granted, true) {
+            drill.key(AKID, secret(), KeyStatus::Active).await;
+            let bucket = drill.bridge.catalog.bucket_by_name(BUCKET).await;
+            let bucket = bucket.unwrap().unwrap();
+            drill.grant(AKID, &bucket, Perm::Rw).await;
+        }
+        drill.put(&self.signer, BUCKET, "b", b"two").await.status
+    }
+
+    async fn step(&self, body: Value) -> (u16, Value) {
+        let body = body.to_string().into_bytes();
+        let answer = admin(&self.drill, Method::Post, "/restore", &body).await;
+        (answer.status, serde_json::from_slice(&answer.body).unwrap())
+    }
+}
+
 /// The drill's catalogue can only be opened by a replay that settles the
 /// delete it left, and that one then holds against the request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_only_replay_leaves_the_catalogue_closed_until_a_restore_ends() {
-    let rig = rig_selected();
-    let (_, signer) = rig.standard(BUCKET).await;
-    rig.put(&signer, BUCKET, "a", b"one").await.expect(200);
-    let head = rig.head(&signer, BUCKET, "a").await;
-    let id = head.header("x-kofra-generation").unwrap().to_owned();
-    let document =
-        format!("<Delete><Object><Key>a</Key><Generation>{id}</Generation></Object></Delete>");
-    let md5 = md5::compute(document.as_bytes()).0;
-    let md5 = base64::engine::general_purpose::STANDARD.encode(md5);
-    let delete = || {
-        let headers = [("content-md5", md5.as_str())];
-        let (target, query) = (format!("/{BUCKET}"), [("delete", "")]);
-        let body = document.clone().into_bytes();
-        signer.sign(rig.now(), Method::Post, &target, &query, &headers, body)
-    };
-    let mut paused = None;
-    for n in 0..40 {
-        let Ran::Stalled(request) = run_until(&rig, start(&rig, delete()), n, Trip::Stall).await
-        else {
-            break;
-        };
-        if keys_under(&rig, "m/del/").len() == 1 {
-            paused = Some(request);
-            break;
-        }
-        rig.trip().disarm();
-        drop(request);
-    }
-    let paused = paused.expect("the delete holds its record before it ends");
-
-    let mut cfg = config(Vec::new());
-    cfg.maintenance = Maintenance::Restore;
-    let mut drill = rig_with_selected(NoNntp, cfg);
-    let bucket = rig.bridge.safety.inner.same_bucket();
-    let set = |drill: &mut Rig, read_only: bool, maintenance: Maintenance| {
-        let bridge = Rc::get_mut(&mut drill.bridge).expect("no request in flight");
-        bridge.cfg.safety_read_only = read_only;
-        bridge.cfg.maintenance = maintenance;
-        bridge.safety.inner = bucket.same_bucket();
-    };
-    let blobs = || -> Vec<_> {
-        let keys = bucket.keys().into_iter();
-        keys.map(|key| bucket.stored(&key)).collect()
-    };
-    let before = blobs();
-
-    set(&mut drill, true, Maintenance::Restore);
-    let (status, _, report) = replay(&drill, false).await;
+    let mut s = Pending::new().await;
+    s.deploy(true, Maintenance::Restore);
+    let (status, _, report) = replay(&s.drill, false).await;
     assert_eq!(status, 409, "{report}");
-    assert!(restore_state(&drill).is_empty(), "a refused replay began");
-    let (status, undecided, report) = replay(&drill, true).await;
+    assert!(restore_state(&s.drill).is_empty(), "a refused replay began");
+    let (status, undecided, report) = replay(&s.drill, true).await;
     assert_eq!((status, undecided), (200, 1), "{report}");
     assert_eq!(report["read_only"], true);
-    assert_eq!(restore_state(&drill), ["replaying"]);
-    assert!(drill.bridge.safety.puts.borrow().is_empty());
-    assert!(blobs() == before, "a drill changed the bucket");
+    assert_eq!(restore_state(&s.drill), ["replaying"]);
+    assert!(s.drill.bridge.safety.puts.borrow().is_empty());
+    assert!(s.blobs() == s.before, "a drill changed the bucket");
+    assert_eq!(s.write().await, 503);
 
-    set(&mut drill, false, Maintenance::Off);
-    drill.key(AKID, secret(), KeyStatus::Active).await;
-    let catalog = &drill.bridge.catalog;
-    let to = catalog.bucket_by_name(BUCKET).await.unwrap().unwrap();
-    drill.grant(AKID, &to, Perm::Rw).await;
-    let put = drill.put(&signer, BUCKET, "b", b"two").await;
-    assert_eq!(put.status, 503, "{}", put.text());
-
-    set(&mut drill, false, Maintenance::Restore);
-    let (status, _, report) = replay(&drill, true).await;
+    s.deploy(false, Maintenance::Restore);
+    let (status, _, report) = replay(&s.drill, true).await;
     assert_eq!(status, 409, "{report}");
-    let (status, undecided, report) = replay(&drill, false).await;
+    let (status, undecided, report) = replay(&s.drill, false).await;
     assert_eq!((status, undecided), (200, 0), "{report}");
-    assert_eq!(restore_state(&drill), ["complete"]);
-    assert!(blobs() != before, "the restore settled nothing");
-    drop(paused);
+    assert_eq!(restore_state(&s.drill), ["complete"]);
+    assert!(s.blobs() != s.before, "the restore settled nothing");
+    assert_eq!(s.write().await, 200);
+}
+
+/// The catalogue knows what kind of replay it is in, whatever the request
+/// and the Worker say: a drill skips held records, so none of its places
+/// may be one that a restore goes on from.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_never_goes_on_from_a_place_of_a_drill() {
+    let mut s = Pending::new().await;
+    s.deploy(true, Maintenance::Restore);
+    let mut cursors = Vec::new();
+    let mut body = json!({ "since_ms": 0, "read_only": true });
+    loop {
+        let (status, report) = s.step(body).await;
+        assert_eq!(status, 200, "{report}");
+        if report["next"].is_null() {
+            break;
+        }
+        cursors.push(report["next"].clone());
+        body = json!({ "cursor": report["next"], "read_only": true });
+    }
+    assert!(cursors.len() > 1, "{cursors:?}");
+    let last = cursors.last().unwrap().clone();
+    let reached = place(&s.drill);
+
+    for round in 0..2 {
+        s.deploy(false, Maintenance::Restore);
+        for cursor in cursors.iter().rev() {
+            for _retry in 0..2 {
+                let (status, report) = s.step(json!({ "cursor": cursor })).await;
+                assert_eq!(status, 409, "round {round}, {cursor}: {report}");
+            }
+        }
+        assert_eq!(place(&s.drill), reached);
+        assert!(s.blobs() == s.before, "a refused step changed the bucket");
+        assert_eq!(s.write().await, 503, "the catalogue was opened");
+        // The drill itself can send its last call again.
+        s.deploy(true, Maintenance::Restore);
+        let again = json!({ "cursor": last, "read_only": true });
+        let (status, report) = s.step(again).await;
+        assert_eq!((status, &report["next"]), (200, &Value::Null), "{report}");
+        assert_eq!(restore_state(&s.drill), ["replaying"]);
+    }
+
+    s.deploy(false, Maintenance::Restore);
+    let (status, undecided, report) = replay(&s.drill, false).await;
+    assert_eq!((status, undecided), (200, 0), "{report}");
+    assert_eq!(restore_state(&s.drill), ["complete"]);
+    let settled = s.blobs();
+    assert!(settled != s.before, "the restore settled nothing");
+    for read_only in [false, true] {
+        s.deploy(read_only, Maintenance::Restore);
+        let late = json!({ "cursor": last, "read_only": read_only });
+        assert_eq!(s.step(late).await.0, 409, "read_only: {read_only}");
+    }
+    assert_eq!(restore_state(&s.drill), ["complete"]);
+    assert!(s.blobs() == settled);
+    assert_eq!(s.write().await, 200);
+}
+
+/// The other way round it would be as bad: the drill steps over the held
+/// record, and the restore ends behind it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drill_never_moves_a_restore_on() {
+    let mut s = Pending::new().await;
+    s.deploy(false, Maintenance::Restore);
+    let mut body = json!({ "since_ms": 0 });
+    let mut refused = 0;
+    loop {
+        let (status, report) = s.step(body).await;
+        assert_eq!(status, 200, "{report}");
+        if report["next"].is_null() {
+            break;
+        }
+        s.deploy(true, Maintenance::Restore);
+        let ask = json!({ "cursor": report["next"], "read_only": true });
+        let (status, answer) = s.step(ask).await;
+        assert_eq!(status, 409, "{answer}");
+        refused += 1;
+        s.deploy(false, Maintenance::Restore);
+        body = json!({ "cursor": report["next"] });
+    }
+    assert!(refused > 1, "{refused} steps");
+    assert_eq!(restore_state(&s.drill), ["complete"]);
+    assert!(s.blobs() != s.before, "the restore settled nothing");
+    assert_eq!(s.write().await, 200);
 }
