@@ -254,11 +254,10 @@ fn build_tls_connector(
 /// The most this reader waits for one login, whatever PGCONNECT_TIMEOUT allows.
 const SETUP_CAP: Duration = Duration::from_secs(2);
 
-/// When a connection opened now must have reached its first ReadyForQuery.
-///
-/// A refusal here sends the comparison to psql, which then waits its own full PGCONNECT_TIMEOUT.
-/// Half of it, and at most `SETUP_CAP`, keeps a silent server from doubling the wait. 0 means no
-/// limit in psql, and values past its integer range are errors there: psql handles both.
+/// When a connection opened now must have reached its first ReadyForQuery: after half of
+/// PGCONNECT_TIMEOUT, at most `SETUP_CAP`. A refusal here sends the comparison to psql, which then
+/// waits its own full PGCONNECT_TIMEOUT. psql also handles 0, which means no limit there, and
+/// values past its integer range, which are errors there.
 fn setup_deadline(cfg: &PgConfig) -> Result<Instant, Failure> {
     require(
         (1..=i32::MAX as u64).contains(&cfg.connect_timeout),

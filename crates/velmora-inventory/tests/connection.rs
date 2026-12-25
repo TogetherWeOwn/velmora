@@ -1,8 +1,7 @@
 //! Opening the catalogue connection against a server that stops answering at each step of a login.
-//!
-//! Both readers are driven through `fetch_raw_buffers`: the engine's own, and tokio-postgres, which
-//! takes over when the server asks for a password method the first does not speak. The server here
-//! asks for MD5 on its first connection to bring that about.
+//! `fetch_raw_buffers` drives both readers: the engine's own, and tokio-postgres, which takes over
+//! when the server asks for a password method the first does not speak. The server here asks for MD5
+//! on its first connection to bring that about.
 #![cfg(target_os = "linux")]
 
 use openssl::asn1::Asn1Time;
@@ -78,11 +77,9 @@ struct Certificate {
     root: Vec<u8>,
 }
 
-/// One certificate for the whole process: making a key takes longer than some logins may.
-///
-/// OpenSSL also reads the machine's whole CA bundle for every connector, which `sslrootcert` then
-/// replaces. That is about 0.1 s of a login, twice in a tokio case, and none of what is tested, so
-/// the bundle is an empty one here. `all` runs this before any case starts a thread that could read
+/// One certificate for the process, because making a key takes longer than some logins may. The CA
+/// bundle is an empty one: OpenSSL reads all of it for every connector, about 0.1 s of a login, and
+/// `sslrootcert` then replaces it. `all` runs this before any case starts a thread that could read
 /// the environment.
 static CERTIFICATE: LazyLock<Certificate> = LazyLock::new(|| {
     std::env::set_var("SSL_CERT_FILE", "/dev/null");

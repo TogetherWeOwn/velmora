@@ -1,8 +1,7 @@
-//! How `native_inventory.py` tells this engine from any other program.
-//!
-//! An exit code says nothing about who set it. The launcher sends a fresh nonce and accepts only a
-//! line that hashes it with this build's rules and sources and, after a run, with the exit code and
-//! the report. This catches a wrong, old or broken program, not one written to forge the line.
+//! How `native_inventory.py` tells this engine from any other program. The launcher sends a fresh
+//! nonce and accepts only a line that hashes it with this build's rules and sources and, after a
+//! run, with the exit code and the report. This catches a wrong, old or broken program, not one
+//! written to forge the line.
 
 use sha2::{Digest, Sha256};
 

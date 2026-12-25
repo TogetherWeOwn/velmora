@@ -112,7 +112,7 @@ def compare(engine, args):
     if first_answer([engine, "--identify", nonce], env, len(want) + 1) != (0, want):
         return None, "it is not the engine built from this checkout"
     run = subprocess.run([engine, *args, "--attest", nonce], env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     if run.returncode == 1:
         return None, None
     report = run.stdout[:-len(want)]

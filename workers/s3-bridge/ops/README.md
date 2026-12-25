@@ -4028,8 +4028,8 @@ every other case:
 The engine gives each login, from name lookup to the server's first
 ready message, half of `PGCONNECT_TIMEOUT` and at most 2 s. psql then
 gets its own full `PGCONNECT_TIMEOUT`. So a server that accepts and never
-answers costs up to 2 s more than without the engine. Large inputs open
-further connections after the first; if only those hang, it is up to 4 s
+answers costs about 2 s more than without the engine. Large inputs open
+further connections after the first; if only those hang, it is about 4 s
 and the time already spent. Queries have no limit, as in psql.
 
 Rebuild the engine after a change to any of these, or it is left out
