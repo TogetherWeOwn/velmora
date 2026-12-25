@@ -184,7 +184,10 @@ async fn replay(rig: &Rig, limits: ReplayLimits) -> u32 {
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         assert!(step.unreadable.is_empty(), "{step:?}");
         owner_changes += step.owner_changes;
         cursor = step.next.take();
@@ -1199,14 +1202,20 @@ async fn a_settle_and_a_replay_batch_exclude_each_other() {
         names(cat.owner_change_voids("", 10).await.unwrap()),
         [first.name().to_owned()]
     );
-    assert!(!cat.replay_owner_change(&first).await.unwrap());
+    assert!(!rig
+        .in_replay(cat.replay_owner_change(UnixMs(0), &first))
+        .await
+        .unwrap());
     assert_eq!(owner(rig, FILES), "admin");
     cat.owner_change_void_done(first.name()).await.unwrap();
     assert!(cat.owner_change_voids("", 10).await.unwrap().is_empty());
 
     let later =
         reassign::OwnerChangeRecorded::for_test(7, &w.tenant, &[files.id.as_str()], &[K1], false);
-    assert!(cat.replay_owner_change(&later).await.unwrap());
+    assert!(rig
+        .in_replay(cat.replay_owner_change(UnixMs(0), &later))
+        .await
+        .unwrap());
     assert_eq!(owner(rig, FILES), w.tenant);
     assert_eq!(
         cat.owner_change_settle(&later, rig.now(), None)
@@ -1491,7 +1500,7 @@ async fn marks_of_withdrawn_or_unreadable_records_are_let_go() {
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     let mut unreadable = Vec::new();
     while let Some(at) = cursor {
-        let mut step = rig.bridge.replay_step(at).await.unwrap();
+        let mut step = rig.in_replay(rig.bridge.replay_step(at)).await.unwrap();
         unreadable.append(&mut step.unreadable);
         cursor = step.next.take();
     }
@@ -1684,7 +1693,7 @@ async fn an_unreadable_owner_change_is_reported_even_when_a_later_one_fails() {
     let mut unreadable = Vec::new();
     let mut failures = 0;
     while let Some(at) = cursor.clone() {
-        match rig.bridge.replay_step(at).await {
+        match rig.in_replay(rig.bridge.replay_step(at)).await {
             Ok(mut step) => {
                 unreadable.append(&mut step.unreadable);
                 cursor = step.next.take();
@@ -1798,7 +1807,7 @@ async fn a_replay_with_the_route_limits_reapplies_owner_changes() {
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     let mut seen = 0;
     while let Some(at) = cursor {
-        let mut step = rig.bridge.replay_step(at).await.unwrap();
+        let mut step = rig.in_replay(rig.bridge.replay_step(at)).await.unwrap();
         seen += step.owner_changes;
         cursor = step.next.take();
     }

@@ -512,7 +512,13 @@ impl Fx {
             })
             .collect();
         for chunk in extents.chunks(50) {
-            let stranded = self.cat.replay_extents(&bucket, chunk, T0).await.unwrap();
+            let stranded = self
+                .cat
+                .sql
+                .db
+                .in_replay(self.cat.replay_extents(UnixMs(0), &bucket, chunk, T0))
+                .await
+                .unwrap();
             assert!(stranded.is_empty());
         }
         extents.into_iter().map(|x| x.row.id).collect()
@@ -548,7 +554,12 @@ impl Fx {
 
     async fn replay(&self, g: &(GenerationRow, Vec<ExtentPlacement>)) -> ReplayPublish {
         self.cat
-            .replay_publish(&g.0, &g.1, T0.plus_secs(9))
+            .sql
+            .db
+            .in_replay(
+                self.cat
+                    .replay_publish(UnixMs(0), &g.0, &g.1, T0.plus_secs(9)),
+            )
             .await
             .unwrap()
     }
@@ -631,10 +642,10 @@ async fn a_replay_sends_two_statements_per_value_of_placements() {
     let fx = Fx::new(false).await;
     let r = fx.recorded().await;
     assert_eq!(fx.replay(&r.first).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 2);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 2);
     assert_eq!(r.copy.1.len(), 220);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 3);
     let set = fx.last_set_statements();
     assert_eq!(set.len(), 6);
     for pair in set.chunks(2) {
@@ -856,7 +867,7 @@ async fn a_failure_of_the_last_statement_takes_every_value_back() {
     let before = fx.dump().await;
     fx.sql().faults.borrow_mut().push_back(Fault::Guard);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Refused);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 3);
     assert_eq!(fx.dump().await, before);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
 }
@@ -1043,7 +1054,15 @@ async fn a_replay_refuses_two_extents_at_one_seq() {
             twice.last_mut().unwrap().seq = 0;
 
             let before = fx.dump().await;
-            let outcome = fx.cat.replay_publish(&g, &twice, T0.plus_secs(9)).await;
+            let outcome = fx
+                .cat
+                .sql
+                .db
+                .in_replay(
+                    fx.cat
+                        .replay_publish(UnixMs(0), &g, &twice, T0.plus_secs(9)),
+                )
+                .await;
             assert_eq!(fx.dump().await, before, "{what}, {old}");
             if old {
                 assert!(
@@ -1422,7 +1441,14 @@ async fn the_reads_after_a_refused_replay_wait_out_an_overloaded_database() {
         };
         assert_eq!(fx.replay(live).await, ReplayPublish::Published);
         let before = fx.dump().await;
-        let replay = || fx.cat.replay_publish(&again.0, &again.1, T0.plus_secs(9));
+        let replay = || {
+            fx.cat.sql.db.in_replay(fx.cat.replay_publish(
+                UnixMs(0),
+                &again.0,
+                &again.1,
+                T0.plus_secs(9),
+            ))
+        };
 
         fx.sql().throttles.set(true);
         let failed = replay().await;

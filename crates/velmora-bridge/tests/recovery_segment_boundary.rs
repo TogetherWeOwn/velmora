@@ -297,9 +297,12 @@ async fn verified(n: u32) -> Value {
     let began = std::time::Instant::now();
     let replayed = w
         .rig
-        .bridge
-        .catalog
-        .replay_publish(&read.generation(), &placements, w.rig.now())
+        .in_replay(w.rig.bridge.catalog.replay_publish(
+            UnixMs(0),
+            &read.generation(),
+            &placements,
+            w.rig.now(),
+        ))
         .await
         .unwrap();
     // Under a second here; a plan that reruns the retiring set per outbox

@@ -1125,6 +1125,11 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
+    /// See [`velmora_bridge::testkit::RusqliteSql::in_replay`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.bridge.catalog.sql.inner.in_replay(step).await
+    }
+
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
         self.bucket_owned(name, disposable, LEGACY_OWNER).await
     }
