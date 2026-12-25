@@ -1026,7 +1026,7 @@ revoked: vault refused, shelf refused, empty refused
 "
     );
     let sealed = Offline::beside(&w).seal(&w);
-    assert_eq!(sealed.err(), Some(kit::Error::Authentication));
+    assert_eq!(sealed.err(), Some(kit::Error::MissingKek(2)));
 
     w.hold(&[KEK_1, KEK_2]);
     assert_eq!(w.replay_and_reopen().await, "no damage");
@@ -1071,15 +1071,23 @@ async fn the_tool_restores_nothing_until_it_has_every_key() {
     );
 }
 
+/// Case 4.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fails until #547"]
 async fn the_tool_names_the_key_version_it_lacks() {
     let w = changed_after_key_rotation().await;
     let tool = Offline::beside(&w);
     tool.seal(&w).unwrap();
-    tool.hold(&[KEK_2]);
-    let refused = tool.restore("vault").await;
-    assert!(refused.contains("KEK version 1"), "{refused}");
+    for (keys, why) in [
+        (&[KEK_2][..], "the key file has no KEK version 1"),
+        (&[WRONG_KEK, KEK_2], "bucket data key authentication failed"),
+    ] {
+        tool.hold(keys);
+        assert_eq!(
+            tool.restore("vault").await,
+            format!("/vault/album.bin: {why}\n/vault/plan.txt: {why}\nexit 1 {SOME_FAILED}")
+        );
+        assert_eq!(tool.files(), "");
+    }
 }
 
 async fn world_and_catalogue_from_before_its_files() -> (World, TestSql) {
