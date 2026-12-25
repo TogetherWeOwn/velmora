@@ -1651,16 +1651,15 @@ pub fn request_operation(method: &str, raw_target: &str, copy: bool) -> &'static
     if !raw_target.starts_with('/') {
         return "unrouted";
     }
+    if crate::fanout::is_internal_target(raw_target) {
+        return "FanoutSubrange";
+    }
     if method == "OPTIONS" {
         return "PreflightRequest";
     }
     match classify(&Method::parse(method), raw_target) {
         Route::PutObject { .. } if copy => "CopyObject",
         Route::UploadPart { .. } if copy => "UploadPartCopy",
-        Route::ListObjects { bucket: "_fanout" }
-        | Route::GetObject {
-            bucket: "_fanout", ..
-        } => "FanoutSubrange",
         Route::ListObjects { .. } if crate::service::lists_v2(raw_target) => "ListObjectsV2",
         route => route.name(),
     }
