@@ -2026,6 +2026,8 @@ pub trait Catalog {
     async fn replay_unchecked(&self) -> Result<u64>;
     /// Those extents, in the order of their ids: the first `limit` after `after`.
     async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>>;
+    /// Those of the named extents that are still unchecked.
+    async fn replay_unchecked_among(&self, extents: &[String]) -> Result<Vec<ExtentRow>>;
     /// The live generations that use an extent: their number, and the
     /// first `limit` by name.
     async fn extent_files(

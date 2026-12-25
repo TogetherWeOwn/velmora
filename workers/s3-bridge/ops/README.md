@@ -682,9 +682,15 @@ older Worker cannot enforce it on a direct replay call.
      posts and was not asked. This is not a success. Bring the providers
      back and run it again.
 
-   The check starts from the first extent each time, and a replay that is
-   started later ends it. An extent that is `released` in the catalogue
-   has the evidence of its verification there, and is not read again.
+   Before it ends, the check asks again for the extents that a provider
+   failed to answer for, and only for those: 6 times, 35 seconds apart.
+   `VELMORA_CHECK_ROUNDS=<n>` changes the 6. If a provider will be away
+   for longer, a higher number saves the second download, because a new
+   run of the script starts from the first extent and reads everything.
+   Each round reads all of the extents that are left. A replay that is
+   started later ends the check. An extent that is `released` in the
+   catalogue has the evidence of its verification there, and is not read
+   again.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every

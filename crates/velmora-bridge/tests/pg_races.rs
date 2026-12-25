@@ -848,6 +848,10 @@ async fn without_the_replay_marker_an_earlier_claim_can_leave_a_damaged_object()
     assert_eq!(page[0].id, extent_id);
     let rest = c.replay_unchecked_page(extent_id.as_str(), 10).await;
     assert_eq!(rest.unwrap(), []);
+    let asked = [extent_id.as_str().to_owned(), "not-an-extent".to_owned()];
+    assert_eq!(c.replay_unchecked_among(&asked).await.unwrap(), page);
+    let other = c.replay_unchecked_among(&asked[1..]).await;
+    assert_eq!(other.unwrap(), []);
     let file = velmora_bridge::replay::RecordRef {
         id: head.id.as_str().to_owned(),
         bucket: b.name,

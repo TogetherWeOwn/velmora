@@ -1375,6 +1375,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>> {
         replay::replay_unchecked_page(self, after, limit).await
     }
+    async fn replay_unchecked_among(&self, extents: &[String]) -> Result<Vec<ExtentRow>> {
+        replay::replay_unchecked_among(self, extents).await
+    }
     async fn extent_files(
         &self,
         extent: &ExtentId,
@@ -1947,7 +1950,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 440, "background inventory entry count");
+        assert_eq!(statements.len(), 441, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
