@@ -1460,3 +1460,54 @@ async fn asking_for_an_upload_never_deletes_a_file_even_under_the_id_it_names() 
     put_at(&s.rig, &s.signer, BUCKET, PROBE, &small(7)).await;
     assert_eq!(confirmed(&s, "taken").await, "PreconditionFailed");
 }
+
+/// The write fence and every condition a delete can carry, in buckets
+/// without versioning: whichever call the fence overtakes, the delete is in
+/// the look that follows it, or it is refused and the file stays.
+#[tokio::test(flavor = "current_thread")]
+async fn every_conditional_delete_is_in_the_look_under_a_fence_or_refused() {
+    for kind in ["If-Match", "ETag", "Generation", "WhileCopied"] {
+        let (mut in_look, mut refused) = (0, 0);
+        for n in 0.. {
+            let s = copied(OTHER).await;
+            let (rig, signer) = (&s.rig, &s.signer);
+            let etag = md5_etag(&small(1));
+            let quoted = etag.replace('"', "&quot;");
+            let request = match kind {
+                "If-Match" => {
+                    let (path, headers) = (path(BUCKET, FROM), [("if-match", etag.as_str())]);
+                    signer.sign(rig.now(), Method::Delete, &path, &[], &headers, Vec::new())
+                }
+                "ETag" => {
+                    let entry = format!("<Object><Key>{FROM}</Key><ETag>{quoted}</ETag></Object>");
+                    delete_req(rig, signer, BUCKET, &entry)
+                }
+                "Generation" => delete_req(rig, signer, BUCKET, &held(FROM, &s.source)),
+                _ => delete_req(rig, signer, BUCKET, &s.entry(OTHER)),
+            };
+            let ran = run_until(rig, start(rig, request), n, Trip::Stall).await;
+            rig.trip().disarm();
+            let Ran::Stalled(request) = ran else {
+                break;
+            };
+            let fence = rig.bridge.raise_write_fence().await.unwrap().unwrap();
+            let look = s.kept();
+            let resp = request.await;
+            let what = format!("{kind}, call {n}: {} {}", resp.status, resp.text());
+            assert_eq!(s.kept(), look, "{what}");
+            let failed = resp.status >= 300 || !resp.values("Code").is_empty();
+            assert_eq!(failed, look, "{what}");
+            assert!(rig.bridge.lift_write_fence(fence).await.unwrap(), "{what}");
+            if look {
+                refused += 1;
+                source_bytes(&s, &what).await;
+            } else {
+                in_look += 1;
+            }
+        }
+        assert!(refused > 0, "{kind}: none was refused");
+        // Only these go on after their batch, to store their tombstone.
+        let records_after = matches!(kind, "Generation" | "WhileCopied");
+        assert_eq!(in_look > 0, records_after, "{kind}: {in_look}");
+    }
+}
