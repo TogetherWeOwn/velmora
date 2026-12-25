@@ -281,6 +281,10 @@ pub struct ReplayReport {
     pub safety_missing: u32,
     pub tombstones: u32,
     pub deleted: u32,
+    /// Held records that a replay which may not write left as they are. Each
+    /// is a delete that is not decided, so the catalogue stays closed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub undecided_deletes: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub owner_changes: u32,
     /// Refused, and nothing is missing: a newer live generation of the
@@ -976,6 +980,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             let mut opened = None;
             for (name, _) in listed.names() {
                 match read_tombstone_record(store, &self.kek, name).await {
+                    Ok(Some(TombstoneRecord::Held(_))) if self.cfg.safety_read_only => {
+                        // Read ahead of the step: it may have ended since.
+                        opened = read_tombstone_record(&self.safety, &self.kek, name).await?;
+                        break;
+                    }
                     Ok(Some(t)) => {
                         opened = Some(t);
                         break;
@@ -989,6 +998,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             }
             let applies = match opened {
                 Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id)),
+                // Whose catalogue holds the delete is the one that ends it.
+                Some(TombstoneRecord::Held(_)) if self.cfg.safety_read_only => {
+                    report.undecided_deletes += 1;
+                    None
+                }
                 Some(TombstoneRecord::Held(t)) => {
                     self.end_held_tombstone(&t)
                         .await?
@@ -1269,10 +1283,10 @@ const AHEAD_BYTES: usize = 8 * 1024 * 1024;
 /// kept, once, when the answer is there, and by the store otherwise.
 /// So an answer the step works with is one the store gave earlier in
 /// the same call. A call that failed is not kept: the step asks again
-/// and fails as it would have. A replay only reads this store, and
-/// nothing else writes to it while a restore runs; a write through
-/// this one drops what is kept, and what was asked before it is not
-/// kept after it.
+/// and fails as it would have. A write through this one drops what is
+/// kept, and what was asked before it is not kept after it. The store can
+/// change behind it: a request that was under way still ends its record.
+/// So a held record is asked for again, past this one, before it is ended.
 struct Ahead<'a, B> {
     store: &'a B,
     kept: Mutex<Kept>,

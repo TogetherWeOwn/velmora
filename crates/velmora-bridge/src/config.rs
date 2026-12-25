@@ -358,6 +358,10 @@ pub struct BridgeConfig {
     pub hot_cap_bytes: u64,
     pub hot_ctl: HotCtlConfig,
     pub maintenance: Maintenance,
+    /// This Worker only reads the safety bucket (`SAFETY_READ_ONLY`), for a
+    /// recovery drill on production's. Its replay ends no held record, so it
+    /// never opens the catalogue for writes. Needs `MAINTENANCE=restore`.
+    pub safety_read_only: bool,
     /// Names this catalogue in the keys of its rollback stamp
     /// (`rs/<catalogue id>/<counter>`). Two catalogues over one safety
     /// bucket need two ids. Never change it for a catalogue in use: its
@@ -1096,6 +1100,17 @@ impl BridgeConfig {
             _ => return Err(ConfigError::Invalid("MAINTENANCE".into())),
         };
 
+        let safety_read_only = match get("SAFETY_READ_ONLY").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") if maintenance == Maintenance::Restore => true,
+            Some("on") => {
+                return Err(ConfigError::Refused(
+                    "SAFETY_READ_ONLY without MAINTENANCE=restore",
+                ))
+            }
+            Some(_) => return Err(ConfigError::Invalid("SAFETY_READ_ONLY".into())),
+        };
+
         let catalogue_id = match get("CATALOGUE_ID") {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => DEFAULT_CATALOGUE_ID.to_string(),
@@ -1212,6 +1227,7 @@ impl BridgeConfig {
             hot_cap_bytes,
             hot_ctl: HotCtlConfig::from_vars(&get)?,
             maintenance,
+            safety_read_only,
             catalogue_id,
             server_side_copy,
             get_fanout_bytes,

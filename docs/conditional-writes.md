@@ -199,14 +199,20 @@ one stores a *held* record first, under the name of the tombstone
    after 1.1 s, three times at most;
 3. the mark is taken away, and the key is answered `Deleted`.
 
-A replay that meets a held record ends it before it goes on, by the same
-kind of swap: as a tombstone if the catalogue it fills holds that very
-delete, otherwise as *void*. Only one of two swaps can succeed, and a
+The replay of a restore ends each held record it meets before it goes on,
+by the same kind of swap: as a tombstone if the catalogue it fills holds
+that very delete, otherwise as *void*. Only one of two swaps can succeed, and a
 record that is a tombstone or void never changes again. So a request that
 was overtaken by a rebuild cannot delete what the rebuild brought back,
 however late it goes on and wherever it ends: there is nothing to clean
 up. Deletes that ended before their batch, or were refused by it, leave
 a held record that never applies.
+
+Only the catalogue that will be in service may end a held record. A
+recovery drill replays production's records into a catalogue of its own
+while production runs, so its Worker cannot write them
+(`SAFETY_READ_ONLY`): it counts the held records, leaves them to the
+requests they belong to, and never opens its catalogue for writes.
 
 **When the outcome is not known** (one of the three codes above, or no
 answer), the source is in one of these states:
@@ -216,7 +222,8 @@ answer), the source is in one of these states:
   completes the record and is answered `NoSuchKey`. Until then, a rebuild
   brings the source back, and it can be read: no collector takes its
   bytes while the key is marked, whatever `GC_MODE` says and however long
-  it takes.
+  it takes. A Worker from before held records does not keep that promise:
+  see "Rollback floor" in `workers/s3-bridge/ops/README.md`.
 - *Back, after such a rebuild.* A rebuild does not know the uploads of
   before it. A move sent again is answered `DestinationChanged` and
   its source stays, although the copy may be there as well. That answer

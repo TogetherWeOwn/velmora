@@ -19,7 +19,7 @@
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/replan` `{action, extents: [{extent, generation, plan_rev, cipher_sha256[, live_at]}]}` | `200` `{action, rows}`, a row per extent named (8 at most) with its `outcome`: `inspect` changes nothing, `arm` gives a dead scrub repair that no provider can post its attempts again for a fresh article plan, `undo` puts the replaced plan back while the safety copy is held, for the activation `live_at` that `inspect` reports ([`crate::replan`]); `409` `ReplanRecoveryOff` for `arm` while `SCRUB_REPLAN_RECOVERY` is 0; `400` for more rows than it allows |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
@@ -693,12 +693,28 @@ struct RestoreBody {
     since_ms: Option<i64>,
     margin_ms: Option<i64>,
     cursor: Option<ReplayCursor>,
+    /// Has to say what the Worker is, so that a drill cannot run on one that
+    /// writes. A build that does not know the field refuses the body.
+    #[serde(default)]
+    read_only: bool,
 }
 
 async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     body: RestoreBody,
 ) -> Admin<S3Response> {
+    let read_only = bridge.cfg.safety_read_only;
+    if body.read_only != read_only {
+        return Err(fail(
+            409,
+            "OperationAborted",
+            if read_only {
+                "This Worker may not write recovery records (SAFETY_READ_ONLY). It runs a drill (read_only: true), not a restore."
+            } else {
+                "This Worker writes recovery records. A read_only replay needs SAFETY_READ_ONLY=on."
+            },
+        ));
+    }
     let bad = || fail(400, "InvalidArgument", "Send since_ms or cursor.");
     let earlier = || {
         fail(
@@ -799,9 +815,7 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         } else {
             ReplayReport::default()
         };
-        let value = serde_json::to_value(&report)
-            .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
-        return Ok(ok(&value));
+        return replay_answer(&report, read_only);
     }
     let report = match bridge.replay_step(cursor).await {
         Ok(report) => report,
@@ -849,20 +863,27 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                 .await
                 .or_internal()?
                 .ok_or_else(rolled_back)?;
-            // The catalogue holds every record again: its stamp counter
-            // is brought level with the newest stamp object.
-            if !bridge
-                .catalog
-                .restore_finish(
-                    run,
-                    bridge.clock.now(),
-                    stamp,
-                    seen,
-                    &bridge.cfg.catalogue_id,
-                )
-                .await
-                .or_internal()?
-            {
+            // A replay that may not write can leave deletes undecided, so it
+            // is never recorded as ended: no Worker takes writes after it.
+            let current = if read_only {
+                let progress = bridge.catalog.restore_progress(run).await;
+                progress.or_internal()?.is_some_and(|now| !now.ended)
+            } else {
+                // The catalogue holds every record again: its stamp counter
+                // is brought level with the newest stamp object.
+                bridge
+                    .catalog
+                    .restore_finish(
+                        run,
+                        bridge.clock.now(),
+                        stamp,
+                        seen,
+                        &bridge.cfg.catalogue_id,
+                    )
+                    .await
+                    .or_internal()?
+            };
+            if !current {
                 return Err(earlier());
             }
             // The run ended between the read of its progress and here
@@ -873,8 +894,15 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             }
         }
     }
-    let value = serde_json::to_value(&report)
+    replay_answer(&report, read_only)
+}
+
+fn replay_answer(report: &ReplayReport, read_only: bool) -> Admin<S3Response> {
+    let mut value = serde_json::to_value(report)
         .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
+    if read_only {
+        value["read_only"] = true.into();
+    }
     Ok(ok(&value))
 }
 
@@ -2369,6 +2397,7 @@ mod tests {
                 defer_part_stamps: false,
                 records: crate::recovery::Layout::flat(),
                 replay_read_ahead: false,
+                safety_read_only: false,
                 packed_plans: false,
                 parity: false,
                 required_backbones: 1,

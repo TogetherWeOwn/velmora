@@ -654,7 +654,10 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. This replay settles deletes that were under way
+   and writes that to the safety bucket. A Worker with
+   `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
+   drills, so remove the variable for a restore.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
@@ -1056,6 +1059,33 @@ the code real data relies on. Never roll back past the floor:
   good (see the rollback hazard under Bucket versioning). Fix forward,
   or roll back with writes refused. The deploy that turns it on rolls
   back to a release with versioning, which is safe.
+- **Once a delete of a `Generation` has been served** (from then on a
+  held record can exist; see "Held records" under Bucket versioning): to
+  a version from before held records only with `GC_MODE = "off"` in the
+  version that is rolled back to, and never to replay with it.
+  - Its disposable GC does not know that a delete can still lack its
+    tombstone, and takes the bytes in its next run after such a delete. The
+    next replay then brings the object back and every GET of it fails. The CI
+    auto-rollback does not check this. Production has `GC_MODE = "off"`
+    today, so do not turn it on in the deploy that first brings held
+    records, or in any deploy that could roll back past them.
+  - Its replay reports held records as `unreadable` and ends none, so a
+    request that still runs can store its tombstone after that replay.
+
+  These rows are the deletes that still lack their tombstone:
+
+  ```
+  SELECT count(*) FROM generations g
+  JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
+  WHERE g.state = 'deleted' AND g.deleted_by IS NOT NULL
+    AND f.unpublished <> 0;
+  ```
+
+  The same request sent again settles a row, and so does any later write
+  or delete of its key that is acknowledged. The count can include keys
+  marked by another write that failed. Only at 0, with writes refused
+  since before the count, can the older version run with
+  `GC_MODE = "disposable"`.
 
 Above the floor a rollback is still not free:
 
@@ -1802,11 +1832,14 @@ answered `NotImplemented`, and what it can leave is a held record.
 
 **Held records.** Under `m/del/` there are also records of version 2, from
 deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
-generation"). They delete nothing. A replay ends each one it meets, as a
-tombstone or as void, so it writes to the safety bucket. Do not replay
-with a Worker from before them: it lists them as `unreadable`, applies
-none and ends none, and a request that still runs could then store its
-tombstone after that replay. The default margin of one hour before the
+generation"). They delete nothing. A restore's replay ends each one it
+meets, as a tombstone or as void, so it writes to the safety bucket. Only
+the catalogue that will be in service may decide that. A replay into any
+other catalogue on the same bucket has to run with
+`SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
+records as they are, counts them (`undecided_deletes`) and never opens its
+catalogue for writes. Do not replay with a Worker from before held
+records (see "Rollback floor"). The default margin of one hour before the
 restore point covers every request that can still run.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
@@ -3844,6 +3877,11 @@ check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
 
+The two modes treat the records differently. A rehearsal owns its buckets
+and runs the restore itself: it settles held records, ends the replay and
+opens the catalogue. A production drill shares `SAFETY` with the running
+production Worker, so it only reads it (`SAFETY_READ_ONLY`, below).
+
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
 and credential file the moment it exists. The run deletes all of them
@@ -3868,10 +3906,11 @@ drill links each one to every version that uses it on the restored
 branch (`generation_extents`, with the version's state and its bucket's
 owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
-ended, and links made before a later pass do not count. Anything else
-stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Linking is optional: if it fails, `replay_links`
-says why (`stopped`), every piece not linked stays unresolved, and the
+ended (a production drill's branch is still `replaying` then), and
+links made before a later pass do not count. Anything else stays
+unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links` says
+why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
 once the findings are dealt with.
 
@@ -3988,21 +4027,39 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
    migrations since the backup and runs `pg-restore-arm.sql`.
 3. Deploys the pre-merge drill Worker with both pools on the branch,
    production's SAFETY bucket for the records and the escrowed KEK
-   versions, and `MAINTENANCE = "restore"` from its first deploy to
-   its deletion: it never writes there (the replay only reads records,
-   and every write answers 503, checked before and after the replay).
+   versions, and `MAINTENANCE = "restore"` with
+   `SAFETY_READ_ONLY = "on"` from its first deploy to its deletion. Every
+   request that writes answers 503 (checked before and after the replay),
+   and the Worker's store refuses every put and delete in SAFETY, also
+   those of a replay and of admin routes that maintenance lets through.
 4. Replays as the Restore's step 4 does (again from 0 on
-   `held_missing` only), checks `restore_state` is `complete`, counts
-   the 50 generations on the branch again (point lookups) and checks
-   the fence once more. **t1**, only when every one is there.
+   `held_missing` only), but with `read_only` in each call. A Worker that
+   may write records refuses that before it reads any, and a call that
+   does not confirm the mode fails the drill. The replay ends no held
+   record. A delete that is not decided stays as the backup has it, and
+   the run reports how many there are (`undecided_deletes`). It is no
+   damage: production's own requests decide them. Then the drill counts
+   the 50 generations on the branch again (point lookups) and checks the
+   fence once more. **t1**, only when every one is there.
+
+`restore_state` stays `replaying`, and the drill fails if it does not: no
+Worker takes writes on the branch, so it can never be put in service with
+deletes undecided. The last step of a restore (`complete`, writes open
+again) is what the rehearsal proves, not this drill. To use such a branch
+after all, run a whole restore on it.
+
+The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
+the archived module and stops before it creates anything when it is not
+there. So the first release that can be drilled on production is the one
+that brings the mode. For an older one there is only the rehearsal.
 
 RTO is t1 - t0. RPO is the number of those generations missing (it
 must be 0); the run also reports how many the backup held and how many
 came back through the replay. With no key rows on the copy, the one admin
 route served under maintenance that writes to SAFETY (`DELETE
 /_admin/keys/<id>`, which stores a revocation record) answers 404
-before it writes; the drill's admin token stays in the run directory
-and goes at teardown.
+before it writes, and the store would refuse that write as well; the
+drill's admin token stays in the run directory and goes at teardown.
 
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account

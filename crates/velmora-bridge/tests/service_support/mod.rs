@@ -986,6 +986,7 @@ pub fn config(providers: Vec<ProviderConfig>) -> BridgeConfig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,

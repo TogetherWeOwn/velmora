@@ -984,6 +984,7 @@ async fn a_replay_into_a_catalogue_that_holds_the_delete_records_it() {
 fn drill_on(rig: &Rig) -> Rig {
     let mut cfg = small_config();
     cfg.maintenance = Maintenance::Restore;
+    cfg.safety_read_only = true;
     let mut drill = rig_with_selected(NoNntp, cfg);
     let bridge = Rc::get_mut(&mut drill.bridge).expect("no request in flight");
     bridge.safety.inner = rig.bridge.safety.inner.same_bucket();
@@ -1059,7 +1060,10 @@ async fn a_drill_on_a_backup_that_holds_the_delete_writes_nothing() {
             wrote.push(n);
             continue;
         }
-        assert_eq!((s.kept(), unrecorded(&s.rig)), (kept, marked), "call {n}");
+        // Only a tombstone that is stored takes the mark away.
+        let [recorded, _] = tombstones(&s.rig).await;
+        let left = if recorded == 0 { marked } else { 0 };
+        assert_eq!((s.kept(), unrecorded(&s.rig)), (kept, left), "call {n}");
         set_drill(&mut s.rig, false);
         tick(&s.rig);
         let again = outcome(&s.delete(OTHER).await);
@@ -1074,6 +1078,7 @@ async fn a_drill_on_a_backup_that_holds_the_delete_writes_nothing() {
 
 fn set_drill(rig: &mut Rig, on: bool) {
     let bridge = Rc::get_mut(&mut rig.bridge).expect("no request in flight");
+    bridge.cfg.safety_read_only = on;
     bridge.cfg.maintenance = if on {
         Maintenance::Restore
     } else {
