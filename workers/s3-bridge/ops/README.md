@@ -3438,6 +3438,9 @@ Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integrati
 cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
 and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
 an existing shared or production cluster.
+`tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
+synthetic files at each step, rolls back with R0 and compares every file and key;
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
 
 ### Rolling back grouped queue notifications
 
