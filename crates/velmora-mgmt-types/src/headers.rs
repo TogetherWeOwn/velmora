@@ -23,17 +23,12 @@
 //! - [`RETRY_AFTER`]: seconds, on the answers whose code says so
 //!   ([`crate::codes::Code::retry_after`]).
 
-/// `Authorization: Bearer <service token>`.
 pub const AUTHORIZATION: &str = "Authorization";
 
-/// The acting member, by `owner_ref`.
 pub const ACTING_OWNER_REF: &str = "Kofra-Acting-Owner-Ref";
 
-/// The caller's key for a write.
 pub const IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 
-/// Seconds to wait, on a "not now" answer.
 pub const RETRY_AFTER: &str = "Retry-After";
 
-/// `application/json`: every body of the plane, both ways.
 pub const JSON: &str = "application/json";

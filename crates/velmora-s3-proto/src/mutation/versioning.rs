@@ -1,13 +1,8 @@
-//! PutBucketVersioning / GetBucketVersioning documents.
-
 use super::control::tree_expanding_empty;
 use crate::{listing::NS, xml_response, ErrorCode, Response, Result};
 
-/// A versioning document is a few dozen bytes; anything far larger is not one.
 pub const MAX_VERSIONING_BYTES: usize = 1024;
 
-/// The versioning state of a bucket. A bucket that never had versioning
-/// enabled has none (`Option::None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VersioningStatus {
     Enabled,
@@ -31,13 +26,10 @@ impl VersioningStatus {
     }
 }
 
-/// Parse a bounded VersioningConfiguration. `Status` absent = no change
-/// (`None`). MFA delete is refused when asked for, never ignored.
 pub fn parse_versioning(bytes: &[u8]) -> Result<Option<VersioningStatus>> {
     if bytes.len() > MAX_VERSIONING_BYTES {
         return Err(ErrorCode::MalformedXML);
     }
-    // The root and its two fields; a third child is malformed anyway.
     // `<VersioningConfiguration/>` (what GetBucketVersioning answers for
     // a bucket without versioning) is the empty root; an empty `<Status/>`
     // stays malformed.
@@ -71,8 +63,6 @@ pub fn parse_versioning(bytes: &[u8]) -> Result<Option<VersioningStatus>> {
     Ok(status)
 }
 
-/// The GetBucketVersioning document; no `Status` for a bucket that never
-/// had versioning enabled.
 pub fn versioning_response(status: Option<VersioningStatus>) -> Response {
     xml_response(match status {
         Some(s) => format!(

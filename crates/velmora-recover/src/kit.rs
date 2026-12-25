@@ -1,5 +1,3 @@
-//! Thin adapter around the kit library's authenticated reader.
-
 use std::{
     collections::BTreeMap,
     fs::{self, File},

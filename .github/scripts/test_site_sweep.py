@@ -68,7 +68,7 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code}")
             res = body.get("result") or []
-            if isinstance(res, dict):  # R2 buckets
+            if isinstance(res, dict):
                 res = res.get(key or "buckets", [])
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging
@@ -91,7 +91,7 @@ class Cloudflare:
             try:
                 return ts(body["seen"])
             except Exception:
-                pass  # unreadable marker: rewrite it below
+                pass
         elif code != 404:
             return None  # cannot read: age unknown, keep it this run
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
@@ -101,7 +101,6 @@ class Cloudflare:
         return code in (200, 204, 404), code, body
 
 def inventory(cf, prefix, now=None, *, workers_only=False):
-    """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
         if w["id"].startswith(prefix):
@@ -139,7 +138,6 @@ def pr_state(repo, number, token, http=http):
     return "merged" if body.get("merged_at") else body.get("state")
 
 def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
-    """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
         if only and key != only and not any(i["name"] == only for i in items):

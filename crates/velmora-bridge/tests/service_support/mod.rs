@@ -1,7 +1,3 @@
-//! Shared harness for the S3 handler tests: a bridge over the SQL
-//! catalogue (in-memory SQLite) and in-memory blob stores, an independent
-//! SigV4 signer, and response helpers.
-
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
@@ -30,12 +26,8 @@ pub fn cold_get_backoff(ms: u32) -> bool {
 }
 
 pub const MIB: usize = 1024 * 1024;
-/// The `owner` of every bucket and the `principal` of every key the rig
-/// makes: the value production rows hold before tenancy (`admin`).
 pub const LEGACY_OWNER: &str = "admin";
 
-/// A secret access key drawn fresh for each test thread, so no test
-/// depends on a fixed credential.
 pub fn secret() -> &'static str {
     thread_local! {
         static SECRET: &'static str = {
@@ -49,10 +41,6 @@ pub fn secret() -> &'static str {
 
 pub type TestCatalog = SqlCatalog<FailSql>;
 pub type TestBridge<N> = Bridge<TestCatalog, Blobs, N, Jobs, TestKek, FixedClock>;
-
-// ---------------------------------------------------------------------------
-// A connector for tests that must never reach Usenet
-// ---------------------------------------------------------------------------
 
 pub struct NoNntp;
 pub enum NoSession {}
@@ -79,7 +67,6 @@ impl NntpConnector for NoNntp {
     }
 }
 
-/// A job sink that records sends and can be made to fail.
 #[derive(Default)]
 pub struct Jobs {
     pub inner: FakeJobs,
@@ -101,21 +88,13 @@ impl JobSink for Jobs {
     }
 }
 
-/// What happens at one call of a store or of the database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trip {
-    /// The call never answers: the request stops here. Dropping its
-    /// future is a handler that was killed at this point;
-    /// [`Tripwire::release`] lets it go on.
     Stall,
-    /// The call fails and did nothing.
     Fail,
-    /// The call is carried out and then fails: no answer.
     Lost,
 }
 
-/// Counts the calls of the safety store and of the database of a rig,
-/// and trips one of them.
 #[derive(Clone, Default)]
 pub struct Tripwire(Rc<TripState>);
 
@@ -124,12 +103,10 @@ struct TripState {
     armed: Cell<Option<(u64, Trip)>>,
     held: Cell<bool>,
     calls: Cell<u64>,
-    /// State of the generator behind [`Tripwire::jitter`].
     jitter: Cell<Option<u64>>,
 }
 
 impl Tripwire {
-    /// Trips the call that comes after `skip` more calls.
     pub fn arm(&self, skip: u64, trip: Trip) {
         self.0.armed.set(Some((skip, trip)));
     }
@@ -139,20 +116,14 @@ impl Tripwire {
         self.0.held.set(false);
     }
 
-    /// Whether the wire tripped (it disarms itself when it does).
     pub fn tripped(&self) -> bool {
         self.0.armed.get().is_none()
     }
 
-    /// Lets a stalled call go on.
     pub fn release(&self) {
         self.0.held.set(false);
     }
 
-    /// From now on every call first lets the other requests of the test
-    /// run, zero to three times, as `seed` decides: requests that are
-    /// polled together then take their store and database calls in an
-    /// order that differs from seed to seed and repeats for one seed.
     pub fn jitter(&self, seed: u64) {
         // Never zero: the generator would stay there.
         self.0
@@ -160,17 +131,13 @@ impl Tripwire {
             .set(Some(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1));
     }
 
-    /// Calls seen so far.
     pub fn calls(&self) -> u64 {
         self.0.calls.get()
     }
 
-    /// `Some` = the caller fails, before (`Fail`) or after (`Lost`)
-    /// doing its work.
     async fn cross(&self) -> Option<Trip> {
         self.0.calls.set(self.0.calls.get() + 1);
         if let Some(mut x) = self.0.jitter.get() {
-            // xorshift64
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
@@ -204,7 +171,6 @@ impl Tripwire {
         }
     }
 
-    /// Runs one call of a store under the wire.
     async fn guard<V>(
         &self,
         down: fn() -> BridgeError,
@@ -229,108 +195,60 @@ fn sql_down() -> BridgeError {
     BridgeError::Sql("no answer".into())
 }
 
-/// A blob store whose operations can be made to fail.
 #[derive(Default)]
 pub struct Blobs {
     pub inner: MemBlobStore,
     pub trip: Tripwire,
-    /// `head` calls so far.
     pub heads: Cell<u64>,
-    /// The next GET on this store fails without removing the blob.
     pub fail_next_get: Cell<bool>,
     pub fail_put: Cell<bool>,
     pub frozen: Cell<bool>,
     pub frozen_write_attempts: Cell<u32>,
-    /// Puts of keys with this prefix fail.
     pub fail_put_prefix: RefCell<Option<String>>,
-    /// Every put that was sent, also one that failed: its key and the
-    /// SHA-256 of its bytes.
     pub puts: RefCell<Vec<(String, [u8; 32])>>,
-    /// The next list call waits until `list_held` is cleared again.
     pub hold_list: Cell<bool>,
-    /// A list call is waiting. Set and cleared through
-    /// [`Blobs::release_list`] and the held call, which notify.
     pub list_held: Cell<bool>,
-    /// Wakes whoever waits on `list_held` changing.
     pub list_changed: tokio::sync::Notify,
-    /// With `hold_list`: the held call reads its keys before it waits,
-    /// not after.
     pub list_first: Cell<bool>,
-    /// Every list call fails.
     pub fail_list: Cell<bool>,
-    /// This many deletes of a recovery record fail.
     pub fail_record_deletes: Cell<u32>,
-    /// Deleting this key fails.
     pub fail_delete: RefCell<Option<String>>,
-    /// The next this many deletes fail.
     pub fail_deletes: Cell<u32>,
-    /// Called once, with the key, at the start of the next delete.
     pub before_delete: Hook,
-    /// Called once, with the key, right after the next `head_identity`
-    /// has its answer: what another request commits between that check
-    /// and what the caller does next.
     pub after_identity: Hook,
-    /// Called once, with the key, at the start of the next put.
     pub before_put: Hook,
-    /// One-shot hooks for interleavings that must await real catalogue I/O.
     pub before_put_async: AsyncHook,
     pub before_delete_async: AsyncHook,
-    /// A put of a key with this prefix waits until this is cleared.
     pub hold_put_prefix: RefCell<Option<String>>,
-    /// A put is waiting.
     pub held: Cell<bool>,
-    /// Every stream that was put, also one that failed.
     pub streams: RefCell<Vec<StreamSeen>>,
-    /// Called with the length of every piece of a stream as the store
-    /// takes it.
     pub on_piece: RefCell<Option<PieceHook>>,
-    /// Called when a stream has ended (`true`) or given an error
-    /// (`false`), while the store still holds it.
     pub at_stream_end: RefCell<Option<EndHook>>,
-    /// A stream put fails once the store took this many pieces, without
-    /// reading further.
     pub stop_stream_after: Cell<Option<usize>>,
-    /// What a stream put answers in place of the true receipt.
     pub false_receipt: Cell<Option<ReceiptLie>>,
-    /// A `get` or a `head` answers a turn of the executor later, so
-    /// that calls made at the same time are under way together.
     pub slow_reads: Cell<bool>,
-    /// The most reads that were under way together, with `slow_reads`.
     pub most_reading: Cell<u32>,
     reading: Cell<u32>,
-    /// Milliseconds every put and get waits first (a store latency).
     pub put_delay_ms: Cell<u64>,
     pub get_delay_ms: Cell<u64>,
-    /// Microseconds more every put waits per MiB it writes.
     pub put_us_per_mib: Cell<u64>,
-    /// The prefix of every listing that was asked for.
     pub listed: RefCell<Vec<String>>,
-    /// The next this many gets of this key fail.
     pub fail_gets: RefCell<Option<(String, u32)>>,
-    /// HEAD of this key fails immediately.
     pub fail_head: RefCell<Option<String>>,
-    /// The blob of this key is gone once the next get of it answered.
     pub lose_after_get: RefCell<Option<String>>,
 }
 
-/// Told the length of a piece of a stream.
 pub type PieceHook = Box<dyn FnMut(usize)>;
 pub type EndHook = Box<dyn FnMut(bool)>;
 
-/// Makes another receipt of the true one.
 pub type ReceiptLie = fn(PutReceipt) -> PutReceipt;
 
-/// What the store saw of one stream put.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamSeen {
     pub key: String,
-    /// The length the put declared.
     pub len: u64,
-    /// The length of every piece the store took.
     pub pieces: Vec<usize>,
-    /// The stream gave an error.
     pub failed: bool,
-    /// The put answered `Ok`.
     pub stored: bool,
 }
 
@@ -340,7 +258,6 @@ impl StreamSeen {
     }
 }
 
-/// A read that is under way.
 struct Reading<'a>(&'a Cell<u32>);
 
 impl Drop for Reading<'_> {
@@ -350,7 +267,6 @@ impl Drop for Reading<'_> {
 }
 
 impl Blobs {
-    /// With `slow_reads`: counts the read and lets the others go on.
     async fn read_turn(&self) {
         if !self.slow_reads.get() {
             return;
@@ -363,10 +279,8 @@ impl Blobs {
     }
 }
 
-/// Bound test interleavings by real time: either side may be waiting on SQL I/O.
 pub const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Something that happens in the middle of an operation on a store.
 pub type Hook = RefCell<Option<Box<dyn FnOnce(&str)>>>;
 pub type AsyncHook =
     RefCell<Option<Box<dyn FnOnce(String) -> futures_util::future::LocalBoxFuture<'static, ()>>>>;
@@ -393,7 +307,6 @@ impl std::ops::Deref for Blobs {
 }
 
 impl Blobs {
-    /// Waits, at most [`HOLD_TIMEOUT`], until a list call is held.
     pub async fn list_is_held(&self) {
         let held = async {
             loop {
@@ -409,7 +322,6 @@ impl Blobs {
             .expect("no list call was made");
     }
 
-    /// Lets the held list call go on.
     pub fn release_list(&self) {
         self.list_held.set(false);
         self.list_changed.notify_waiters();
@@ -423,6 +335,37 @@ impl Blobs {
         }
         Ok(())
     }
+
+    /// All a put waits for and may fail on before the store looks at it.
+    async fn put_arrives(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.puts
+            .borrow_mut()
+            .push((key.to_string(), Sha256::digest(bytes).into()));
+        fire(&self.before_put, key);
+        fire_async(&self.before_put_async, key).await;
+        let holds = |key: &str| {
+            let prefix = self.hold_put_prefix.borrow();
+            prefix.as_deref().is_some_and(|p| key.starts_with(p))
+        };
+        let deadline = Instant::now() + HOLD_TIMEOUT;
+        while holds(key) {
+            assert!(
+                Instant::now() < deadline,
+                "the held put call was never let go: {key}"
+            );
+            self.held.set(true);
+            tokio::task::yield_now().await;
+        }
+        let refused = self
+            .fail_put_prefix
+            .borrow()
+            .as_deref()
+            .is_some_and(|p| key.starts_with(p));
+        if self.fail_put.get() || refused {
+            return Err(BridgeError::Blob("store down".into()));
+        }
+        Ok(())
+    }
 }
 
 impl BlobStore for Blobs {
@@ -433,72 +376,34 @@ impl BlobStore for Blobs {
         if wait_us > 0 {
             tokio::time::sleep(std::time::Duration::from_micros(wait_us)).await;
         }
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put(key, bytes, meta))
             .await
     }
-    /// With every fault and hook of `put`; the store decides in one step.
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         self.allow_write()?;
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put_new(key, bytes, meta))
             .await
     }
-    /// Takes the stream piece by piece, as a store that writes it as it
-    /// comes does, then stores it through `put` with every fault of a
-    /// put. Nothing is stored unless the stream gave exactly `len` bytes.
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        self.trip.guard(blob_down, self.inner.tag(key)).await
+    }
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        self.allow_write()?;
+        self.put_arrives(key, &bytes).await?;
+        self.trip
+            .guard(blob_down, self.inner.put_over(key, bytes, meta, seen))
+            .await
+    }
     async fn put_stream(
         &self,
         key: &str,
@@ -632,7 +537,6 @@ impl BlobStore for Blobs {
     }
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
         self.allow_write()?;
-        // The faults of `delete` hold for the delete of a record too.
         if self.fail_delete.borrow().as_deref() == Some(refused.key().as_str()) {
             return Err(BridgeError::Blob("store down".into()));
         }
@@ -666,8 +570,6 @@ impl BlobStore for Blobs {
         };
         self.list_held.set(true);
         self.list_changed.notify_waiters();
-        // Bounded in time: a test that never lets go fails instead of
-        // hanging, however long the other side takes.
         let released = async {
             loop {
                 let changed = self.list_changed.notified();
@@ -687,58 +589,37 @@ impl BlobStore for Blobs {
     }
 }
 
-/// A database whose writes can be made to fail; reads keep working.
 pub struct FailSql {
     pub inner: TestSql,
     pub cors_queries: Cell<u32>,
+    pub upload_listing_rows: Cell<usize>,
     pub fail_writes: Cell<bool>,
     pub frozen: Cell<bool>,
     pub frozen_write_attempts: Cell<u32>,
-    /// Fails the next batch that publishes a generation, once.
     pub fail_publish: Cell<Option<PublishFault>>,
-    /// Refuses this many of the next batches that publish a generation,
-    /// each by its guard.
     pub refuse_publishes: Cell<u32>,
     fail_next_batch: Cell<bool>,
-    /// Fails every statement (read or write) whose text contains the
-    /// string, after letting the given number of them through.
     pub fail_matching: RefCell<Option<(&'static str, u32)>>,
-    /// Answers the next read whose text contains the string as the
-    /// PostgreSQL adapter answers overload, once.
     pub overload_matching: Cell<Option<&'static str>>,
-    /// Fails every read whose text contains the string and whose first
-    /// parameter is this text.
     pub fail_read_for: RefCell<Option<(&'static str, String)>>,
-    /// Stalls one matching write at the tripwire until the test releases it.
     pub stall_exec_matching: Cell<Option<&'static str>>,
     pub selected_exec: Tripwire,
-    /// Stalls one read whose text contains the string, after letting the
-    /// given number of such reads through, at the tripwire.
+    pub hang_exec_matching: Cell<Option<&'static str>>,
+    pub hanging_execs: Cell<u32>,
     pub stall_query_matching: Cell<Option<(&'static str, u32)>>,
     pub selected_query: Tripwire,
-    /// Stalls one batch with a matching first text parameter.
     pub stall_batch_key: Cell<Option<&'static str>>,
-    /// Runs one batch with a statement whose text contains the string,
-    /// then answers it with an error: a commit whose reply was lost.
     pub lose_batch_matching: Cell<Option<&'static str>>,
     pub selected_batch: Tripwire,
-    /// Runs the given SQL once, just before a read or a single write
-    /// (`exec`) whose text contains the string, after letting the given
-    /// number of such statements through: what another request commits
-    /// between two statements of this one.
     pub before_matching: RefCell<Option<(&'static str, u32, String)>>,
-    /// Fails this many batches, the next ones: a commit that does not
-    /// go through while single statements still do.
     pub fail_batches: Cell<u32>,
     /// Answers this many statements, the next ones of any kind, the way
     /// D1 does after a large batch that did not commit ([`OVERLOADED`]).
     pub overloaded: Cell<u32>,
-    /// Every call crosses it first.
     pub trip: Tripwire,
-    /// Catalogue round trips: every `query`, `exec` and `batch` call.
     pub round_trips: Cell<u32>,
-    /// Says the catalogue has no bucket versioning, as D1 does.
     pub no_versioning: Cell<bool>,
+    pub delays: RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -747,7 +628,6 @@ pub struct FailSql {
 pub enum PublishFault {
     NotApplied,
     Applied,
-    /// Not applied, and the batch after it fails as well.
     Down,
     /// Not applied, and D1 answers the given number of statements after
     /// it, reads included, with [`OVERLOADED`].
@@ -755,7 +635,6 @@ pub enum PublishFault {
     /// Run in full and refused by a guard at its end, and then as
     /// `Overloaded`: what D1 did after a large refused batch.
     RefusedOverloaded(u32),
-    /// Not applied, answered as the PostgreSQL adapter answers overload.
     PgOverloaded,
 }
 
@@ -778,8 +657,6 @@ impl FailSql {
         }
     }
 
-    /// Commits what was set to happen before this statement, if it is the
-    /// one.
     fn interleave(&self, sql: &str) {
         let mut rule = self.before_matching.borrow_mut();
         let due = match rule.as_mut() {
@@ -796,7 +673,14 @@ impl FailSql {
         }
     }
 
-    /// Whether this statement is one of those answered "overloaded".
+    async fn delayed<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let delays = self.delays.borrow().clone();
+        match delays {
+            Some(delays) => Box::pin(delays.spend(delays.catalogue_ms, call)).await,
+            None => Box::pin(call).await,
+        }
+    }
+
     fn over_budget(&self) -> Result<()> {
         match self.overloaded.get() {
             0 => Ok(()),
@@ -829,12 +713,58 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.delayed(self.faulted_query(sql, self.inner.query(sql, params), params))
+            .await
+    }
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.delayed(self.faulted_query(sql, self.inner.query_locking(table, sql, params), params))
+            .await
+    }
+    async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.delayed(self.faulted_exec(sql, self.inner.exec(sql, params)))
+            .await
+    }
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.delayed(self.faulted_exec(sql, self.inner.exec_locking(table, sql, params)))
+            .await
+    }
+    async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+        self.delayed(self.faulted_exec(sql, self.inner.exec_unserialized(sql, params)))
+            .await
+    }
+    async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        self.delayed(self.faulted_batch(stmts, true)).await
+    }
+    async fn batch_unserialized(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+    ) -> Result<Vec<u64>> {
+        self.delayed(self.faulted_batch(stmts, false)).await
+    }
+}
+
+impl FailSql {
+    async fn faulted_query(
+        &self,
+        sql: &str,
+        sent: impl std::future::Future<Output = Result<Vec<Row>>>,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
         self.round_trips.set(self.round_trips.get() + 1);
         if sql.contains("FROM bucket_cors") || sql.contains("JOIN bucket_cors") {
             self.cors_queries.set(self.cors_queries.get() + 1);
         }
         if self.frozen.get() {
-            // Some writes use query for RETURNING, not exec or batch.
             let readonly = match &self.inner {
                 TestSql::Sqlite(db) => db
                     .with_conn(|conn| conn.prepare(sql).map(|stmt| stmt.readonly()))
@@ -868,7 +798,7 @@ impl Sql for FailSql {
             return Err(BridgeError::Sql("database down".into()));
         }
         self.interleave(sql);
-        let call = self.trip.guard(sql_down, self.inner.query(sql, params));
+        let call = self.trip.guard(sql_down, sent);
         if let Some((text, pass)) = self.stall_query_matching.get() {
             if sql.contains(text) {
                 if pass == 0 {
@@ -879,9 +809,19 @@ impl Sql for FailSql {
                 self.stall_query_matching.set(Some((text, pass - 1)));
             }
         }
-        call.await
+        let rows = call.await?;
+        if sql.starts_with("SELECT key, id, initiated_at FROM uploads") {
+            self.upload_listing_rows
+                .set(self.upload_listing_rows.get() + rows.len());
+        }
+        Ok(rows)
     }
-    async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+
+    async fn faulted_exec(
+        &self,
+        sql: &str,
+        sent: impl std::future::Future<Output = Result<u64>>,
+    ) -> Result<u64> {
         self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() {
             self.frozen_write_attempts
@@ -892,8 +832,17 @@ impl Sql for FailSql {
         if self.fail_writes.get() || self.refused(sql) {
             return Err(BridgeError::Sql("database down".into()));
         }
+        if self
+            .hang_exec_matching
+            .get()
+            .is_some_and(|text| sql.contains(text))
+        {
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
+            return std::future::pending().await;
+        }
         self.interleave(sql);
-        let call = self.trip.guard(sql_down, self.inner.exec(sql, params));
+        let call = self.trip.guard(sql_down, sent);
         if self
             .stall_exec_matching
             .get()
@@ -905,7 +854,24 @@ impl Sql for FailSql {
         }
         call.await
     }
-    async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+
+    async fn send_batch(
+        &self,
+        stmts: Vec<(&'static str, Vec<SqlValue>)>,
+        serialized: bool,
+    ) -> Result<Vec<u64>> {
+        if serialized {
+            self.inner.batch(stmts).await
+        } else {
+            self.inner.batch_unserialized(stmts).await
+        }
+    }
+
+    async fn faulted_batch(
+        &self,
+        mut stmts: Vec<(&'static str, Vec<SqlValue>)>,
+        serialized: bool,
+    ) -> Result<Vec<u64>> {
         self.round_trips.set(self.round_trips.get() + 1);
         if self.frozen.get() && !stmts.is_empty() {
             self.frozen_write_attempts
@@ -916,12 +882,24 @@ impl Sql for FailSql {
         if self.fail_writes.get() {
             return Err(BridgeError::Sql("database down".into()));
         }
+        let hang = self.hang_exec_matching.get();
+        if stmts
+            .iter()
+            .any(|(sql, _)| hang.is_some_and(|text| sql.contains(text)))
+        {
+            self.hanging_execs.set(self.hanging_execs.get() + 1);
+            let _hanging = Reading(&self.hanging_execs);
+            return std::future::pending().await;
+        }
         if self.fail_batches.get() > 0 {
             self.fail_batches.set(self.fail_batches.get() - 1);
             return Err(BridgeError::Sql("database down".into()));
         }
         if self.fail_next_batch.take() {
             return Err(BridgeError::Sql("no answer".into()));
+        }
+        for (sql, _) in &stmts {
+            self.interleave(sql);
         }
         let publishes = stmts
             .iter()
@@ -955,7 +933,6 @@ impl Sql for FailSql {
             }
             let refuse = self.refuse_publishes.get();
             if refuse > 0 {
-                // Run in full and refused by a guard at its end.
                 self.refuse_publishes.set(refuse - 1);
                 stmts.push(("INSERT INTO tx_guard(ok) VALUES (0)", vec![]));
                 return self.inner.batch(stmts).await;
@@ -967,7 +944,7 @@ impl Sql for FailSql {
             .is_some_and(|text| stmts.iter().any(|(sql, _)| sql.contains(text)));
         if lose {
             self.lose_batch_matching.set(None);
-            self.inner.batch(stmts).await?;
+            self.send_batch(stmts, serialized).await?;
             return Err(BridgeError::Sql("no answer".into()));
         }
         let stall = self.stall_batch_key.get().is_some_and(|key| {
@@ -975,7 +952,9 @@ impl Sql for FailSql {
                 |(_, params)| matches!(params.first(), Some(SqlValue::Text(found)) if found == key),
             )
         });
-        let call = self.trip.guard(sql_down, self.inner.batch(stmts));
+        let call = self
+            .trip
+            .guard(sql_down, self.send_batch(stmts, serialized));
         if stall {
             self.stall_batch_key.set(None);
             self.selected_batch.arm(0, Trip::Stall);
@@ -984,10 +963,6 @@ impl Sql for FailSql {
         call.await
     }
 }
-
-// ---------------------------------------------------------------------------
-// Rig
-// ---------------------------------------------------------------------------
 
 pub fn config(providers: Vec<ProviderConfig>) -> BridgeConfig {
     BridgeConfig {
@@ -1054,7 +1029,6 @@ pub fn rig_with<N: NntpConnector + 'static>(nntp: N, cfg: BridgeConfig) -> Rig<N
     rig_with_budget(nntp, cfg, budget)
 }
 
-/// A rig whose byte budget is `budget` (for example one with a sleeper).
 pub fn rig_with_budget<N: NntpConnector + 'static>(
     nntp: N,
     cfg: BridgeConfig,
@@ -1086,7 +1060,6 @@ pub fn rig_with_budget_selected<N: NntpConnector + 'static>(
     rig_on(nntp, cfg, budget, TestSql::with_schema().unwrap(), true)
 }
 
-/// A selected-backend rig deployed with `BUCKET_VERSIONING` off.
 pub fn rig_selected_without_versioning_puts() -> Rig {
     let cfg = config(Vec::new());
     let budget = ByteBudget::new(cfg.inflight_budget_bytes);
@@ -1100,13 +1073,12 @@ fn rig_on<N: NntpConnector + 'static>(
     db: TestSql,
     versioning_puts: bool,
 ) -> Rig<N> {
-    // One wire over the safety store and the database: a request is a
-    // single sequence of calls to the two.
     let trip = Tripwire::default();
     let mut catalog = SqlCatalog::new(FailSql {
         trip: trip.clone(),
         inner: db,
         cors_queries: Cell::new(0),
+        upload_listing_rows: Cell::new(0),
         fail_writes: Cell::new(false),
         frozen: Cell::new(false),
         frozen_write_attempts: Cell::new(0),
@@ -1118,6 +1090,8 @@ fn rig_on<N: NntpConnector + 'static>(
         fail_read_for: RefCell::new(None),
         stall_exec_matching: Cell::new(None),
         selected_exec: Tripwire::default(),
+        hang_exec_matching: Cell::new(None),
+        hanging_execs: Cell::new(0),
         stall_query_matching: Cell::new(None),
         selected_query: Tripwire::default(),
         stall_batch_key: Cell::new(None),
@@ -1128,6 +1102,7 @@ fn rig_on<N: NntpConnector + 'static>(
         overloaded: Cell::new(0),
         round_trips: Cell::new(0),
         no_versioning: Cell::new(false),
+        delays: RefCell::new(None),
     });
     if versioning_puts {
         catalog.enable_bucket_versioning().unwrap();
@@ -1151,12 +1126,10 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
-    /// Creates a bucket with a fresh data key, owned by [`LEGACY_OWNER`].
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
         self.bucket_owned(name, disposable, LEGACY_OWNER).await
     }
 
-    /// [`Self::bucket`] with another `owner`.
     pub async fn bucket_owned(&self, name: &str, disposable: bool, owner: &str) -> Bucket {
         let mut rng = SystemRng;
         let seed = sha256(name.as_bytes());
@@ -1179,12 +1152,10 @@ impl<N: NntpConnector + 'static> Rig<N> {
         bucket
     }
 
-    /// Stores an access key of [`LEGACY_OWNER`] and returns its signer.
     pub async fn key(&self, akid: &str, secret: &str, status: KeyStatus) -> Signer {
         self.key_of(akid, secret, status, LEGACY_OWNER).await
     }
 
-    /// [`Self::key`] with another `principal`.
     pub async fn key_of(
         &self,
         akid: &str,
@@ -1217,7 +1188,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
             .unwrap();
     }
 
-    /// One disposable bucket and one read-write key on it.
     pub async fn standard(&self, bucket: &str) -> (Bucket, Signer) {
         let b = self.bucket(bucket, true).await;
         let signer = self.key(AKID, secret(), KeyStatus::Active).await;
@@ -1229,7 +1199,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
         self.bridge.clock.now()
     }
 
-    /// The wire over the safety store and the database.
     pub fn trip(&self) -> &Tripwire {
         &self.bridge.safety.trip
     }
@@ -1239,7 +1208,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
         Resp::collect(resp).await
     }
 
-    /// Signs with `signer` at the rig's clock and sends.
     pub async fn call(
         &self,
         signer: &Signer,
@@ -1263,7 +1231,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
             .await
     }
 
-    /// Sends `req` with a body that records whether it was ever polled.
     pub async fn send_watched(&self, req: Req) -> (Resp, bool) {
         let polled = Rc::new(Cell::new(false));
         let flag = Rc::clone(&polled);
@@ -1290,8 +1257,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
         (Resp::collect(resp).await, polled.get())
     }
 
-    /// The live generation and extents of a key, straight from the
-    /// catalogue.
     pub async fn live(
         &self,
         bucket: &Bucket,
@@ -1304,12 +1269,10 @@ impl<N: NntpConnector + 'static> Rig<N> {
             .unwrap()
     }
 
-    /// Catalogue round trips made so far (`query`, `exec` and `batch`).
     pub fn round_trips(&self) -> u32 {
         self.bridge.catalog.sql.round_trips.get()
     }
 
-    /// Rows in a catalogue table.
     pub fn count(&self, table: &str) -> i64 {
         let rows = self
             .bridge
@@ -1325,9 +1288,6 @@ impl<N: NntpConnector + 'static> Rig<N> {
     }
 }
 
-// ---------------------------------------------------------------------------
-/// Arms an isolated replay fixture. Use the actual D1 runbook statement
-/// on SQLite and the same row transition on the PostgreSQL baseline.
 pub fn arm_restore_fixture(rig: &Rig) {
     const SQLITE: &str = include_str!("../../../../workers/s3-bridge/ops/restore-arm.sql");
     const PG: &str = "DO $$ BEGIN \
@@ -1342,10 +1302,6 @@ pub fn arm_restore_fixture(rig: &Rig) {
     db.fixture_script(db.fixture(SQLITE, PG)).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// SigV4 header signing (independent of the server's verifier)
-// ---------------------------------------------------------------------------
-
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1354,15 +1310,12 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Deterministic bytes that do not repeat on a chunk boundary.
 pub fn pattern(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[seed as usize % 4] ^ seed)
         .collect()
 }
 
-/// Percent-encodes everything outside the RFC 3986 unreserved set
-/// (uppercase hex); `/` is kept in paths.
 pub fn uri_encode(s: &str, keep_slash: bool) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -1380,7 +1333,6 @@ pub fn path(bucket: &str, key: &str) -> String {
     format!("/{bucket}/{}", uri_encode(key, true))
 }
 
-/// Days since 1970-01-01 to (year, month, day).
 fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -1399,19 +1351,15 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// A presigned GET of `raw_path`, signed at `now` and valid for an hour.
 pub fn presign(signer: &Signer, now: UnixMs, raw_path: &str) -> Req {
     presign_for(signer, now, raw_path, HOST)
 }
 
-/// [`presign`] for another host: the URL is signed for, and sent to, `host`.
 pub fn presign_for(signer: &Signer, now: UnixMs, raw_path: &str, host: &str) -> Req {
     presign_request(signer, now, Method::Get, raw_path, &[], host)
 }
 
-/// A presigned `method` of `raw_path` with the extra (decoded) query
-/// pairs `extra`, signed at `now` for `host` and valid for an hour. The
-/// payload is unsigned, as a browser upload sends it.
+/// The payload is unsigned, as a browser upload sends it.
 pub fn presign_request(
     signer: &Signer,
     now: UnixMs,
@@ -1481,7 +1429,6 @@ pub struct Signer {
     pub region: String,
 }
 
-/// One request before it is handed to the bridge.
 pub struct Req {
     pub method: Method,
     pub target: String,
@@ -1533,9 +1480,6 @@ impl Signer {
         }
     }
 
-    /// Header-signs `method raw_path?query`. `raw_path` is sent and signed
-    /// exactly as given; query pairs are given decoded. Every header in
-    /// `extra` is signed. PUT always declares its length.
     pub fn sign(
         &self,
         now: UnixMs,
@@ -1549,8 +1493,6 @@ impl Signer {
             .0
     }
 
-    /// The timestamp, the credential scope and the signing key at `now`:
-    /// what a chunk-signature chain is built from.
     pub fn scope(&self, now: UnixMs) -> (String, String, Vec<u8>) {
         let secs = now.0.div_euclid(1000);
         let (y, mo, d) = civil(secs.div_euclid(86_400));
@@ -1568,10 +1510,6 @@ impl Signer {
         )
     }
 
-    /// [`Self::sign`] with an explicit `x-amz-content-sha256`
-    /// (`UNSIGNED-PAYLOAD` or a `STREAMING-*` value): the body is not
-    /// hashed and no `Content-Length` is added. Returns the request and
-    /// its signature, the seed of a chunk-signature chain.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_as(
         &self,
@@ -1643,8 +1581,6 @@ impl Signer {
         )
     }
 
-    /// A signed aws-chunked body chained from `seed` (the signature of
-    /// its request), with an optional signed trailer.
     pub fn signed_chunks(
         &self,
         now: UnixMs,
@@ -1686,8 +1622,7 @@ impl Signer {
     }
 }
 
-/// An unsigned aws-chunked body, the way aws-cli sends it. `trailer` is
-/// one `name:value` line, or empty.
+/// An unsigned aws-chunked body, the way aws-cli sends it.
 pub fn unsigned_chunks(data: &[u8], chunk: usize, trailer: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + data.len() / chunk * 16 + 256);
     for c in data.chunks(chunk) {
@@ -1703,7 +1638,6 @@ pub fn unsigned_chunks(data: &[u8], chunk: usize, trailer: &str) -> Vec<u8> {
     out
 }
 
-/// CRC-32C of `data`, base64: the value of `x-amz-checksum-crc32c`.
 pub fn crc32c_b64(data: &[u8]) -> String {
     use base64::Engine as _;
     let mut table = [0u32; 256];
@@ -1725,16 +1659,11 @@ pub fn crc32c_b64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode((!c).to_be_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// Responses
-// ---------------------------------------------------------------------------
-
 #[derive(Debug)]
 pub struct Resp {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// Set when a streamed body ended with an error.
     pub stream_error: Option<String>,
 }
 
@@ -1745,7 +1674,6 @@ impl Resp {
         match resp.body {
             RespBody::Empty => {}
             RespBody::Bytes(b) => body = b,
-            // The buffered form: the document once it is done.
             RespBody::Deferred(d) => match d.settle(Box::pin(std::future::pending())).await {
                 Ok(doc) => body = doc,
                 Err(_) => unreachable!("the window never elapses"),
@@ -1782,12 +1710,10 @@ impl Resp {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// The `<Code>` of an S3 error body.
     pub fn code(&self) -> String {
         self.values("Code").into_iter().next().unwrap_or_default()
     }
 
-    /// The `<Message>` of an S3 error body.
     pub fn message(&self) -> String {
         self.values("Message")
             .into_iter()
@@ -1795,7 +1721,6 @@ impl Resp {
             .unwrap_or_default()
     }
 
-    /// The text of every `<tag>…</tag>` in the body, in order.
     pub fn values(&self, tag: &str) -> Vec<String> {
         let text = self.text();
         let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
@@ -1827,8 +1752,6 @@ impl Resp {
         self
     }
 
-    /// The answer to a write while the catalogue is being restored. It
-    /// does not say that an object cannot be read: no object was read.
     #[track_caller]
     pub fn expect_writes_refused(&self) -> &Self {
         self.expect_error(503, "ServiceUnavailable");

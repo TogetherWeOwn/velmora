@@ -1,0 +1,12 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-methods = [
+  { path = "core::ops::Range::contains", reason = "a time from another invocation can be a moment ahead of this clock, and `(0..window).contains(&age)` calls that old (#224, #525). Use `UnixMs::within`, or `UnixMs::own_wait_under` for a time this invocation took itself. For a plain number use `matches!(n, a..=b)`" },
+  { path = "worker::Objects::cursor", reason = "a page that says there is more but names no cursor is not the end (#213). Use `r2::next_cursor`, which refuses it" },
+  # `Request::url()` parses through `url::Url`, which resolves `..`, `%2E%2E`
+  # and `.` segments and rewrites `\` to `/`: SigV4 would then be verified over
+  # a different target than the client signed.
+  { path = "worker::Request::url", reason = "normalizes the request target; use req.inner().url() via origin_form" },
+]

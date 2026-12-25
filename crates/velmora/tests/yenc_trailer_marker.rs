@@ -1,17 +1,3 @@
-//! Regression tests: the `=yend` trailer keyword must match as a whole
-//! token.
-//!
-//! The decoder previously took any line starting with `=yend` as the
-//! trailer, so a malformed `=yending` line ended the body. That line has no
-//! `size=` or `crc32=`, so a corrupted body whose decoded length matched the
-//! `=ybegin size=` decoded as success with no checksum. The trailer is now
-//! `=yend` alone or `=yend` followed by a space or tab; any other `=yend…`
-//! line is not a trailer, and an article without one is
-//! [`Error::Malformed`].
-//!
-//! Each article is produced by the crate's own encoder and mutated only in
-//! one body byte and the `=yend` line.
-
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Error;
 
@@ -28,7 +14,6 @@ fn find(article: &[u8], needle: &[u8]) -> usize {
         .expect("needle present in encoded article")
 }
 
-/// Flip the first encoded byte of the body line (the line after `=ybegin`).
 fn with_corrupted_body(article: &[u8]) -> Vec<u8> {
     let body_start = find(article, b"\r\n") + 2;
     let mut out = article.to_vec();
@@ -36,7 +21,6 @@ fn with_corrupted_body(article: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Replace the whole `=yend` line (up to its terminator) with `line`.
 fn with_trailer_line(article: &[u8], line: &[u8]) -> Vec<u8> {
     let trailer_start = find(article, b"=yend");
     let eol = trailer_start
@@ -73,7 +57,6 @@ fn assert_malformed(article: &[u8], payload_len: usize, label: &str) {
 fn corrupted_body_with_yending_trailer_is_rejected() {
     let payload = b"hello";
     let corrupted = with_corrupted_body(&single(payload));
-    // Control: with the real trailer, the corruption is a CRC mismatch.
     let mut dst = vec![0u8; payload.len() + 64];
     match decode_to("trailer-marker", &corrupted, &mut dst) {
         Err(Error::CrcMismatch { .. }) => {}

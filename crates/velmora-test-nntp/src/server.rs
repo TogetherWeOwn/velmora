@@ -1,23 +1,3 @@
-//! Synthetic NNTP server (RFC 3977 subset) for CI.
-//!
-//! Supported commands: `CAPABILITIES`, `MODE READER`, `AUTHINFO USER/PASS`,
-//! `GROUP`, `LIST`, `XOVER`, `ARTICLE`/`BODY`/`HEAD`/`STAT`, `POST`, `QUIT`.
-//! Anything else is `500`. Responses are CRLF terminated and dot-stuffed.
-//!
-//! Fault injection (all configurable per [`ServerConfig`]):
-//! - per-credential connection caps (`502` + close when exceeded),
-//! - `430` for unknown or explicitly-missing message-IDs,
-//! - `481` on bad credentials,
-//! - throttled ("slow link") article bodies,
-//! - mid-body disconnects (partial write, then TCP reset by close).
-//!
-//! Posting: `POST` (340/240) stores articles in a per-instance in-memory
-//! spool keyed by message-ID, served back via the retrieval commands.
-//! Re-posting a stored visible ID is a duplicate (`435`); posting can be
-//! disabled per instance (`440`). Message-IDs can be hidden at runtime so
-//! tests simulate propagation gaps and article loss (`430` until unhidden);
-//! re-posting a hidden ID succeeds and repairs it.
-
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,42 +9,27 @@ use tokio::sync::{watch, Mutex};
 
 use crate::fixtures::Article;
 
-/// Credentials + connection cap for one login.
 #[derive(Clone, Debug)]
 pub struct UserConfig {
     pub password: String,
     pub max_connections: usize,
 }
 
-/// Full server configuration. Built by hand or via [`ServerConfig::for_test`].
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub users: HashMap<String, UserConfig>,
     pub articles: Vec<Article>,
     pub group: String,
     pub require_auth: bool,
-    /// Explicitly-missing IDs: always `430`, even if present in `articles`.
-    /// These seed the per-instance runtime hidden set (see
-    /// [`TestNntpServer::hide`]); the set itself is mutable at runtime.
     pub missing_ids: HashSet<String>,
-    /// Whether the instance accepts `POST` (default true). When false the
-    /// server answers `440`. Toggleable at runtime via
-    /// [`TestNntpServer::set_posting_allowed`].
     pub posting_allowed: bool,
-    /// Throttle article bodies to this many bytes/sec (None = unthrottled).
     pub slow_bytes_per_sec: Option<u64>,
-    /// Extra latency before each article response.
     pub latency_ms: u64,
-    /// Pace each article body evenly at this many bytes/sec per connection
-    /// (None = unpaced). Unlike `slow_bytes_per_sec`, which writes a
-    /// second's worth at once, this models a link's steady rate.
     pub paced_bytes_per_sec: Option<u64>,
-    /// Per-message-ID mid-body disconnect: write only N bytes then close.
     pub drop_after_bytes: HashMap<String, usize>,
 }
 
 impl ServerConfig {
-    /// Default config used by integration tests: two users, full corpus.
     pub fn for_test() -> Self {
         let articles = crate::fixtures::default_corpus();
         let mut users = HashMap::new();
@@ -97,58 +62,31 @@ impl ServerConfig {
     }
 }
 
-/// Mutable per-instance spool state. Each [`TestNntpServer`] owns one;
-/// two instances never share it, so spool-A/spool-B tests stay isolated.
 struct Spool {
-    /// Articles accepted via `POST`, in arrival order.
     posted: Vec<Article>,
-    /// IDs answered `430` for (propagation gaps / article loss). Seeded
-    /// from [`ServerConfig::missing_ids`]; mutated at runtime via
-    /// [`TestNntpServer::hide`] / [`TestNntpServer::unhide`].
     hidden: HashSet<String>,
-    /// Next article number to assign to a posted article.
     next_number: u32,
-    /// Runtime posting switch; `POST` answers `440` while false.
     posting_allowed: bool,
-    /// Remaining `POST`s to store and then drop without a reply.
     drop_posts: usize,
-    /// Remaining `POST`s to answer `240` and not store.
     discard_posts: usize,
-    /// Remaining `BODY` replies to cut mid-body.
     drop_bodies: usize,
-    /// Remaining `STAT`s to close the connection on without a reply.
     drop_stats: usize,
-    /// Remaining logins to close the connection on without a reply.
     drop_logins: usize,
-    /// While true, `STAT` answers `430` for articles in the `POST` spool.
     stat_lag: bool,
-    /// Runtime override for HEAD replies, including for missing articles.
     head_reply: Option<u16>,
     head_requests: usize,
-    /// While true, `BODY` answers `430` for articles in the `POST` spool
-    /// although `STAT` finds them.
     body_gone: bool,
     late_bodies: usize,
-    /// While true, a login over the connection cap is answered `482`
-    /// instead of `502`.
     limit_482: bool,
-    /// The whole reply line of a login over the connection cap, when a
-    /// test sets one; it overrides `limit_482`.
     limit_reply: Option<String>,
-    /// While set, the server reports a size for every article: a
-    /// `Bytes:` header in `HEAD`, and `HDR :bytes`. The value is the
-    /// stored length plus this difference.
     reported_size: Option<i64>,
-    /// The `HEAD` size header is `X-Received-Bytes:` and not `Bytes:`.
     size_carried: bool,
-    /// `OVER <message-id>` answers `224` with no line.
     over_empty: bool,
 }
 
 struct Shared {
     config: ServerConfig,
     spool: Mutex<Spool>,
-    /// Active authenticated connections per user.
     active: Mutex<HashMap<String, usize>>,
 }
 
@@ -190,7 +128,6 @@ impl Shared {
     }
 }
 
-/// Normalize a message-ID argument to bracketed form (`x` -> `<x>`).
 fn normalize_id(id: &str) -> String {
     let id = id.trim();
     if id.starts_with('<') {
@@ -200,14 +137,8 @@ fn normalize_id(id: &str) -> String {
     }
 }
 
-/// A running test server. Binds an ephemeral loopback port; `shutdown` on drop.
-///
-/// Each instance owns an independent in-memory spool: posting to one server
-/// is invisible to every other server, so two instances work as spool-A /
-/// spool-B in a single test.
 pub struct TestNntpServer {
     addr: SocketAddr,
-    // Held so the accept loop stays alive; aborted on drop.
     _task: tokio::task::JoinHandle<()>,
     // Signalled on drop so already-open sessions close too, not just the
     // accept loop (aborting the accept task alone detaches session tasks).
@@ -216,12 +147,10 @@ pub struct TestNntpServer {
 }
 
 impl TestNntpServer {
-    /// Spawn with the default test config.
     pub async fn spawn_for_test() -> Self {
         Self::spawn(ServerConfig::for_test()).await
     }
 
-    /// Spawn with an explicit config.
     pub async fn spawn(config: ServerConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -246,12 +175,10 @@ impl TestNntpServer {
         self.addr
     }
 
-    /// Number of articles accepted via `POST` on this instance.
     pub async fn posted_count(&self) -> usize {
         self.shared.spool.lock().await.posted.len()
     }
 
-    /// Message-IDs accepted via `POST`, in arrival order.
     pub async fn posted_ids(&self) -> Vec<String> {
         self.shared
             .spool
@@ -263,9 +190,6 @@ impl TestNntpServer {
             .collect()
     }
 
-    /// How many of `ids` are present in this instance's `POST` spool.
-    /// For duplicate assertions: post a file/manifest, then assert the
-    /// count for its IDs is unchanged after a resumed second pass.
     pub async fn posted_count_for(&self, ids: &[&str]) -> usize {
         let spool = self.shared.spool.lock().await;
         ids.iter()
@@ -276,8 +200,6 @@ impl TestNntpServer {
             .count()
     }
 
-    /// Physical presence: in the fixture corpus or the `POST` spool,
-    /// regardless of runtime hiding (hidden IDs are stored but answer 430).
     pub async fn is_stored(&self, id: &str) -> bool {
         let want = normalize_id(id);
         let spool = self.shared.spool.lock().await;
@@ -289,7 +211,6 @@ impl TestNntpServer {
             || spool.posted.iter().any(|a| a.message_id == want)
     }
 
-    /// Replace a posted article's body without changing its STAT presence.
     pub async fn replace_posted_body(&self, id: &str, body: &[u8]) -> bool {
         let id = normalize_id(id);
         let mut spool = self.shared.spool.lock().await;
@@ -304,8 +225,6 @@ impl TestNntpServer {
         true
     }
 
-    /// Hide a message-ID: retrieval answers `430` until [`Self::unhide`].
-    /// Simulates propagation gaps and article loss per spool.
     pub async fn hide(&self, id: &str) {
         self.shared
             .spool
@@ -315,7 +234,6 @@ impl TestNntpServer {
             .insert(normalize_id(id));
     }
 
-    /// Reveal a previously hidden message-ID.
     pub async fn unhide(&self, id: &str) {
         self.shared
             .spool
@@ -325,18 +243,15 @@ impl TestNntpServer {
             .remove(&normalize_id(id));
     }
 
-    /// Replace the whole hidden set (e.g. hide one file's segments).
     pub async fn set_hidden(&self, ids: impl IntoIterator<Item = String>) {
         let mut spool = self.shared.spool.lock().await;
         spool.hidden = ids.into_iter().map(|id| normalize_id(&id)).collect();
     }
 
-    /// Currently hidden message-IDs on this instance.
     pub async fn hidden_ids(&self) -> HashSet<String> {
         self.shared.spool.lock().await.hidden.clone()
     }
 
-    /// Whether this message-ID is currently hidden on this instance.
     pub async fn is_hidden(&self, id: &str) -> bool {
         self.shared
             .spool
@@ -346,46 +261,34 @@ impl TestNntpServer {
             .contains(&normalize_id(id))
     }
 
-    /// Toggle whether `POST` is accepted (`440` while disabled).
     pub async fn set_posting_allowed(&self, allowed: bool) {
         self.shared.spool.lock().await.posting_allowed = allowed;
     }
 
-    /// The next `n` `POST`s are stored, then the connection closes without
-    /// a reply: the client cannot tell whether the article landed.
     pub async fn drop_next_posts(&self, n: usize) {
         self.shared.spool.lock().await.drop_posts = n;
     }
 
-    /// The next `n` `POST`s are answered `240` and thrown away: the client
-    /// is told the article was taken and no command ever finds it.
     pub async fn discard_next_posts(&self, n: usize) {
         self.shared.spool.lock().await.discard_posts = n;
     }
 
-    /// The next `n` `BODY` replies stop mid-body and close the connection.
     pub async fn drop_next_bodies(&self, n: usize) {
         self.shared.spool.lock().await.drop_bodies = n;
     }
 
-    /// The next `n` logins get no reply: the connection closes at its
-    /// first `AUTHINFO` instead.
     pub async fn drop_next_logins(&self, n: usize) {
         self.shared.spool.lock().await.drop_logins = n;
     }
 
-    /// The next `n` `STAT`s get no reply: the connection closes instead.
     pub async fn drop_next_stats(&self, n: usize) {
         self.shared.spool.lock().await.drop_stats = n;
     }
 
-    /// While set, `STAT` answers `430` for posted articles although `BODY`
-    /// serves them (a provider whose `STAT` lags right after a `POST`).
     pub async fn set_stat_lag(&self, lag: bool) {
         self.shared.spool.lock().await.stat_lag = lag;
     }
 
-    /// Return this status for HEAD regardless of the article's presence.
     pub async fn set_head_reply(&self, code: u16) {
         self.shared.spool.lock().await.head_reply = Some(code);
     }
@@ -400,33 +303,18 @@ impl TestNntpServer {
         self.shared.spool.lock().await.size_carried = on;
     }
 
-    /// Whether `OVER <message-id>` answers `224` with an empty block,
-    /// whatever it holds.
     pub async fn set_over_empty(&self, on: bool) {
         self.shared.spool.lock().await.over_empty = on;
     }
 
-    /// While `Some(d)`, the server reports a size for every article it
-    /// has: a `Bytes:` header at the end of a `HEAD`, and an answer to
-    /// `HDR :bytes <message-id>`. The size is the stored length plus
-    /// `d`, so `Some(0)` is a provider that reports what it stores and
-    /// any other value one whose stored article is not what was posted.
-    /// While `None` (the default) `HEAD` has no such header and `HDR` is
-    /// an unknown command.
     pub async fn set_reported_size(&self, difference: Option<i64>) {
         self.shared.spool.lock().await.reported_size = difference;
     }
 
-    /// The next `n` `BODY` commands answer `430`, and everything after
-    /// them is served: an article that arrives just after it was asked
-    /// for.
     pub async fn late_for_next_bodies(&self, n: usize) {
         self.shared.spool.lock().await.late_bodies = n;
     }
 
-    /// While set, `BODY` answers `430` for posted articles although `STAT`
-    /// answers `223` for them (a provider that still lists an article it
-    /// no longer serves).
     pub async fn set_body_gone(&self, gone: bool) {
         self.shared.spool.lock().await.body_gone = gone;
     }
@@ -437,9 +325,6 @@ impl TestNntpServer {
         self.shared.spool.lock().await.limit_482 = on;
     }
 
-    /// Sets the whole reply line (code and text, no line ending) of a
-    /// login over the per-user connection cap, for a provider's own
-    /// wording of a limit. `None` = the default reply again.
     pub async fn set_limit_reply(&self, line: Option<&str>) {
         self.shared.spool.lock().await.limit_reply = line.map(str::to_string);
     }
@@ -447,18 +332,13 @@ impl TestNntpServer {
 
 impl Drop for TestNntpServer {
     fn drop(&mut self) {
-        // Signal every open session to close, then abort the accept loop
-        // (which owns the listener) so the port refuses new connections.
         // Dropping a JoinHandle alone detaches; abort is required.
         let _ = self.shutdown.send(true);
         self._task.abort();
     }
 }
 
-/// Serve forever on an already-bound listener (used by the standalone binary).
 pub async fn serve(listener: TcpListener, config: ServerConfig) {
-    // The standalone binary serves until killed, so its shutdown signal is
-    // never sent; dropping the receiver also closes sessions (see below).
     let (_shutdown, shutdown_rx) = watch::channel(false);
     let shared = Arc::new(Shared::new(config));
     serve_with_shutdown(listener, shared, shutdown_rx).await;
@@ -494,7 +374,6 @@ async fn handle_connection(
     let mut lines = BufReader::new(reader);
     let mut authed: Option<String> = None;
     let mut pending_user: Option<String> = None;
-    // Guard released on disconnect so caps are per *concurrent* connection.
     let mut held_user: Option<String> = None;
 
     let _ = writer
@@ -507,14 +386,12 @@ async fn handle_connection(
     let mut selected: Option<String> = None;
     loop {
         buf.clear();
-        // Select on the shutdown signal so dropping the server closes this
-        // session instead of leaving it served by a detached task.
         let read = tokio::select! {
             _ = shutdown.changed() => break,
             read = lines.read_line(&mut buf) => read,
         };
         let n = match read {
-            Ok(0) => break, // client closed
+            Ok(0) => break,
             Ok(n) => n,
             Err(_) => break,
         };
@@ -574,7 +451,6 @@ async fn handle_connection(
                         let _ = writer.write_all(b"481 Authentication failed\r\n").await;
                         continue;
                     }
-                    // Enforce per-credential cap.
                     let max = shared
                         .config
                         .users
@@ -701,8 +577,6 @@ async fn handle_connection(
                         continue;
                     }
                 };
-                // Posted spool articles appear in XOVER; hidden IDs are
-                // omitted (simulated loss), like the ARTICLE family.
                 let spool = shared.spool.lock().await;
                 let matches: Vec<Article> = visible_iter(&shared.config, &spool)
                     .filter(|a| {
@@ -726,15 +600,12 @@ async fn handle_connection(
                         "{}\t{}\t{}\t{}\t{}\t\t0\t0\r\n",
                         a.number, a.subject, a.from, a.date, a.message_id
                     );
-                    // Abort mid-list if the server was dropped: an in-flight
-                    // XOVER must not keep serving after shutdown.
                     let write = tokio::select! {
                         _ = shutdown.changed() => None,
                         res = writer.write_all(overview.as_bytes()) => Some(res),
                     };
                     match write {
                         Some(Ok(())) => {}
-                        // Shutdown signalled (None) or client gone: close.
                         _ => break,
                     }
                     if *shutdown.borrow() {
@@ -763,8 +634,6 @@ async fn handle_connection(
                         continue;
                     }
                 }
-                // Fixture corpus first, then the per-instance POST spool;
-                // hidden IDs answer 430 as if missing (propagation gaps).
                 let article = if arg.is_empty() {
                     None
                 } else if arg.starts_with('<') || arg.parse::<u32>().is_err() {
@@ -774,7 +643,6 @@ async fn handle_connection(
                     find_visible_by_number(&shared, n).await
                 };
                 let Some(article) = article else {
-                    // A dropped `STAT` is dropped whatever it asks for.
                     if cmd.as_str() == "STAT" {
                         let mut spool = shared.spool.lock().await;
                         if spool.drop_stats > 0 {
@@ -807,11 +675,8 @@ async fn handle_connection(
                     _ => &article.raw,
                 };
                 let header_line = format!("{code} {} {}\r\n", article.number, article.message_id);
-                // A `HEAD` that reports the size: a `Bytes:` header after
-                // the stored ones, in place of the empty line.
                 let sized_head: Vec<u8>;
                 let mut payload = payload;
-                // Runtime hooks: a lagging STAT and a one-shot mid-body drop.
                 {
                     let mut spool = shared.spool.lock().await;
                     if let (Some(d), "HEAD") = (spool.reported_size, cmd.as_str()) {
@@ -864,7 +729,6 @@ async fn handle_connection(
                         break;
                     }
                 }
-                // Mid-body disconnect: partial write then abrupt close.
                 if let Some(&cut) = shared.config.drop_after_bytes.get(&article.message_id) {
                     let _ = writer.write_all(header_line.as_bytes()).await;
                     let cut = cut.min(payload.len());
@@ -903,7 +767,6 @@ async fn handle_connection(
                 let _ = writer.write_all(b"340 Send article\r\n").await;
                 match read_post_block(&mut lines, &mut shutdown).await {
                     PostBody::Complete(raw) => {
-                        // Runtime hook: accepted, and never stored.
                         {
                             let mut spool = shared.spool.lock().await;
                             if spool.discard_posts > 0 {
@@ -916,7 +779,6 @@ async fn handle_connection(
                         let reply =
                             store_posted(&shared, authed.as_deref().unwrap_or("poster"), &raw)
                                 .await;
-                        // Runtime hook: the article is stored, the reply lost.
                         {
                             let mut spool = shared.spool.lock().await;
                             if spool.drop_posts > 0 {
@@ -941,8 +803,6 @@ async fn handle_connection(
                 if !check_auth(&shared.config, &authed, &mut writer).await {
                     continue;
                 }
-                // Only `HDR :bytes <message-id>`, and only while a test
-                // has switched the reported size on.
                 let reported = shared.spool.lock().await.reported_size;
                 let (field, id) = arg.split_once(' ').unwrap_or((arg.as_str(), ""));
                 let Some(d) = reported.filter(|_| field.eq_ignore_ascii_case(":bytes")) else {
@@ -961,8 +821,6 @@ async fn handle_connection(
                 if !check_auth(&shared.config, &authed, &mut writer).await {
                     continue;
                 }
-                // Only `OVER <message-id>`, and only while a test has
-                // switched the reported size on.
                 let (reported, empty) = {
                     let spool = shared.spool.lock().await;
                     (spool.reported_size, spool.over_empty)
@@ -998,7 +856,6 @@ async fn handle_connection(
         }
     }
 
-    // Release the per-user slot.
     if let Some(user) = held_user {
         let mut active = shared.active.lock().await;
         if let Some(c) = active.get_mut(&user) {
@@ -1034,11 +891,6 @@ fn split_cmd(line: &str) -> (String, String) {
     }
 }
 
-/// Visible articles: fixture corpus plus the per-instance `POST` spool,
-/// minus runtime-hidden IDs. A fixture whose Message-ID has a spool
-/// replacement (hide → re-post repair) is served from the spool copy only,
-/// so `GROUP`/`XOVER` never list one ID twice. The caller holds the spool
-/// lock; the returned iterator borrows both.
 fn visible_iter<'a>(
     config: &'a ServerConfig,
     spool: &'a Spool,
@@ -1068,8 +920,6 @@ async fn find_visible_by_id(shared: &Arc<Shared>, id: &str) -> Option<Article> {
 }
 
 async fn find_visible_by_number(shared: &Arc<Shared>, n: u32) -> Option<Article> {
-    // Resolve through the same visible set as the listings, so a numeric
-    // lookup can never return a shadowed (repaired) fixture or a hidden ID.
     let spool = shared.spool.lock().await;
     let found = visible_iter(&shared.config, &spool)
         .find(|a| a.number == n)
@@ -1077,24 +927,15 @@ async fn find_visible_by_number(shared: &Arc<Shared>, n: u32) -> Option<Article>
     found
 }
 
-/// Outcome of reading a `POST` body (dot-terminated block, RFC 3977 §6.3).
 enum PostBody {
-    /// At least one line received and terminated by `.`.
     Complete(Vec<u8>),
-    /// Immediate `.`: nothing to store.
     Empty,
-    /// Over [`MAX_POST_BYTES`]: drained to the terminator, then rejected.
     TooBig,
-    /// Client went away or the server is shutting down: caller closes.
     Aborted,
 }
 
-/// Hard cap on one posted article; keeps a runaway sender from growing the
-/// in-memory spool without bound. Rejected with `441`.
 const MAX_POST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Read the dot-terminated `POST` block, dot-unstuffing into CRLF bytes.
-///
 /// Byte-oriented (`read_until`): posted bodies (yEnc) are arbitrary bytes and
 /// must never be decoded as UTF-8 mid-transfer — `read_line` would fail
 /// closed on non-UTF-8 payloads and drop the session.
@@ -1117,7 +958,6 @@ async fn read_post_block(
             Ok(_) => {}
             Err(_) => return PostBody::Aborted,
         }
-        // Strip one CRLF/LF terminator.
         if line.ends_with(b"\n") {
             line.pop();
             if line.ends_with(b"\r") {
@@ -1127,8 +967,6 @@ async fn read_post_block(
         if line == b"." {
             break;
         }
-        // Dot-unstuff: a stuffed line starts with ".."; strip one dot from
-        // any dotted line (tolerant of a lone leading dot).
         let start = usize::from(line.first() == Some(&b'.'));
         lines_seen += 1;
         if over_cap {
@@ -1150,9 +988,6 @@ async fn read_post_block(
     }
 }
 
-/// Case-insensitive header lookup with RFC 5322 unfolding: continuation
-/// lines (leading WSP) are joined to the field with a space, so a folded
-/// `Subject` reads whole in `XOVER` just as `HEAD` serves it.
 fn header_field(head: &str, name: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in head.split("\r\n") {
@@ -1175,14 +1010,6 @@ fn header_field(head: &str, name: &str) -> Option<String> {
     found
 }
 
-/// Store a posted article and render the `240`/`435` reply.
-///
-/// - Unknown ID: stored under a fresh article number, `240`.
-/// - Known visible ID (corpus or spool): duplicate, `435`.
-/// - Known hidden ID: the re-post repairs the simulated loss — the bytes
-///   are stored (replacing any same-ID spool copy), the ID is revealed,
-///   and the reply is `240`, so same-ID re-posts converge and
-///   `posted_count` grows once per repaired ID.
 async fn store_posted(shared: &Arc<Shared>, poster: &str, raw: &[u8]) -> String {
     let head_end = find_header_end(raw);
     let head = String::from_utf8_lossy(&raw[..head_end]);
@@ -1198,20 +1025,11 @@ async fn store_posted(shared: &Arc<Shared>, poster: &str, raw: &[u8]) -> String 
         .iter()
         .any(|a| a.message_id == message_id);
     let in_spool = spool.posted.iter().any(|a| a.message_id == message_id);
-    // Duplicates only count when visible: re-posting a hidden ID is the
-    // repair path, not a duplicate. The re-posted bytes are stored (same-ID
-    // re-posts converge: a later identical POST then hits the 435 below)
-    // and the ID is revealed, so `posted_count` grows once per repaired ID.
     if !spool.hidden.contains(&message_id) && (in_corpus || in_spool) {
         return format!("435 Duplicate article {message_id}\r\n");
     }
-    // Same-ID convergence: never keep two spool copies of one ID (a
-    // hide → post → hide → post cycle replaces the earlier bytes).
     spool.posted.retain(|a| a.message_id != message_id);
     spool.hidden.remove(&message_id);
-    // Production renders Newsgroups comma-separated (`a, b`): split on
-    // commas and whitespace and take the first group. (This fake models one
-    // group per article; cross-post fan-out would need a model change.)
     let group = header_field(&head, "newsgroups")
         .as_deref()
         .and_then(|g| {
@@ -1220,8 +1038,6 @@ async fn store_posted(shared: &Arc<Shared>, poster: &str, raw: &[u8]) -> String 
         })
         .map(|s| s.to_string())
         .unwrap_or_else(|| shared.config.group.clone());
-    // A generated ID must also land in the stored headers, or HEAD/ARTICLE
-    // would disagree with the STAT reply that reports it.
     let raw: Vec<u8> = if generated_id && raw[..head_end].ends_with(b"\r\n\r\n") {
         let mut fixed = Vec::with_capacity(raw.len() + message_id.len() + 16);
         fixed.extend_from_slice(&raw[..head_end - 2]);
@@ -1257,9 +1073,6 @@ fn find_header_end(raw: &[u8]) -> usize {
     raw.len()
 }
 
-/// Dot-stuff (byte-oriented): prefix any CRLF-delimited line starting with
-/// `.` with an extra `.`. Never decodes the payload as UTF-8 — yEnc bodies
-/// are arbitrary bytes and `from_utf8_lossy` would corrupt them.
 fn dot_stuff(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
     let mut start = 0usize;
@@ -1295,16 +1108,12 @@ fn find_crlf(data: &[u8]) -> Option<usize> {
     data.windows(2).position(|w| w == b"\r\n")
 }
 
-/// Body write paced at `bytes_per_sec` in small chunks. Returns false
-/// when shutdown was signalled or the write failed.
 async fn write_paced(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     data: &[u8],
     bytes_per_sec: u64,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    // At most 16 KiB, and small enough that writes are no more than
-    // 20 ms apart: a slow rate must not look like a stalled link.
     let chunk = usize::try_from(bytes_per_sec / 50)
         .unwrap_or(usize::MAX)
         .clamp(1, 16 * 1024);
@@ -1337,9 +1146,6 @@ async fn write_paced(
     true
 }
 
-/// Throttled body write that aborts promptly on server shutdown.
-/// Returns true when the full body was written, false when shutdown was
-/// signalled (the caller must then close the session without a terminator).
 async fn write_throttled(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     data: &[u8],
@@ -1350,7 +1156,6 @@ async fn write_throttled(
     let stuffed = dot_stuff(data);
     let mut offset = 0;
     while offset < stuffed.len() {
-        // Fast-path abort before each chunk (covers an already-signalled drop).
         if *shutdown.borrow() {
             return false;
         }
@@ -1362,8 +1167,6 @@ async fn write_throttled(
         if wrote.is_err() {
             return false;
         }
-        // Treat a shutdown that raced the write as an abort too: the chunk
-        // may have been partially flushed, but the session must close now.
         if *shutdown.borrow() {
             return false;
         }
@@ -1381,16 +1184,9 @@ async fn write_throttled(
     true
 }
 
-/// Parsed XOVER range argument (RFC 3977 §8.3). Accepted forms: `n`,
-/// `n-`, `n-m` (first token only).
 enum XoverRange {
-    /// No argument: legacy list-all for callers that pass no range.
     All,
-    /// A parsed range. May match nothing — including a reversed range —
-    /// which the caller reports as 423.
     Span(u32, u32),
-    /// Non-empty but unparseable: the caller reports 501 instead of
-    /// treating it as list-all.
     Invalid,
 }
 
@@ -1406,7 +1202,6 @@ fn parse_xover_arg(arg: &str) -> XoverRange {
             return XoverRange::Invalid;
         }
         if start_s.is_empty() {
-            // "-m": articles 1..=m.
             return end_s
                 .parse()
                 .map(|end| XoverRange::Span(1, end))
@@ -1416,7 +1211,6 @@ fn parse_xover_arg(arg: &str) -> XoverRange {
             return XoverRange::Invalid;
         };
         if end_s.is_empty() {
-            // "n-": n..=MAX.
             return XoverRange::Span(start, u32::MAX);
         }
         return end_s
@@ -1430,7 +1224,6 @@ fn parse_xover_arg(arg: &str) -> XoverRange {
         .unwrap_or(XoverRange::Invalid)
 }
 
-/// Whether `number` falls inside a parsed XOVER range.
 fn xover_range_matches(range: &XoverRange, number: u32) -> bool {
     match range {
         XoverRange::All => true,

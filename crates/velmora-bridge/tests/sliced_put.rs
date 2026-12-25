@@ -1,6 +1,3 @@
-//! PutObject above one extent: the body is stored in slices, read back
-//! as one object, and nothing of a refused body is left after a sweep.
-
 mod intent_support;
 mod service_support;
 
@@ -10,18 +7,12 @@ use velmora_bridge::*;
 
 const SLICE_8M: usize = 8 * MIB;
 
-/// Production limits: one extent up to 16 MiB, slices of 8 MiB, bodies
-/// up to 99 MiB.
 fn big_rig() -> Rig {
     let mut cfg = config(Vec::new());
     cfg.max_put_bytes = 99 * MIB as u64;
     cfg.intent_sweep = true;
     rig_with_selected(NoNntp, cfg)
 }
-
-// ---------------------------------------------------------------------------
-// Round trips at the sizes that matter, in every body mode
-// ---------------------------------------------------------------------------
 
 async fn round_trips(mode: Mode) {
     for (seed, len) in [(1, 16 * MIB + 1), (2, 95 * MIB), (3, 99 * MIB)] {
@@ -33,8 +24,6 @@ async fn round_trips(mode: Mode) {
         let r = rig.send(mode_req(&rig, &signer, "big", &body, mode)).await;
         assert_eq!(r.status, 200, "{mode:?} {len}: {}", r.text());
         assert_eq!(r.header("etag"), Some(etag.as_str()), "{mode:?} {len}");
-        // Two slices are charged for the whole request, whatever the
-        // length of the body.
         assert_eq!(rig.bridge.budget.peak(), 2 * SLICE_8M as u64);
         assert_eq!(rig.bridge.budget.in_use(), 0);
 
@@ -50,7 +39,6 @@ async fn round_trips(mode: Mode) {
         assert!(intents(&rig).is_empty(), "the publish took its intents");
         assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
         assert_eq!(records(&rig), [generation.id.as_str().to_string()]);
-        // One posting job per slice, and every row marked as sent.
         assert_eq!(rig.bridge.jobs.inner.take().len(), extents.len());
         assert_eq!(
             rig.count("outbox WHERE sent_at = next_at"),
@@ -70,9 +58,6 @@ async fn round_trips(mode: Mode) {
     }
 }
 
-/// A queue that refuses the posting jobs of a sliced body: the PUT is
-/// acknowledged all the same, and no row keeps a mark, so the next
-/// dispatcher run sends every job.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_send_leaves_every_slice_unmarked() {
     let rig = big_rig();
@@ -126,7 +111,6 @@ async fn the_limit_is_99_mib_and_16_mib_is_still_one_extent() {
     let rig = big_rig();
     let (bucket, signer) = rig.standard(BUCKET).await;
 
-    // One byte above the limit is refused from the headers alone.
     for mode in MODES {
         let req = declared_req(&rig, &signer, "over", 99 * MIB as u64 + 1, mode);
         let (r, polled) = rig.send_watched(req).await;
@@ -136,8 +120,6 @@ async fn the_limit_is_99_mib_and_16_mib_is_still_one_extent() {
     assert_eq!(rig.count("write_intents"), 0);
     assert!(blobs(&rig).is_empty() && records(&rig).is_empty());
 
-    // A body of exactly one extent takes the path it always took: no
-    // statement of the request names `write_intents`.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("write_intents", 0));
     let body = pattern(4, 16 * MIB);
     rig.put(&signer, BUCKET, "one", &body).await.expect(200);
@@ -150,16 +132,10 @@ async fn the_limit_is_99_mib_and_16_mib_is_still_one_extent() {
     assert!(get(&rig, &signer, "one").await.expect(200).body == body);
 }
 
-// ---------------------------------------------------------------------------
-// The same path with small limits
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn every_mode_and_every_cut_reads_back() {
     let rig = small_rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
-    // One byte above an extent, a whole number of slices, one byte
-    // either side of it, and the limit.
     let lens = [EXTENT + 1, 3 * SLICE - 1, 3 * SLICE, 3 * SLICE + 1, MAX_PUT];
     let mut seed = 0;
     for mode in MODES {
@@ -175,7 +151,6 @@ async fn every_mode_and_every_cut_reads_back() {
             assert!(extents.iter().all(|e| e.plain_size <= SLICE as u64));
             let got = get(&rig, &signer, &key).await;
             assert_eq!(got.expect(200).body, body, "{key}");
-            // A ranged read over a slice border.
             let range = format!("bytes={}-{}", SLICE - 3, SLICE + 2);
             let part = rig
                 .call(
@@ -192,7 +167,6 @@ async fn every_mode_and_every_cut_reads_back() {
     }
     assert!(intents(&rig).is_empty());
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
-    // A trailer checksum is stored and answered like that of any object.
     let key = format!("{:?}/{MAX_PUT}", Mode::UnsignedTrailer);
     let head = rig
         .call(
@@ -206,7 +180,6 @@ async fn every_mode_and_every_cut_reads_back() {
         .await;
     assert!(head.expect(200).header(CRC32C).is_some());
 
-    // The limit holds at these sizes as well.
     for mode in MODES {
         let req = declared_req(&rig, &signer, "over", MAX_PUT as u64 + 1, mode);
         rig.send(req).await.expect_error(400, "EntityTooLarge");
@@ -226,7 +199,6 @@ async fn a_body_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
     for case in 0..count {
         let rig = small_rig_selected();
         let (bucket, signer) = rig.standard(BUCKET).await;
-        // An object under the key, which the refused body must not harm.
         let old = pattern(9, 100);
         rig.put(&signer, BUCKET, "k", &old).await.expect(200);
         let old_id = rig.live(&bucket, "k").await.unwrap().0.id;
@@ -242,12 +214,9 @@ async fn a_body_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
             r.text()
         );
 
-        // No catalogue row and no recovery record of the refused write.
         assert_eq!(rig.count("generations"), 1, "{what}");
         assert_eq!(rig.count("extents"), 1, "{what}");
         assert_eq!(records(&rig), [old_id.as_str().to_string()], "{what}");
-        // Its slices are in the safety bucket, every one with a row, and
-        // the request has given them up.
         let left = orphans(&rig);
         assert!(left.len() >= 9, "{what}: {} slices stored", left.len());
         let rows = intents(&rig);
@@ -268,7 +237,6 @@ async fn a_body_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
             "{what}: {s}"
         );
 
-        // One sweep, without waiting for the grace period.
         assert_eq!(sweep_tick(&rig).await, 1, "{what}");
         assert!(orphans(&rig).is_empty(), "{what}");
         assert!(intents(&rig).is_empty(), "{what}");
@@ -285,19 +253,13 @@ async fn a_body_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Memory: the charge of a sliced body
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn three_large_bodies_fill_the_budget_and_a_fourth_is_refused() {
-    // The production ratio: the budget is six slices (48 MiB at 8 MiB).
     let budget = ingress::ByteBudget::new(6 * SLICE as u64);
     let rig = rig_with_budget_selected(NoNntp, small_config(), budget);
     let (_, signer) = rig.standard(BUCKET).await;
     let body = pattern(1, MAX_PUT);
 
-    // The call at which the first slice is stored.
     let mut first_put = 0;
     loop {
         let ran = run_until(
@@ -309,7 +271,6 @@ async fn three_large_bodies_fill_the_budget_and_a_fourth_is_refused() {
         .await;
         assert!(matches!(ran, Ran::Stalled(_)), "no slice was stored");
         if !intents(&rig).is_empty() && blobs(&rig).is_empty() && rig.bridge.budget.in_use() > 0 {
-            // Stalled at the put of the first slice.
             break;
         }
         first_put += 1;
@@ -330,13 +291,11 @@ async fn three_large_bodies_fill_the_budget_and_a_fourth_is_refused() {
         }
     }
     assert_eq!(rig.bridge.budget.in_use(), 6 * SLICE as u64);
-    // No room, and no sleeper to wait with: refused before its body is read.
     let (r, polled) = rig
         .send_watched(mode_req(&rig, &signer, "d", &body, Mode::Literal))
         .await;
     r.expect_error(503, "SlowDown");
     assert!(!polled);
-    // A body of one extent charges twice its length: refused as well.
     rig.put(&signer, BUCKET, "small", &pattern(2, SLICE))
         .await
         .expect_error(503, "SlowDown");
@@ -352,20 +311,14 @@ async fn three_large_bodies_fill_the_budget_and_a_fourth_is_refused() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tenancy
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "current_thread")]
 async fn intent_rows_hold_the_default_tenant_and_no_extent_is_shared() {
     let rig = small_rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // The same body twice: nothing is adopted from the first write.
     let body = pattern(1, 5 * SLICE);
 
     let mut seen: Vec<Vec<Intent>> = Vec::new();
     for key in ["a", "b"] {
-        // Stop each request once its rows exist, and look at them.
         let mut skip = 0;
         let fut = loop {
             let req = mode_req(&rig, &signer, key, &body, Mode::Literal);

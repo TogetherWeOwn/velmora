@@ -1,4 +1,3 @@
-//! Optional end-to-end client test over loopback; needs aws-cli and curl.
 use super::{
     cors_rig, secret, through_front, Req, Rig, AKID, BUCKET, HOST, OBJECT, ORIGIN, REGION,
 };
@@ -104,8 +103,6 @@ fn clients(endpoint: &str, key: &str) {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("NoSuchCORSConfiguration"));
 }
 
-// The service support `Req` is the only adapter here: the request target,
-// headers and body are the bytes sent by the real clients to loopback.
 async fn serve(rig: &Rig, mut stream: TcpStream) {
     let mut raw = Vec::new();
     let mut scratch = [0; 4096];

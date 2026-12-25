@@ -1,3 +1,42 @@
-#!/bin/sh
-set -eu
-exec python3 -I .github/scripts/potato.py "$@"
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+refs=$(cat)
+tips=()
+while read -r _ commit _ old; do
+  [[ $old =~ [1-9a-f] ]] && tips+=("^$old")
+  [[ $commit =~ [1-9a-f] ]] || continue
+  tips+=("$commit")
+  if ! base=$(git merge-base origin/main "$commit"); then
+    echo "pre-push: no common commit with origin/main, so comment length is left to CI" >&2
+    continue
+  fi
+  if ! command -v node >/dev/null; then
+    echo "pre-push: Node is not installed, so comment length cannot be checked. Install Node 24 and push again" >&2
+    exit 1
+  fi
+  if ! node .github/scripts/check-comment-length.cjs "$base" "$commit"; then
+    echo "pre-push: if you did not change that file, run 'git fetch origin' and push again" >&2
+    exit 1
+  fi
+done <<<"$refs"
+
+# Run Git LFS only if this file is the hook that Git itself started. A hook that calls this file
+# must run `git lfs pre-push` on its own, or LFS content is not uploaded.
+[[ $(git rev-parse --git-path hooks/pre-push) -ef .githooks/pre-push ]] || exit 0
+if command -v git-lfs >/dev/null; then
+  git lfs pre-push "$@" <<<"$refs"
+elif ((${#tips[@]})); then
+  # Only the old tips that Git passes in come from the push destination. Tracking refs can describe
+  # another URL. Everything that these old tips do not contain is searched.
+  small=$(git rev-list --objects --no-object-names --filter-provided-objects --ignore-missing \
+    --filter=combine:object:type=blob+blob:limit=1024 "${tips[@]}")
+  [[ -n $small ]] || exit 0
+  read -r -d '' -a blobs <<<"$small" || true
+  status=0
+  git grep -qE '^oid sha256:[0-9a-f]{64}$' "${blobs[@]}" || status=$?
+  if ((status != 1)); then
+    echo "pre-push: cannot rule out Git LFS files in the pushed history. Install git-lfs and push again" >&2
+    exit 1
+  fi
+fi

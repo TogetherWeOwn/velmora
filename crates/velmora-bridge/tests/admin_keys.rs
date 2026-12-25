@@ -1,11 +1,3 @@
-//! `GET /_admin/keys` and `DELETE /_admin/keys/<id>`: revocation takes
-//! effect on the next request (header-signed and presigned), leaves other
-//! keys alone, never shows a secret, and outlives a catalogue restore.
-//!
-//! `POST /_admin/keys/<id>/grants`: grants a key on one more bucket, as
-//! an upsert that never narrows, only while the key and the bucket both
-//! exist.
-
 mod service_support;
 
 use serde_json::{json, Value};
@@ -46,7 +38,6 @@ async fn admin<N: NntpConnector + 'static>(
         .await
 }
 
-/// Mints a key through the API; returns its signer.
 async fn mint<N: NntpConnector + 'static>(rig: &Rig<N>, buckets: &[&str], perm: &str) -> Signer {
     let r = admin(
         rig,
@@ -71,7 +62,6 @@ async fn list<N: NntpConnector + 'static>(rig: &Rig<N>, query: &str) -> Resp {
     admin(rig, Method::Get, &format!("/_admin/keys{query}"), None).await
 }
 
-/// No response may carry a secret or the name of a secret column.
 fn assert_no_secret(resp: &Resp, secrets: &[&str]) {
     let text = resp.text();
     for s in secrets {
@@ -95,7 +85,6 @@ async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
 
     let put = rig.put(&doomed, BUCKET, "a.bin", b"payload").await;
     assert_eq!(put.status, 200, "{}", put.text());
-    // Both credentials work before the revocation.
     let get = rig.call(&doomed, Method::Get, &obj, &[], &[], b"").await;
     assert_eq!(get.status, 200);
     let url = presign(&doomed, rig.now(), &obj);
@@ -111,11 +100,9 @@ async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
     assert!(r.body.is_empty());
     assert_no_secret(&r, &secrets);
 
-    // The row (with its wrapped secret) and its grant are gone.
     assert_eq!(rig.count("access_keys"), 1);
     assert_eq!(rig.count("grants"), 1);
 
-    // Header-signed: every kind of request, the bucket listing included.
     for (method, target) in [
         (Method::Get, obj.as_str()),
         (Method::Head, obj.as_str()),
@@ -133,7 +120,6 @@ async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
     }
     let r = rig.put(&doomed, BUCKET, "b.bin", b"late").await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
-    // The multipart routes look the key up on their own path.
     let r = rig
         .call(
             &doomed,
@@ -147,7 +133,6 @@ async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     assert_eq!(rig.count("uploads"), 0);
 
-    // The presigned URL made before the revocation, sent again.
     let r = rig
         .send(Req {
             method: Method::Get,
@@ -158,25 +143,21 @@ async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
         .await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     assert_no_secret(&r, &secrets);
-    // And one presigned after it.
     let r = rig.send(presign(&doomed, rig.now(), &obj)).await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
 
-    // The other key is untouched.
     let r = rig.call(&kept, Method::Get, &obj, &[], &[], b"").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.body, b"payload");
     let r = rig.send(presign(&kept, rig.now(), &obj)).await;
     assert_eq!(r.status, 200);
 
-    // Idempotent: the second call finds no key.
     let r = revoke(&rig, &doomed.akid).await;
     assert_eq!(r.status, 404);
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(v["error"], "NoSuchAccessKey");
     assert_no_secret(&r, &secrets);
 
-    // The recovery record exists, opens, and holds no secret.
     let rec = read_key_revocation(&rig.bridge.safety, &rig.bridge.kek, &doomed.akid)
         .await
         .unwrap()
@@ -221,7 +202,6 @@ async fn unknown_or_malformed_ids_are_404_and_change_nothing() {
     }
     let r = admin(&rig, Method::Delete, "/_admin/keys/", None).await;
     assert_eq!(r.status, 404);
-    // Nothing was written and the key still works.
     assert!(rig
         .bridge
         .safety
@@ -243,7 +223,6 @@ async fn a_failed_record_write_leaves_the_key_and_a_retry_revokes_it() {
     let r = revoke(&rig, &key.akid).await;
     assert_eq!(r.status, 500);
     assert_no_secret(&r, &[&key.secret]);
-    // No record, so the key was not deleted either.
     assert_eq!(rig.count("access_keys"), 1);
     assert_eq!(rig.put(&key, BUCKET, "k", b"x").await.status, 200);
 
@@ -286,7 +265,6 @@ async fn list_shows_ids_grants_and_times_never_secrets() {
         find(&b.akid)["grants"],
         json!([{ "bucket": "bkt-other", "perm": "ro" }])
     );
-    // Only the documented fields.
     for k in keys {
         let mut fields: Vec<&String> = k.as_object().unwrap().keys().collect();
         fields.sort();
@@ -296,7 +274,6 @@ async fn list_shows_ids_grants_and_times_never_secrets() {
         );
     }
 
-    // `after` pages by id.
     let first = keys[0]["access_key_id"].as_str().unwrap().to_string();
     let r = list(&rig, &format!("?after={first}")).await;
     let v: Value = serde_json::from_slice(&r.body).unwrap();
@@ -306,7 +283,6 @@ async fn list_shows_ids_grants_and_times_never_secrets() {
         assert_eq!(list(&rig, bad).await.status, 400, "{bad}");
     }
 
-    // A revoked key is no longer listed.
     assert_eq!(revoke(&rig, &a.akid).await.status, 204);
     let v: Value = serde_json::from_slice(&list(&rig, "").await.body).unwrap();
     assert_eq!(v["keys"].as_array().unwrap().len(), 1);
@@ -356,7 +332,6 @@ async fn only_the_admin_bearer_reaches_the_key_routes() {
             assert_eq!(r.status, 403, "{method:?} {target}");
             assert_no_secret(&r, &[&key.secret]);
         }
-        // An S3 signature, even of a valid key, is not the admin bearer.
         let r = rig.call(&key, method.clone(), target, &[], &[], b"").await;
         assert!(
             matches!(r.status, 401 | 403),
@@ -365,7 +340,6 @@ async fn only_the_admin_bearer_reaches_the_key_routes() {
         );
         assert_no_secret(&r, &[&key.secret]);
     }
-    // Nothing was revoked.
     assert_eq!(rig.count("access_keys"), 1);
     assert_eq!(rig.put(&key, BUCKET, "k", b"x").await.status, 200);
 }
@@ -394,25 +368,18 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     rig.grant(&kept.akid, &bucket, Perm::Ro).await;
     let probe = format!("/{BUCKET}");
 
-    // Revocation is accepted under maintenance.
     assert_eq!(revoke(&rig, &doomed.akid).await.status, 204);
     let r = rig.call(&doomed, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
 
-    // A catalogue export made before the revocation is loaded: the row
-    // and its grant are back.
     rig.key(&doomed.akid, &doomed.secret, KeyStatus::Active)
         .await;
     rig.grant(&doomed.akid, &bucket, Perm::Rw).await;
     assert_eq!(rig.count("access_keys"), 2);
-    // Under maintenance its revocation record refuses it all the same,
-    // signed or presigned, before any replay step ran.
     let r = rig.call(&doomed, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     let r = rig.send(presign(&doomed, rig.now(), &probe)).await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
-    // The record is checked before the bucket is read: a bucket row that
-    // does not decode does not turn the refusal into an error.
     let kek = |version: i64| {
         let sql = &rig.bridge.catalog.sql.inner;
         async move {
@@ -428,9 +395,6 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     let r = rig.call(&doomed, Method::Get, &probe, &[], &[], b"").await;
     assert_eq!((r.status, r.code().as_str()), (403, "InvalidAccessKeyId"));
     kek(i64::from(bucket.kek_version)).await;
-    // Under maintenance the key is read alone and only that row
-    // authenticates: the joined read of key, bucket and grant never runs,
-    // for a key that is there or one that is not.
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("LEFT JOIN access_keys k", 0));
     let unknown = Signer {
         akid: "AKVLUNKNOWN000000001".into(),
@@ -443,7 +407,6 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     assert_eq!(r.status, 200, "a key without a record still reads");
     rig.bridge.catalog.sql.fail_matching.borrow_mut().take();
 
-    // The first replay step deletes it before it replays anything.
     let r = admin(
         &rig,
         Method::Post,
@@ -460,10 +423,6 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     assert_eq!(r.status, 200);
 }
 
-// ---------------------------------------------------------------------------
-// POST /_admin/keys/<id>/grants
-// ---------------------------------------------------------------------------
-
 async fn grant_req<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str, body: Value) -> Resp {
     admin(
         rig,
@@ -474,8 +433,6 @@ async fn grant_req<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str, body: V
     .await
 }
 
-/// The grants `GET /_admin/keys` lists for `akid`; `None` if the key is
-/// not listed.
 async fn listed_grants<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str) -> Option<Value> {
     let v: Value = serde_json::from_slice(&list(rig, "").await.body).unwrap();
     v["keys"]
@@ -492,7 +449,6 @@ async fn a_grant_opens_another_bucket_to_the_key() {
     rig.bucket(BUCKET, true).await;
     rig.bucket("bkt-second", true).await;
     let key = mint(&rig, &[BUCKET], "rw").await;
-    // Before the grant the key cannot write there.
     assert_eq!(rig.put(&key, "bkt-second", "k", b"x").await.status, 404);
 
     let r = grant_req(
@@ -581,10 +537,8 @@ async fn grant_requests_that_name_nothing_or_are_malformed_change_nothing() {
         v["error"].as_str().unwrap().to_string()
     };
 
-    // A well-formed id that names no key.
     let r = grant_req(&rig, "AKVLNOSUCHKEY0000000", ok_body.clone()).await;
     assert_eq!((r.status, code(&r).as_str()), (404, "NoSuchAccessKey"));
-    // Ids that could not have been minted.
     for id in ["akvl-not-an-id", "AKVL%2F..%2Fx", "..", "AKVL/extra", ""] {
         let r = grant_req(&rig, id, ok_body.clone()).await;
         assert_eq!(r.status, 404, "{id:?}: {}", r.text());
@@ -593,7 +547,6 @@ async fn grant_requests_that_name_nothing_or_are_malformed_change_nothing() {
     let r = grant_req(&rig, &long, ok_body.clone()).await;
     assert_eq!(r.status, 404);
 
-    // No such bucket.
     let r = grant_req(
         &rig,
         &key.akid,
@@ -601,7 +554,6 @@ async fn grant_requests_that_name_nothing_or_are_malformed_change_nothing() {
     )
     .await;
     assert_eq!((r.status, code(&r).as_str()), (404, "NoSuchBucket"));
-    // Bad perm, unknown field, missing field, not JSON.
     for body in [
         json!({ "bucket": BUCKET, "perm": "admin" }),
         json!({ "bucket": BUCKET, "perm": "RW" }),
@@ -646,7 +598,6 @@ async fn only_the_admin_bearer_grants() {
             .await;
         assert_eq!(r.status, 403);
     }
-    // The key's own S3 signature is not the admin bearer either.
     let bytes = body.to_string().into_bytes();
     let r = rig
         .call(&key, Method::Post, &target, &[], &[], &bytes)
@@ -676,7 +627,6 @@ async fn other_methods_on_grants_are_405_and_revoke_nothing() {
         .unwrap()
         .is_empty());
     assert_eq!(rig.put(&key, BUCKET, "k", b"x").await.status, 200);
-    // Revocation itself is unchanged.
     assert_eq!(revoke(&rig, &key.akid).await.status, 204);
 }
 
@@ -699,7 +649,6 @@ async fn a_revoked_key_cannot_be_granted() {
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(v["error"], "NoSuchAccessKey");
     assert!(listed_grants(&rig, &key.akid).await.is_none());
-    // Only the other key's grant is left.
     assert_eq!(rig.count("grants"), 1);
     assert_eq!(
         listed_grants(&rig, &other.akid).await.unwrap(),
@@ -730,15 +679,11 @@ async fn no_grant_is_accepted_under_maintenance() {
     )
     .await;
     assert_eq!(r.status, 503, "{}", r.text());
-    // Checked before the id: a malformed one is refused the same way.
     let r = grant_req(&rig, "..", json!({ "bucket": second.name, "perm": "rw" })).await;
     assert_eq!(r.status, 503);
     assert_eq!(rig.count("grants"), 1);
 }
 
-/// The catalogue write is guarded by the key and the bucket rows: a
-/// grant that lands after a revocation or a bucket deletion writes
-/// nothing, so it cannot outlive either.
 #[tokio::test(flavor = "current_thread")]
 async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     let rig = rig_selected();
@@ -754,7 +699,6 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     rig.grant(&key.akid, &bucket, Perm::Rw).await;
     let catalog = &rig.bridge.catalog;
 
-    // Applied while both rows exist, and an upsert on repeat.
     assert_eq!(
         catalog
             .put_grant_if_present(&key.akid, &second.id, Perm::Ro)
@@ -773,7 +717,6 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
         catalog.grant(&key.akid, &second.id).await.unwrap(),
         Some(Perm::Rw)
     );
-    // Never narrowed: rw stays rw, and the outcome says why.
     assert_eq!(
         catalog
             .put_grant_if_present(&key.akid, &second.id, Perm::Ro)
@@ -787,7 +730,6 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     );
     assert_eq!(rig.count("grants"), 2);
 
-    // The bucket goes (with its grants): a late grant on it is refused.
     assert_eq!(
         catalog.delete_bucket(&second).await.unwrap(),
         Guard::Applied(())
@@ -801,7 +743,6 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
         GrantPut::Lost
     );
     assert_eq!(rig.count("grants"), 1);
-    // Through the route: the bucket name is unknown now.
     let r = grant_req(
         &rig,
         &key.akid,
@@ -810,7 +751,6 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     .await;
     assert_eq!(r.status, 404);
 
-    // The key goes (with its grants): a late grant for it is refused.
     assert_eq!(
         catalog
             .delete_access_keys(std::slice::from_ref(&key.akid), UnixMs(1))
@@ -834,7 +774,6 @@ async fn a_grant_is_never_narrowed() {
     let rig = rig_selected();
     rig.bucket(BUCKET, true).await;
     let key = mint(&rig, &[BUCKET], "rw").await;
-    // Repeating rw is fine.
     let r = grant_req(&rig, &key.akid, json!({ "bucket": BUCKET, "perm": "rw" })).await;
     assert_eq!(r.status, 200, "{}", r.text());
 
@@ -845,7 +784,6 @@ async fn a_grant_is_never_narrowed() {
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(v["error"], "GrantNarrowingRefused");
 
-    // Nothing changed: the key still writes.
     assert_eq!(rig.put(&key, BUCKET, "k", b"x").await.status, 200);
     assert_eq!(
         listed_grants(&rig, &key.akid).await.unwrap(),
@@ -910,10 +848,6 @@ async fn every_admin_answer_is_no_store() {
     }
 }
 
-/// The Worker's own path: `ingress::front` runs the precheck (which
-/// refuses a missing or wrong bearer itself) and then the bridge. Every
-/// admin answer of either carries `no-store`; an S3 refusal does not
-/// get one added.
 #[tokio::test(flavor = "current_thread")]
 async fn admin_refusals_of_the_precheck_are_no_store() {
     let rig = rig_selected();
@@ -950,7 +884,6 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
             403,
         ),
         (Method::Get, "/_admin", None, true, 401),
-        // Plain http is refused before the bearer is looked at.
         (
             Method::Get,
             "/_admin/status",
@@ -958,7 +891,6 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
             false,
             403,
         ),
-        // And the bridge's own answers keep theirs.
         (
             Method::Get,
             "/_admin/status",
@@ -994,7 +926,6 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
             .count();
         assert_eq!(n, 1, "one cache-control header");
     }
-    // An S3 request refused by the precheck is not an admin answer.
     let r = through_front(
         admin_req(Method::Get, &format!("/{BUCKET}"), None, None),
         true,
@@ -1003,7 +934,6 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
     assert_eq!(r.status, 403);
     assert_eq!(r.header("cache-control"), None);
 
-    // The URL form the Worker sees before it parses the request.
     for (url, admin) in [
         ("https://h/_admin", true),
         ("https://h/_admin/keys?after=x", true),
@@ -1011,12 +941,10 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
         ("https://h/_adminx", false),
         ("https://h/bkt/_admin/k", false),
         ("https://h/", false),
-        // Unreadable: treated as admin, so the refusal is not cached.
         ("not a url", true),
     ] {
         assert_eq!(ingress::is_admin_url(url), admin, "{url}");
     }
-    // The host a URL was sent to, as a Host header has it.
     for (url, host) in [
         ("https://h/_admin", Some("h")),
         (
@@ -1031,8 +959,6 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
     }
 }
 
-/// `kind: app_password` mints an `APVL` key pair that the S3 entry point
-/// refuses; a bad kind is refused before anything is written.
 #[tokio::test]
 async fn app_passwords_are_minted_with_their_own_prefix() {
     let rig = rig_selected();
@@ -1080,8 +1006,6 @@ async fn app_passwords_are_minted_with_their_own_prefix() {
     assert!(kinds.contains(&(s3.akid.clone(), "s3".into())));
 
     let keys_before = rig.count("access_keys");
-    // An explicit null or a non-string is no kind either: never a default
-    // S3 key.
     for bad in [
         json!("internal"),
         json!("S3"),

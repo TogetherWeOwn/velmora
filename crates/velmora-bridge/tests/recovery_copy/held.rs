@@ -81,9 +81,6 @@ async fn held_generation_is_retried_next_pass_after_leaving_the_fresh_window() {
     assert!(!held_map(&w).await.contains_key(&held_key));
 }
 
-/// A held generation whose plan is not written is not read again, nor
-/// is its plan looked for here, while the plan is not over there. Its
-/// hint sends the plan, and the next pass sends the generation after it.
 #[tokio::test(flavor = "current_thread")]
 async fn held_generation_waits_over_there_without_reading_the_safety_bucket() {
     let w = World::with_parallel_fresh(true);
@@ -147,12 +144,9 @@ async fn destination_change_rechecks_held_prefix_before_publishing() {
         pass(&w, now).await;
         assert!(w.e2.get(first).is_some() && w.e2.get(&key).is_none());
         let mut previous = held_map(&w).await;
-        // One plan is over there, and it waits for the second.
         assert_eq!(previous.get(&format!("w:{key}\n{second}")), Some(&1));
         assert!(previous.contains_key(&held(&key).0));
 
-        // Simulate a new empty destination with progress saved at a different
-        // destination (or by a binary that never tagged its progress).
         previous.retain(|entry, _| !entry.starts_with("d:"));
         if other_tag {
             previous.insert("d:0000000000000000".into(), 0);
@@ -181,7 +175,7 @@ async fn destination_cursor_prefix_is_trusted_only_at_its_destination_in_strict_
         (true, None, false),
         (true, Some(false), false),
         (true, Some(true), true),
-        (false, Some(false), true), // The legacy path ignores the optional field.
+        (false, Some(false), true),
     ] {
         let w = World::with_parallel_fresh(parallel);
         let key = generation(600_000, "_queued");
@@ -194,7 +188,6 @@ async fn destination_cursor_prefix_is_trusted_only_at_its_destination_in_strict_
         }
         let now = UnixMs(NOW);
         rest(&w, now).await;
-        // Matching queue progress must work even when rc/sweep is unreadable.
         w.raw(SWEEP_KEY, b"{}".to_vec()).await;
         let copier = Copier {
             safety: &NoRead(&w.safety, SWEEP_KEY, false),
@@ -253,6 +246,44 @@ async fn held_expiry_drops_a_key_only_after_requesting_the_walk() {
             pass(&w, next).await;
             assert_eq!(time_at(&w, WANT_KEY).await, Some(next.0.to_string()));
             assert!(!held_map(&w).await.contains_key(&held_key));
+        }
+    }
+}
+
+/// No pass can tell that an unrelated plan was replaced, or written late, when
+/// its hint is lost: only the walk finds it. So a hold that expires has to bring
+/// the walk even when its own plans are all written.
+#[tokio::test(flavor = "current_thread")]
+async fn every_expired_hold_brings_the_walk_for_plans_whose_hints_were_lost() {
+    for own_plan_written in [true, false] {
+        for replaced in [true, false] {
+            let w = World::with_parallel_fresh(true);
+            let key = generation(SIX_HOURS, "_expired");
+            w.generation(&key, &["x_own"]).await;
+            if own_plan_written {
+                w.record("m/art/x_own", b"plan").await;
+            }
+            save_held(&w, [held(&key)]).await;
+            let (other, plan) = (generation(5 * SIX_HOURS, "_other"), "m/art/x_other");
+            let copied = w.generation(&other, &["x_other"]).await;
+            w.e2.set(&other, &copied);
+            if replaced {
+                let first = w.record(plan, b"first plan").await;
+                w.e2.set(plan, &first);
+            }
+            let written = w.record(plan, b"plan from a lost hint").await;
+            rest(&w, UnixMs(NOW)).await;
+
+            for i in 0..=WALK_SOON_MS / PASS_INTERVAL_MS {
+                let at = UnixMs(NOW + i * PASS_INTERVAL_MS);
+                w.clock.set(at);
+                pass(&w, at).await;
+            }
+            assert_eq!(
+                w.e2.get(plan),
+                Some(written),
+                "own plan written: {own_plan_written}, other plan replaced: {replaced}"
+            );
         }
     }
 }
@@ -390,7 +421,6 @@ async fn oversized_held_head_resumes_without_repeating_its_slice_on_redelivery()
     );
 }
 
-/// A listing includes metadata without issuing a GET for each object, as R2 does.
 struct ListedSource<'a>(&'a MemBlobStore);
 
 impl BlobStore for ListedSource<'_> {
@@ -443,7 +473,6 @@ async fn held_slice_rotates_with_an_oversized_head_and_leaves_room_for_fresh_wor
         w.e2.set(&key, &bytes);
     }
     for key in keys.iter().filter(|key| *key != oversized) {
-        // Cost one generation read each, but remain on the ring for retry.
         w.record(key, b"not a generation manifest").await;
     }
     save_held(&w, keys.iter().map(|key| held(key))).await;
@@ -480,8 +509,6 @@ async fn held_slice_rotates_with_an_oversized_head_and_leaves_room_for_fresh_wor
     assert!(keys.iter().all(|key| w.safety.gets_under(key) > 0));
 }
 
-/// In the opt-in sweep a held record keeps its wait beside its hold: more
-/// held records than half the bound all keep both.
 #[tokio::test(flavor = "current_thread")]
 async fn every_held_record_keeps_its_wait_beside_its_hold() {
     let w = World::with_parallel_fresh(true);
@@ -495,7 +522,6 @@ async fn every_held_record_keeps_its_wait_beside_its_hold() {
     let count = |prefix: &str| map.keys().filter(|k| k.starts_with(prefix)).count();
     assert_eq!((count("h:"), count("w:")), (many, many));
 
-    // Read again by the next pass, the marker keeps them all.
     w.clock.advance_ms(PASS_INTERVAL_MS);
     let reads = Reads(&w.safety, RefCell::default());
     reads.pass(&w).await;
@@ -505,8 +531,6 @@ async fn every_held_record_keeps_its_wait_beside_its_hold() {
     assert_eq!((count("h:"), count("w:")), (many, many));
 }
 
-/// A marker with many waits for one record keeps only its first: they do
-/// not ride on its hold's slot past the bound.
 #[tokio::test(flavor = "current_thread")]
 async fn only_one_wait_of_a_record_is_believed() {
     let w = World::with_parallel_fresh(true);

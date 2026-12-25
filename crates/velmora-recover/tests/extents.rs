@@ -101,6 +101,37 @@ async fn verifies_empty_extent() {
 }
 
 #[tokio::test]
+async fn parity_of_other_bytes_rebuilds_a_missing_article_not_ciphertext() {
+    use velmora_recover::extent::{ExtentError, Parity};
+    let (bdk, mut extent, cipher) = setup(b"authenticated plaintext");
+    let mut other = cipher.clone();
+    other[0] ^= 1;
+    let parity = velmora::rs::encode(&[&other], &[0]).unwrap().pop().unwrap();
+    extent.parity = Some(Parity {
+        k: 1,
+        shard_len: parity.len(),
+        rows: vec![(
+            0,
+            Article {
+                message_id: "parity@example.invalid".into(),
+                sha256: sha(&parity),
+                yenc_name: None,
+                newsgroup: "alt.test".into(),
+            },
+        )],
+    });
+    let mut source = Bodies {
+        replies: vec![None, None, Some(encode(&parity))],
+        reads: 0,
+    };
+    assert_eq!(
+        open_extent(&mut source, &bdk, &extent).await.err(),
+        Some(ExtentError::MissingArticle)
+    );
+    assert_eq!(source.reads, 3);
+}
+
+#[tokio::test]
 async fn reconstructs_lost_article_with_verified_parity() {
     use velmora_recover::extent::Parity;
     let (bdk, mut extent, cipher) = setup(b"authenticated plaintext");

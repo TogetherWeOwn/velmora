@@ -1,10 +1,7 @@
-//! Plumbing shared by the S3 handlers: the protocol policy, header-only
-//! authentication, error rendering, the mutation gates and the stored
-//! metadata encoding.
-
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use serde::{Serialize, Serializer};
 use velmora_s3_proto::mutation::UploadMetadata;
 use velmora_s3_proto::{
     verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, HeaderRefusal, Headers, Limits,
@@ -34,8 +31,6 @@ use crate::types::{
     UnixMs, JOB_VERSION,
 };
 
-/// Longest accepted origin-form target: a 1024-byte key with every byte
-/// percent-encoded, plus bucket and query.
 const TARGET_BYTES: usize = 8 * 1024;
 const HEADER_BYTES: usize = 32 * 1024;
 const HEADER_COUNT: usize = 128;
@@ -70,7 +65,6 @@ pub(super) fn object_too_large(max_bytes: u64) -> S3Response {
     )
 }
 
-/// The S3 XML error for a protocol error code.
 pub(super) fn s3_error(code: ErrorCode) -> S3Response {
     let message = match code {
         ErrorCode::AccessDenied => "Access Denied",
@@ -121,8 +115,6 @@ pub(super) fn internal() -> S3Response {
     s3_error(ErrorCode::InternalError)
 }
 
-/// Only a classified PostgreSQL overload asks the client to slow down.
-/// Unknown outcomes and all existing D1 errors retain their old response.
 pub(super) fn catalog_error(error: BridgeError) -> S3Response {
     if error.is_pg_overloaded() {
         s3_error(ErrorCode::SlowDown)
@@ -131,22 +123,16 @@ pub(super) fn catalog_error(error: BridgeError) -> S3Response {
     }
 }
 
-/// `500 InternalError` for a fault of this request's own code (`Rng`,
-/// `Overflow`, ...), marked on `observed`.
 pub(super) fn local_fault(observed: &mut RequestObservation, variant: &'static str) -> S3Response {
     observed.mark_fault(Stage::Other, Fault::named(variant));
     internal()
 }
 
-/// `500 InternalError` for a core error outside any port stage (a key
-/// unwrap, a seal), marked on `observed`.
 pub(super) fn local_error(observed: &mut RequestObservation, error: &BridgeError) -> S3Response {
     observed.mark_error(Stage::Other, error);
     internal()
 }
 
-/// `503 ServiceUnavailable` with `Retry-After`: the object exists but its
-/// bytes cannot be produced right now.
 pub(super) fn unavailable() -> S3Response {
     let mut resp = S3Response::error(
         503,
@@ -157,8 +143,6 @@ pub(super) fn unavailable() -> S3Response {
     resp
 }
 
-/// `503 ServiceUnavailable` with `Retry-After` for a write: nothing is
-/// published while the catalogue is being restored.
 pub(super) fn writes_refused() -> S3Response {
     let mut resp = S3Response::error(
         503,
@@ -169,7 +153,6 @@ pub(super) fn writes_refused() -> S3Response {
     resp
 }
 
-/// A protocol-crate response as a bridge response.
 pub(super) fn from_proto(r: velmora_s3_proto::Response) -> S3Response {
     S3Response {
         status: r.status,
@@ -182,10 +165,6 @@ pub(super) fn from_proto(r: velmora_s3_proto::Response) -> S3Response {
     }
 }
 
-/// The protocol policy for this deployment, for requests signed for
-/// `host` (one of the configured hosts, see [`signed_host`]). An upload
-/// is capped at the largest PutObject body; UploadPart has its own
-/// policy, capped at one extent.
 pub(crate) fn policy(cfg: &BridgeConfig, host: &str) -> Result<Policy, S3Response> {
     policy_with(cfg, host, CONTROL_XML_BYTES, cfg.max_put_bytes)
 }
@@ -203,9 +182,6 @@ pub(super) fn signed_host<'a>(cfg: &'a BridgeConfig, req: &S3Request) -> &'a str
         .map_or(cfg.s3_host.as_str(), |(name, _)| name)
 }
 
-/// [`policy`] with other caps on a control document and on a validated
-/// body (DeleteObjects takes 1000 keys of up to 1024 bytes each, whatever
-/// the limits on an object body are).
 pub(super) fn policy_with(
     cfg: &BridgeConfig,
     host: &str,
@@ -274,8 +250,6 @@ pub(super) fn host_refused(headers: &Headers, cfg: &BridgeConfig) -> Option<S3Re
     host_value_refused(headers.get("host")?, cfg)
 }
 
-/// [`host_refused`] for a `Host` value read off the raw request, as on a
-/// route that parses no headers.
 pub(super) fn host_value_refused(host: &str, cfg: &BridgeConfig) -> Option<S3Response> {
     if cfg.s3_host_for(host).is_some() {
         return None;
@@ -299,8 +273,6 @@ pub(super) fn host_value_refused(host: &str, cfg: &BridgeConfig) -> Option<S3Res
     ))
 }
 
-/// The region a credential scope names, when it is fit to be sent back
-/// in an error (ASCII letters, digits and `-`, at most 32).
 fn claimed_region(headers: &Headers, target: &Target) -> Option<String> {
     let credential = match headers.get("authorization") {
         Some(value) => value
@@ -352,19 +324,19 @@ pub(super) fn auth_refused(
     )
 }
 
-/// A request whose signature verified and whose key is granted the
-/// operation on the addressed bucket.
 pub(super) struct Authed {
     pub policy: Policy,
     pub target: Target,
     pub headers: Headers,
     pub verified: VerifiedRequest,
-    /// The addressed bucket; `None` only for the service root.
     pub bucket: Option<Bucket>,
+    /// Whether a replay of the recovery records is under way, as read
+    /// with the authority. `None`: not read ([`restore_gate_authed`] then
+    /// asks).
+    pub replaying: Option<bool>,
 }
 
 impl Authed {
-    /// The addressed bucket and decoded key of an object request.
     pub(super) fn object(&self) -> Result<(&Bucket, &str), S3Response> {
         match (&self.bucket, self.target.key.as_deref()) {
             (Some(bucket), Some(key)) if !key.is_empty() => Ok((bucket, key)),
@@ -382,8 +354,6 @@ struct OneKey {
     principal: String,
     secret: Option<Zeroizing<Vec<u8>>>,
     perm: Option<Perm>,
-    /// The addressed bucket belongs to another owner than the key's
-    /// principal ([`owned_by`]).
     foreign: bool,
     /// Set when `authorize` refused a bucket this key has no grant on.
     /// The verifier asks `authorize` only once the signature has
@@ -395,7 +365,7 @@ impl Authority for OneKey {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
         let secret = self.secret.as_ref()?;
         (access_key == self.akid).then_some(Credential {
-            secret,
+            secret: super::scope::signing_secret(access_key, secret)?,
             principal: &self.principal,
         })
     }
@@ -427,9 +397,7 @@ impl Authority for OneKey {
     }
 }
 
-/// How long a key that verified stays remembered by this isolate.
 const VERIFIED_KEY_MS: i64 = 15 * 60 * 1000;
-/// Keys this isolate remembers as verified.
 const VERIFIED_KEYS: usize = 1024;
 
 /// A key whose signature this isolate verified: its wrapped secret, as
@@ -480,7 +448,7 @@ struct SignedBy<'a> {
 impl Authority for SignedBy<'_> {
     fn credential(&self, access_key: &str) -> Option<Credential<'_>> {
         (access_key == self.akid).then_some(Credential {
-            secret: self.secret,
+            secret: super::scope::signing_secret(access_key, self.secret)?,
             principal: self.principal,
         })
     }
@@ -529,8 +497,10 @@ fn signed_by_verified<K: Kek>(
     })
 }
 
-/// Internal keys can only authorize a presigned GET of one object.
-fn internal_key_request(method: &str, target: &Target) -> bool {
+/// Internal keys authorize only what the management plane presigns: a GET
+/// or PUT of one object, and the calls of a multipart upload of one
+/// object or a `DeleteObjects` of a bucket.
+pub(super) fn internal_key_request(method: &str, target: &Target) -> bool {
     const PARAMS: [&[u8]; 6] = [
         b"X-Amz-Algorithm",
         b"X-Amz-Credential",
@@ -541,12 +511,23 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
     ];
     let query = target.query();
     // The verifier has already rejected duplicate names.
-    method == "GET"
-        && target.key.as_ref().is_some_and(|k| !k.is_empty())
-        && query.len() == PARAMS.len()
-        && query
-            .iter()
-            .all(|(name, _)| PARAMS.contains(&name.as_slice()))
+    let mut extra: Vec<&[u8]> = query
+        .iter()
+        .map(|(name, _)| name.as_slice())
+        .filter(|name| !PARAMS.contains(name))
+        .collect();
+    extra.sort();
+    let on_object = target.key.as_ref().is_some_and(|k| !k.is_empty());
+    let shape = matches!(
+        (method, on_object, extra.as_slice()),
+        ("GET" | "PUT", true, [])
+            | ("POST", true, [b"uploads"])
+            | ("PUT", true, [b"partNumber", b"uploadId"])
+            | ("POST" | "DELETE", true, [b"uploadId"])
+            | ("POST", false, [b"delete"])
+    );
+    shape
+        && query.len() == PARAMS.len() + extra.len()
         && query
             .iter()
             .find(|(name, _)| name == b"X-Amz-Expires")
@@ -561,6 +542,21 @@ fn internal_key_request(method: &str, target: &Target) -> bool {
 /// the same value in both (`admin`) and pass as before.
 pub(super) fn owned_by(bucket: &Bucket, principal: &str) -> bool {
     bucket.owner == principal
+}
+
+/// Managed S3 credentials get the same access denial for an absent bucket
+/// and one outside their grants. Legacy credentials retain the 404.
+pub(super) fn ungranted_bucket(entry: Entry, access_key_id: &str, principal: &str) -> ErrorCode {
+    #[cfg(feature = "tenancy-catalogue")]
+    if entry == Entry::S3
+        && (access_key_id.starts_with(crate::entry::S3_KEY_PREFIX)
+            || access_key_id.starts_with(crate::entry::SCOPED_KEY_PREFIX))
+        && crate::tenancy::valid_tenant_id(principal)
+    {
+        return ErrorCode::AccessDenied;
+    }
+    let _ = (entry, access_key_id, principal);
+    ErrorCode::NoSuchBucket
 }
 
 /// The access key id the request claims, from the `Authorization` header
@@ -588,10 +584,9 @@ fn claimed_key(headers: &Headers, target: &Target) -> Option<String> {
 /// A bucket that does not exist and one the key holds no grant on are
 /// indistinguishable, to everyone: a caller that did not authenticate
 /// gets the authentication error and learns nothing of the bucket, and
-/// one that did gets `NoSuchBucket` for both (S3 checks in that order
-/// too: signature, then bucket, then permission). To a key, a bucket it
-/// has no grant on does not exist, so no key can probe for the names of
-/// buckets that are not its own. A key that holds a grant too weak for
+/// one that did gets the same error for both (see [`ungranted_bucket`]).
+/// No key can probe for the names of buckets it has no grant on.
+/// A key that holds a grant too weak for
 /// the operation (read-only, on a write) is `AccessDenied`, and so is a
 /// key whose grant names a bucket of another owner ([`owned_by`]): only
 /// a stale or forged grant row gets there, and it gives no access.
@@ -617,22 +612,12 @@ where
     authenticate_read_observed(bridge, req, None, observed).await
 }
 
-/// What a GET or HEAD reads beside its authority ([`authenticate_read_observed`]).
 pub(super) struct ReadAsk {
-    /// HEAD: no extents.
     pub head: bool,
-    /// The longest window whose extents come along.
     pub max_len: u64,
-    /// The live part of the lookup, when it was read with the
-    /// authority: not under Restore, and not for a request without a
-    /// key, a bucket, an object key or a grant.
     pub found: Option<crate::types::Result<LiveRead>>,
 }
 
-/// [`authenticate_observed`] of a GET or HEAD: with `read`, the live
-/// generation of the object and the extents its `Range` header is
-/// expected to select are read in the same catalogue statement as the
-/// authority ([`Catalog::read_lookup`]) and kept in `read.found`.
 pub(super) async fn authenticate_read_observed<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
@@ -650,7 +635,10 @@ where
     let fault = Cell::new(None);
     let authed = authenticate_inner(bridge, req, &fault, read).await;
     match &authed {
-        Ok(auth) => observed.record_principal(&auth.verified.principal),
+        Ok(auth) => {
+            observed.record_principal(&auth.verified.principal);
+            observed.record_bucket(&auth.target.bucket);
+        }
         Err(_) => match fault.get() {
             Some(fault) => observed.mark_fault(Stage::Auth, fault),
             None => observed.mark_stage(Stage::Auth),
@@ -659,25 +647,36 @@ where
     authed
 }
 
-/// `500 InternalError` for a port error, which is kept in `fault` for
-/// the request log.
 pub(super) fn noted_internal(fault: &Cell<Option<Fault>>, error: &BridgeError) -> S3Response {
     fault.set(Some(Fault::of(error)));
     internal()
 }
 
-/// [`noted_internal`], answered as [`catalog_error`] answers a catalogue
-/// error.
 pub(super) fn noted(fault: &Cell<Option<Fault>>, error: BridgeError) -> S3Response {
     fault.set(Some(Fault::of(&error)));
     catalog_error(error)
+}
+
+/// `key`, unless its revocation is on record.
+async fn unless_revoked<B: BlobStore>(
+    safety: &B,
+    key: Option<AccessKeyRow>,
+    fault: &Cell<Option<Fault>>,
+) -> Result<Option<AccessKeyRow>, S3Response> {
+    let Some(row) = key else {
+        return Ok(None);
+    };
+    let revoked = revocation_recorded(safety, &row.access_key_id)
+        .await
+        .map_err(|e| noted_internal(fault, &e))?;
+    Ok((!revoked).then_some(row))
 }
 
 async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
-    read: Option<&mut ReadAsk>,
+    mut read: Option<&mut ReadAsk>,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -740,15 +739,15 @@ where
     };
     let mut bucket = None;
     let mut verified_row = None;
+    let mut replaying = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
-        // revocation record is the authority then (one head per request,
-        // in this mode only). In this mode the key is read once and alone,
-        // its record checked, and only that row authenticates: the bucket
-        // and grant follow it in turn. Multipart refuses every request
-        // earlier.
+        // revocation record is the authority then (one head per request).
+        // In this mode the key is read once and alone, its record checked,
+        // and only that row authenticates: the bucket and grant follow it
+        // in turn. Multipart refuses every request earlier.
         let found = if bridge.cfg.maintenance == Maintenance::Restore {
             let key = bridge
                 .catalog
@@ -756,15 +755,7 @@ where
                 .await
                 .map_err(|e| noted(fault, e))?
                 .filter(|row| row.status == KeyStatus::Active);
-            let key = match key {
-                Some(row) => {
-                    let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
-                        .await
-                        .map_err(|e| noted_internal(fault, &e))?;
-                    (!revoked).then_some(row)
-                }
-                None => None,
-            };
+            let key = unless_revoked(&bridge.safety, key, fault).await?;
             let bucket = match &key {
                 Some(_) if !target.bucket.is_empty() => bridge
                     .catalog
@@ -781,7 +772,12 @@ where
                     .map_err(|e| noted(fault, e))?,
                 None => None,
             };
-            crate::ports::Authority { key, bucket, perm }
+            crate::ports::Authority {
+                key,
+                bucket,
+                perm,
+                replaying: true,
+            }
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
@@ -795,6 +791,20 @@ where
             let signed = key.is_some()
                 && read.is_some()
                 && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
+                    // Do not fetch a peer object's metadata even speculatively.
+                    // Check the fresh row and bucket id again after the lookup.
+                    if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
+                        && super::scope::allowed_bucket(
+                            by.secret,
+                            req,
+                            &target,
+                            &headers,
+                            bridge.clock.now(),
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
                     verify(
                         req.method.as_str(),
                         &target,
@@ -806,7 +816,7 @@ where
                     )
                     .is_ok()
                 });
-            match (read.filter(|_| signed), key) {
+            let mut found = match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -829,7 +839,14 @@ where
                     .authority(&authority.akid, &target.bucket)
                     .await
                     .map_err(|e| noted(fault, e))?,
+            };
+            // Closed for a replay, it is such a copy without maintenance too.
+            if found.replaying {
+                found.key = unless_revoked(&bridge.safety, found.key, fault).await?;
             }
+            // Judged only once the request is ([`restore_gate_authed`]).
+            replaying = Some(found.replaying);
+            found
         };
         let row = found
             .key
@@ -870,11 +887,26 @@ where
         if code == ErrorCode::AccessDenied && authority.no_bucket.get() {
             // The signature verified; the key has no grant on a bucket
             // of this name, whether or not one exists.
-            s3_error(ErrorCode::NoSuchBucket)
+            s3_error(ungranted_bucket(
+                entry,
+                &authority.akid,
+                &authority.principal,
+            ))
         } else {
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    if authority.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX) {
+        super::scope::check(
+            authority.secret.as_deref().ok_or_else(internal)?,
+            bucket.as_ref(),
+            req,
+            &target,
+            &headers,
+            bridge.clock.now(),
+        )
+        .map_err(s3_error)?;
+    }
     // Only the row the signature verified under is remembered.
     if let Some(row) = &verified_row {
         remember_verified(row, bridge.clock.now());
@@ -882,12 +914,39 @@ where
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
     }
+    // Once the signature is judged, the object and the extents of its
+    // range come in one statement; without an answer the plan reads as
+    // before, and the statement's own gate refuses a key revoked since.
+    if let (Some(read), Some(key), Some(row)) = (read, target.key.as_deref(), &verified_row) {
+        let cold = read.found.is_none()
+            && !read.head
+            && !key.is_empty()
+            && !authority.foreign
+            && bucket.is_some()
+            && bridge.cfg.maintenance != Maintenance::Restore
+            && matches!(super::versioning::requested_version(&target), Ok(None));
+        if cold {
+            let q = ReadQuery {
+                key,
+                window: window_hint(headers.get("range")),
+                max_len: read.max_len,
+            };
+            if let Ok(found) = bridge
+                .catalog
+                .read_lookup(&row.access_key_id, &target.bucket, &q)
+                .await
+            {
+                read.found = found.live;
+            }
+        }
+    }
     Ok(Authed {
         policy,
         target,
         headers,
         verified,
         bucket,
+        replaying,
     })
 }
 
@@ -945,8 +1004,6 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
                 .strip_prefix('"')
                 .and_then(|t| t.strip_suffix('"'))
                 .unwrap_or(tag);
-            // What is left is one opaque tag: no quote (an unbalanced
-            // one, or the `W/"…"` of a weak tag), no list.
             let opaque = !bare.is_empty()
                 && bare
                     .bytes()
@@ -960,7 +1017,6 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
     }
 }
 
-/// The answer to a write whose condition does not hold.
 pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
     s3_error(match e {
         PreconditionError::Failed => ErrorCode::PreconditionFailed,
@@ -984,7 +1040,6 @@ pub(super) async fn check_precondition<
     key: &str,
     condition: &Precondition,
 ) -> Result<(), S3Response> {
-    // The ETag is on the generation row; no extent row is read for it.
     let live = bridge
         .catalog
         .live_generation(bucket, key)
@@ -995,8 +1050,6 @@ pub(super) async fn check_precondition<
         .map_err(precondition_error)
 }
 
-/// Marks a refusal at `stage` on `observed`, with the port error kept in
-/// `fault` (by [`noted`]) when there was one.
 pub(super) fn mark_noted(
     observed: &mut RequestObservation,
     stage: Stage,
@@ -1008,8 +1061,6 @@ pub(super) fn mark_noted(
     }
 }
 
-/// [`check_precondition`] for a request that is observed: any refusal
-/// marks the lookup stage, with the catalogue error when it was one.
 pub(super) async fn check_precondition_observed<
     C: Catalog,
     B: BlobStore,
@@ -1081,9 +1132,6 @@ pub(super) async fn hold_precondition<
     check_precondition_observed(bridge, bucket, key, condition, observed).await
 }
 
-/// [`mutation_gate`] for the requests that can be conditional
-/// (PutObject, CopyObject, DeleteObject): the same gates, and the
-/// condition the request names instead of a refusal of it.
 pub(super) fn conditional_gate(
     cfg: &BridgeConfig,
     headers: &Headers,
@@ -1125,29 +1173,36 @@ fn open_gate(cfg: &BridgeConfig, bucket: &Bucket) -> Result<(), S3Response> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Stored metadata
-// ---------------------------------------------------------------------------
+pub(super) fn serialize_metadata(meta: &UploadMetadata, user: bool) -> serde_json::Result<String> {
+    struct MetadataHeaders<'a> {
+        meta: &'a UploadMetadata,
+        user: bool,
+    }
 
-fn json_map<'a>(pairs: impl Iterator<Item = (&'a String, &'a String)>) -> String {
-    let map: BTreeMap<&str, &str> = pairs.map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    // A map of strings always serializes.
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    impl Serialize for MetadataHeaders<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // The input is already sorted by name. Filter it without building
+            // a second map or changing the JSON key order.
+            serializer.collect_map(
+                self.meta
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("x-amz-meta-") == self.user),
+            )
+        }
+    }
+
+    serde_json::to_string(&MetadataHeaders { meta, user })
 }
 
 /// `(content_json, user_meta_json)` for a generation or upload row: two
 /// JSON objects of lowercase header name to value. The first holds the
 /// standard content headers, the second the `x-amz-meta-*` headers.
 pub(super) fn metadata_json(meta: &UploadMetadata) -> (String, String) {
-    let user = |k: &String| k.starts_with("x-amz-meta-");
-    (
-        json_map(meta.headers.iter().filter(|(k, _)| !user(k))),
-        json_map(meta.headers.iter().filter(|(k, _)| user(k))),
-    )
+    let json = |user| serialize_metadata(meta, user).unwrap_or_else(|_| "{}".into());
+    (json(false), json(true))
 }
 
-/// The stored headers of a generation, as the read planner wants them.
-/// `None` when a row does not parse.
 pub(super) fn stored_headers(g: &GenerationRow) -> Option<Vec<(String, String)>> {
     let mut out: BTreeMap<String, String> = serde_json::from_str(&g.content_json).ok()?;
     let user: BTreeMap<String, String> = serde_json::from_str(&g.user_meta_json).ok()?;
@@ -1155,13 +1210,11 @@ pub(super) fn stored_headers(g: &GenerationRow) -> Option<Vec<(String, String)>>
     Some(out.into_iter().collect())
 }
 
-/// `checksum_json` for a full-object checksum the client supplied.
 pub(super) fn checksum_json(algorithm: ChecksumAlgorithm, value: &str) -> String {
     serde_json::json!({ "algorithm": algorithm.name(), "type": "FULL_OBJECT", "value": value })
         .to_string()
 }
 
-/// The checksum stored with a generation.
 pub(super) fn stored_checksum(g: &GenerationRow) -> Option<StoredChecksum> {
     parse_stored_checksum(g.checksum_json.as_deref()?)
 }
@@ -1275,6 +1328,60 @@ pub(super) fn discard_failure(error: &crate::types::BridgeError) -> Stage {
     }
 }
 
+pub(super) async fn discard_quota_refusal<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    generation: &GenerationRow,
+    record: Unpublished,
+    observed: &mut RequestObservation,
+) -> Result<(), S3Response> {
+    let fence = record.quota_fence().ok_or_else(internal)?;
+    let check = || bridge.catalog.check_quota_replay_fence(fence);
+    check()
+        .await
+        .inspect_err(observed.on_error(Stage::Commit))
+        .map_err(|_| internal())?;
+    discard_before_retry(bridge, generation, record, true, observed).await?;
+    // Replay could have read the record before the delete and already
+    // finished. Confirm the run itself stayed the same before acknowledging the refusal.
+    check()
+        .await
+        .inspect_err(observed.on_error(Stage::Commit))
+        .map_err(|_| internal())
+}
+
+pub(super) fn quota_refused(reason: crate::types::CustomerQuotaRefusal) -> S3Response {
+    use crate::types::CustomerQuotaRefusal;
+
+    match reason {
+        CustomerQuotaRefusal::BucketLimit => S3Response::error(
+            403,
+            "BucketQuotaExceeded",
+            "The account bucket quota has been reached.",
+        ),
+        CustomerQuotaRefusal::StorageLimit => S3Response::error(
+            403,
+            "StorageQuotaExceeded",
+            "The account storage quota has been reached.",
+        ),
+        CustomerQuotaRefusal::UsageNotReady => {
+            let mut response = S3Response::error(
+                503,
+                "ServiceUnavailable",
+                "Writes are unavailable while storage usage is being verified. Please try again later.",
+            );
+            response.headers.push(("retry-after".into(), "30".into()));
+            response
+        }
+    }
+}
+
 const DISCARD_ATTEMPTS: usize = 3;
 
 /// Refuses a mutation while a replay of the recovery records is under
@@ -1299,9 +1406,6 @@ pub(super) async fn restore_gate<
     }
 }
 
-/// [`restore_gate`] for a request that is observed: an unsuccessful
-/// restore-state read is a lookup failure, with its error; a successful
-/// read that found an ongoing restore is a write refusal instead.
 pub(super) async fn restore_gate_observed<
     C: Catalog,
     B: BlobStore,
@@ -1326,7 +1430,28 @@ pub(super) async fn restore_gate_observed<
     }
 }
 
-/// Queue messages of one `send_many`.
+pub(super) async fn restore_gate_authed<
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    authed: &Authed,
+    observed: &mut RequestObservation,
+) -> Result<(), S3Response> {
+    match authed.replaying {
+        Some(false) => Ok(()),
+        Some(true) => {
+            observed.mark_fault(Stage::Other, Fault::named("RestorePending"));
+            Err(writes_refused())
+        }
+        None => restore_gate_observed(bridge, observed).await,
+    }
+}
+
 const JOB_BATCH: usize = 100;
 
 /// Sends the post job of each of `extents`: the rows a publication of
@@ -1439,10 +1564,7 @@ pub(super) async fn store_streamed<B: BlobStore>(
         .put_stream(&blob.extent.safety_key(), cipher_size, stream, &blob)
         .await;
     let fault = match (receipt, seal.outcome()) {
-        // The body was refused: that is the answer, whatever the store
-        // made of the stream that ended in an error.
         (_, Err(Some(refused))) => {
-            // A fault of the sealing stream itself, not of the body.
             if refused == UploadReadError::Ingress(IngressError::Internal) {
                 observed.mark_fault(Stage::Other, Fault::named("SealInternal"));
             }
@@ -1454,11 +1576,8 @@ pub(super) async fn store_streamed<B: BlobStore>(
         {
             return Ok(upload);
         }
-        // The store failed.
         (Err(error), _) => Fault::of(&error),
-        // The store answered without reading the stream to its end.
         (Ok(_), Err(None)) => Fault::named("StoreStoppedReading"),
-        // The store holds other bytes than were sealed.
         (Ok(receipt), Ok(upload)) if receipt.size != upload.sealed.cipher_size => {
             Fault::named("StoredSizeMismatch")
         }

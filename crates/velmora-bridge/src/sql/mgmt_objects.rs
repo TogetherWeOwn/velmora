@@ -1,6 +1,3 @@
-//! One statement for the bucket identity and its object page. The recursive
-//! walk seeks one indexed key per returned object or common prefix.
-
 use super::objects::{before_nul, skip_prefix_bound, successor, text, Cols};
 use super::SqlCatalog;
 use crate::ports::{Sql, SqlValue};
@@ -52,8 +49,6 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         }
         if q.skip_prefix.is_none() {
             if let Some(after) = &q.after {
-                // Every non-NUL extension of a key starts at least at U+0001.
-                // This transforms a strict lower bound into an indexed >=.
                 lower = lower.max(format!("{}\u{1}", before_nul(after)));
             }
         }

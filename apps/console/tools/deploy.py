@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -18,8 +20,28 @@ from uuid import UUID
 
 APP = Path(__file__).resolve().parents[1]
 WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
+COLLECTOR = "velmora-telemetry"
+COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
+# Wrangler and the collector tool, which runs Wrangler too, get these variables
+# and nothing else, so no other secret in this job's environment reaches them.
+CHILD_ENVIRONMENT = (
+    "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
 PRODUCTION = "velmora-console"
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
+ANALYTICS_BINDING = "VELMORA_WEB_ANALYTICS_TOKEN"
+VERSION_BINDING = "CF_VERSION_METADATA"
+VERSION_HEADER = "x-console-version"
+# The job is stopped after 15 minutes. A release promotes only while there is still
+# time to verify the new version and then to restore the previous one.
+RELEASE_SECONDS = 780
+VERIFY_SECONDS = 180
+ROLLBACK_SECONDS = 480
+BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js"
+BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum"
 
 
 class DeployError(Exception):
@@ -29,6 +51,14 @@ class DeployError(Exception):
 def require(condition, message):
     if not condition:
         raise DeployError(message)
+
+
+def child_environment(**settings):
+    return {**{key: os.environ[key] for key in CHILD_ENVIRONMENT if key in os.environ}, **settings}
+
+
+def run_collector(action, name, timeout):
+    subprocess.run([*COLLECTOR_COMMAND, action, name], env=child_environment(), check=True, timeout=timeout)
 
 
 def interrupted(signum, _frame):
@@ -61,18 +91,20 @@ def cloudflare(path, method="GET", missing_ok=False):
     return payload["result"]
 
 
-def wrangler(*args, output_type=None):
+def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None, timeout=300):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
-        environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
-        environment.pop("CONSOLE_SMOKE_ACCESS_JWT", None)
+        if analytics_token is not None:
+            secrets = Path(directory) / "secrets.json"
+            secrets.write_text(json.dumps({ANALYTICS_BINDING: analytics_token}))
+            args = (*args, "--secrets-file", str(secrets))
         result = subprocess.run(
-            [str(WRANGLER), *args, "--config", str(APP / "wrangler.toml")],
-            env=environment,
+            [str(WRANGLER), *args, "--config", str(config)],
+            env=child_environment(WRANGLER_OUTPUT_FILE_PATH=str(output), WRANGLER_SEND_METRICS="false", CI="true"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=300,
+            timeout=timeout,
         )
         # Wrangler output can include live binding values and private hostnames.
         require(result.returncode == 0, f"Wrangler {args[0]} failed (exit {result.returncode}).")
@@ -87,7 +119,8 @@ def wrangler(*args, output_type=None):
 def verify_observability(settings):
     observability = settings.get("observability") or {}
     require(
-        not observability.get("enabled")
+        not settings.get("logpush")
+        and not observability.get("enabled")
         and not (observability.get("logs") or {}).get("enabled")
         and not (observability.get("traces") or {}).get("enabled"),
         "Workers Logs or Traces are enabled.",
@@ -100,23 +133,57 @@ def active_version(script):
     return str(UUID(versions[0]["version_id"]))
 
 
-def probe(hostname, path, headers=None):
-    with closing(http.client.HTTPSConnection(hostname, timeout=10)) as connection:
+def probe(hostname, path, headers=None, *, read_limit=32, deadline):
+    timeout = max(1, min(10, deadline - time.monotonic()))
+    with closing(http.client.HTTPSConnection(hostname, timeout=timeout)) as connection:
         connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
-        return response.status, response.headers, response.read(32)
+        return response.status, response.headers, response.read(read_limit)
 
 
-def wait_for_smoke(check):
-    for attempt in range(6):
+def wait_for_smoke(check, seconds=60):
+    """Repeats the whole check until one attempt returns None instead of a fixed label for what failed."""
+    deadline = time.monotonic() + seconds
+    while True:
         try:
-            if check():
-                return
+            failed = check(deadline)
         except (OSError, http.client.HTTPException):
-            pass
-        if attempt < 5:
-            time.sleep(3)
-    raise DeployError("Console HTTP smoke failed.")
+            failed = "connection"
+        if failed is None:
+            return
+        if time.monotonic() + 3 > deadline:
+            raise DeployError(f"Console HTTP smoke failed: {failed}.")
+        time.sleep(3)
+
+
+def page_is_tagged(headers, body, analytics_token):
+    expected = f"""src="{BEACON_SCRIPT}" data-cf-beacon='{{"token":"{analytics_token}","spa":false}}'""".encode()
+    directives = {
+        parts[0]: parts[1:]
+        for directive in headers.get("Content-Security-Policy", "").split(";")
+        if (parts := directive.split())
+    }
+    return (
+        headers.get("Content-Type", "").startswith("text/html")
+        and len(body) <= 65536 and body.count(b"data-cf-beacon=") == 1 and expected in body
+        and directives.get("script-src") == ["'self'", BEACON_SCRIPT]
+        and directives.get("connect-src") == ["'self'", BEACON_COLLECTOR]
+        and headers.get("Referrer-Policy") == "no-referrer"
+    )
+
+
+def staging_config(name, collector):
+    source = tomllib.loads((APP / "wrangler.toml").read_text())
+    config = {
+        **source["env"]["staging"],
+        "name": name,
+        "main": str(APP / source["main"]),
+        "compatibility_date": source["compatibility_date"],
+        "services": [{"binding": "TELEMETRY", "service": collector}],
+        "logpush": False,
+    }
+    config["assets"]["directory"] = str(APP / config["assets"]["directory"])
+    return config
 
 
 def stage():
@@ -124,47 +191,62 @@ def stage():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(re.fullmatch(r"[0-9]{1,20}", run_id) and re.fullmatch(r"[0-9]{1,4}", attempt), "Invalid run identifier.")
     name = f"ts-velmora-console{run_id}r{attempt}-console"
+    collector = f"ts-velmora-console{run_id}r{attempt}-telemetry"
     script = f"workers/scripts/{name}"
+    require(cloudflare(f"workers/scripts/{collector}/settings", missing_ok=True) is None,
+            "Staging collector already exists.")
     require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker already exists.")
     subdomain = cloudflare("workers/subdomain")["subdomain"]
     require(re.fullmatch(r"[a-z0-9-]{1,63}", subdomain), "Invalid workers.dev subdomain.")
     hostname = f"{name}.{subdomain}.workers.dev"
 
-    def denied():
+    def denied(deadline):
         for path in PROBE_PATHS:
-            status, headers, body = probe(hostname, path)
+            status, headers, body = probe(hostname, path, deadline=deadline)
             if (status != 403 or body != b"Forbidden" or headers.get("Cache-Control") != "no-store"
                     or "frame-ancestors 'none'" not in headers.get("Content-Security-Policy", "")):
-                return False
-        return True
+                return f"signed-out {path} (HTTP {status})"
+        return None
 
     try:
-        version = wrangler("deploy", "--env", "staging", "--name", name, output_type="deploy")
+        run_collector("deploy", collector, timeout=240)
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory) / "wrangler.json"
+            generated.write_text(json.dumps(staging_config(name, collector)))
+            version = wrangler("deploy", output_type="deploy", config=generated)
         settings = cloudflare(f"{script}/settings")
         verify_observability(settings)
         require(
-            {(b["name"], b["type"]) for b in settings["bindings"]} == {("ASSETS", "assets")},
-            "Stage must have only the static asset binding.",
+            {(b["name"], b["type"]) for b in settings["bindings"]} == {("ASSETS", "assets"), ("TELEMETRY", "service")}
+            and next(b for b in settings["bindings"] if b["name"] == "TELEMETRY")["service"] == collector,
+            "Stage must have only static assets and the isolated collector.",
         )
         public = cloudflare(f"{script}/subdomain")
         require(public["enabled"] and not public["previews_enabled"], "Unexpected staging endpoint settings.")
         require(active_version(script) == version, "The staged version is not active.")
         wait_for_smoke(denied)
     finally:
-        if cloudflare(f"{script}/settings", missing_ok=True) is not None:
-            cloudflare(script, "DELETE", missing_ok=True)
-        require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
-        print(f"Cleanup verified for {name}.", flush=True)
+        try:
+            if cloudflare(f"{script}/settings", missing_ok=True) is not None:
+                cloudflare(script, "DELETE", missing_ok=True)
+            require(cloudflare(f"{script}/settings", missing_ok=True) is None, "Staging Worker still exists.")
+            print(f"Cleanup verified for {name}.", flush=True)
+        finally:
+            run_collector("delete", collector, timeout=120)
 
     print(f"Commit {os.environ['GITHUB_SHA']} staged as {version} on {name} (workers.dev).")
     print("Page, static assets and API returned the console's protected 403. Logs and Traces were off.")
 
 
 def production():
+    started = time.monotonic()
+    analytics_token = os.environ.get(ANALYTICS_BINDING, "")
+    require(re.fullmatch(r"[a-f0-9]{32}", analytics_token), "A valid Web Analytics site token is required.")
     script = f"workers/scripts/{PRODUCTION}"
     previous = active_version(script)
     before = cloudflare(f"{script}/settings")
     verify_observability(before)
+    run_collector("verify", COLLECTOR, timeout=120)
     bindings = {binding["name"]: binding for binding in before["bindings"]}
     required = {
         "ACCESS_AUD": "plain_text", "ACCESS_TEAM_DOMAIN": "plain_text", "ALLOWED_EMAILS": "plain_text",
@@ -181,38 +263,87 @@ def production():
     require(len(domains) == 1, "Expected one existing production custom domain.")
     access_team = bindings["ACCESS_TEAM_DOMAIN"]["text"]
     require(re.fullmatch(r"[a-z0-9-]+\.cloudflareaccess\.com", access_team), "Invalid Access team domain.")
-    jwt = os.environ.get("CONSOLE_SMOKE_ACCESS_JWT", "")
-    require(len(jwt) <= 16384 and re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", jwt, re.ASCII),
-            "A current Access session for the console smoke is required.")
-    cookie = {"Cookie": f"CF_Authorization={jwt}"}
+    client_id = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "")
+    client_secret = os.environ.get("CONSOLE_SMOKE_ACCESS_CLIENT_SECRET", "")
+    require(re.fullmatch(r"[\w.-]{8,128}", client_id, re.ASCII) and re.fullmatch(r"[\w.-]{16,256}", client_secret, re.ASCII),
+            "The console smoke service token is required.")
 
-    def production_smoke():
+    # One release, the first that carries the service-token check, runs while the
+    # active version cannot yet accept the token. The pre-upload and rollback
+    # smokes of that release fall back to the unauthenticated Access redirect;
+    # the smoke of the promoted version always takes the full token path.
+    bootstrap = os.environ.get("CONSOLE_SMOKE_BOOTSTRAP") == "1"
+
+    def production_smoke(deadline, promoted=None, strict=True):
         hostname = domains[0]
-        status, headers, _ = probe(hostname, "/")
+        status, headers, _ = probe(hostname, "/", deadline=deadline)
         redirect = urlsplit(headers.get("Location", ""))
         if status != 302 or redirect.scheme != "https" or redirect.hostname != access_team:
-            return False
-        for path, content_type in (("/api/session", "application/json"), ("/app.js", "javascript")):
-            status, headers, body = probe(hostname, path, cookie)
-            if status != 200 or content_type not in headers.get("Content-Type", "") or not body:
-                return False
-        return True
+            return f"signed-out / (HTTP {status})"
+        if bootstrap and not strict:
+            return None
+        # Access can refuse its own session cookie from a machine identity, so
+        # every authenticated request carries the service token itself.
+        service_token = {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
+        checks = [("/api/session", "application/json"), ("/app.js", "javascript"), ("/api/buckets", "application/json")]
+        if promoted is not None:
+            checks.append(("/", "text/html"))
+        for path, content_type in checks:
+            status, headers, body = probe(
+                hostname, path, service_token, read_limit=65537 if path == "/" else 32, deadline=deadline)
+            served = headers.get(VERSION_HEADER)
+            if (status == 200 and content_type in headers.get("Content-Type", "") and body
+                    and (promoted is None or served == promoted)
+                    and (path != "/" or page_is_tagged(headers, body, analytics_token))):
+                continue
+            if promoted is None:
+                return f"signed-in {path} (HTTP {status})"
+            origin = "the new version" if served == promoted else "another version" if served else "an unknown version"
+            return f"signed-in {path} (HTTP {status} from {origin})"
+        return None
 
-    wait_for_smoke(production_smoke)
+    if "TELEMETRY" in bindings:
+        require(bindings["TELEMETRY"]["type"] == "service" and bindings["TELEMETRY"]["service"] == COLLECTOR,
+                "The production console points to an unexpected collector.")
+    wait_for_smoke(lambda deadline: production_smoke(deadline, strict=not bootstrap))
     print(f"Previous production version: {previous}.", flush=True)
-    version = wrangler("versions", "upload", "--env", "", "--keep-vars", output_type="version-upload")
+    version = wrangler(
+        "versions", "upload", "--env", "", "--keep-vars",
+        output_type="version-upload", analytics_token=analytics_token,
+    )
     require(active_version(script) == previous, "Production changed while uploading the release.")
+    promoting = time.monotonic()
+    require(promoting - started <= RELEASE_SECONDS - VERIFY_SECONDS - ROLLBACK_SECONDS,
+            "Too little time is left to verify and roll back this release.")
     try:
-        wrangler("versions", "deploy", f"{version}@100%", "--env", "", "--yes")
+        wrangler("versions", "deploy", f"{version}@100%", "--env", "", "--yes", timeout=VERIFY_SECONDS)
         require(active_version(script) == version, "The promoted version is not active.")
         after = cloudflare(f"{script}/settings")
         verify_observability(after)
+        promoted_bindings = {b["name"]: b for b in after["bindings"]}
+        relay = promoted_bindings.get("TELEMETRY") or {}
         require(
-            {b["name"]: b for b in after["bindings"]} == bindings,
-            "Production bindings changed during promotion.",
+            promoted_bindings.pop(ANALYTICS_BINDING, {}).get("type") == "secret_text",
+            "The promoted console is missing its Web Analytics binding.",
+        )
+        require(
+            promoted_bindings.pop(VERSION_BINDING, {}).get("type") == "version_metadata",
+            "The promoted console cannot report its version.",
+        )
+        bindings.pop(ANALYTICS_BINDING, None)
+        bindings.pop(VERSION_BINDING, None)
+        require(
+            relay.get("type") == "service" and relay.get("service") == COLLECTOR
+            and {k: v for k, v in promoted_bindings.items() if k != "TELEMETRY"}
+            == {k: v for k, v in bindings.items() if k != "TELEMETRY"},
+            "Production bindings did not match the previous configuration plus the private collector, analytics token "
+            "and version.",
         )
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
-        wait_for_smoke(production_smoke)
+        # The control plane reports 100% before every request reaches the new version.
+        wait_for_smoke(lambda deadline: production_smoke(deadline, version),
+                       promoting + VERIFY_SECONDS - time.monotonic())
+        require(active_version(script) == version, "The promoted version did not stay active.")
     except Exception as error:
         # Any failure to verify the promoted build requires rollback if it is
         # still active. Never roll back a version deployed by another writer.
@@ -224,11 +355,11 @@ def production():
             wrangler("rollback", previous, "--env", "", "--yes", "--message", "Protected console deploy failed verification")
             require(active_version(script) == previous, "Automatic rollback did not restore the previous version.")
             print(f"Restored production version {previous}.", flush=True)
-            wait_for_smoke(production_smoke)
+            wait_for_smoke(lambda deadline: production_smoke(deadline, strict=not bootstrap))
         elif current != previous:
             raise DeployError("A different production version is active. Automatic rollback stopped.") from error
         raise
-    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated smoke passed and telemetry is off.")
+    print(f"Commit {os.environ['GITHUB_SHA']} promoted as {version}. Authenticated console and S3 smoke and Web Analytics tag passed, native telemetry is off.")
 
 
 if __name__ == "__main__":

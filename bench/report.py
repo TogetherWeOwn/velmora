@@ -1,39 +1,4 @@
 #!/usr/bin/env python3
-"""report.py: the tables and the cost model of one local benchmark run.
-
-    python3 -I bench/report.py <run dir> [--prices bench/prices.json] [--cpu cpu.json] [--name NAME]
-
-<run dir> holds counts.json (tests/bench_counts.rs) and d1.json
-(bench/d1-replay.mjs). Writes <run dir>/results.json and results.md.
-D1 rows read and written are D1's own counts from the replay; the native
-meter's rows written are kept as d1_rows_written_native and compared with
-them (rows_written_check). The run fails (exit 1, after the report is
-written) when they differ by more than ROWS_WRITTEN_NOISE rows in all.
-
-    python3 -I bench/report.py --compare <run dir A> <run dir B> [--out FILE]
-
-prints (or writes) a side-by-side table of two runs, with the change.
-
-Cost model (list prices of prices.json, no included allowance):
-- one extent is 16 MiB of plaintext, so 1 TB (1e12 bytes) is 59,605 extents;
-- ingest per extent = the multipart path per part (CreateMultipartUpload and
-  CompleteMultipartUpload shared by the parts) + post + verify + release of a
-  16 MiB extent + its eviction from the hot tier + the SAFETY storage of the
-  copy while it is held (the later of SAFETY_MIN_AGE_SECS and
-  VERIFY_DELAY_SECS: release comes at the later of the two);
-- the dispatcher (cron) runs of the release phase are charged per extent
-  (they send the releases); those of the delete phase (stage:cron_gc) are
-  shown, not priced; its runs with nothing due are the fixed cost: per run
-  x 8,640 runs a month;
-- stored per TB-month: catalogue bytes per extent (dbstat) x D1 storage;
-  released data is on Usenet, so R2 holds only the bounded hot tier
-  (HOT_CAP_BYTES, a fixed cost) and the recovery records;
-- served per TB: a 16 MiB GET per extent, hot (from R2) or cold (from
-  Usenet, which also fills the cache, later evicted).
-Worker CPU is not measured locally (the native run is not the Worker). It
-is priced from --cpu (ms per extent ingested, per MiB served hot and cold,
-measured on a deployed Worker); without it the CPU lines are 0 and say so.
-"""
 import json
 import math
 import sys
@@ -76,8 +41,6 @@ def load(run):
     run = Path(run)
     counts = json.loads((run / "counts.json").read_text())
     if backend(counts) == "pg":
-        # No D1 here: the figures are the native meter's, checked against
-        # the server's own counters (pg_check).
         labels = {}
         for label, c in counts["counts"].items():
             c = dict(c)
@@ -94,10 +57,6 @@ def load(run):
         c = dict(c)
         r = d1["by_label"].get(label, {})
         c["d1_rows_read"] = r.get("d1_rows_read", 0)
-        # Rows written are D1's own count (the replay), which is what is
-        # reported and priced. The native meter (src/meter.rs) is a model
-        # of that count; where the two differ the model is wrong, and the
-        # report says so (rows_written_check).
         c["d1_rows_written_native"] = c["d1_rows_written"]
         c["d1_rows_written"] = r.get("d1_rows_written_replay", 0)
         c["r2_mib_in"] = c["r2_bytes_in"] / MIB
@@ -107,18 +66,10 @@ def load(run):
     return counts, d1, labels
 
 
-# The most the native meter and D1 may differ by, in rows written summed
-# over every label, before the run fails. The native run and the replay run
-# the same statements from the same state, so they agree exactly when both
-# are right (measured: 0). This is a tolerance, not noise seen between the
-# two: it is set to the run-to-run noise of bench/README.md (Repeatability,
-# the light check's one sampled extent, 1 row written), so a miscount of a
-# single row in a whole run passes.
 ROWS_WRITTEN_NOISE = 1
 
 
 def rows_written_check(labels):
-    """The native meter against D1's own count, label by label."""
     differ = {
         k: {"native": c["d1_rows_written_native"], "d1": c["d1_rows_written"]}
         for k, c in sorted(labels.items())
@@ -132,38 +83,19 @@ def rows_written_check(labels):
         "labels_differing": differ,
         "rows_off": off,
         "tolerance": ROWS_WRITTEN_NOISE,
-        # A replay with nothing in it compares nothing: not a pass.
         "ok": bool(labels) and sum(c["d1_rows_written"] for c in labels.values()) > 0 and off <= ROWS_WRITTEN_NOISE,
     }
 
 
-# The transactions PostgreSQL commits or rolls back for the bench that are
-# not catalogue calls and not counted by the rig: schema setup and teardown
-# (one each, src/testkit_pg.rs) and the teardown's login (after the rig
-# writes its counts). pg_stats.py's own queries are counted by it
-# (probe_xacts) and added to these.
 PG_FIXED_XACTS = 3
-# Measured 2026-11-30 on PostgreSQL 18.6: after everything above, the server
-# counts 6 more transactions than the meter, the same at --tiny 2 (5,331)
-# and full scale (131,439), five runs; their source is not identified. The
-# check allows a fixed 10, not a share of the run: a metering error in any
-# catalogue call (tens to thousands per run) still fails it.
 PG_CHECK_TOLERANCE = 10
 
 
 def pg_check(counts, labels, stats):
-    """The native meter's transactions against the server's own count
-    (pg_stat_database of the bench's dedicated database, before and after).
-    Every read is one autocommit transaction and every write call one
-    explicit transaction, so the two agree exactly when the meter is right."""
     reads = sum(c.get("pg_reads", 0) for c in labels.values())
     writes = sum(c.get("pg_write_txns", 0) for c in labels.values())
     fixture = counts.get("fixture_calls", 0)
-    # The test pool resets a session it takes back: one transaction each,
-    # a rig cost production never pays (Hyperdrive owns those sessions).
     resets = counts.get("pg_session_resets", 0)
-    # Every login is a transaction too (the rig's connections; the probes'
-    # own logins are in probe_xacts).
     logins = counts.get("pg_session_connects", 0)
     fixed = PG_FIXED_XACTS + (stats or {}).get("probe_xacts", 0)
     native = reads + writes + fixture + resets + logins + fixed
@@ -173,7 +105,6 @@ def pg_check(counts, labels, stats):
     if stats:
         b, a = stats["before"], stats["after"]
         observed = (a["xact_commit"] + a["xact_rollback"]) - (b["xact_commit"] + b["xact_rollback"])
-        # Schema teardown opens one more connection after the rig reports.
         if "sessions" in a and "sessions" in b and "probe_sessions" in stats:
             session_delta = a["sessions"] - b["sessions"] - logins - 1 - stats["probe_sessions"]
         same_stats = a.get("stats_reset") == b.get("stats_reset")
@@ -191,8 +122,6 @@ def pg_check(counts, labels, stats):
         "off": off,
         "tolerance": PG_CHECK_TOLERANCE,
         "labels": len(labels),
-        # No server figures, no catalogue writes, or another session in
-        # the database: nothing valid to compare.
         "ok": (same_stats and writes > 0 and not stats.get("other_sessions")
                and session_delta == 0 and off <= PG_CHECK_TOLERANCE),
     }
@@ -296,13 +225,8 @@ def model(counts, labels, prices, cpu):
     stages = {s: per(labels.get(f"stage:big:{s}", z), big) for s in ("post", "verify", "release")}
     all_extents = sum(c["extents"] for c in classes.values())
     evict = per(labels.get("stage:evict", z), all_extents)
-    # The dispatcher's runs while work was due send that work (a release
-    # is sent by it): charged per extent. Its runs with nothing due are
-    # the fixed cost.
     cron = per(labels.get("stage:cron", z), all_extents)
     cron_idle = per(labels.get("stage:cron_idle", z), calls.get("stage:cron_idle", 0))
-    # Release comes at the later of the verify (VERIFY_DELAY_SECS after the
-    # post) and the minimum age, not their sum.
     hold_days = max(int(vars_.get("SAFETY_MIN_AGE_SECS", 0)), int(vars_.get("VERIFY_DELAY_SECS", 0))) / 86400
 
     pg = prices.get("pg", {})
@@ -318,8 +242,6 @@ def model(counts, labels, prices, cpu):
             "r2_class_a": c.get("r2_class_a", 0) * usd["r2_class_a_per_m"] / 1e6,
             "r2_class_b": c.get("r2_class_b", 0) * usd["r2_class_b_per_m"] / 1e6,
             "queues": (3 * c.get("queue_messages", 0) + c.get("queue_redeliveries", 0)) * usd["queues_ops_per_m"] / 1e6,
-            # PostgreSQL is a flat-priced node: its share of the node's
-            # measured capacity (prices.json "pg"), counted in transactions.
             "pg_load": (c.get("pg_reads", 0) + c.get("pg_write_txns", 0)) * pg_unit,
         }
 
@@ -351,13 +273,10 @@ def model(counts, labels, prices, cpu):
 
     cat_bytes = counts.get("catalogue_bytes", {}).get("per_extent", 0)
     stored_tb_month = {
-        # D1 bills storage per GB; the PostgreSQL node includes its disk
-        # (prices.json "pg"), so on PostgreSQL the bytes are shown, not priced.
         **({"pg_storage_in_plan": 0.0} if backend(counts) == "pg" else
            {"d1_storage": EXTENTS_PER_TB * cat_bytes / 1e9 * usd["d1_storage_gb_month"]}),
         "r2_storage_released": 0.0,
     }
-    # Absent or empty is the Worker's default (100 GiB); 0 keeps nothing hot.
     hot_cap_raw = str(vars_.get("HOT_CAP_BYTES", "")).strip()
     hot_cap_gb = (int(hot_cap_raw) if hot_cap_raw else 100 * 2**30) / 1e9
     fixed_month = {
@@ -461,10 +380,6 @@ def render(name, counts, d1, labels, m, chk):
 
 
 def d1_written(r):
-    """Results written before rows written were taken from D1 hold the
-    native meter's figure under d1_rows_written and D1's under
-    d1_rows_written_replay: compare D1's. Their model totals stay priced
-    with the native figure; returns whether that is the case."""
     old = False
     for section in ("ops", "stages"):
         for c in r[section].values():
@@ -517,9 +432,6 @@ def compare(a_dir, b_dir, out):
 
 
 def load_cpu(path):
-    """The --cpu file: the timings the model prices must be finite numbers
-    >= 0 and at least one must be there; other keys ("source") are
-    provenance. Exits with the reason otherwise."""
     cpu = json.loads(Path(path).read_text())
     timed = ("ingest_ms_per_extent", "hot_get_ms_per_mib", "cold_get_ms_per_mib")
     unknown = sorted(set(cpu) - set(timed) - {"source"})
@@ -551,8 +463,6 @@ def main(argv):
     if pg_mode and "pg" not in prices:
         sys.exit("prices.json has no \"pg\" section: a PostgreSQL run cannot be priced")
     stats = json.loads(Path(opts["--pg-stats"]).read_text()) if "--pg-stats" in opts else None
-    # The cost model is for 16 MiB extents (one 16 MiB part = one extent).
-    # Another size still gets its tables; the model is marked not valid.
     extent = int(str(counts["vars"].get("MAX_EXTENT_BYTES", EXTENT)).strip() or EXTENT)
     m = model(counts, labels, prices, cpu)
     if extent != EXTENT:
@@ -564,8 +474,6 @@ def main(argv):
         m["not_valid"] = "; ".join(x for x in (m.get("not_valid"), what) if x)
     chk = pg_check(counts, labels, stats) if pg_mode else rows_written_check(labels)
     if not chk["ok"]:
-        # Recorded with the model, so whatever reads results.json (and
-        # --compare) sees it, not only this run's exit status.
         what = (f"the PostgreSQL check FAILED ({pg_check_line(chk)})" if pg_mode else
                 f"the rows-written check FAILED ({chk['rows_off']:,} rows apart, allowed {chk['tolerance']})")
         m["not_valid"] = "; ".join(x for x in (m.get("not_valid"), what) if x)

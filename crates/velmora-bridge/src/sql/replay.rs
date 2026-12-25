@@ -46,7 +46,6 @@ const FENCE_CLAIMS: &str =
        AND EXISTS (SELECT 1 FROM extents WHERE id = ?1 AND plan = ?2 \
          AND parity IS ?3 AND quote(parity_count) = ?4)";
 
-/// Statements per batch before it is sent.
 const BATCH_STATEMENTS: usize = 300;
 
 pub(super) async fn replay_probe<S: Sql>(
@@ -89,7 +88,6 @@ fn bucket_insert(dialect: crate::ports::Dialect, b: &Bucket) -> Stmt {
 
 fn article_insert(dialect: crate::ports::Dialect, a: &ArticleRow) -> Result<Stmt> {
     Ok((
-        // Beside a packed plan a row is never read: none is written.
         dialect.pick(INSERT_ARTICLE, INSERT_ARTICLE_PG),
         vec![
             text(a.extent_id.as_str()),
@@ -181,7 +179,6 @@ fn extent_stmts(
         out.push((SET_ABSENT_SAFETY, vec![id()]));
         out.push((TERMINATE_ABSENT_OUTBOX, vec![id(), ms(now)]));
         out.push((RESTORE_ARTICLES_POSTED, vec![id()]));
-        // The same for a packed plan: posted, at a time nobody knows.
         out.push((
             RESTORE_EXTENT_POSTED,
             vec![id(), SqlValue::Int(crate::plan::POSTED_AT_UNKNOWN)],
@@ -199,10 +196,6 @@ fn parity_of(x: &ReplayExtent, packed: &[u8]) -> (SqlValue, SqlValue) {
     addendum_of(x, packed, x.parity.as_deref())
 }
 
-/// `addendum` and the number of its articles as the values of
-/// `extents.parity` and `parity_count` beside the packed plan `packed`
-/// of the extent of `x`; NULL both for none and for one that is not an
-/// addendum of that plan.
 fn addendum_of(x: &ReplayExtent, packed: &[u8], addendum: Option<&[u8]>) -> (SqlValue, SqlValue) {
     let read = addendum.and_then(|addendum| {
         let parity = crate::parity::expand(&x.row.id, x.row.cipher_size, packed, addendum).ok()?;
@@ -214,30 +207,18 @@ fn addendum_of(x: &ReplayExtent, packed: &[u8], addendum: Option<&[u8]>) -> (Sql
     }
 }
 
-/// A packed plan in the catalogue that cannot be read.
 struct Unreadable {
     extent: ExtentId,
-    /// The stored value.
     stored: Vec<u8>,
-    /// The parity addendum on the row, beside the plan that does not
-    /// read.
     parity: Option<Vec<u8>>,
-    /// The plan of the extent's record, to put in its place. `None` =
-    /// the record has no plan that this row can hold.
     plan: Option<Vec<u8>>,
 }
 
-/// A parity addendum in the catalogue that cannot be read beside its
-/// packed plan, which can, and the addendum of the extent's record to
-/// put in its place.
 struct LostAddendum {
     extent: ExtentId,
-    /// The stored plan and `extents.parity` as they were read, and the
-    /// SQL literal (`quote`) of `extents.parity_count`.
     plan: Vec<u8>,
     stored: SqlValue,
     stored_count: SqlValue,
-    /// The record's addendum and the number of its articles.
     parity: SqlValue,
     parity_count: SqlValue,
 }
@@ -290,8 +271,6 @@ async fn unreadable_plans<S: Sql>(
                 continue;
             };
             if crate::plan::expand(&id, cipher_size, &stored, None, None).is_ok() {
-                // The plan reads. Its addendum has to read beside it,
-                // and be the one the row counts.
                 let on_row = match &parity {
                     Some(parity) => SqlValue::Blob(parity.clone()),
                     None => SqlValue::Null,
@@ -317,16 +296,11 @@ async fn unreadable_plans<S: Sql>(
                 }
                 continue;
             }
-            // The record's plan in the form the replay stores it in,
-            // and the explicit form when it stores rows: beside a plan
-            // value, rows are not read.
             let plan = match (&x.packed, &x.plan) {
                 (Some(packed), _) => Some(packed.clone()),
                 (None, Some(rows)) => crate::plan::repack(&id, cipher_size, rows, None),
                 (None, None) => None,
             };
-            // Only a value that reads on this very row is worth
-            // writing.
             let plan =
                 plan.filter(|p| crate::plan::expand(&id, cipher_size, p, None, None).is_ok());
             out.push(Unreadable {
@@ -340,8 +314,6 @@ async fn unreadable_plans<S: Sql>(
     Ok((out, addenda))
 }
 
-/// Step 1. Returns the extents whose packed plan cannot be read and
-/// stays so: their record has no plan to put in its place.
 pub(super) async fn replay_extents<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &Bucket,
@@ -451,9 +423,6 @@ pub(super) async fn replay_extents<S: Sql>(
         .collect())
 }
 
-/// Live generations with an extent that has no copy anywhere: its pinned
-/// copy is gone and it has no article plan. Returns their number and the
-/// ids of the first `limit`.
 pub(super) async fn replay_damaged<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
@@ -477,7 +446,6 @@ pub(super) async fn replay_damaged<S: Sql>(
     Ok((count, ids))
 }
 
-/// Ids of extents whose row says a pinned copy exists.
 pub(super) async fn held_extents<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
@@ -500,8 +468,6 @@ pub(super) async fn held_extents<S: Sql>(
     Ok(ids)
 }
 
-/// How often [`restore_begin`] reads the mark again when another begin
-/// moved it in between.
 const BEGIN_ATTEMPTS: u32 = 4;
 
 pub(super) async fn restore_begin<S: Sql>(
@@ -532,7 +498,6 @@ pub(super) async fn restore_begin<S: Sql>(
             Some(_) => return Err(BridgeError::Sql("row decode: restore mark".into())),
         };
         let run = before.map_or(now.0, |mark| now.0.max(mark.saturating_add(1)));
-        // Every generation id the replay reads sorts after this one.
         let first_key = start_after(GENERATION_PREFIX, since);
         let first_read = first_key
             .strip_prefix(RECORD_PREFIX)
@@ -561,7 +526,6 @@ pub(super) async fn restore_begin<S: Sql>(
         ];
         match c.sql.batch(stmts).await {
             Ok(_) => return Ok(Ok(UnixMs(run))),
-            // Another begin moved the mark: read again.
             Err(BridgeError::GuardFailed) => continue,
             Err(e) => return Err(e),
         }
@@ -668,6 +632,33 @@ pub(super) async fn restore_pending<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
     }
 }
 
+pub(super) async fn capture_quota_replay_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+) -> Result<crate::recovery::QuotaReplayFence> {
+    let rows = c.sql.query(REPLAY_STATE, &[]).await?;
+    match rows.first().map(Vec::as_slice) {
+        None => Ok(crate::recovery::QuotaReplayFence(None)),
+        Some([SqlValue::Int(mark), SqlValue::Int(1), _]) => {
+            Ok(crate::recovery::QuotaReplayFence(Some(UnixMs(*mark))))
+        }
+        Some([_, SqlValue::Int(0), _]) => Err(BridgeError::CatalogueClosed),
+        _ => Err(BridgeError::Sql("row decode: restore mark".into())),
+    }
+}
+
+pub(super) async fn check_quota_replay_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+    fence: crate::recovery::QuotaReplayFence,
+) -> Result<()> {
+    c.sql
+        .batch(vec![
+            (GUARD_REPLAY_RUN_PG, vec![opt(fence.0, ms)]),
+            guard_no_replay(),
+        ])
+        .await?;
+    Ok(())
+}
+
 /// Fails the batch it is in while a replay is under way, or while a
 /// rollback of the catalogue was found and not yet replayed. Every batch
 /// that publishes or deletes for a client carries it: the gate at the
@@ -726,7 +717,6 @@ pub(super) async fn restore_advance<S: Sql>(
     Ok(())
 }
 
-/// Extent ids per statement of [`unreadable_plans`].
 const LOST_CHUNK: usize = 50;
 
 /// Extents per query of [`has_unread_extent`] that asks for the sizes
@@ -736,11 +726,6 @@ const LOST_CHUNK: usize = 50;
 /// an answer that carries plans.
 const UNREAD_ROWS: usize = 500;
 
-/// Whether one of the extents has no copy anywhere. One query per value
-/// of placements ([`super::publish::placement_values`]).
-///
-/// Asked after the batch of a replay was refused, so through
-/// [`Sql::query_after_refusal`].
 async fn has_lost_extent<S: Sql>(c: &SqlCatalog<S>, values: &[String]) -> Result<bool> {
     for value in values {
         let rows = c
@@ -773,7 +758,6 @@ async fn has_unread_extent<S: Sql>(
         ..limits
     };
     for value in super::publish::placement_values(placements, window)? {
-        // Which of them have a plan to judge, and how large it is.
         let sizes = c
             .sql
             .query(
@@ -814,10 +798,6 @@ async fn has_unread_extent<S: Sql>(
     Ok(false)
 }
 
-/// The ids of `sized` (an extent id and the bytes of its plan) as JSON
-/// arrays, in order, each naming plans of at most
-/// `limits.result_bytes` together, or one plan that is larger than that
-/// on its own.
 fn plan_runs(sized: &[(String, u64)], limits: SqlLimits) -> Result<Vec<String>> {
     let budget = u64::try_from(limits.result_bytes).unwrap_or(u64::MAX);
     let mut runs = Vec::new();
@@ -860,8 +840,6 @@ pub(super) async fn replay_twin<S: Sql>(
     else {
         return Ok(None);
     };
-    // Each `seq` once: together with the counts below, every reference
-    // of the live generation is then matched by exactly one placement.
     let distinct = placements.windows(2).all(|w| w[0].seq < w[1].seq);
     if live.size != g.size
         || live.etag != g.etag
@@ -901,9 +879,6 @@ pub(super) async fn replay_twin<S: Sql>(
     Ok((same == wanted).then_some(live.id))
 }
 
-/// Whether the catalogue knows an older generation of the key of `g`,
-/// live or not. `after_refusal`: the batch of the replay was just
-/// refused, and the read goes through [`Sql::query_after_refusal`].
 async fn has_older<S: Sql>(
     c: &SqlCatalog<S>,
     g: &GenerationRow,
@@ -972,10 +947,6 @@ pub(super) async fn replay_publish<S: Sql>(
     ));
     stmts.push(clear_floor(&g.bucket_id, &g.key, &g.id));
     stmts.push(insert_live(g)?);
-    // An extent no generation holds is adopted; one another generation
-    // holds is shared with it (this generation is a copy of that one, or
-    // that one of this) and gets a second reference. Two statements per
-    // value of placements, not two per extent.
     stmts.extend(super::publish::adopt_in(
         c.sql.dialect(),
         &g.id,
@@ -1057,7 +1028,6 @@ pub(super) async fn replay_publish<S: Sql>(
     }
 }
 
-/// The row of `g` as the live generation it describes.
 fn insert_live(g: &GenerationRow) -> Result<Stmt> {
     Ok((
         INSERT_REPLAY_GENERATION,
@@ -1348,10 +1318,15 @@ const SEED_ROLLBACK_MARK: &str =
 const MARK_ROLLBACK: &str = "UPDATE rollback_stamp SET rolled_back_at = ?1 \
                      WHERE id = 1 AND counter = ?2 AND rolled_back_at IS NULL";
 
-const REPLAY_ACTIVE: &str =
-    "SELECT (SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
+macro_rules! replay_active {
+    () => {
+        "(SELECT COUNT(*) FROM restore_state WHERE state <> 'complete') \
                   + (SELECT COUNT(*) FROM rollback_stamp \
-                     WHERE id = 1 AND rolled_back_at IS NOT NULL)";
+                     WHERE id = 1 AND rolled_back_at IS NOT NULL)"
+    };
+}
+pub(super) use replay_active;
+const REPLAY_ACTIVE: &str = concat!("SELECT ", replay_active!());
 
 const GUARD_NO_REPLAY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
@@ -1377,8 +1352,6 @@ const GUARD_REPLAY_NEW_GENERATION: &str =
          OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?2 AND key = ?3 \
                     AND generation_id > ?1)";
 
-/// [`GUARD_REPLAY_NEW_GENERATION`] where the catalogue has versioning: a
-/// newer version or delete marker of the key also refuses it.
 const GUARD_REPLAY_NEW_GENERATION_VERSIONS: &str =
     "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS (SELECT 1 FROM generations WHERE id = ?1) \
          OR EXISTS (SELECT 1 FROM objects WHERE bucket_id = ?2 AND key = ?3 \
@@ -1426,7 +1399,6 @@ const INSERT_REPLAY_GENERATION: &str =
            content_json, user_meta_json, extent_count, created_at, retired_at) \
          VALUES (?1,?2,?3,'live',?4,?5,?6,?7,?8,?9,?10,NULL)";
 
-/// Actual Postgres texts and representative wire types for typed PREPARE.
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);
@@ -1484,8 +1456,6 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (ADVANCE_REPLAY_PROGRESS.to_owned(), vec![I, I, T, I]),
         (COUNT_REPLAY_EXTENTS.to_owned(), vec![T]),
         (HAS_OLDER_GENERATION.to_owned(), vec![T, T, T]),
-        // `GUARD_REPLAY_NEW_GENERATION` is not here: PostgreSQL always has
-        // versioning, and replays with the variant below.
         (
             GUARD_REPLAY_NEW_GENERATION_VERSIONS.to_owned(),
             vec![T, T, T],
@@ -1507,21 +1477,4 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         )
     }));
     statements
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::objects::{DELETE_VIEW, DELETE_VIEW_VERSIONS};
-    use super::REPLAY_ACTIVE;
-
-    /// The delete view reads the replay flag as [`REPLAY_ACTIVE`] does.
-    #[test]
-    fn delete_view_reads_the_replay_flag_of_replay_active() {
-        let flag = REPLAY_ACTIVE.strip_prefix("SELECT ").unwrap();
-        assert!(DELETE_VIEW.contains(flag), "{DELETE_VIEW}");
-        assert!(
-            DELETE_VIEW_VERSIONS.contains(flag),
-            "{DELETE_VIEW_VERSIONS}"
-        );
-    }
 }

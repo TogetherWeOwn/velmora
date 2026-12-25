@@ -1,22 +1,14 @@
-//! A GET or HEAD of an object reads who asks together with the object,
-//! in one statement. It is judged as every other request is: the same
-//! callers are let in, and a caller that is refused gets the answer a
-//! request authenticated on the single reads gets (GetBucketLocation
-//! here), by a signed header, by a presigned URL and after a chunked
-//! upload alike.
-
 mod service_support;
 
 use hmac::{Hmac, KeyInit, Mac};
 use service_support::*;
 use sha2::Sha256;
 use velmora_bridge::config::Maintenance;
-use velmora_bridge::recovery::write_key_revocation;
+use velmora_bridge::recovery::{write_key_revocation, REVOKED_KEY_PREFIX};
 use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-read-auth";
 const STREAMING: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
-/// The smallest a signed chunk that is not the last may be.
 const CHUNK: usize = 8192;
 
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -25,13 +17,10 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// A secret that is not the one of any key of the rig.
 fn another_secret() -> String {
     hex(&sha256(secret().as_bytes()))
 }
 
-/// A presigned request: the signature in the query, `host` the only
-/// signed header, the payload unsigned.
 fn presign(
     signer: &Signer,
     now: UnixMs,
@@ -75,25 +64,16 @@ fn presign(
     }
 }
 
-/// What is done to a request after it was signed.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Twist {
     None,
-    /// The signature replaced.
     Tampered,
-    /// No credential at all.
     Anonymous,
-    /// `Host` in the virtual-hosted form.
     VirtualHost,
-    /// `Host` naming something else.
     OtherHost,
-    /// A signed header that is not served.
     RefusedHeader,
 }
 
-/// One kind of caller: who signs, for which bucket, how the request is
-/// bent, and the answer expected of a request for an object that
-/// exists (`None`: it is served).
 struct Caller<'a> {
     name: &'static str,
     signer: &'a Signer,
@@ -150,13 +130,8 @@ fn request(
     req
 }
 
-/// Runs every kind of caller against an object that exists, by a signed
-/// header and by a presigned URL, and holds GET and HEAD of the object
-/// to the answer of GetBucketLocation for the same caller.
-async fn judged_alike(maintenance: Maintenance) {
+async fn judged_alike(maintenance: Maintenance, closed: bool) {
     let body = b"the stored body";
-    // The object is stored before the service goes into maintenance:
-    // nothing is written then.
     let mut rig = rig();
     let (bucket, rw) = rig.standard(BUCKET).await;
     rig.put(&rw, BUCKET, "k", body).await.expect(200);
@@ -188,9 +163,8 @@ async fn judged_alike(maintenance: Maintenance) {
         region: "us-west-2".to_owned(),
         ..rw.clone()
     };
-    if maintenance == Maintenance::Restore {
-        // The row and the grant are still in the catalogue; the record
-        // of the revocation is the authority.
+    let restored = closed || maintenance == Maintenance::Restore;
+    if restored {
         write_key_revocation(
             &rig.bridge.safety,
             &rig.bridge.kek,
@@ -200,6 +174,9 @@ async fn judged_alike(maintenance: Maintenance) {
         .await
         .unwrap();
     }
+    if closed {
+        arm_restore_fixture(&rig);
+    }
 
     let caller = |name, signer, bucket, twist, refused| Caller {
         name,
@@ -208,10 +185,7 @@ async fn judged_alike(maintenance: Maintenance) {
         twist,
         refused,
     };
-    let revoked_answer = match maintenance {
-        Maintenance::Restore => Some((403, "InvalidAccessKeyId")),
-        _ => None,
-    };
+    let revoked_answer = restored.then_some((403, "InvalidAccessKeyId"));
     let callers = [
         caller("rw", &rw, BUCKET, Twist::None, None),
         caller("ro", &ro, BUCKET, Twist::None, None),
@@ -230,7 +204,6 @@ async fn judged_alike(maintenance: Maintenance) {
             Twist::None,
             Some((403, "InvalidAccessKeyId")),
         ),
-        // To a key, a bucket it has no grant on does not exist.
         caller(
             "no grant",
             &ungranted,
@@ -245,7 +218,6 @@ async fn judged_alike(maintenance: Maintenance) {
             Twist::None,
             Some((404, "NoSuchBucket")),
         ),
-        // A caller that did not authenticate learns nothing of the bucket.
         caller(
             "unknown key, absent bucket",
             &unknown,
@@ -315,12 +287,11 @@ async fn judged_alike(maintenance: Maintenance) {
     let mut ran = 0;
     for c in &callers {
         for presigned in [false, true] {
-            // A presigned URL signs no header beside `host`.
             if presigned && c.twist == Twist::RefusedHeader {
                 continue;
             }
             let how = format!(
-                "{} ({}, {maintenance:?})",
+                "{} ({}, {maintenance:?}, closed: {closed})",
                 c.name,
                 if presigned { "presigned" } else { "header" }
             );
@@ -331,8 +302,6 @@ async fn judged_alike(maintenance: Maintenance) {
             let head = rig
                 .send(request(&rig, c, presigned, Method::Head, &object, &[], &[]))
                 .await;
-            // A range is signed; a presigned URL signs `host` alone and
-            // takes the range unsigned (#352).
             let range: &[(&str, &str)] = match presigned {
                 true => &[],
                 false => &[("range", "bytes=4-9")],
@@ -342,7 +311,6 @@ async fn judged_alike(maintenance: Maintenance) {
                 ranged.headers.push(("range".into(), "bytes=4-9".into()));
             }
             let ranged = rig.send(ranged).await;
-            // The same caller on the single reads.
             let reference = rig
                 .send(request(
                     &rig,
@@ -369,7 +337,6 @@ async fn judged_alike(maintenance: Maintenance) {
                         assert_eq!(get.code(), code, "{how}");
                     }
                     assert_ne!(get.body, body, "{how}");
-                    // The answer of the single reads, to the letter.
                     assert_eq!(
                         (get.status, get.code(), get.message()),
                         (reference.status, reference.code(), reference.message()),
@@ -394,18 +361,84 @@ async fn judged_alike(maintenance: Maintenance) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_is_judged_as_every_other_request() {
-    judged_alike(Maintenance::Off).await;
+    judged_alike(Maintenance::Off, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_under_maintenance_is_judged_as_every_other_request() {
-    judged_alike(Maintenance::Restore).await;
+    judged_alike(Maintenance::Restore, false).await;
 }
 
-/// Under maintenance the record of a revocation is the authority on a
-/// key. A read that cannot ask the catalogue, or cannot ask for that
-/// record, is answered 500 and nothing of the object: it is not judged
-/// without it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_of_a_closed_catalogue_is_judged_as_every_other_request() {
+    judged_alike(Maintenance::Off, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_revoked_since_the_copy_is_refused_while_the_catalogue_is_closed() {
+    let rig = rig_selected();
+    let (bucket, kept) = rig.standard(BUCKET).await;
+    let body = b"the stored body";
+    rig.put(&kept, BUCKET, "k", body).await.expect(200);
+    let revoked = rig
+        .key("AKIDTESTKEY00REVOKED", secret(), KeyStatus::Active)
+        .await;
+    rig.grant(&revoked.akid, &bucket, Perm::Rw).await;
+    let object = path(BUCKET, "k");
+    let list = format!("/{BUCKET}");
+    // From here this isolate remembers the key, and asks for its object
+    // in the statement that reads the key.
+    rig.call(&revoked, Method::Get, &object, &[], &[], b"")
+        .await
+        .expect(200);
+    write_key_revocation(
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        &revoked.akid,
+        rig.now(),
+    )
+    .await
+    .unwrap();
+    arm_restore_fixture(&rig);
+
+    for (method, target, query) in [
+        (Method::Get, object.as_str(), None),
+        (Method::Head, &object, None),
+        (Method::Get, &list, None),
+        (Method::Get, &list, Some(("versions", ""))),
+        (Method::Get, &list, Some(("uploads", ""))),
+        (Method::Get, "/", None),
+        (Method::Put, &object, None),
+        (Method::Delete, &object, None),
+    ] {
+        let how = format!("{method:?} {target} {query:?}");
+        let head = method == Method::Head;
+        let resp = rig
+            .call(&revoked, method, target, query.as_slice(), &[], b"")
+            .await;
+        assert_eq!(resp.status, 403, "{how}");
+        if !head {
+            assert_eq!(resp.code(), "InvalidAccessKeyId", "{how}");
+        }
+    }
+    let read = || rig.call(&kept, Method::Get, &object, &[], &[], b"");
+    assert_eq!(read().await.expect(200).body, body);
+
+    *rig.bridge.safety.fail_head.borrow_mut() = Some(format!("{REVOKED_KEY_PREFIX}{}", kept.akid));
+    read().await.expect_error(500, "InternalError");
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_script("UPDATE restore_state SET state = 'complete', finished_at = 1")
+        .unwrap();
+    assert_eq!(
+        read().await.expect(200).body,
+        body,
+        "no record is asked for"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_cannot_ask_fails_closed() {
     let mut rig = rig();
@@ -418,8 +451,6 @@ async fn a_read_that_cannot_ask_fails_closed() {
         .cfg
         .maintenance = Maintenance::Restore;
     let object = path(BUCKET, "k");
-    // What a served read asks before it is admitted: the catalogue
-    // (the first call), then the safety store for the record.
     for skip in 0..2 {
         for presigned in [false, true] {
             for head in [false, true] {
@@ -442,14 +473,11 @@ async fn a_read_that_cannot_ask_fails_closed() {
             }
         }
     }
-    // The same read with nothing in its way is served.
     rig.trip().disarm();
     let resp = rig.call(&rw, Method::Get, &object, &[], &[], b"").await;
     assert_eq!(resp.expect(200).body, b"the stored body");
 }
 
-/// The refusals that name their cause say the same on a read: the
-/// region to use, and the style of addressing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_is_told_what_it_is_refused_for() {
     let rig = rig();
@@ -471,7 +499,6 @@ async fn a_read_is_told_what_it_is_refused_for() {
     resp.expect_error(400, "AuthorizationQueryParametersError");
     assert_eq!(resp.values("Region"), [REGION]);
 
-    // The aliases of the region sign a read as well.
     for region in ["us-east-1", "auto"] {
         let alias = Signer {
             region: region.to_owned(),
@@ -490,8 +517,6 @@ async fn a_read_is_told_what_it_is_refused_for() {
     let resp = rig.send(req).await;
     resp.expect_error(400, "InvalidRequest");
     assert!(resp.message().starts_with("Virtual-hosted-style requests"));
-    // The host is judged before the path: on a virtual-hosted request
-    // the first segment is a key, not a bucket name.
     let mut req = rw.sign(
         rig.now(),
         Method::Get,
@@ -505,8 +530,6 @@ async fn a_read_is_told_what_it_is_refused_for() {
     resp.expect_error(400, "InvalidRequest");
     assert!(resp.message().starts_with("Virtual-hosted-style requests"));
 
-    // A range a header signature does not cover is not acted on. (A
-    // presigned GET takes an unsigned Range, as S3 does.)
     let mut req = rw.sign(rig.now(), Method::Get, &object, &[], &[], Vec::new());
     req.headers.push(("range".into(), "bytes=0-2".into()));
     rig.send(req).await.expect_error(403, "AccessDenied");
@@ -528,9 +551,6 @@ async fn a_read_is_told_what_it_is_refused_for() {
     assert_eq!(resp.values("Header"), ["x-amz-tagging"]);
 }
 
-/// A chunked upload is admitted by its request signature, the seed of
-/// the chunk signatures; what it stored is read back by a signed header
-/// and by a presigned URL. Signed with another secret it stores nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn a_chunked_upload_is_signed_and_read_back() {
     let rig = rig();
@@ -582,7 +602,6 @@ async fn a_chunked_upload_is_signed_and_read_back() {
         .send(presign(&rw, rig.now(), Method::Get, &object, &[]))
         .await;
     assert_eq!(by_url.expect(200).body, data);
-    // The same reads with another secret.
     get(&wrong, "stored")
         .await
         .expect_error(403, "SignatureDoesNotMatch");
@@ -591,19 +610,12 @@ async fn a_chunked_upload_is_signed_and_read_back() {
         .expect_error(403, "SignatureDoesNotMatch");
 }
 
-/// Text only the one-statement read lookup has.
 const READ_LOOKUP: &str = "LEFT JOIN live g ON 1 = 1";
 
-/// The object part of the one-statement lookup runs only for a request
-/// signed under a secret that verified before: a request whose signature
-/// does not hold reads its key, bucket and grant and nothing of an
-/// object, even once the key served requests, so its answer and its cost
-/// tell nothing of what the bucket holds.
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_of_an_object_is_read_for_a_signature_not_checked() {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
-    // The upload verified the key here.
     rig.put(&signer, BUCKET, "k", b"the stored body")
         .await
         .expect(200);
@@ -623,7 +635,6 @@ async fn nothing_of_an_object_is_read_for_a_signature_not_checked() {
             .await;
         assert_eq!(resp.status, 403, "{method:?}");
     }
-    // A request the key signs takes the one statement (and the tripwire).
     let resp = rig.call(&signer, Method::Get, &object, &[], &[], b"").await;
     assert_eq!(resp.status, 500);
     trip(false);
@@ -631,10 +642,6 @@ async fn nothing_of_an_object_is_read_for_a_signature_not_checked() {
     assert_eq!(resp.expect(200).body, b"the stored body");
 }
 
-/// A key disabled after it verified here is refused at once, though its
-/// signature still holds under the secret this isolate remembers: the
-/// statement joins an object only for an active key, and the key's row
-/// is judged as on every request.
 #[tokio::test(flavor = "current_thread")]
 async fn a_key_disabled_after_it_verified_is_refused_at_once() {
     let rig = rig_selected();

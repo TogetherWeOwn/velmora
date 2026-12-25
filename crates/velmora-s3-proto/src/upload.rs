@@ -1,8 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/upload.rs. License: MIT.
-// Changed (not from qerith): the CRC32C, CRC64NVME and SHA1 algorithms, the
-// aws-chunked framing (`push_body`, trailing checksums) and the
-// `decoded_length`/`chunked` accessors.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use subtle::ConstantTimeEq;
@@ -39,8 +36,6 @@ impl ChecksumAlgorithm {
         }
     }
 
-    /// The `x-amz-checksum-algorithm` value and the XML name suffix
-    /// (`Checksum<NAME>`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Sha256 => "SHA256",
@@ -75,7 +70,6 @@ pub(crate) fn digest_value(value: &str, size: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Running digests over the decoded body.
 struct Digests {
     expected_length: u64,
     length: u64,
@@ -168,7 +162,6 @@ impl PartUploadValidator {
         Ok(self.0.validate()?.md5)
     }
 
-    /// Validate the complete part and return its MD5 and any explicit SHA-256.
     pub fn finish_with_sha256(self) -> Result<([u8; 16], Option<String>)> {
         let validated = self.0.validate()?;
         let sha256 = validated.checksum.and_then(|(algorithm, value)| {
@@ -185,7 +178,6 @@ impl DecodedUpload {
     pub fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
-    /// MD5 of the decoded body: the ETag of an object stored from it.
     pub fn md5(&self) -> &[u8; 16] {
         &self.md5
     }
@@ -194,7 +186,6 @@ impl DecodedUpload {
     }
 }
 
-/// `true` when a `Content-Encoding` value lists the `aws-chunked` coding.
 pub fn is_aws_chunked(content_encoding: &str) -> bool {
     content_encoding
         .split(',')
@@ -265,8 +256,6 @@ impl UploadValidator {
                 Some(algorithm)
             }
         };
-        // The unsigned stream has no chunk signatures: a checksum (trailer
-        // or header) is its only integrity check, so one is required.
         if streaming == Some(Streaming::UnsignedTrailer) && trailer.is_none() && checksum.is_none()
         {
             return Err(ErrorCode::InvalidRequest);
@@ -304,8 +293,6 @@ impl UploadValidator {
                 length: 0,
                 sha256: Some(UploadSha256::new()?),
                 md5: md5::Context::new(),
-                // The SHA-256 checksum and the payload digest cover the
-                // same decoded bytes. One state serves both comparisons.
                 checksum: algorithm
                     .filter(|a| *a != ChecksumAlgorithm::Sha256)
                     .map(Running::new),
@@ -319,12 +306,10 @@ impl UploadValidator {
         })
     }
 
-    /// The decoded body length the request declared and the limit applied to.
     pub fn decoded_length(&self) -> u64 {
         self.digests.expected_length
     }
 
-    /// `true` when the body is aws-chunked encoded.
     pub fn chunked(&self) -> bool {
         self.decoder.is_some()
     }
@@ -340,7 +325,6 @@ impl UploadValidator {
         }
     }
 
-    /// Feeds decoded bytes of an identity-framed body.
     pub fn push_decoded(&mut self, bytes: &[u8]) -> Result<()> {
         if self.failed || self.decoder.is_some() {
             self.failed = true;
@@ -381,8 +365,6 @@ impl UploadValidator {
         })
     }
 
-    /// Verify the request and return the metadata needed to publish a
-    /// sliced object, whose SHA-256 digests are recorded on its extents.
     pub fn finish_metadata(self) -> Result<([u8; 16], Option<UploadChecksum>)> {
         let output = self.validate()?;
         Ok((output.md5, output.checksum))

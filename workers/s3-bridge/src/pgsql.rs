@@ -35,9 +35,6 @@ impl PgConnect for HyperdriveConnect {
             .await
             .map_err(classify_connect_error)?;
         let (driver, stop) = abortable(connection);
-        // The driver runs until the request drops its connection. That
-        // aborts it here, and the abort drops the actual transport, whose
-        // Drop requests the socket close without waiting for it.
         spawn_local(async move {
             let _ = driver.await;
         });

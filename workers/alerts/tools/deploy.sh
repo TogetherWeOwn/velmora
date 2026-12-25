@@ -24,7 +24,6 @@ active_version() {
     | jq -er 'select((.versions | length) == 1 and .versions[0].percentage == 100) | .versions[0].version_id'
 }
 
-# Check production itself before moving alerts to the new catalogue path.
 expected_s3="ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}"
 if ! s3_version=$(active_version --name velmora-s3) ||
   ! s3_message=$(wr versions view "$s3_version" --name velmora-s3 --json 2>"$scratch/wrangler.log" \
@@ -43,12 +42,9 @@ if ! wr versions view "$previous" --json >"$scratch/previous.json" 2>"$scratch/w
   exit 1
 fi
 
-# Compare with the live version so a skipped push or a rollback cannot
-# hide an alerts update. The Wrangler lockfile also affects the bundle.
 revision=$(git -C ../.. ls-tree -r HEAD -- workers/alerts/src workers/alerts/tools \
   workers/alerts/package.json workers/alerts/package-lock.json workers/alerts/wrangler.toml \
   workers/s3-bridge/package-lock.json | sha256sum | cut -d ' ' -f 1)
-# jq expands $pool.
 # shellcheck disable=SC2016
 check_bindings='([.resources.bindings[] | select(.type == "d1") | .name] == ["STATE"]) and
   ([.resources.bindings[] | select(.type == "hyperdrive") | [.name, .id]] == [["CATALOG_PG_R", $pool]])'
