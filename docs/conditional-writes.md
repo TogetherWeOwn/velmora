@@ -140,7 +140,7 @@ delete such a new source, or delete the last copy after the destination
 was replaced or deleted. `Generation` and `WhileCopied` close both.
 They are extensions of Velmora, not of S3.
 
-GET and HEAD of an object answer `x-velmora-generation`: the id of the
+GET and HEAD of an object answer `x-kofra-generation`: the id of the
 object that was read, new for every write. A browser reads it only when
 the CORS rule of the bucket lists it in `ExposeHeaders`. It goes back in
 DeleteObjects, the elements in this order:
@@ -184,7 +184,7 @@ For the whole request, with no key deleted:
   `VersionId`, one key has two different conditions, versioning is
   configured on the source or the destination bucket, or the catalogue
   is D1. A catalogue that cannot do this sends no
-  `x-velmora-generation` either, so a client can tell beforehand.
+  `x-kofra-generation` either, so a client can tell beforehand.
 
 The order of the record and the catalogue differs from every other
 delete: the batch comes first, the tombstone after it, the answer last.

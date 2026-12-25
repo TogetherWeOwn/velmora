@@ -1,22 +1,7 @@
 //! The deletes of a DeleteObjects that name one `Generation`, and with
-//! `WhileCopied` the copy a move made of it.
-//!
-//! An ETag is the content of an object, so a rewrite with the same bytes
-//! passes it. A generation is the object: a rewrite, a copy onto itself
-//! and a recreated key are all others.
-//!
-//! These deletes store their tombstone **after** the catalogue batch,
-//! unlike every other. A replay applies a tombstone whatever became of
-//! its request, and what this batch refuses on can be the state of
-//! another key, which no floor of the source holds still. So a refused
-//! delete, or one that ends before its batch, has no record at all.
-//!
-//! What the order gives up is made good before the answer: `Deleted` is
-//! said only once the tombstone is stored. The batch leaves the mark of a
-//! missing record on the key (`key_floors.unpublished`) and the tombstone
-//! id on the generation (`generations.deleted_by`). A request that ends in
-//! between was not answered: a replay brings the source back, and until
-//! then the same request sent again stores that tombstone.
+//! `WhileCopied` the copy a move made of it. Their tombstone is stored
+//! after the batch, so a refused delete has none that a replay applies:
+//! docs/conditional-writes.md, "Deleting one generation".
 
 use std::collections::HashMap;
 
@@ -36,7 +21,7 @@ use crate::types::{
 
 /// The generation a GET or HEAD answered for. Only a catalogue that can
 /// hold a delete to it names one.
-pub(super) const GENERATION_HEADER: &str = "x-velmora-generation";
+pub(super) const GENERATION_HEADER: &str = "x-kofra-generation";
 
 const RECORD_ATTEMPTS: u32 = 3;
 const LOOKUPS: usize = 6;
@@ -91,10 +76,8 @@ fn invalid(message: &str) -> S3Response {
 pub(super) type Destinations = HashMap<String, Option<Bucket>>;
 
 /// Authorizes every bucket a copy is said to be in, before anything of it
-/// is looked at: the key of the request must hold a grant on it and its
-/// tenant must own it. A bucket that is missing, of another tenant or not
-/// granted is the same `AccessDenied` for its keys. One with versioning
-/// configured is `501` for the request.
+/// is looked at. One that is missing, of another tenant or not granted to
+/// the key of the request is `None`: the three are not told apart.
 pub(super) async fn destinations<
     C: Catalog,
     B: BlobStore,

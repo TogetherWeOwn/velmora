@@ -71,7 +71,7 @@ aws --endpoint-url "$S3_ENDPOINT" s3api delete-bucket-cors --bucket "$BUCKET"
 ```
 
 A web app that moves or deletes files by their generation also lists
-`x-velmora-generation` in `ExposeHeaders`, see
+`x-kofra-generation` in `ExposeHeaders`, see
 [Conditional writes](conditional-writes.md#deleting-one-generation).
 
 A configuration can contain up to 100 rules and 64 KiB of XML. Use the

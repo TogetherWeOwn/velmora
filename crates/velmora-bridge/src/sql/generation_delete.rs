@@ -1,10 +1,7 @@
 //! The delete of one named generation, held for a move to the copy the
-//! move made. Every condition is a guard of the batch that deletes, so it
-//! is judged against what that batch changes. On PostgreSQL all writes of
-//! the catalogue run one after the other, under its writer lock.
-//!
-//! It needs `generations.deleted_by` and the versioning table, which a
-//! frozen D1 schema does not have.
+//! move made. Every condition is a guard of the batch that deletes. It
+//! needs `generations.deleted_by` and the versioning table, which a frozen
+//! D1 schema does not have.
 
 use super::objects::{ms, retire_in, text, Cols, Stmt, RETIRE_GENERATION_DELETED_PG};
 use super::recovery::{guard_unversioned, DELETE_POINTER, GUARD_DELETE_FLOOR};

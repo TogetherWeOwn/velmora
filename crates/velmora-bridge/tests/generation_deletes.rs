@@ -267,7 +267,7 @@ async fn a_read_names_the_generation_it_answers_for() {
             (Method::Get, vec![], 200),
             (Method::Head, vec![], 200),
             (Method::Get, vec![("range", "bytes=0-9")], 206),
-            (Method::Head, vec![("range", "bytes=0-9")], 206),
+            (Method::Head, vec![("range", "bytes=0-9")], 200),
             (Method::Get, vec![("if-none-match", etag.as_str())], 304),
             (Method::Head, vec![("if-none-match", etag.as_str())], 304),
         ] {
