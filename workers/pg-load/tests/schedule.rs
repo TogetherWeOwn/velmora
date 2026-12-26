@@ -72,6 +72,19 @@ fn rejects_a_write_plan_below_the_rate_tolerance() {
 }
 
 #[test]
+fn exactly_one_dispatch_arrives_at_the_minute_boundary() {
+    let plan = parse_config(r#"{"batches_per_minute":180,"minutes":2,"mix":{"dispatch":1}}"#)
+        .unwrap()
+        .plan();
+    let arrivals_by_ms = [59_999, 60_000, 60_001].map(|ms| {
+        plan.iter()
+            .filter(|job| job.family == Family::Dispatch && job.at_ms <= ms)
+            .count()
+    });
+    assert_eq!(arrivals_by_ms, [60, 61, 61]);
+}
+
+#[test]
 fn dispatch_plan_cannot_pass_validation_with_an_underfilled_minute() {
     let input = r#"{"batches_per_minute":20,"minutes":3,"mix":{"dispatch":1}}"#;
     match parse_config(input) {
