@@ -688,15 +688,50 @@ async fn overwrite_supersedes_old_generation_and_adds_gc_rows() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn finished_outbox_rows_stay_done_when_retired() {
-    let fx = Fx::new();
-    let b = fx.bucket("alpha").await;
-    fx.put(&b.id, "k", T0).await;
-    fx.run("UPDATE outbox SET stage = 'done'");
-    fx.put(&b.id, "k", T0.plus_ms(1)).await;
-    assert_eq!(
-        fx.strings("SELECT stage FROM outbox ORDER BY generation_id"),
-        ["done", "post"]
-    );
+    for delete in [false, true] {
+        let fx = Fx::new();
+        let b = fx.bucket("alpha").await;
+        let t1 = T0.plus_ms(1);
+        let cases = [
+            ("done", None, "done", T0),
+            ("cancelled", None, "cancelled", T0),
+            ("post", Some(T0), "cancelled", t1),
+            ("verify", Some(T0), "cancelled", t1),
+            ("release", Some(T0), "cancelled", t1),
+            ("dead", Some(T0), "cancelled", t1),
+        ];
+        let old = fx.commit(&b.id, "k", cases.len() as u32, T0);
+        fx.cat.publish(&old).await.unwrap();
+        let mut expected = vec![];
+        for (extent, (stage, sent, want_stage, want_updated)) in old.extents.iter().zip(cases) {
+            fx.run(&format!(
+                "UPDATE outbox SET stage = '{stage}', sent_at = {} WHERE extent_id = '{}'",
+                sent.map_or("NULL".into(), |t| t.0.to_string()),
+                extent.id
+            ));
+            expected.push(format!(
+                "{}:{want_stage}:NULL:{}",
+                extent.id, want_updated.0
+            ));
+        }
+
+        if delete {
+            fx.cat.delete_now(&b.id, "k", t1).await.unwrap();
+        } else {
+            let new = fx.put(&b.id, "k", t1).await;
+            expected.push(format!("{}:post:NULL:{}", new.extents[0].id, t1.0));
+        }
+
+        expected.sort();
+        assert_eq!(
+            fx.strings(
+                "SELECT extent_id || ':' || stage || ':' || COALESCE(CAST(sent_at AS TEXT), 'NULL') \
+                 || ':' || updated_at FROM outbox ORDER BY extent_id"
+            ),
+            expected,
+            "delete={delete}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
