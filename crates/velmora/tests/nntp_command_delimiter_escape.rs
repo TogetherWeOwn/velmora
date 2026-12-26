@@ -187,7 +187,8 @@ async fn valid_ids_and_names_still_work_on_every_command_path() {
          222 42 <{id}> body follows\r\njust the body\r\n.\r\n\
          211 100 1 100 alt.binaries.test group selected\r\n\
          220 1 <one@x>\r\none-body\r\n.\r\n\
-         220 2 <{id}>\r\ntwo-body\r\n.\r\n"
+         220 2 <{id}>\r\ntwo-body\r\n.\r\n\
+         220 3 <One@x>\r\nthree-body\r\n.\r\n"
     );
     let mut client = connected(&read).await;
 
@@ -205,11 +206,14 @@ async fn valid_ids_and_names_still_work_on_every_command_path() {
     assert_eq!((group.count, group.first, group.last), (100, 1, 100));
     assert_eq!(group.name, "alt.binaries.test");
 
-    let out = client.fetch_many(&["one@x", id]).await.unwrap();
-    assert_eq!(out.len(), 2);
+    let out = client.fetch_many(&["one@x", id, "One@x"]).await.unwrap();
+    assert_eq!(out.len(), 3);
     assert_eq!(out[0].message_id, "one@x");
+    assert_eq!(out[0].article, b"one-body\r\n");
     assert_eq!(out[1].message_id, id);
     assert_eq!(out[1].article, b"two-body\r\n");
+    assert_eq!(out[2].message_id, "One@x");
+    assert_eq!(out[2].article, b"three-body\r\n");
 
     let recorder = client.into_inner();
     let sent: Vec<String> = recorder
@@ -228,6 +232,7 @@ async fn valid_ids_and_names_still_work_on_every_command_path() {
             "GROUP alt.binaries.test\r\n",
             "ARTICLE <one@x>\r\n",
             &format!("ARTICLE <{id}>\r\n"),
+            "ARTICLE <One@x>\r\n",
         ]
         .iter()
         .map(|s| s.to_string())
