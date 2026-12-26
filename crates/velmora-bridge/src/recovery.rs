@@ -1619,6 +1619,35 @@ pub async fn read_tombstone<B: BlobStore, K: Kek>(
     }
 }
 
+impl TombstoneRecord {
+    pub fn parse(name: &str, plain: &[u8]) -> Result<TombstoneRecord> {
+        let record = match record_version(plain) {
+            Some(RECORD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Applies),
+            Some(HELD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Held),
+            Some(_) => return Err(ERR_VERSION),
+            None => return Err(ERR_RECORD),
+        };
+        let record = record.map_err(|_| ERR_RECORD)?;
+        let id = match &record {
+            TombstoneRecord::Applies(t) => &t.id,
+            TombstoneRecord::Held(t) => {
+                if GenerationId::parse(&t.generation).is_none() {
+                    return Err(ERR_RECORD);
+                }
+                &t.id
+            }
+            TombstoneRecord::Void => return Err(ERR_RECORD),
+        };
+        if !names(name, RecordKind::Tombstone, id) {
+            return Err(ERR_RECORD);
+        }
+        Ok(match record {
+            TombstoneRecord::Held(t) if t.void => TombstoneRecord::Void,
+            other => other,
+        })
+    }
+}
+
 pub async fn read_tombstone_record<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1628,25 +1657,7 @@ pub async fn read_tombstone_record<B: BlobStore, K: Kek>(
         return Ok(None);
     };
     let plain = open_manifest(kek, name, &sealed)?;
-    let record = match record_version(&plain) {
-        Some(RECORD_VERSION) => serde_json::from_slice(&plain).map(TombstoneRecord::Applies),
-        Some(HELD_VERSION) => serde_json::from_slice(&plain).map(TombstoneRecord::Held),
-        Some(_) => return Err(ERR_VERSION),
-        None => return Err(ERR_RECORD),
-    };
-    let record = record.map_err(|_| ERR_RECORD)?;
-    let id = match &record {
-        TombstoneRecord::Applies(t) => &t.id,
-        TombstoneRecord::Held(t) => &t.id,
-        TombstoneRecord::Void => return Err(ERR_RECORD),
-    };
-    if !names(name, RecordKind::Tombstone, id) {
-        return Err(ERR_RECORD);
-    }
-    Ok(Some(match record {
-        TombstoneRecord::Held(t) if t.void => TombstoneRecord::Void,
-        other => other,
-    }))
+    TombstoneRecord::parse(name, &plain).map(Some)
 }
 
 #[derive(Debug, Default)]

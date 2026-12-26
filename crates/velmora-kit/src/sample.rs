@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use velmora_bridge::{
     crypto::open_manifest,
     ports::Kek,
-    recovery::{record_name, GenerationHead, RecordKind, Tombstone},
+    recovery::{record_name, GenerationHead, RecordKind, TombstoneRecord},
 };
 use velmora_kit::{Entry, Error, Object};
 
@@ -126,8 +126,11 @@ pub fn records(
                 names.insert(name.to_owned());
             }
             RecordKind::Tombstone => {
-                let t: Tombstone =
-                    serde_json::from_slice(&open(name)?).map_err(|_| Error::Record)?;
+                let TombstoneRecord::Applies(t) =
+                    TombstoneRecord::parse(name, &open(name)?).map_err(|_| Error::Record)?
+                else {
+                    continue;
+                };
                 if selected.contains_key(&(t.bucket_id.as_str(), t.key.as_str())) {
                     names.insert(name.to_owned());
                 } else if !live.contains(&(t.bucket_id.as_str(), t.key.as_str())) {

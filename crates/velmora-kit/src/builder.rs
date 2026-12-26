@@ -12,7 +12,7 @@ use velmora_bridge::{
     ports::Kek,
     recovery::{
         self, ArticleManifest, ExtentRecord, GenerationHead, GenerationManifest, RecordKind,
-        Tombstone,
+        TombstoneRecord,
     },
     types::{ArticleState, ExtentId},
 };
@@ -200,11 +200,10 @@ pub fn build_entries_with_stats(
                 )
             }
             RecordKind::Tombstone => {
-                let t: Tombstone = serde_json::from_slice(&plain).map_err(|_| Error::Record)?;
-                if t.v != 1 || t.id != record.id {
-                    return Err(Error::Record);
+                match TombstoneRecord::parse(&name, &plain).map_err(|_| Error::Record)? {
+                    TombstoneRecord::Applies(t) => ((t.bucket_id, t.key), t.id, None),
+                    TombstoneRecord::Held(_) | TombstoneRecord::Void => continue,
                 }
-                ((t.bucket_id, t.key), t.id, None)
             }
             RecordKind::ArticlePlan => unreachable!(),
         };
