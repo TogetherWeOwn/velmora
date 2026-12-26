@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-fix-velmora-a87d15c8a24b44-b-a1-9cc993c67077",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-fix-velmora-a87d15c8a24b44-b-r1",
+  "repo": "TogetherWeOwn/velmora",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "5c014aadd1feaf904f1a3bfec5b3d2a7cd58cd48",
+  "setup": "full",
+  "start_by": 1798322019,
+  "task": "job-fix-velmora-a87d15c8a24b44-b-r1",
+  "timeout_seconds": 3600
+}
