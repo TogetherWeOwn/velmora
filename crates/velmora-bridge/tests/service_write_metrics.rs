@@ -191,16 +191,18 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
         .await;
     created.expect(200);
     let id = created.values("UploadId").remove(0);
-    let part = || {
+    let upload_part = |number: &str, body: &[u8]| {
         signer.sign(
             rig.now(),
             Method::Put,
             &target,
-            &[("partNumber", "1"), ("uploadId", &id)],
+            &[("partNumber", number), ("uploadId", &id)],
             &[],
-            b"payload".to_vec(),
+            body.to_vec(),
         )
     };
+    let selected = b"updated";
+    let part = || upload_part("2", selected);
     let sql = &rig.bridge.catalog.sql;
     *sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
     observed(&rig, part(), "PUT", 500, &["lookup", "unknown"])
@@ -216,9 +218,10 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
     observed(&rig, part(), "PUT", 500, &["commit", "unknown"])
         .await
         .expect_error(500, "InternalError");
+    observed(&rig, upload_part("1", b"payload"), "PUT", 200, &[]).await;
     let uploaded = observed(&rig, part(), "PUT", 200, &[]).await;
     let etag = uploaded.header("etag").unwrap();
-    let xml = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
+    let xml = format!("<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
     let complete = || {
         signer.sign(
             rig.now(),
@@ -246,6 +249,10 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
 
     rig.bridge.jobs.fail.set(true);
     let completed = observed(&rig, complete(), "POST", 200, &[]).await;
-    assert!(!completed.values("ETag").is_empty());
+    let digest = md5::compute(md5::compute(selected).0);
+    assert_eq!(
+        completed.values("ETag"),
+        [format!("&quot;{digest:x}-1&quot;")]
+    );
     assert_eq!(rig.count("outbox WHERE sent_at IS NULL"), 1);
 }
