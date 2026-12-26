@@ -17,11 +17,15 @@ on:
     branches:
       - main
     # A push that changes only these files deploys nothing: no build reads them. deploy-current.sh reads this list too.
-    # The last entry means that an edit to only this workflow waits for the next deploy or a manual run.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
     paths-ignore:
       - crates/*/tests/**
       - workers/*/tests/**
       - .github/workflows/deploy-production.yml
+      - .github/scripts/deploy-current.sh
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/internals/01_architecture.md
   # Redeploys main after a variable or secret change in the `production`
   # environment, or reruns a deploy that failed for an outside reason.
   workflow_dispatch:

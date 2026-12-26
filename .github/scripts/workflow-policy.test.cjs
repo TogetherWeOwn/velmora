@@ -164,12 +164,16 @@ const current = ({ checkout, env }) => {
   return run.status === 0 ? run.stdout.trim() : `failed: ${run.stderr.trim()}`;
 };
 
+const workflow = readFileSync(join(dir, "deploy-production.yml"), "utf8");
+const ignoring = (path) => workflow.replace("    paths-ignore:\n", `    paths-ignore:\n      - ${path}\n`);
+
 test("a deploy stays current while main gains only files that start no run", (t) => {
   for (const [name, ...merges] of [
     ["nothing merged"],
     ["a changed and a new test", { "crates/a/tests/it.rs": "// changed\n", "crates/a/tests/data/new.json": "{}" }],
     ["several merges", { "crates/a/tests/it.rs": null }, { "workers/pg-load/tests/new.rs": "" }],
-    ["only the deploy workflow", { [DEPLOY]: "name: changed\n" }],
+    ["the files that steer a deploy", { [DEPLOY]: `${workflow}# changed\n`, [CURRENT]: "exit 1\n", "docs/internals/01_architecture.md": "" }],
+    ["a file that the same merge starts to ignore", { [DEPLOY]: ignoring("docs/new.md"), "docs/new.md": "" }],
   ]) {
     assert.equal(current(deployHistory(t, merges)), "true", name);
   }
@@ -188,6 +192,8 @@ test("a deploy is superseded once main gains any other file", (t) => {
     ["a unit test file", { "crates/a/src/lib_tests.rs": "" }],
     ["a deeper tests folder", { "crates/a/src/tests/mod.rs": "" }],
     ["another workflow", { ".github/workflows/ci.yml": "" }],
+    ["another script", { ".github/scripts/build.sh": "" }],
+    ["a test that the same merge stops ignoring", { [DEPLOY]: workflow.replace("      - crates/*/tests/**\n", ""), ...tests }],
   ]) {
     assert.equal(current(deployHistory(t, merges)), "false", name);
   }
@@ -207,7 +213,7 @@ test("a push that changes only tests deploys nothing, and a manual run always ca
   const { text } = workflows.find(({ file }) => file === "deploy-production.yml");
   assert.match(
     text,
-    /^on:\n {2}push:\n {4}branches:\n {6}- main\n {4}paths-ignore:\n {6}- crates\/\*\/tests\/\*\*\n {6}- workers\/\*\/tests\/\*\*\n {6}- \.github\/workflows\/deploy-production\.yml\n {2}workflow_dispatch:\n/m,
+    /^on:\n {2}push:\n {4}branches:\n {6}- main\n {4}paths-ignore:\n {6}- crates\/\*\/tests\/\*\*\n {6}- workers\/\*\/tests\/\*\*\n {6}- \.github\/workflows\/deploy-production\.yml\n {6}- \.github\/scripts\/deploy-current\.sh\n {6}- \.github\/scripts\/workflow-policy\.test\.cjs\n {6}- docs\/internals\/01_architecture\.md\n {2}workflow_dispatch:\n/m,
   );
   for (const name of ["deploy-build", "deploy", "deploy-alerts", "deploy-console"]) {
     assert.ok(jobs(text)[name].includes(`fresh=$(${CURRENT})\n`), `${name} does not check for a newer run`);
