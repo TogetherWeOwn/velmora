@@ -39,6 +39,9 @@ pub(crate) struct MgmtKey {
     pub(crate) name: Option<String>,
     pub(crate) seq: u64,
     pub(crate) grants: Vec<MgmtGrant>,
+    /// Every limit the wrap holds. One can outlive its grant: a bucket's
+    /// move or deletion drops the grant alone.
+    pub(crate) limits: crate::crypto::GrantPrefixes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub(crate) struct MgmtGrant {
     pub(crate) bucket_id: String,
     pub(crate) bucket_name: Option<String>,
     pub(crate) perm: Perm,
+    pub(crate) prefix: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +69,7 @@ pub(crate) struct KeyChange<'a> {
     /// change against: the batch refuses unless they are still exactly
     /// these (an `/_admin` grant write does not move the revision).
     pub(crate) read_grants: &'a [(String, Perm)],
+    pub(crate) rewrap: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
@@ -80,6 +85,12 @@ fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
         let bucket_name = c.opt_text()?;
         let perm = c.opt_text()?;
         if keys.last().is_none_or(|k| k.id != id) {
+            let limits = c
+                .opt_blob()?
+                .as_deref()
+                .map(crate::crypto::parse_prefixes)
+                .transpose()?
+                .unwrap_or_default();
             keys.push(MgmtKey {
                 id,
                 status,
@@ -88,12 +99,14 @@ fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
                 name,
                 seq,
                 grants: Vec::new(),
+                limits,
             });
         }
         if let (Some(bucket_id), Some(perm), Some(key)) = (bucket_id, perm, keys.last_mut()) {
             let perm = Perm::parse(&perm)
                 .ok_or_else(|| BridgeError::Sql("mgmt key: unknown perm".into()))?;
             key.grants.push(MgmtGrant {
+                prefix: key.limits.get(&bucket_id).cloned(),
                 bucket_id,
                 bucket_name,
                 perm,
@@ -153,7 +166,13 @@ impl<S: Sql> SqlCatalog<S> {
     /// The key `akid` of `tenant`, or `None` when it is no live key of the
     /// tenant (missing, revoked, or another tenant's).
     pub(crate) async fn mgmt_key(&self, tenant: &str, akid: &str) -> Result<Option<MgmtKey>> {
-        let rows = self.sql.query(KEY, &[text(akid), text(tenant)]).await?;
+        let rows = self
+            .sql
+            .query(
+                self.sql.dialect().pick(KEY, KEY_PG),
+                &[text(akid), text(tenant)],
+            )
+            .await?;
         Ok(key_rows(rows)?.into_iter().next())
     }
 
@@ -214,6 +233,7 @@ impl<S: Sql> SqlCatalog<S> {
             seq: c.num()?,
             created_at: c.ms()?,
             grants: Vec::new(),
+            limits: Default::default(),
         }))
     }
 
@@ -318,6 +338,10 @@ impl<S: Sql> SqlCatalog<S> {
                     text(&read),
                 ],
             ));
+            if let Some((old, new)) = &change.rewrap {
+                stmts.push((GUARD_WRAP, vec![text(akid), SqlValue::Blob(old.clone())]));
+                stmts.push((UPDATE_WRAP, vec![text(akid), SqlValue::Blob(new.clone())]));
+            }
             stmts.push((DELETE_GRANTS, vec![text(akid)]));
             for (bucket, perm) in grants {
                 stmts.push(present_grant_stmt(akid, bucket, *perm));
@@ -387,24 +411,51 @@ const OWNED_BUCKETS_PG: &str = "SELECT id, name FROM buckets \
     WHERE id = ANY (ARRAY(SELECT jsonb_array_elements_text(?2::jsonb))) AND owner = ?1 \
     ORDER BY id";
 
+// Project only the public portion of a restricted wrap, never ciphertext.
+macro_rules! header {
+    () => {
+        "CASE WHEN substr(k.secret_wrapped,1,1) = x'02' \
+    THEN substr(k.secret_wrapped,2,instr(k.secret_wrapped,x'00')-2) END"
+    };
+}
+macro_rules! header_pg {
+    () => {
+        "CASE WHEN substr(k.secret_wrapped,1,1) = decode('02','hex') \
+    THEN substr(k.secret_wrapped,2,position(decode('00','hex') in k.secret_wrapped)-2) END"
+    };
+}
+
 /// The key, its name and revision, and its grants with the names of the
-/// buckets of the key's own tenant. Never `secret_wrapped`.
-const KEY: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
-    g.bucket_id, b.name, g.perm \
+/// buckets of the key's own tenant. Never the wrapped secret.
+macro_rules! key_sql {
+    ($header:expr) => {
+        concat!(
+            "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
+    g.bucket_id, b.name, g.perm, ",
+            $header,
+            " \
     FROM access_keys k \
     LEFT JOIN mgmt_keys m ON m.access_key_id = k.access_key_id \
     LEFT JOIN grants g ON g.access_key_id = k.access_key_id \
     LEFT JOIN buckets b ON b.id = g.bucket_id AND b.owner = k.principal \
     WHERE k.access_key_id = ?1 AND k.principal = ?2 \
-    ORDER BY g.bucket_id";
+    ORDER BY g.bucket_id"
+        )
+    };
+}
+const KEY: &str = key_sql!(header!());
+const KEY_PG: &str = key_sql!(header_pg!());
 
 /// A page of a tenant's keys: the page is cut in the subquery (one range
 /// of `access_keys_principal`, sorted), then each key's rows are joined by
 /// primary key. `?4`: 0 every kind, 1 S3 keys only, 2 app passwords only,
 /// by the id prefix `?5`. Never a key with the internal prefix `?7`.
-const PAGE: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
-    g.bucket_id, b.name, g.perm \
-    FROM (SELECT access_key_id, principal, status, created_at FROM access_keys \
+const PAGE: &str = concat!(
+    "SELECT k.access_key_id, k.status, k.created_at, m.name, m.seq, \
+    g.bucket_id, b.name, g.perm, ",
+    header!(),
+    " \
+    FROM (SELECT access_key_id, principal, status, created_at, secret_wrapped FROM access_keys \
           WHERE principal = ?1 \
             AND (created_at > ?2 OR (created_at = ?2 AND access_key_id > ?3)) \
             AND (?4 = 0 OR (?4 = 2) = (substr(access_key_id, 1, 4) = ?5)) \
@@ -413,17 +464,21 @@ const PAGE: &str = "SELECT k.access_key_id, k.status, k.created_at, m.name, m.se
     LEFT JOIN mgmt_keys m ON m.access_key_id = k.access_key_id \
     LEFT JOIN grants g ON g.access_key_id = k.access_key_id \
     LEFT JOIN buckets b ON b.id = g.bucket_id AND b.owner = k.principal \
-    ORDER BY k.created_at, k.access_key_id, g.bucket_id";
+    ORDER BY k.created_at, k.access_key_id, g.bucket_id"
+);
 
 /// [`PAGE`] on PostgreSQL. A plain join lets the planner hash the whole
 /// of `grants` and `mgmt_keys` before the page is cut; here each key of
 /// the page probes them by primary key: a scalar subquery for its name
 /// and revision, a lateral join for its grants.
-const PAGE_PG: &str = "SELECT k.access_key_id, k.status, k.created_at, \
+const PAGE_PG: &str = concat!(
+    "SELECT k.access_key_id, k.status, k.created_at, \
     (SELECT m.name FROM mgmt_keys m WHERE m.access_key_id = k.access_key_id), \
     (SELECT m.seq FROM mgmt_keys m WHERE m.access_key_id = k.access_key_id), \
-    g.bucket_id, g.bucket_name, g.perm \
-    FROM (SELECT access_key_id, principal, status, created_at FROM access_keys \
+    g.bucket_id, g.bucket_name, g.perm, ",
+    header_pg!(),
+    " \
+    FROM (SELECT access_key_id, principal, status, created_at, secret_wrapped FROM access_keys \
           WHERE principal = ?1 \
             AND (created_at > ?2 OR (created_at = ?2 AND access_key_id > ?3)) \
             AND (?4 = 0 OR (?4 = 2) = (substr(access_key_id, 1, 4) = ?5)) \
@@ -432,7 +487,8 @@ const PAGE_PG: &str = "SELECT k.access_key_id, k.status, k.created_at, \
     LEFT JOIN LATERAL (SELECT gr.bucket_id, b.name AS bucket_name, gr.perm FROM grants gr \
           LEFT JOIN buckets b ON b.id = gr.bucket_id AND b.owner = k.principal \
           WHERE gr.access_key_id = k.access_key_id) g ON true \
-    ORDER BY k.created_at, k.access_key_id, g.bucket_id";
+    ORDER BY k.created_at, k.access_key_id, g.bucket_id"
+);
 
 const REVOKED: &str = "SELECT name, seq, created_at_ms FROM mgmt_keys \
     WHERE access_key_id = ?1 AND tenant = ?2 AND revoked_at_ms IS NOT NULL";
@@ -462,6 +518,10 @@ const GUARD_GRANTS_AS_READ_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
     OR (SELECT count(*) FROM grants WHERE access_key_id = ?1 \
         AND (bucket_id || ' ' || perm) = ANY (ARRAY(SELECT jsonb_array_elements_text(?3::jsonb)))) <> ?2";
 
+const GUARD_WRAP: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
+    (SELECT 1 FROM access_keys WHERE access_key_id = ?1 AND secret_wrapped = ?2)";
+const UPDATE_WRAP: &str = "UPDATE access_keys SET secret_wrapped = ?2 WHERE access_key_id = ?1";
+
 const DELETE_GRANTS: &str = "DELETE FROM grants WHERE access_key_id = ?1";
 
 const REVOKE_META: &str = "INSERT INTO mgmt_keys(access_key_id, tenant, name, seq, \
@@ -477,7 +537,7 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (GUARD_KEY_CAP, "TIT"),
         (GUARD_GRANT_COUNT, "TI"),
         (OWNED_BUCKETS_PG, "TT"),
-        (KEY, "TT"),
+        (KEY_PG, "TT"),
         (PAGE_PG, "TITITIT"),
         (REVOKED, "TT"),
         (INSERT_META, "TTTI"),
@@ -485,6 +545,8 @@ pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         (BUMP_SEQ, "TTIIT"),
         (GUARD_BUMPED_PG, "TI"),
         (GUARD_GRANTS_AS_READ_PG, "TIT"),
+        (GUARD_WRAP, "TB"),
+        (UPDATE_WRAP, "TB"),
         (DELETE_GRANTS, "T"),
         (REVOKE_META, "TTI"),
     ])
@@ -644,7 +706,7 @@ mod tests {
             ),
             (
                 "key",
-                KEY,
+                if pg { KEY_PG } else { KEY },
                 vec![k(), t()],
                 vec![keys_pk, grants_pk, meta_pk],
             ),
