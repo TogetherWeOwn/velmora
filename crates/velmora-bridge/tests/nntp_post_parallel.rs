@@ -1210,11 +1210,5 @@ async fn an_old_claim_is_renewed_before_any_connect() {
     assert!(rig.plan(&s).await.is_empty());
     assert_eq!(rig.bridge.nntp.live(), 0);
     let now = rig.bridge.clock.now();
-    let free = rig.bridge.catalog.acquire_permit(
-        &rig.bridge.cfg.providers[0],
-        PermitClass::Background,
-        "other",
-        now,
-    );
-    assert!(free.await.unwrap().is_some());
+    assert_eq!(rig.take_slots(0, now).await.len(), 4);
 }
