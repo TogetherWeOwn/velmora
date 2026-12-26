@@ -1,0 +1,85 @@
+name: agent-run
+on:
+  push:
+    branches: ["agent-run/**"]
+permissions: {}
+defaults:
+  run:
+    shell: bash
+jobs:
+  agent-run:
+    if: toJSON(github.event.repository.private) == 'false' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Admit
+        id: admit
+        run: |
+          take() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$2"
+            git -C "$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          }
+          take "$RUNNER_TEMP/request" "$GITHUB_SHA"
+          request="$RUNNER_TEMP/request/request.json"
+          if (( $(date +%s) > $(jq -er .start_by "$request") )); then
+            echo "::notice::Too late. Nothing ran."
+            exit 0
+          fi
+          folder="/home/user/route-$(jq -er .request "$request")"
+          sudo install -d -o "$(id -un)" /home/user
+          take "$folder" "$(jq -er .sha "$request")"
+          rm -rf "$folder/.git"
+          [ -z "$(find "$folder" -name Cargo.toml -print -quit)" ] || echo rust=true >> "$GITHUB_OUTPUT"
+          echo "folder=$folder" >> "$GITHUB_OUTPUT"
+      - name: Install Node
+        if: steps.admit.outputs.folder
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - name: Install the other tools of a Boat machine
+        if: steps.admit.outputs.folder
+        env:
+          RUST: ${{ steps.admit.outputs.rust }}
+        run: |
+          rust() {
+            rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt --no-self-update
+            rustup default 1.97.1
+          }
+          sudo env "PATH=$PATH" npm install --global --silent --prefix /usr/local pnpm@10.34.5 bun@1.3.14 & jobs=($!)
+          python3 -m pip install --quiet --user --break-system-packages uv==0.12.0 & jobs+=($!)
+          sudo apt-get install -qq ripgrep > /dev/null & jobs+=($!)
+          [ "$RUST" != true ] || { rust & jobs+=($!); }
+          for job in "${jobs[@]}"; do wait "$job"; done
+      - name: Run check
+        id: check
+        if: steps.admit.outputs.folder
+        env:
+          FOLDER: ${{ steps.admit.outputs.folder }}
+        run: |
+          exec python3 -I - <<'END'
+          import json, os, subprocess, sys
+          with open(os.environ["RUNNER_TEMP"] + "/request/request.json") as file:
+              request = json.load(file)
+          me, tools = os.path.expanduser("~"), os.environ["PATH"]
+          env = {"HOME": "/home/user", "USER": os.environ["USER"], "LOGNAME": os.environ["USER"], "SHELL": "/bin/bash",
+                 "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "RUSTUP_HOME": me + "/.rustup",
+                 "PATH": f"/home/user/.local/bin:{me}/.cargo/bin:{me}/.local/bin:{tools}"}
+          mark, quiet = "t3-route-" + request["request"], "quiet-" + request["request"]  # GitHub hides `quiet` in the log
+          print("::stop-commands::" + quiet, "begin " + mark, sep="\n", flush=True)
+          try:
+              code = subprocess.call(["timeout", "-k", "30", str(request["limit"]), *request["argv"]], env=env,
+                                     stdin=subprocess.DEVNULL, cwd=os.path.join(os.environ["FOLDER"], request["cwd"]))
+          except OSError as error:
+              print(error, flush=True)
+              code = 126
+          print(f"\nend {mark} {code}\n::{quiet}::", flush=True)
+          if code < 0 or code in (126, 127, 137, 143):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+                  file.write("unfit=true\n")
+          sys.exit(code if code >= 0 else 1)
+          END
+      - name: The check could not run here
+        if: always() && steps.check.outputs.unfit == 'true'
+        run: echo "A tool is missing or the check was killed, so this run has no result."
