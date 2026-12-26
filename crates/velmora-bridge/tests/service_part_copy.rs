@@ -1,5 +1,8 @@
 mod service_support;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use service_support::*;
 use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE};
@@ -660,3 +663,109 @@ async fn a_copy_the_store_did_not_keep_whole_is_not_a_part() {
         assert_eq!(rig.bridge.budget.in_use(), 0);
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_empty_source_is_copied_while_the_budget_is_used_up() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "empty", b"").await.expect(200);
+    let id = create(&rig, &signer, "dst").await;
+
+    let budget = &rig.bridge.budget;
+    let all = budget.try_charge(budget.capacity()).unwrap();
+    let from = source("empty");
+    let headers = [("x-amz-copy-source", from.as_str())];
+    let copied = part_copy(&rig, &signer, "dst", &id, 1, &headers).await;
+    copied.expect(200);
+    drop(all);
+
+    let etags = [copied_etag(&copied)];
+    assert_eq!(etags[0], format!("\"{}\"", md5_hex(b"")));
+    complete(&rig, &signer, "dst", &id, &etags)
+        .await
+        .expect(200);
+    assert!(get(&rig, &signer, "dst").await.body.is_empty());
+}
+
+/// A request may hold 1.5 bytes for each byte it charges
+/// (`MAX_JOB_BUDGET_NUM`). Up to four chunks, one batch to the store: the
+/// stores of these tests hold all of a longer copy, R2 does not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_short_copy_charges_for_the_memory_it_holds() {
+    const CHUNK: usize = 64 * 1024;
+    let rig = rig();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let bytes = pattern(7, 5 * CHUNK);
+    rig.put(&signer, BUCKET, "src", &bytes).await.expect(200);
+    let charged = Rc::new(Cell::new(0));
+    let (seen, bridge) = (Rc::clone(&charged), Rc::downgrade(&rig.bridge));
+    rig.bridge.safety.on_piece.replace(Some(Box::new(move |_| {
+        seen.set(bridge.upgrade().unwrap().budget.in_use());
+    })));
+
+    for len in [1, 1000, CHUNK, 2 * CHUNK, 4 * CHUNK] {
+        for start in [0, 777] {
+            charged.set(0);
+            let range = format!("bytes={start}-{}", start + len - 1);
+            let before = heap::mark();
+            let (_, copied) = copy_one(&rig, &signer, "src", &range).await;
+            let held = (heap::peak() - before) as u64;
+            copied.expect(200);
+            let charged = charged.get();
+            assert!(
+                held <= charged / 2 * 3,
+                "{range}: {held} held, {charged} charged"
+            );
+        }
+    }
+}
+
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    fn moved(by: isize) {
+        let _ = LIVE.try_with(|live| {
+            let now = live.get() + by;
+            live.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    // SAFETY: every call goes to the system allocator unchanged; the
+    // counters are plain thread-local cells that allocate nothing.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            moved(layout.size() as isize);
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            moved(-(layout.size() as isize));
+            System.dealloc(ptr, layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            moved(new_size as isize - layout.size() as isize);
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    pub fn mark() -> isize {
+        let now = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(now));
+        now
+    }
+
+    pub fn peak() -> isize {
+        PEAK.with(Cell::get)
+    }
+}
+
+#[global_allocator]
+static HEAP: heap::Counting = heap::Counting;

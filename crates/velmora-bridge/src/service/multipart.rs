@@ -1276,7 +1276,9 @@ where
         start,
         len,
     } = source;
-    let Some(pieces) = super::get::copy_pieces(extents.clone(), *start, *len) else {
+    // An empty source has nothing to stream and must not wait for memory.
+    let pieces = super::get::copy_pieces(extents.clone(), *start, *len);
+    let Some(pieces) = pieces.filter(|pieces| !pieces.is_empty()) else {
         return Ok(None);
     };
     let charge = bridge

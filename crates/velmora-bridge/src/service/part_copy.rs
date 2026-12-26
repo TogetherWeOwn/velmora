@@ -18,20 +18,22 @@ use crate::ingress::{part_stream_charge, Charge, PART_R2_STREAM_CHUNKS, PART_STR
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, StreamMeta};
 use crate::types::{Bucket, ByteStream, ExtentId};
 
-// The batches of the new extent as in a sliced UploadPart, then the
-// ciphertext of a chunk and the item that completes it, that item in the
-// runtime, and the chunk opened and gathered.
+/// The most the source side holds at once: the ciphertext of a chunk and
+/// the item that completes it, that item in the runtime, and the chunk
+/// opened and gathered. A range of one byte still opens a whole chunk.
+const SOURCE_WINDOW: u64 = 4 * CIPHER_CHUNK_SIZE + 2 * PLAIN_CHUNK_SIZE;
+
+// Beside it, the batches of the new extent as in a sliced UploadPart.
 const _: () = assert!(
-    4 * (PART_R2_STREAM_CHUNKS * CIPHER_CHUNK_SIZE + HEADER_SIZE)
-        + 4 * CIPHER_CHUNK_SIZE
-        + 2 * PLAIN_CHUNK_SIZE
+    4 * (PART_R2_STREAM_CHUNKS * CIPHER_CHUNK_SIZE + HEADER_SIZE) + SOURCE_WINDOW
         <= PART_STREAM_CHARGE_BYTES / 2 * 3
 );
 
-/// What a copy of `len` bytes charges: its window, and never less than
-/// for the one source chunk that a short range still opens whole.
+/// What a copy of `len` bytes charges: as an uploaded part of that length,
+/// and two thirds of [`SOURCE_WINDOW`], since a request holds up to 1.5
+/// bytes for each byte it charges. Never more than a long upload.
 pub(super) fn copy_charge(len: u64) -> u64 {
-    part_stream_charge(len.max(PLAIN_CHUNK_SIZE))
+    part_stream_charge(len.saturating_add(SOURCE_WINDOW.div_ceil(3)))
 }
 
 /// One piece of the source while its ciphertext arrives.
