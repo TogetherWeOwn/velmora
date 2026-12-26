@@ -276,12 +276,15 @@ async fn a_fast_delete_is_buffered_and_a_slow_one_streamed() {
     *rig.bridge.safety.hold_put_prefix.borrow_mut() = Some(TOMBSTONE_PREFIX.to_string());
     let resp = keepalive::settle_response(send(&rig, &signer, &keys).await, quick_ticks()).await;
     assert_eq!(resp.status, 200);
-    assert!(resp
-        .headers
-        .contains(&("cache-control".to_string(), "no-transform".to_string())));
-    assert!(resp
-        .headers
-        .contains(&("content-type".to_string(), "application/xml".to_string())));
+    let header_values = |name: &str| {
+        resp.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(header_values("cache-control"), ["no-transform"]);
+    assert_eq!(header_values("content-type"), ["application/xml"]);
     let RespBody::Stream(mut body) = resp.body else {
         panic!("a slow answer is streamed");
     };
