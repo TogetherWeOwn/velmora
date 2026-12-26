@@ -279,7 +279,7 @@ fn wrapped_bodies_still_roundtrip() {
 
 #[test]
 fn full_segment_bodies_never_exceed_128() {
-    let payload: Vec<u8> = (0..1000u32)
+    let mixed: Vec<u8> = (0..1000u32)
         .map(|i| {
             if i.is_multiple_of(5) {
                 ESCAPABLE_RAW[(i as usize) % 4]
@@ -288,29 +288,31 @@ fn full_segment_bodies_never_exceed_128() {
             }
         })
         .collect();
-    let mut single = Vec::new();
-    encode_segment(&mut single, &SegmentParams::single("s.bin"), &payload).unwrap();
-    let lines = segment_body_lines(&single);
-    assert!(
-        !lines.is_empty(),
-        "1000-byte payload must produce body lines"
-    );
-    assert_width_and_no_stranded_escape(&lines, "single-part segment");
+    let mut plain = vec![PLAIN_RAW; LINE_LENGTH];
+    plain.extend_from_slice(b"BC");
 
-    let params = SegmentParams {
-        name: "m.bin".into(),
-        part: 1,
-        total: 2,
-        begin: 1,
-        end: payload.len() as u64,
-        file_size: 2 * payload.len() as u64,
-    };
-    let mut multi = Vec::new();
-    encode_segment(&mut multi, &params, &payload).unwrap();
-    let lines = segment_body_lines(&multi);
-    assert!(
-        !lines.is_empty(),
-        "multi-part payload must produce body lines"
-    );
-    assert_width_and_no_stranded_escape(&lines, "multi-part segment");
+    for payload in [mixed, plain] {
+        let multipart = SegmentParams {
+            name: "m.bin".into(),
+            part: 1,
+            total: 2,
+            begin: 1,
+            end: payload.len() as u64,
+            file_size: 2 * payload.len() as u64,
+        };
+        for (label, params) in [
+            ("single-part segment", SegmentParams::single("s.bin")),
+            ("multi-part segment", multipart),
+        ] {
+            let mut article = Vec::new();
+            encode_segment(&mut article, &params, &payload).unwrap();
+            let lines = segment_body_lines(&article);
+            assert!(!lines.is_empty(), "{label} must produce body lines");
+            assert_width_and_no_stranded_escape(&lines, label);
+
+            let mut decoded = vec![0; payload.len()];
+            let n = decode_to(label, &article, &mut decoded).unwrap();
+            assert_eq!(&decoded[..n], payload, "{label} roundtrip bytes");
+        }
+    }
 }
