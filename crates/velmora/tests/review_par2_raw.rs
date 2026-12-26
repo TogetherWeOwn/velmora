@@ -177,8 +177,15 @@ fn raw_verify_keeps_length_md5_crc_validation_identical_to_display() {
     set.verify(name, b"sample audio").unwrap();
     set.verify_bytes(name.as_bytes(), b"sample audio").unwrap();
 
-    assert!(set.verify_bytes(name.as_bytes(), b"short").is_err());
-    assert!(set.verify(name, b"short").is_err());
+    for result in [
+        set.verify_bytes(name.as_bytes(), b"short"),
+        set.verify(name, b"short"),
+    ] {
+        assert!(
+            matches!(result, Err(velmora::Error::Par2Unhealthy { .. })),
+            "wrong-length candidate must be repairable: {result:?}"
+        );
+    }
 
     let mut damaged = b"sample audio".to_vec();
     damaged[3] ^= 0x01;
