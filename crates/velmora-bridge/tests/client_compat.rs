@@ -318,30 +318,39 @@ async fn signed_accept_encoding_verifies_against_the_client_value() {
     assert_eq!(rig.put(&signer, BUCKET, "k", b"hello").await.status, 200);
     let p = path(BUCKET, "k");
 
-    let mut req = signer.sign(
-        rig.now(),
-        Method::Get,
-        &p,
-        &[],
-        &[("accept-encoding", "gzip")],
-        vec![],
-    );
-    edge_rewrite(&mut req);
-    let resp = rig.send(restored(req, Some("gzip"))).await;
-    assert_eq!(resp.status, 200, "{}", resp.text());
-    assert_eq!(resp.body, b"hello");
-
-    let mut req = signer.sign(
-        rig.now(),
-        Method::Get,
-        &p,
-        &[],
-        &[("accept-encoding", "gzip")],
-        vec![],
-    );
-    edge_rewrite(&mut req);
-    let resp = rig.send(restored(req, None)).await;
-    assert_ne!(resp.status, 200);
+    let plain = &[][..];
+    let sdk = &[("x-id", "GetObject")][..];
+    for (query, signed, client, status, error) in [
+        (plain, "gzip", Some("gzip"), 200, ""),
+        (plain, "gzip", None, 400, "InvalidRequest"),
+        (sdk, "gzip", Some("gzip"), 200, ""),
+        (sdk, "gzip", None, 400, "InvalidRequest"),
+        (sdk, "GZIP", Some("GZIP"), 200, ""),
+        (sdk, "GZIP", Some("gzip"), 403, "SignatureDoesNotMatch"),
+    ] {
+        let mut req = signer.sign(
+            rig.now(),
+            Method::Get,
+            &p,
+            query,
+            &[("accept-encoding", signed)],
+            vec![],
+        );
+        edge_rewrite(&mut req);
+        let resp = rig.send(restored(req, client)).await;
+        assert_eq!(
+            (resp.status, code(&resp).as_str()),
+            (status, error),
+            "query={query:?}, signed={signed:?}, client={client:?}: {}",
+            resp.text()
+        );
+        if status == 200 {
+            assert_eq!(
+                resp.body, b"hello",
+                "query={query:?}, signed={signed:?}, client={client:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
