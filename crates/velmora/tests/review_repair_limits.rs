@@ -84,11 +84,31 @@ fn stderr_capture_is_byte_bounded_even_without_newlines() {
 
 #[test]
 fn combined_stdout_and_stderr_share_one_output_budget() {
-    let f = Fixture::new("i=0; while [ \"$i\" -lt 48 ]; do printf '0123456789abcdef'; printf 'fedcba9876543210' >&2; i=$((i+1)); done");
-    let limits = limits();
-    match repair_with_limits(&f.binary, &f.scratch, &[f.input()], &limits) {
-        Ok(result) => assert!(result.tail.len() <= limits.max_output_bytes),
-        Err(err) => assert!(err.to_string().len() <= limits.max_output_bytes + 512),
+    let burst = r#"i=0; while [ "$i" -lt 48 ]; do printf '0123456789abcdef'; printf 'fedcba9876543210' >&2; i=$((i+1)); done"#;
+    let mixed = r"printf '\377ab'; printf '\377ab' >&2";
+    for (script, max_output_bytes, expected_tail) in [
+        (burst, 1024, None),
+        (mixed, 6, Some("b\u{fffd}ab")),
+        (mixed, 5, None),
+    ] {
+        let f = Fixture::new(script);
+        let limits = RepairLimits {
+            max_output_bytes,
+            ..limits()
+        };
+        let result = repair_with_limits(&f.binary, &f.scratch, &[f.input()], &limits);
+        if let Some(tail) = expected_tail {
+            let report = result.unwrap();
+            assert!(report.success);
+            assert_eq!(report.tail, tail);
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().len() <= max_output_bytes + 512);
+            assert!(
+                matches!(&err, velmora::error::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "{err}"
+            );
+        }
     }
 }
 
