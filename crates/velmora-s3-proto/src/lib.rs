@@ -137,21 +137,6 @@ fn xml(value: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::xml;
-
-    #[test]
-    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
-        assert_eq!(xml(""), "");
-        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
-        assert_eq!(
-            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
-            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
-        );
-    }
-}
-
 pub(crate) fn xml_response(body: String) -> Response {
     Response {
         status: 200,
@@ -313,5 +298,20 @@ pub fn storage_class(value: Option<&str>) -> Result<&'static str> {
             | "REDUCED_REDUNDANCY",
         ) => Ok("STANDARD"),
         _ => Err(ErrorCode::InvalidStorageClass),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml;
+
+    #[test]
+    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
+        assert_eq!(xml(""), "");
+        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
+        assert_eq!(
+            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
+            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
+        );
     }
 }
