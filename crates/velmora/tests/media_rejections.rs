@@ -328,17 +328,27 @@ fn wrong_key_ctx_mode_and_profile_fail_at_the_header() {
 
     // NNTune allows Random only; unknown mode bytes never parse.
     for mode in [KeyMode::VaultConvergent, KeyMode::PublicConvergent] {
-        assert!(VerifiedHeader::verify(&nntune, mode, &obj.key, &obj.header).is_err());
+        generic(VerifiedHeader::verify(&nntune, mode, &obj.key, &obj.header).unwrap_err());
         assert!(!nntune.allows(mode));
     }
     for byte in [0u8, 4, 0x81, 0xff] {
-        assert!(KeyMode::from_byte(byte).is_err());
-        assert!(VerifiedHeader::verify_record(&nntune, byte, &obj.key, &obj.header).is_err());
+        generic(KeyMode::from_byte(byte).unwrap_err());
+        generic(VerifiedHeader::verify_record(&nntune, byte, &obj.key, &obj.header).unwrap_err());
     }
+    assert_eq!(KeyMode::from_byte(1).unwrap(), KeyMode::Random);
+    assert!(nntune.allows(KeyMode::Random));
     assert!(VerifiedHeader::verify_record(&nntune, 1, &obj.key, &obj.header).is_ok());
     // NNTune may not write convergent objects either.
     let ck = ConvergentKey::vault(&[1; 32], "nntune/media", ContentIdentity::of(&[])).unwrap();
-    assert!(Sealer::convergent(&nntune, &ck).is_err());
+    let permissive = Profile::new("nntune/media", &[KeyMode::VaultConvergent]).unwrap();
+    Sealer::convergent(&permissive, &ck)
+        .unwrap()
+        .seal_to_vec(&[])
+        .unwrap();
+    assert!(matches!(
+        Sealer::convergent(&nntune, &ck),
+        Err(Error::Decrypt(_))
+    ));
 }
 
 #[test]
