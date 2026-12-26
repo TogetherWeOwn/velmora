@@ -280,6 +280,18 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     rig.put(&signer, BUCKET, "c", b"c")
         .await
         .expect_writes_refused();
+    let delete_c_if_present = async |rig: &Rig| {
+        rig.call(
+            &signer,
+            Method::Delete,
+            &path(BUCKET, "c"),
+            &[],
+            &[("if-match", "*")],
+            b"",
+        )
+        .await
+    };
+    delete_c_if_present(&rig).await.expect_writes_refused();
     delete(&rig, &signer, "a").await.expect_writes_refused();
     get(&rig, &signer, "a").await.expect(200);
     assert_eq!(
@@ -300,6 +312,9 @@ async fn a_rollback_closes_writes_and_stops_jobs_until_a_replay_ends() {
     assert_eq!(row(&rig).await, level(2));
     assert!(!rig.bridge.catalogue_rolled_back().await.unwrap());
     assert_eq!(get(&rig, &signer, "b").await.expect(200).body, b"b");
+    delete_c_if_present(&rig)
+        .await
+        .expect_error(404, "NoSuchKey");
     rig.put(&signer, BUCKET, "c", b"c").await.expect(200);
     let report = rig.bridge.dispatch().await.unwrap();
     assert!(!report.rolled_back && report.permits_seeded);
