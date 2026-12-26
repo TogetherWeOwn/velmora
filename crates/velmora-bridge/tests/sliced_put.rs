@@ -163,22 +163,27 @@ async fn every_mode_and_every_cut_reads_back() {
                 )
                 .await;
             assert_eq!(part.expect(206).body, body[SLICE - 3..SLICE + 3], "{key}");
+            if matches!(mode, Mode::SignedTrailer | Mode::UnsignedTrailer) {
+                let head = rig
+                    .call(
+                        &signer,
+                        Method::Head,
+                        &path(BUCKET, &key),
+                        &[],
+                        &[("x-amz-checksum-mode", "ENABLED")],
+                        b"",
+                    )
+                    .await;
+                assert_eq!(
+                    head.expect(200).header(CRC32C),
+                    Some(crc32c_b64(&body).as_str()),
+                    "{key}"
+                );
+            }
         }
     }
     assert!(intents(&rig).is_empty());
     assert!(orphans(&rig).is_empty() && broken(&rig).is_empty());
-    let key = format!("{:?}/{MAX_PUT}", Mode::UnsignedTrailer);
-    let head = rig
-        .call(
-            &signer,
-            Method::Head,
-            &path(BUCKET, &key),
-            &[],
-            &[("x-amz-checksum-mode", "ENABLED")],
-            b"",
-        )
-        .await;
-    assert!(head.expect(200).header(CRC32C).is_some());
 
     for mode in MODES {
         let req = declared_req(&rig, &signer, "over", MAX_PUT as u64 + 1, mode);
