@@ -568,7 +568,9 @@ async fn recount_on_each_backend_seeds_reports_drift_and_adopts() {
     .unwrap();
     let report = finish(false).await;
     assert_eq!((report.drift, report.adopted), (1, false));
-    assert!(report.detail.is_some());
+    let detail: serde_json::Value = serde_json::from_str(&report.detail.expect("detail")).unwrap();
+    assert_eq!(detail["live"]["outbox_post"], 2);
+    assert_eq!(detail["recount"]["outbox_post"], 1);
     let adopt = finish(true).await;
     assert_eq!((adopt.drift, adopt.adopted), (1, true));
     assert_eq!(finish(false).await.drift, 0);
