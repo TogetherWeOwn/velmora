@@ -292,6 +292,43 @@ fn wrong_decoded_length_is_incomplete_body() {
 }
 
 #[test]
+fn exceeding_decoded_length_permanently_rejects_the_upload() {
+    let crc32 = STANDARD.encode(crc32fast::hash(b"abcd").to_be_bytes());
+    let (all, _) = request(
+        &[
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "4"),
+            ("x-amz-checksum-crc32", &crc32),
+        ],
+        UNSIGNED_TRAILER,
+    );
+    let target = Target::parse("/bucket/key", &policy()).unwrap();
+    let h = headers(&all);
+    let verified = verify("PUT", &target, &h, true, NOW, &policy(), &Auth).unwrap();
+    let body = unsigned_body(&[b"abc", b"de"], "");
+    let repair = unsigned_body(&[b"d"], "");
+
+    for piece in [1, body.len()] {
+        let mut v = UploadValidator::new(&h, &verified, &policy()).unwrap();
+        let mut out = Vec::new();
+        let result = body
+            .chunks(piece)
+            .try_for_each(|p| v.push_body(p, &mut |d| out.extend_from_slice(d)));
+        assert_eq!(result, Err(ErrorCode::IncompleteBody));
+        assert_eq!(out, b"abc");
+
+        for retry in [repair.as_slice(), &[]] {
+            assert_eq!(
+                v.push_body(retry, &mut |d| out.extend_from_slice(d)),
+                Err(ErrorCode::InvalidRequest)
+            );
+            assert_eq!(out, b"abc");
+        }
+        assert_eq!(v.finish().unwrap_err(), ErrorCode::InvalidRequest);
+    }
+}
+
+#[test]
 fn unsigned_trailer_checksums() {
     let d = b"hello world, this is a test body\n";
     let (all, _) = request(
