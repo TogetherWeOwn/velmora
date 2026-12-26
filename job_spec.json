@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-probe-velmora-45218b2c8928b7-a1-6e33add54b26",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-probe-velmora-45218b2c8928b7-r1",
+  "repo": "TogetherWeOwn/velmora",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "ba951b637befcead2a278e613777b97d11bdac39",
+  "setup": "full",
+  "start_by": 1798289431,
+  "task": "job-probe-velmora-45218b2c8928b7-r1",
+  "timeout_seconds": 3600
+}
