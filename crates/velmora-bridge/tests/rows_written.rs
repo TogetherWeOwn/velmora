@@ -305,7 +305,7 @@ fn the_meter_matches_d1_after_the_index_drops() {
 
 #[test]
 fn a_hot_signal_flush_meters_one_row_per_counter_however_many_reads() {
-    use velmora_bridge::hotctl::{Counters, HIT_KEY, MISS_KEYS};
+    use velmora_bridge::hotctl::{Counters, HIT_KEY, MISS_KEYS, UNSURE_KEY};
     use velmora_bridge::sql::SqlCatalog;
     use velmora_bridge::{Catalog, UnixMs};
 
@@ -333,6 +333,26 @@ fn a_hot_signal_flush_meters_one_row_per_counter_however_many_reads() {
         expected.extend([Some(3); 10]);
         expected.extend([Some(6), Some(1)]);
         assert_eq!(catalog.hot_ctl_load(&keys).await.unwrap(), expected);
+
+        let sparse_keys = [HIT_KEY, MISS_KEYS[0], MISS_KEYS[1], UNSURE_KEY];
+        for (age_ms, rows, totals) in [
+            (3_600_000, 2, [10, 15, 3, 2]),
+            (3_600_001, 3, [10, 20, 10, 4]),
+        ] {
+            let mut sparse = Counters {
+                unsure: 2,
+                ..Counters::NONE
+            };
+            sparse.add_miss(5, now, Some(now));
+            sparse.add_miss(7, now, Some(UnixMs(now.0 - age_ms)));
+            let before = catalog.sql.writes();
+            catalog.hot_counters_add(&sparse).await.unwrap();
+            assert_eq!(catalog.sql.writes().since(&before).billed(), rows);
+            assert_eq!(
+                catalog.hot_ctl_load(&sparse_keys).await.unwrap(),
+                totals.map(Some)
+            );
+        }
     });
 }
 
