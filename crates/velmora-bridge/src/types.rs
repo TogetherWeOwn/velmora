@@ -41,6 +41,9 @@ pub enum BridgeError {
     /// records is under way, and the batch wrote nothing. A distinct
     /// failure, so the caller knows the reason without reading it again.
     CatalogueClosed,
+    /// A write of a replay came after that replay had ended, or after a
+    /// later one had taken its place. Its batch wrote nothing.
+    ReplayOver,
     /// The customer quota check rejected the transaction.
     CustomerQuota(CustomerQuotaRefusal),
     NotImplemented(&'static str),
@@ -67,6 +70,9 @@ impl fmt::Display for BridgeError {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
             BridgeError::CatalogueClosed => {
                 f.write_str("the catalogue takes no create while a replay is under way")
+            }
+            BridgeError::ReplayOver => {
+                f.write_str("the replay this write belongs to is no longer under way")
             }
             BridgeError::CustomerQuota(reason) => f.write_str(match reason {
                 CustomerQuotaRefusal::BucketLimit => "customer bucket limit reached",
@@ -223,6 +229,26 @@ impl GenerationId {
     }
 }
 
+/// `len` lowercase hexadecimal digits, as every id is minted with.
+fn hex_digits(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl GenerationId {
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s.strip_prefix("g_")?, 29).then(|| GenerationId(s.to_owned()))
+    }
+
+    /// `g_` and 29 zeros. No delete held to it deletes anything: a client
+    /// asks with it whether the copy of an upload is in its place.
+    pub fn is_zero(&self) -> bool {
+        self.0.bytes().skip(2).all(|b| b == b'0')
+    }
+}
+
 impl ExtentId {
     pub fn mint(rand: [u8; 13]) -> Self {
         let mut s = String::with_capacity(28);
@@ -254,6 +280,11 @@ impl UploadId {
         let mut s = String::with_capacity(32);
         push_hex(&mut s, &rand);
         UploadId(s)
+    }
+
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s, 32).then(|| UploadId(s.to_owned()))
     }
 }
 
@@ -1125,6 +1156,38 @@ impl Precondition {
     }
 }
 
+/// A delete of one generation and no other. With `copy` it is the end of
+/// a move: held as well to the object that upload left at its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDelete {
+    pub bucket: BucketId,
+    pub key: String,
+    pub generation: GenerationId,
+    pub copy: Option<CompletedCopy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedCopy {
+    pub bucket: BucketId,
+    pub key: String,
+    pub upload: UploadId,
+}
+
+/// What one read of the catalogue says about a [`GenerationDelete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDeleteState {
+    /// The upload is completed and its generation is the live object of
+    /// its key. True where the delete names no copy.
+    pub copied: bool,
+    pub live: Option<GenerationId>,
+    /// The live generation or the floor of the key, the later of the two.
+    pub newest: Option<GenerationId>,
+    /// The tombstone the generation was deleted under, and when.
+    pub deleted: Option<(GenerationId, UnixMs)>,
+    /// The key carries the mark of a record that may be missing.
+    pub unrecorded: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitGeneration {
     pub generation: GenerationRow,
@@ -1725,6 +1788,7 @@ pub struct DispatchReport {
     pub redrive_failed: bool,
     pub evict_failed: bool,
     pub rolled_back: bool,
+    pub write_fence: bool,
     pub stamp_failed: bool,
     pub sweeps_enqueued: u32,
     pub sweep_failed: bool,

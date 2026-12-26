@@ -64,13 +64,14 @@ use crate::ports::{
     ReadAheadBlob,
 };
 use crate::recovery::{
-    read_article_plan, read_segment, read_stored_generation, read_tombstone, record_name,
-    start_after, ExtentRecord, GenerationHead, Layout, PlanRead, StoredGeneration, Unpublished,
-    GENERATION_PREFIX, MAX_SEGMENTS, OWNER_CHANGE_PREFIX, TOMBSTONE_PREFIX,
+    decide_tombstone, read_article_plan, read_segment, read_stored_generation,
+    read_tombstone_record, record_name, start_after, ExtentRecord, GenerationHead, HeldTombstone,
+    Layout, PlanRead, StoredGeneration, TombstoneRecord, Unpublished, GENERATION_PREFIX,
+    MAX_SEGMENTS, OWNER_CHANGE_PREFIX, TOMBSTONE_PREFIX,
 };
 use crate::types::{
     ArticleRow, ArticleState, BridgeError, BucketId, ByteSpan, ExtentId, ExtentPlacement,
-    ExtentRow, GenerationId, Result, UnixMs,
+    ExtentRow, GenerationDelete, GenerationId, Result, UnixMs,
 };
 
 /// How much one call does. A record costs two blob reads (the record,
@@ -190,6 +191,9 @@ pub struct RestoreProgress {
     /// The replay has ended: the catalogue no longer refuses writes or
     /// orphan claims for it.
     pub ended: bool,
+    /// Started by a Worker that may not write ([`crate::read_only`]). It
+    /// steps over held records, so no other replay goes on from it.
+    pub read_only: bool,
 }
 
 impl ReplayCursor {
@@ -205,6 +209,10 @@ impl ReplayCursor {
             after: self.after.clone(),
             extent: self.extent,
         }
+    }
+
+    fn run(&self) -> UnixMs {
+        UnixMs(self.run_ms)
     }
 
     pub fn follows(&self, progress: &RestoreProgress) -> bool {
@@ -280,6 +288,10 @@ pub struct ReplayReport {
     pub safety_missing: u32,
     pub tombstones: u32,
     pub deleted: u32,
+    /// Held records that a replay which may not write left as they are. Each
+    /// is a delete that is not decided, so the catalogue stays closed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub undecided_deletes: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub owner_changes: u32,
     /// Refused, and nothing is missing: a newer live generation of the
@@ -877,7 +889,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     safety_present,
                 });
             }
-            for extent in self.catalog.replay_extents(&bucket, &chunk, now).await? {
+            let run = cursor.run();
+            for extent in self
+                .catalog
+                .replay_extents(run, &bucket, &chunk, now)
+                .await?
+            {
                 let named = Layout::all().iter().any(|l| {
                     let name = l.article_key(&extent);
                     report.unreadable.contains(&name)
@@ -909,7 +926,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 };
                 match self
                     .catalog
-                    .replay_publish(&generation, &placements, now)
+                    .replay_publish(cursor.run(), &generation, &placements, now)
                     .await?
                 {
                     ReplayPublish::Published => report.published += 1,
@@ -919,11 +936,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         // on the key from now on sorts after the record,
                         // also if its data is found again.
                         self.catalog
-                            .raise_floor(
+                            .replay_floor(
+                                cursor.run(),
                                 &generation.bucket_id,
                                 &generation.key,
                                 &generation.id,
-                                true,
                             )
                             .await?;
                         report.damaged_unpublished.push(RecordRef {
@@ -974,7 +991,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             let flat = &listed.flat;
             let mut opened = None;
             for (name, _) in listed.names() {
-                match read_tombstone(store, &self.kek, name).await {
+                match read_tombstone_record(store, &self.kek, name).await {
+                    Ok(Some(TombstoneRecord::Held(_))) if self.cfg.safety_read_only => {
+                        // Read ahead of the step: it may have ended since.
+                        opened = read_tombstone_record(&self.safety, &self.kek, name).await?;
+                        break;
+                    }
                     Ok(Some(t)) => {
                         opened = Some(t);
                         break;
@@ -986,11 +1008,24 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     Err(_) => report.unreadable.push(name.clone()),
                 }
             }
-            if let Some(t) = opened {
-                let (bucket, id) = (BucketId::new(t.bucket_id), GenerationId::new(t.id));
+            let applies = match opened {
+                Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id)),
+                // Whose catalogue holds the delete is the one that ends it.
+                Some(TombstoneRecord::Held(_)) if self.cfg.safety_read_only => {
+                    report.undecided_deletes += 1;
+                    None
+                }
+                Some(TombstoneRecord::Held(t)) => self
+                    .end_held_tombstone(cursor.run(), &t)
+                    .await?
+                    .then_some((t.bucket_id, t.key, t.id)),
+                Some(TombstoneRecord::Void) | None => None,
+            };
+            if let Some((bucket, key, id)) = applies {
+                let (bucket, id) = (BucketId::new(bucket), GenerationId::new(id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(&bucket, &t.key, &id, now)
+                    .replay_tombstone(cursor.run(), &bucket, &key, &id, now)
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1010,6 +1045,29 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         self.replay_owner_changes(cursor, left, report).await
     }
 
+    /// A delete whose request ended, or still runs, between its batch and
+    /// its tombstone: the record applies only if the catalogue this replay
+    /// fills holds it, or else the object is back and the record is void. No
+    /// batch guards this write, so a replay that is over is refused first.
+    async fn end_held_tombstone(&self, run: UnixMs, t: &HeldTombstone) -> Result<bool> {
+        let id = GenerationId::new(t.id.clone());
+        let applies = self.catalog.generation_deletes_enabled() && {
+            let delete = GenerationDelete {
+                bucket: BucketId::new(t.bucket_id.clone()),
+                key: t.key.clone(),
+                generation: GenerationId::new(t.generation.clone()),
+                copy: None,
+            };
+            let seen = self.catalog.generation_delete_state(&delete).await?;
+            seen.deleted.is_some_and(|(by, _)| by == id)
+        };
+        let progress = self.catalog.restore_progress(run).await?;
+        if progress.is_none_or(|now| now.ended) {
+            return Err(BridgeError::ReplayOver);
+        }
+        decide_tombstone(&self.safety, &self.kek, &id, applies).await
+    }
+
     async fn replay_owner_changes(
         &self,
         mut cursor: ReplayCursor,
@@ -1027,7 +1085,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             if !below {
                 match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
                     Ok(Some(change)) => {
-                        if self.catalog.replay_owner_change(&change).await? {
+                        if self
+                            .catalog
+                            .replay_owner_change(cursor.run(), &change)
+                            .await?
+                        {
                             report.owner_changes += 1;
                         }
                     }
@@ -1240,10 +1302,10 @@ const AHEAD_BYTES: usize = 8 * 1024 * 1024;
 /// kept, once, when the answer is there, and by the store otherwise.
 /// So an answer the step works with is one the store gave earlier in
 /// the same call. A call that failed is not kept: the step asks again
-/// and fails as it would have. A replay only reads this store, and
-/// nothing else writes to it while a restore runs; a write through
-/// this one drops what is kept, and what was asked before it is not
-/// kept after it.
+/// and fails as it would have. A write through this one drops what is
+/// kept, and what was asked before it is not kept after it. The store can
+/// change behind it: a request that was under way still ends its record.
+/// So a held record is asked for again, past this one, before it is ended.
 struct Ahead<'a, B> {
     store: &'a B,
     kept: Mutex<Kept>,

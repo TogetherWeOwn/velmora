@@ -995,26 +995,30 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
     match (headers.get("if-none-match"), headers.get("if-match")) {
         (None, None) => Ok(None),
         (Some(none), None) if none.trim() == "*" => Ok(Some(Precondition::Absent)),
-        (None, Some(tag)) => {
-            let tag = tag.trim();
-            if tag == "*" {
-                return Ok(Some(Precondition::Exists));
-            }
-            let bare = tag
-                .strip_prefix('"')
-                .and_then(|t| t.strip_suffix('"'))
-                .unwrap_or(tag);
-            let opaque = !bare.is_empty()
-                && bare
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b',');
-            if !opaque {
-                return Err(refused());
-            }
-            Ok(Some(Precondition::Etag(format!("\"{bare}\""))))
-        }
+        (None, Some(tag)) => if_match(tag).map(Some),
         _ => Err(refused()),
     }
+}
+
+/// The condition of an `If-Match` value, or of the `ETag` of a
+/// DeleteObjects entry: `*` or one strong ETag, quoted or bare.
+pub(super) fn if_match(tag: &str) -> Result<Precondition, S3Response> {
+    let tag = tag.trim();
+    if tag == "*" {
+        return Ok(Precondition::Exists);
+    }
+    let bare = tag
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(tag);
+    let opaque = !bare.is_empty()
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b',');
+    if !opaque {
+        return Err(S3Response::not_implemented());
+    }
+    Ok(Precondition::Etag(format!("\"{bare}\"")))
 }
 
 pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
@@ -1022,32 +1026,6 @@ pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
         PreconditionError::Failed => ErrorCode::PreconditionFailed,
         PreconditionError::NoSuchKey => ErrorCode::NoSuchKey,
     })
-}
-
-/// Judges `condition` against the live object of the key as the
-/// catalogue has it now. A write is refused on this answer; it is never
-/// accepted on it, only by the guard of its batch.
-pub(super) async fn check_precondition<
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
->(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    bucket: &BucketId,
-    key: &str,
-    condition: &Precondition,
-) -> Result<(), S3Response> {
-    let live = bridge
-        .catalog
-        .live_generation(bucket, key)
-        .await
-        .map_err(catalog_error)?;
-    condition
-        .check(live.as_ref().map(|g| g.etag.as_str()))
-        .map_err(precondition_error)
 }
 
 pub(super) fn mark_noted(
@@ -1061,6 +1039,9 @@ pub(super) fn mark_noted(
     }
 }
 
+/// Judges `condition` against the live object of the key as the
+/// catalogue has it now. A write is refused on this answer; it is never
+/// accepted on it, only by the guard of its batch.
 pub(super) async fn check_precondition_observed<
     C: Catalog,
     B: BlobStore,

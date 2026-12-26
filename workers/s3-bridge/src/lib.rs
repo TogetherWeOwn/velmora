@@ -524,7 +524,13 @@ fn log_budget(bridge: &env::WorkerBridge) {
 fn copier<'a>(
     bridge: &'a env::WorkerBridge,
     remote: &'a velmora_bridge::remote::S3Remote<e2::FetchHttp>,
-) -> Copier<'a, r2::R2Blobs, velmora_bridge::KekRing, env::WorkerClock, e2::FetchHttp> {
+) -> Copier<
+    'a,
+    velmora_bridge::read_only::Guarded<r2::R2Blobs>,
+    velmora_bridge::KekRing,
+    env::WorkerClock,
+    e2::FetchHttp,
+> {
     Copier {
         safety: &bridge.safety,
         kek: &bridge.kek,
@@ -746,6 +752,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
             if report.rolled_back {
                 console_error!(
                     "dispatch: the catalogue is behind its rollback stamp; writes are refused until a replay has ended"
+                );
+            }
+            if report.write_fence {
+                console_error!(
+                    "dispatch: the write fence stands; writes are refused until it is lifted"
                 );
             }
             if report.stamp_failed {

@@ -438,7 +438,7 @@ pub(super) fn retire_deleted_in(
     }
 }
 
-fn retire_in(
+pub(super) fn retire_in(
     dialect: Dialect,
     bucket: &BucketId,
     key: &str,
@@ -537,7 +537,7 @@ pub(super) async fn raise_floor<S: Sql>(
     c.sql.exec(sql, &params).await
 }
 
-fn raise_floor_stmt(
+pub(super) fn raise_floor_stmt(
     dialect: Dialect,
     bucket: &BucketId,
     key: &str,
@@ -587,7 +587,7 @@ pub(super) async fn settle_floor<S: Sql>(
     c.sql.exec(sql, &params).await.map(|_| ())
 }
 
-fn settle_floor_stmt(bucket: &BucketId, key: &str, id: &GenerationId) -> Stmt {
+pub(super) fn settle_floor_stmt(bucket: &BucketId, key: &str, id: &GenerationId) -> Stmt {
     (
         SETTLE_FLOOR,
         vec![text(bucket.as_str()), text(key), text(id.as_str())],
@@ -1258,7 +1258,7 @@ const LIVE_EXTENTS: &str =
 const RETIRE_GENERATION: &str = "UPDATE generations SET state = ?3, retired_at = ?4 WHERE id = \
                (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
 
-const RETIRE_GENERATION_DELETED_PG: &str = "UPDATE generations SET state = 'deleted', \
+pub(super) const RETIRE_GENERATION_DELETED_PG: &str = "UPDATE generations SET state = 'deleted', \
     retired_at = ?3, deleted_by = ?4 WHERE id = \
     (SELECT generation_id FROM objects WHERE bucket_id = ?1 AND key = ?2)";
 

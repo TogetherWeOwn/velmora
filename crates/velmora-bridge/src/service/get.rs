@@ -23,6 +23,7 @@ use super::common::{
     authenticate_read_observed, internal, s3_error, stored_checksum, stored_headers, unavailable,
     ReadAsk,
 };
+use super::generation_delete::GENERATION_HEADER;
 use crate::config::{ColdFill, Maintenance, COLD_FILL_REREAD_MS, MAX_EXTENT_BYTES_LIMIT};
 use crate::crypto::{cipher_span, open_range, unwrap_bdk};
 use crate::fanout::{admit, Fanout, Grant, FRONT_SUBREQUEST_BUDGET, MAX_RETRIES, TOKEN_TTL_MS};
@@ -744,6 +745,10 @@ async fn plan<
         body: RespBody::Empty,
     };
     super::versioning::with_version(&mut resp, &version);
+    if bridge.catalog.generation_deletes_enabled() {
+        let id = generation.id.as_str().to_owned();
+        resp.headers.push((GENERATION_HEADER.into(), id));
+    }
     let Some(range) = plan.body else {
         return Ok(Planned::Done(resp));
     };

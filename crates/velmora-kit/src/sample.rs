@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use velmora_bridge::{
     crypto::open_manifest,
     ports::Kek,
-    recovery::{record_name, GenerationHead, RecordKind, Tombstone},
+    recovery::{record_name, GenerationHead, RecordKind, TombstoneRecord},
 };
 use velmora_kit::{Entry, Error, Object};
 
@@ -126,8 +126,11 @@ pub fn records(
                 names.insert(name.to_owned());
             }
             RecordKind::Tombstone => {
-                let t: Tombstone =
-                    serde_json::from_slice(&open(name)?).map_err(|_| Error::Record)?;
+                let TombstoneRecord::Applies(t) =
+                    TombstoneRecord::parse(name, &open(name)?).map_err(|_| Error::Record)?
+                else {
+                    continue;
+                };
                 if selected.contains_key(&(t.bucket_id.as_str(), t.key.as_str())) {
                     names.insert(name.to_owned());
                 } else if !live.contains(&(t.bucket_id.as_str(), t.key.as_str())) {
@@ -708,5 +711,169 @@ mod tests {
         }];
         let matched: Vec<_> = match_candidates(&entries, &evidence).into_keys().collect();
         assert_eq!(matched, ["later"]);
+    }
+
+    #[test]
+    fn sample_records_ignores_held_and_void_v2_tombstones_and_rejects_malformed() {
+        use velmora::rng::SystemRng;
+        use velmora_bridge::{crypto::seal_manifest, recovery, types::KekBytes};
+        struct Key(KekBytes);
+        impl Kek for Key {
+            fn active(&self) -> (u32, &KekBytes) {
+                (1, &self.0)
+            }
+            fn version(&self, v: u32) -> Option<&KekBytes> {
+                (v == 1).then_some(&self.0)
+            }
+        }
+        let key = Key(KekBytes::new([4; 32]));
+        let g1 = "g_00000000000010000000000000000";
+        let g2 = "g_00000000000020000000000000000";
+        let g3 = "g_00000000000030000000000000000";
+        let gen = |id: &str, name: &str| recovery::GenerationManifest {
+            v: 1,
+            bucket: recovery::BucketRecord {
+                id: "b_test".into(),
+                name: "bucket".into(),
+                owner: "owner".into(),
+                bdk_wrapped: vec![1; 73],
+                kek_version: 1,
+                disposable: false,
+                created_at: 1,
+            },
+            generation: recovery::GenerationRecord {
+                id: id.into(),
+                key: name.into(),
+                size: 1,
+                etag: "etag".into(),
+                checksum_json: None,
+                content_json: "{}".into(),
+                user_meta_json: "{}".into(),
+                created_at: 1,
+            },
+            extents: vec![recovery::ExtentRecord {
+                id: "x_test".into(),
+                seq: 0,
+                plain_offset: 0,
+                plain_size: 1,
+                cipher_size: 65,
+                media_header: vec![0; 48],
+                key_mode: 1,
+                wrapped_file_key: vec![1; 73],
+                plain_md5: vec![0; 16],
+                plain_sha256: vec![0; 32],
+                cipher_sha256: vec![0; 32],
+                created_at: 1,
+            }],
+        };
+        let live_obj = Object {
+            bucket_id: "b_test".into(),
+            key: "live".into(),
+            generation_id: g1.into(),
+            size: 1,
+            etag: "etag".into(),
+            content_type: None,
+            headers: BTreeMap::new(),
+            checksum: None,
+            user_meta: BTreeMap::new(),
+            source_md5: None,
+            extents: vec![ExtentRef {
+                id: "x_test".into(),
+                plain_offset: 0,
+                plain_size: 1,
+            }],
+        };
+        let fixture = |tomb: Vec<u8>| {
+            let mut store = BTreeMap::new();
+            for (name, body) in [
+                (
+                    format!("m/{g1}"),
+                    serde_json::to_vec(&gen(g1, "live")).unwrap(),
+                ),
+                (
+                    format!("m/{g2}"),
+                    serde_json::to_vec(&gen(g2, "other")).unwrap(),
+                ),
+                (format!("m/del/{g3}"), tomb),
+            ] {
+                let sealed = seal_manifest(&key, &name, &body, &mut SystemRng).unwrap();
+                store.insert(name, sealed);
+            }
+            let mut entries = vec![
+                Entry::Bucket(velmora_kit::Bucket {
+                    id: "b_test".into(),
+                    name: "bucket".into(),
+                    bdk_wrapped: vec![1; 73],
+                    kek_version: 1,
+                }),
+                Entry::Object(live_obj.clone()),
+                Entry::Extent(Extent {
+                    id: "x_test".into(),
+                    bucket_id: "b_test".into(),
+                    plain_size: 1,
+                    cipher_size: 65,
+                    media_header: vec![0; 48],
+                    wrapped_file_key: vec![1; 73],
+                    plain_md5: vec![0; 16],
+                    plain_sha256: vec![0; 32],
+                    cipher_sha256: vec![0; 32],
+                    plan_rev: None,
+                    articles: vec![],
+                    parity: None,
+                    verified: None,
+                }),
+            ];
+            for (name, sealed) in &store {
+                entries.push(Entry::RecordRef(velmora_kit::RecordRef {
+                    name: name.clone(),
+                    sha256: Sha256::digest(sealed).to_vec(),
+                }));
+            }
+            (store, entries)
+        };
+        let tomb_name = format!("m/del/{g3}");
+        for void in [false, true] {
+            let body = serde_json::to_vec(&recovery::HeldTombstone {
+                v: 2,
+                id: g3.into(),
+                bucket_id: "b_test".into(),
+                key: "other".into(),
+                deleted_at: 3,
+                generation: g2.into(),
+                void,
+            })
+            .unwrap();
+            let (store, entries) = fixture(body);
+            let sample =
+                records(&entries, &[&live_obj], |n| Ok(store.get(n).cloned()), &key).unwrap();
+            assert!(!sample.deleted);
+            assert!(!sample.names.contains(&tomb_name));
+        }
+        let bad = [
+            serde_json::json!({
+                "v": 3, "id": g3, "bucket_id": "b_test", "key": "other",
+                "deleted_at": 3, "generation": g2, "void": false,
+            }),
+            serde_json::json!({
+                "v": 2, "id": g3, "bucket_id": "b_test", "key": "other",
+                "deleted_at": 3, "generation": g2,
+            }),
+            serde_json::json!({
+                "v": 2, "id": g3, "bucket_id": "b_test", "key": "other",
+                "deleted_at": 3, "generation": "bad-gen", "void": false,
+            }),
+            serde_json::json!({
+                "v": 2, "id": g2, "bucket_id": "b_test", "key": "other",
+                "deleted_at": 3, "generation": g2, "void": true,
+            }),
+        ];
+        for case in bad {
+            let (store, entries) = fixture(serde_json::to_vec(&case).unwrap());
+            assert_eq!(
+                records(&entries, &[&live_obj], |n| Ok(store.get(n).cloned()), &key,).err(),
+                Some(Error::Record),
+                "{case}",
+            );
+        }
     }
 }

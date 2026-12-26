@@ -167,6 +167,21 @@ impl TestSql {
         }
     }
 
+    /// See [`RusqliteSql::in_replay`]. A replay with the mark 0 that the
+    /// test has put on record itself stays there.
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        let armed = "SELECT 1 FROM restore_state WHERE state = 'replaying' AND started_at = 0";
+        if !self.fixture_query_now(armed, &[]).unwrap().is_empty() {
+            return step.await;
+        }
+        self.fixture_script(REPLAY_BEGINS)
+            .expect("no replay before");
+        let answer = step.await;
+        self.fixture_script(REPLAY_IS_GONE)
+            .expect("the replay ends");
+        answer
+    }
+
     pub fn sqlite(&self) -> &RusqliteSql {
         match self {
             Self::Sqlite(db) => db,
@@ -359,6 +374,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_GC_TOMBSTONE_PROOF: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0017_gc_tombstone_proof.sql");
 const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
@@ -369,6 +386,10 @@ pub const MIGRATION_BUCKET_CORS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0004_bucket_cors.sql");
 
 pub const ARM_USAGE: &str = "UPDATE usage_global SET all_x = 1, all_o = 1, all_g = 1 WHERE id = 1";
+
+const REPLAY_BEGINS: &str =
+    "INSERT INTO restore_state(id, state, since_ms, started_at) VALUES (1, 'replaying', 0, 0)";
+const REPLAY_IS_GONE: &str = "DELETE FROM restore_state WHERE id = 1 AND started_at = 0";
 
 /// `Sql` over SQLite. Foreign keys are enforced, as on D1.
 pub struct RusqliteSql {
@@ -578,6 +599,7 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
+        self.apply(MIGRATION_GC_TOMBSTONE_PROOF)?;
         self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
         self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
@@ -590,6 +612,16 @@ impl RusqliteSql {
 
     pub fn apply(&self, script: &str) -> Result<()> {
         self.conn.borrow().execute_batch(script).map_err(map_err)
+    }
+
+    /// Runs `step` with the replay of the mark 0 on record as under way,
+    /// and leaves none on record. A write of a replay is refused without
+    /// one. The mark is that of [`crate::replay::ReplayCursor::start`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.apply(REPLAY_BEGINS).expect("no replay before");
+        let answer = step.await;
+        self.apply(REPLAY_IS_GONE).expect("the replay ends");
+        answer
     }
 
     pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
@@ -705,17 +737,26 @@ pub struct StoredBlob {
 /// stores nothing (an existing blob under the key is left untouched).
 #[derive(Default)]
 pub struct MemBlobStore {
-    blobs: RefCell<BTreeMap<String, StoredBlob>>,
+    blobs: Rc<RefCell<BTreeMap<String, StoredBlob>>>,
     gets: Cell<u64>,
     got: RefCell<Vec<String>>,
     refuse_puts: Cell<bool>,
     read_time: RefCell<Option<(FixedClock, i64)>>,
     unchecked: RefCell<std::collections::BTreeSet<String>>,
+    put_pace: RefCell<Option<(FixedClock, BTreeMap<String, i64>)>>,
 }
 
 impl MemBlobStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Another handle on the same blobs: one bucket that two Workers bind.
+    pub fn same_bucket(&self) -> Self {
+        MemBlobStore {
+            blobs: Rc::clone(&self.blobs),
+            ..Self::default()
+        }
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -728,6 +769,12 @@ impl MemBlobStore {
 
     pub fn advance_reads_on(&self, clock: &FixedClock, ms: i64) {
         self.read_time.replace(Some((clock.clone(), ms)));
+    }
+
+    /// Refuses a second put of a name within a second on `clock`, as R2 may.
+    pub fn pace_puts_on(&self, clock: &FixedClock) {
+        let paced = (clock.clone(), BTreeMap::new());
+        self.put_pace.replace(Some(paced));
     }
 
     pub fn gets(&self) -> u64 {
@@ -808,6 +855,13 @@ impl BlobStore for MemBlobStore {
         }
         if self.refuse_puts.get() {
             return Err(BridgeError::Blob("mem: put refused".into()));
+        }
+        if let Some((clock, last)) = self.put_pace.borrow_mut().as_mut() {
+            let now = clock.now().0;
+            if last.get(key).is_some_and(|at| now - at < 1000) {
+                return Err(BridgeError::Blob("r2: put failed (10058)".into()));
+            }
+            last.insert(key.to_owned(), now);
         }
         self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().insert(

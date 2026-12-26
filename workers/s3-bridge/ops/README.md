@@ -654,7 +654,10 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. This replay settles deletes that were under way
+   and writes that to the safety bucket. A Worker with
+   `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
+   drills, so remove the variable for a restore.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
@@ -979,6 +982,100 @@ PutObject, CompleteMultipartUpload, CopyObject and DeleteObject are in
 `SAFETY`, where a database restore cannot reach them, and the replay
 brings them back.
 
+### The write fence
+
+Use it when a look at the catalogue has to stay true for a time. The case it was made for is the last look at the uses of an extent before a hold on the safety copies ends (#570).
+
+`MAINTENANCE=restore` alone does not give that. A request reads it once, when it starts, and not when it commits. A CopyObject that was let in before can commit hours later: its client can keep the body open, and the Worker sets it no time limit. None of these signs shows that every earlier write has ended, and neither do all of them together:
+
+| Sign | Why it is no proof |
+|---|---|
+| A new write answers `503`. | It says nothing of the requests that were let in before. |
+| `open_writes` is `0`. | A CopyObject, a delete and a change of the versioning open no write intent. |
+| Nothing changed for 20 minutes, or for any other time. | The request waits for its client. |
+
+The fence is a mark in the catalogue. Every write of a client that adds a reference to an extent, or changes which version of a key is seen, checks for the mark in the transaction that commits it. It does so under the writer lock, which raising the fence takes too. So each such write has either committed before the fence, and a look after the fence finds it, or it is refused with `503`. The mark is that of the rollback stamp (`rolled_back_at`), so a request of an older Worker that is still under way obeys it as well. The row `write_fence` in `meta` tells the fence from a rollback.
+
+While the fence stands every write answers `503`, and a job that starts then posts, releases and deletes nothing, also when `MAINTENANCE` is lost. A job that was under way before is not stopped (below). Reads are served.
+
+One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
+
+*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It ends no held record either ("Held records", under Bucket versioning), except one it is writing at that moment. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
+
+- It got no answer or a `5xx`, also when it was sent again and the second one was answered. `ops/catalog-replay.sh` sends such a call again by itself. It prints `sent again` and ends with status `3`, or with `1` when it gives up.
+- The script, or another caller, was stopped before the answer came.
+- The output of a replay was not kept, or nobody can say whether another one was run.
+
+A call that got its own `200` or `4xx` from the Worker has ended. For all others nothing shows it: no waiting time, no `complete` from the script, no `"replay_unfinished": false`, and no newer replay, which does not stop the calls of the one before. So do not go on to step 1. Keep the hold, raise the age in time ("Holding every safety copy", 4, under "Scrub"), and report it to Engineering.
+
+1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. `wrangler versions view <id> --json` must show it for every version that takes traffic. No waiting time is a part of the proof, here or later.
+2. *Raise the fence.* Send `{"action": "raise"}`:
+
+   ```sh
+   curl -sS -X POST -H @<bearer header file> --data '{"action": "raise"}' '<base-url>/_admin/write-fence'
+   ```
+
+   The answer is `{"fence": <number>}`. Write the number down. When there is no answer, send it again: the number stays the same while the fence stands.
+3. *Look.* Read the fence and what the look is about in one transaction:
+
+   ```sql
+   BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+   SELECT s.rolled_back_at AS fence
+     FROM rollback_stamp s JOIN meta m ON m.k = 'write_fence' AND m.v = s.rolled_back_at
+    WHERE s.id = 1 AND NOT EXISTS (SELECT 1 FROM restore_state WHERE state <> 'complete');
+   -- here the query for the uses, for all extents of the work
+   COMMIT;
+   ```
+
+   `fence` must be the number of step 2. With another number, or no line, the look says nothing.
+
+   Before a hold ends, also record what it holds, for every extent of the work. It is the only thing to compare with when step 4 goes wrong:
+
+   - the row and the answer of `inspect`, as in part 1 of step 5 under "Dead rows, one and then a few" (`inspect` answers while the fence stands);
+   - the copy itself. Read it from the bucket that is bound as `SAFETY`:
+
+     ```sh
+     npx wrangler r2 object get '<safety bucket>/x/<extent>' --file <file> --remote
+     sha256sum <file>
+     ```
+
+     The digest must be the `cipher_sha256` of the row. `inspect` does not do this: it looks for the copy of a `dead` row only, and there only at its size.
+
+   When a copy is missing or has another digest, do not go on: keep the hold and report it.
+4. *Do what needs the look*, with `MAINTENANCE` still `restore`. To end a hold, first check that `GET /_admin/write-fence` still answers the number. Then deploy the settings that end the hold, check the version that is deployed, and check the number once more. From this deploy on, only `MAINTENANCE` and the fence keep a new job from releasing and deleting copies. Keep `MAINTENANCE` at `restore` until step 5 has answered `200`.
+5. *Lift the fence.* Send `{"action": "lift", "fence": <number>}`. Only the answer `200` with `{"lifted": <number>}` is the proof. The one call that takes the fence down gets it. It says that the fence stood without a break from step 2 to this call, and so that the look was true for all of that time, if nothing happened that the fence does not cover (below). Only then set `MAINTENANCE` to `off`, in a deploy of its own.
+
+   Any other answer is no proof, and neither is an answer that was lost. A second call with the same number gets `409`, also when the first one was your own. The `409` does not say when the fence went down, or by whom. A copy from before step 1 can have committed since, while `MAINTENANCE` still refused every new write. Go on with "When a check fails".
+
+*When a check fails.* That is a `409` `WriteFenceLost` or no answer for `lift`, or `null` or another number from `GET /_admin/write-fence` (`write_fence` in `/_admin/status`). Another call lifted the fence, a replay ran, or the database was brought back to an earlier point. The catalogue does not say which, or when. What was read under the fence proves nothing. The same holds when any step has no proof, whatever the reason. Then:
+
+1. Keep the hold. When step 4 was deployed already, put the hold back at once, and leave `MAINTENANCE` at `restore` until that is deployed and checked: a job that starts under it releases no copy.
+2. Raise `SAFETY_MIN_AGE_SECS` in time ("Holding every safety copy", 4, under "Scrub"). Leave hours before the first `next_at` of the rows that wait, not only the 16 minutes given there: nothing shows that the last job with the shorter age has ended (below).
+3. When a replay ran, or may have run, do first what is said before step 1. Then begin again with step 1, and with a new look: what the last one said does not count. `raise` gives a higher number than before. It gives the old one only while that fence still stands, as after a `lift` that never arrived. When the new look has another line, that use has to be proven first. The drill answers `503` until the fence is lifted and `MAINTENANCE` is `off`, so begin again after it.
+
+*When `MAINTENANCE` and the fence were both lost after step 4.* Until the hold was put back, nothing kept a job from working by the settings that end it. Jobs can have released copies, deleted them and written plans before `lift` answers `409`. That answer is true, but it comes too late. The settings of the hold bring nothing back, and they do not show that a copy or a plan is still there. A new look and a new `lift` do not show it either: they are about the uses, and both can pass with the copies gone.
+
+Take both as lost whenever the fence was lost after step 4, unless the list of deployments shows that every version that took traffic since then had `MAINTENANCE = "restore"`. Then do this in place of the three steps above:
+
+1. Put the hold back, with `MAINTENANCE = "restore"`, and check the version that is deployed. Raise `SAFETY_MIN_AGE_SECS` in time, as in 2 above.
+2. Raise the fence, so that no new job and no write of a client changes what you are about to check.
+3. Check every extent of the work, not a sample, against the record of step 3. Read each copy again and take its digest. Compare the row with its `plan_rev`, `plan_sha256`, `parity_sha256`, `safety_state` and `released_at`, the answer of `inspect`, and the uses.
+4. Stop when a copy is missing or has another digest, when a row, a plan or a use is not as recorded, when there is no record of step 3, or when any of this cannot be checked. Leave the hold and `MAINTENANCE` as they are and report each such extent to Engineering. Do not send `arm` or `undo`, and do not write a copy back.
+5. When everything is as recorded, that is true for the moment of the check. A job that began while both were lost can still be active and delete a copy after it, and nothing shows that it has ended (below). Report this as well. Begin again with step 1 only when Engineering has agreed to it.
+
+A `409` `WriteFenceRefused` for `raise` means that a replay is not finished or that the catalogue is behind its rollback stamp. Restore first (above). That is a replay, so what is said before step 1 counts before the fence is raised again. When only `MAINTENANCE` was lost and the number is still the same, nothing was lost: deploy `restore` again and go on. To give up without ending the hold, lift the fence, check that `GET /_admin/write-fence` answers `null`, and set `MAINTENANCE` to `off`.
+
+What the fence does not cover:
+
+- **SQL sent by hand.** It takes no writer lock and checks no mark. Send none that writes, from before step 2 until the fence is lifted.
+- **A replay.** It writes under a mark of its own. Starting one ends the fence, and `lift` says so. A call of an earlier replay that is still active is another matter: in a version from before the fence it can add a use, or change which version is seen, under the fence, and `lift` does not say so. See "After a replay, first", above.
+- **A restore of the database.** One to a time when this fence stood brings its number back, also when the fence was lifted since and writes were made. `lift` refuses when the rollback stamp shows that, but the stamp does not see every rollback (above). So after any restore of the database the look is void: run the restore steps and begin again.
+- **Jobs that were under way when it was raised.** A job looks at `MAINTENANCE` and at the fence when it starts, and before most of its writes not again. One that goes on adds no use and no version, so the look stays true. It can still change the state or the plan of an extent, and release or delete a copy. It does that by the settings it started with, and step 1 leaves those of the hold as they are.
+
+  No time proves that these jobs have ended. A queue job is given up 13 minutes after it began (`JOB_WAIT_MS`), by a timer in its own invocation, and what it has sent by then is not called back. The code relies on the platform to end such an invocation after 15 minutes, and does not check it. After 16 minutes (`JOB_MAX_AGE_MS`) a later invocation in the same isolate drops what a dead one left in memory. That stops nothing that still runs. GC deletes a copy at any age of its job: the catalogue sets no limit there. For a run of the cron and a call to `/_admin` the code has none at all.
+
+Do not deploy a Worker from before the fence while one stands. It keeps to the mark, but shows it as `"catalogue_rolled_back": true` and has no call to lift it. Deploy the newer version again and lift it there. A fence that is forgotten stops every write: once `MAINTENANCE` is `off`, the cron logs `dispatch: the write fence stands` on every run.
+
 ## Rollback floor
 
 A Worker rollback (`wrangler rollback <version>`, or the dashboard) can
@@ -1056,6 +1153,36 @@ the code real data relies on. Never roll back past the floor:
   good (see the rollback hazard under Bucket versioning). Fix forward,
   or roll back with writes refused. The deploy that turns it on rolls
   back to a release with versioning, which is safe.
+- **Once a delete of a `Generation` has been served** (from then on a
+  held record can exist; see "Held records" under Bucket versioning): to
+  a version from before held records only with `GC_MODE = "off"` in the
+  version that is rolled back to, and never to replay with it.
+  - Its disposable GC does not know that a delete can still lack its
+    tombstone, and takes the bytes in its next run after such a delete. The
+    next replay then brings the object back and every GET of it fails. The CI
+    auto-rollback does not check this. Production has `GC_MODE = "off"`
+    today, so do not turn it on in the deploy that first brings held
+    records, or in any deploy that could roll back past them.
+  - Its replay reports held records as `unreadable` and ends none, so a
+    request that still runs can store its tombstone after that replay.
+
+  These rows are the deletes that still lack their tombstone:
+
+  ```
+  SELECT count(*) FROM generations g
+  JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
+  WHERE g.state = 'deleted' AND g.deleted_by IS NOT NULL
+    AND f.unpublished <> 0;
+  ```
+
+  The same request sent again settles a row, and so does any later write
+  or delete of its key that is acknowledged. The count can include keys
+  marked by another write that failed. Only at 0, with writes refused
+  since before the count, can the older version run with
+  `GC_MODE = "disposable"`.
+- **While a write fence stands** ("The write fence"): not to a version
+  from before it. That version refuses every write, as it should, but has
+  no call to lift the fence. Lift it first. A lifted fence is no hindrance.
 
 Above the floor a rollback is still not free:
 
@@ -1532,6 +1659,15 @@ npx wrangler d1 execute <db> --remote --command \
   "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
 ```
 
+A delete of a `Generation` (DeleteObjects) that ended after its batch and
+before its tombstone was stored leaves the same mark. The object is
+deleted in the catalogue, its record is only held, and a rebuild brings
+the object back. So its bytes stay while the key is marked:
+`GC_MODE=full` stops at any marked key, and `GC_MODE=disposable` passes
+over the extents of every deleted object of a marked key and looks at
+them again an hour later. The client's same request sent again ends
+this, and so does settling the key as below.
+
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
 has no object). The parts of that key's upload go with the pass after
@@ -1774,7 +1910,8 @@ batch, as any delete does. A delete with `versionId` stores no record.
 **Refused deletes.** A delete reads the bucket's status before its
 batch. When versioning is configured in between, the unversioned batch
 is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
-key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+key, a conditional DeleteObject `501`, a key of DeleteObjects with an
+`ETag` `NotImplemented`) and deletes nothing. A retry of
 a plain delete leaves a marker; a retry of a conditional delete gets
 `501` again, as every conditional delete on a bucket with versioning
 configured does. Residual: a delete that was refused or lost keeps its
@@ -1787,6 +1924,20 @@ restores the object. While the bucket is `Suspended`, the replay puts
 a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
+A key of DeleteObjects with a `Generation` has no such residual: it is
+answered `NotImplemented`, and what it can leave is a held record.
+
+**Held records.** Under `m/del/` there are also records of version 2, from
+deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
+generation"). They delete nothing. A restore's replay ends each one it
+meets, as a tombstone or as void, so it writes to the safety bucket. Only
+the catalogue that will be in service may decide that. A replay into any
+other catalogue on the same bucket has to run with
+`SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
+records as they are, counts them (`undecided_deletes`) and never opens its
+catalogue for writes. Do not replay with a Worker from before held
+records (see "Rollback floor"). The default margin of one hour before the
+restore point covers every request that can still run.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are
@@ -2263,6 +2414,15 @@ ahead of it (a later phase, a later record, another restore point)
 answers 400, so no part of the records can be left out; a cursor that
 is behind repeats a step, which changes nothing.
 
+It also keeps what the replay was started as. A replay of a drill
+(`read_only`) steps over held records, so nothing but a drill goes on from
+its cursors, and a drill goes on from no cursor of a restore: both answer
+409, whatever the request and the Worker's variables say. In
+`restore_state` such a replay has a `reached_phase` below -50 (100 less
+than the phase it is in). It is never `complete`. Only a new restore,
+begun with `since_ms`, ends that. A Worker from before this rule finds
+every cursor of a drill ahead of the replay and answers 400.
+
 ## A GET above GET_FANOUT_BYTES
 
 One invocation has `cpu_ms` of CPU (300 s), and every byte of a GET is
@@ -2632,16 +2792,17 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
 
 *Ending the hold after a replacement.* The last look at the uses counts only while nothing can write to the catalogue, from before that look until the hold has ended. A copy that commits in between is a live version nobody read, and once its key is overwritten no drill can read it. Neither `EVICTION=paused` nor asking again stops a write.
 
-**As the Worker is now, this guide has no way to prove part 2. Until Engineering has approved one ([#570](https://github.com/TogetherWeOwn/velmora/issues/570)), do not go past step 6: keep the hold, raise the age before the first date, and report it.** For as long as that lasts, the operator who armed the rows tracks the first `next_at` of the rows of this work and gets the longer age deployed and checked in time ("Holding every safety copy", 4). The report names that operator and the date. Whoever takes the work over is named there before the first one leaves it.
+**Part 2 needs the write fence ("The write fence", under "The rollback stamp"). Until a version with it is deployed and Engineering has approved its use for this hold ([#570](https://github.com/TogetherWeOwn/velmora/issues/570)), do not go past step 6: keep the hold, raise the age before the first date, and report it.** For as long as that lasts, the operator who armed the rows tracks the first `next_at` of the rows of this work and gets the longer age deployed and checked in time ("Holding every safety copy", 4). The report names that operator and the date. Whoever takes the work over is named there before the first one leaves it.
 
-With an approved way, and a time agreed for it (every write answers `503`, and no job runs):
+After a replay, keep the hold and stop if any call of it could still be active ("After a replay, first", there). Otherwise, with that approval and a time agreed for it (every write answers `503`, and no job runs), one operator does all parts:
 
 1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. `wrangler versions view <id> --json` must show it for every version that takes traffic, and a signed PUT to a test bucket must answer `503`. No replay and no SQL by hand may write either.
-2. *Prove that no earlier write is under way.* A request looks at `MAINTENANCE` once, when it starts, and not when it commits. A CopyObject that started before can commit long after: its client can keep it open, and the Worker sets it no time limit. The 16 minutes are for queue jobs and do not cover it. `open_writes` in `/_admin/status` counts write intents only: a CopyObject has none, and an intent older than a day is counted elsewhere. So neither `0` there nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
-3. *Look for the last time.* Run the query for the uses, for all extents of this work. Every line must be one that was proven, in a version that was read in full, and none may be new or changed.
-4. *End the hold* as in "Holding every safety copy", 5, with `MAINTENANCE` still `restore`, and check the version that is deployed. Only then set `MAINTENANCE` to `off`, in a deploy of its own.
+2. *Raise the write fence*, and write its number down. From here on no earlier write of a client can commit. Nothing else shows that: a request looks at `MAINTENANCE` once, when it starts, and a CopyObject that started before can commit long after. The 16 minutes are for queue jobs and do not cover it. Neither `0` for `open_writes` in `/_admin/status` nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
+3. *Look for the last time.* Run the query for the uses in the transaction of step 3 there, for all extents of this work. `fence` must be the number. Every line must be one that was proven, in a version that was read in full, and none may be new or changed. Then record the row, the answer of `inspect` and the digest of the copy for each extent, as step 3 there says.
+4. *End the hold* as in "Holding every safety copy", 5, with `MAINTENANCE` still `restore`. Check the number before the deploy, and again after the deployed version was checked.
+5. *Lift the fence* with the number. Only its own `200` completes the proof. After any other answer, or none, put the hold back before anything else, with `MAINTENANCE` at `restore`, and go on with "When a check fails" there. After the `200`, set `MAINTENANCE` to `off`, in a deploy of its own.
 
-The drill, `arm` and `undo` answer `503` too while writes are stopped, so nothing can be proven or taken back then. When part 3 finds another line, keep the hold and set `MAINTENANCE` to `off`. If the version is the current one of its key, prove and read it as in steps 5 and 6, and begin again with part 1. If it is not, the drill cannot read it: keep the hold and report it. When the stop is lost before part 4 is checked, by another deploy, a rollback or a version without it that takes traffic, what part 3 said is void: keep the hold, or put it back, and begin again.
+The drill, `arm` and `undo` answer `503` too while writes are stopped, so nothing can be proven or taken back then. When part 3 finds another line, keep the hold, lift the fence and set `MAINTENANCE` to `off`. If the version is the current one of its key, prove and read it as in steps 5 and 6, and begin again with part 1. If it is not, the drill cannot read it: keep the hold and report it. When only `MAINTENANCE` is lost and the fence still has its number, what part 3 said stays true: deploy `restore` again and go on. When the number is gone or another one, what part 3 said is void: keep the hold, or put it back, and begin again. When both were lost after the deploy of part 4, first do what "When `MAINTENANCE` and the fence were both lost after step 4" says there.
 
 Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, step 5 or 6 says to stop, or a `scrub-incident` is logged. Keep the hold until it is settled. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
@@ -3823,6 +3984,11 @@ check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
 
+The two modes treat the records differently. A rehearsal owns its buckets
+and runs the restore itself: it settles held records, ends the replay and
+opens the catalogue. A production drill shares `SAFETY` with the running
+production Worker, so it only reads it (`SAFETY_READ_ONLY`, below).
+
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
 and credential file the moment it exists. The run deletes all of them
@@ -3847,10 +4013,11 @@ drill links each one to every version that uses it on the restored
 branch (`generation_extents`, with the version's state and its bucket's
 owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
-ended, and links made before a later pass do not count. Anything else
-stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Linking is optional: if it fails, `replay_links`
-says why (`stopped`), every piece not linked stays unresolved, and the
+ended (a production drill's branch is still `replaying` then), and
+links made before a later pass do not count. Anything else stays
+unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links` says
+why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
 once the findings are dealt with.
 
@@ -3967,21 +4134,40 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
    migrations since the backup and runs `pg-restore-arm.sql`.
 3. Deploys the pre-merge drill Worker with both pools on the branch,
    production's SAFETY bucket for the records and the escrowed KEK
-   versions, and `MAINTENANCE = "restore"` from its first deploy to
-   its deletion: it never writes there (the replay only reads records,
-   and every write answers 503, checked before and after the replay).
+   versions, and `MAINTENANCE = "restore"` with
+   `SAFETY_READ_ONLY = "on"` from its first deploy to its deletion. Every
+   request that writes answers 503 (checked before and after the replay),
+   and the Worker's store refuses every put and delete in SAFETY, also
+   those of a replay and of admin routes that maintenance lets through.
 4. Replays as the Restore's step 4 does (again from 0 on
-   `held_missing` only), checks `restore_state` is `complete`, counts
-   the 50 generations on the branch again (point lookups) and checks
-   the fence once more. **t1**, only when every one is there.
+   `held_missing` only), but with `read_only` in each call. A Worker that
+   may write records refuses that before it reads any, and a call that
+   does not confirm the mode fails the drill. The replay ends no held
+   record. A delete that is not decided stays as the backup has it, and
+   the run reports how many there are (`undecided_deletes`). It is no
+   damage: production's own requests decide them. Then the drill counts
+   the 50 generations on the branch again (point lookups) and checks the
+   fence once more. **t1**, only when every one is there.
+
+`restore_state` stays `replaying`, and the drill fails if it does not: no
+Worker takes writes on the branch, so it can never be put in service with
+deletes undecided. The last step of a restore (`complete`, writes open
+again) is what the rehearsal proves, not this drill. To use such a branch
+after all, run a whole restore on it, from the first call (`since_ms`): the
+catalogue refuses a Worker that goes on from the drill's cursor.
+
+The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
+the archived module and stops before it creates anything when it is not
+there. So the first release that can be drilled on production is the one
+that brings the mode. For an older one there is only the rehearsal.
 
 RTO is t1 - t0. RPO is the number of those generations missing (it
 must be 0); the run also reports how many the backup held and how many
 came back through the replay. With no key rows on the copy, the one admin
 route served under maintenance that writes to SAFETY (`DELETE
 /_admin/keys/<id>`, which stores a revocation record) answers 404
-before it writes; the drill's admin token stays in the run directory
-and goes at teardown.
+before it writes, and the store would refuse that write as well; the
+drill's admin token stays in the run directory and goes at teardown.
 
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account

@@ -28,6 +28,7 @@ use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
     ScrubRun, ScrubState, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -1289,6 +1290,7 @@ pub trait Catalog {
     /// catalogue holds it already, or it was withdrawn.
     async fn replay_owner_change(
         &self,
+        run: UnixMs,
         change: &crate::reassign::OwnerChangeRecorded,
     ) -> Result<bool>;
 
@@ -1478,6 +1480,40 @@ pub trait Catalog {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool>;
+    /// Whether the catalogue can hold a delete to one generation. Without
+    /// it such a delete is refused, never weakened to another condition.
+    fn generation_deletes_enabled(&self) -> bool {
+        false
+    }
+    async fn generation_delete_state(
+        &self,
+        _delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// Deletes the generation, in one batch with every condition of
+    /// `delete`. `false` = nothing changed. The record of `before` is only
+    /// held by then ([`crate::recovery::hold_tombstone`]), and the mark of
+    /// [`Self::unpublished_floor`] stays until it is a tombstone.
+    async fn delete_generation(
+        &self,
+        _delete: &GenerationDelete,
+        _before: &GenerationId,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// The generation stays deleted, under `next` in place of `owed`, whose
+    /// record a replay made void. `false` = nothing changed: the catalogue
+    /// does not say that `owed` is still to be recorded.
+    async fn owe_tombstone(
+        &self,
+        _delete: &GenerationDelete,
+        _owed: &GenerationId,
+        _next: &GenerationId,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>>;
     /// [`Self::raise_floor`] for the tombstone of every `(key, id)`, in
     /// one batch: all floors are raised or, on an error, none.
@@ -1881,7 +1917,10 @@ pub trait Catalog {
     /// whose extent the catalogue does not say is deleted stays open.
     async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
-    // recovery replay (DESIGN §A.8); every call is idempotent
+    // recovery replay (DESIGN §A.8); every call is idempotent. A write
+    // names its replay by the mark `run` that `restore_begin` gave. The
+    // batch that writes checks that this replay is still under way, or it
+    // is `BridgeError::ReplayOver` and nothing is written.
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe>;
     /// Makes the bucket, the extents (new ones staged, without a
     /// generation) and their article plans exist, and records a pinned
@@ -1893,6 +1932,7 @@ pub trait Catalog {
     /// give, so that their plan stays unreadable.
     async fn replay_extents(
         &self,
+        run: UnixMs,
         bucket: &Bucket,
         extents: &[ReplayExtent],
         now: UnixMs,
@@ -1910,8 +1950,18 @@ pub trait Catalog {
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>>;
+    /// As [`Self::restore_begin`], for a replay that may not write: the
+    /// catalogue records that in the same batch, and
+    /// [`Self::restore_finish`] never ends this replay. Only a new one
+    /// that is not read-only opens the catalogue again.
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>>;
     /// The replay with the mark `run` ran to its end. `false` = another
-    /// replay was started since; that one is not ended by this.
+    /// replay was started since, or this one may not write: neither is
+    /// ended by this.
     /// In the same batch the rollback stamp is made level: the counter
     /// becomes at least `stamp` (the newest stamp object) and a recorded
     /// rollback is cleared. Only the call that ends the replay does
@@ -1968,22 +2018,52 @@ pub trait Catalog {
         now: UnixMs,
         catalogue: &str,
     ) -> Result<bool>;
+    /// The mark of the write fence ([`crate::stamp`]), if one stands and
+    /// no replay was started since it was raised.
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        Ok(None)
+    }
+    /// Raises the write fence, under the lock that every other write
+    /// takes: each of them has committed before, or finds the fence.
+    /// Answers with its mark, which no fence before it had. `Lost` = a
+    /// fence stands, a rollback is recorded or a replay has not ended.
+    async fn raise_write_fence(&self, _now: UnixMs, _catalogue: &str) -> Result<Guard<UnixMs>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
+    /// Lifts the fence with this mark. `Applied` = this call took it
+    /// down, so it stood from its raise until now. `Lost` = it does not
+    /// stand, and nothing changed. A fence that was lifted before is
+    /// `Lost` too, whoever did it: a write can have committed since.
+    async fn lift_write_fence(&self, _mark: UnixMs) -> Result<Guard<()>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
     /// The replay with the mark `run`: its restore point and how far it
     /// has come. `None` = `run` is not the replay that was started last.
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>>;
     /// The replay with the mark `run` has come as far as `next`. Never
-    /// moves the place backwards.
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()>;
+    /// moves the place backwards, and moves nothing if `read_only` is not
+    /// what the replay was started as.
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()>;
     /// Applies a tombstone record in a replay: raises the floor of the
     /// key to `id`, then retires the live generation if its id sorts
     /// before `id`. `true` = a generation was retired.
     async fn replay_tombstone(
         &self,
+        run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
         now: UnixMs,
     ) -> Result<bool>;
+    /// [`Self::raise_floor`] for a record that a replay found damaged and
+    /// did not publish.
+    async fn replay_floor(
+        &self,
+        run: UnixMs,
+        bucket: &BucketId,
+        key: &str,
+        id: &GenerationId,
+    ) -> Result<()>;
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
@@ -1992,6 +2072,7 @@ pub trait Catalog {
     /// published on a key that has an older generation.
     async fn replay_publish(
         &self,
+        run: UnixMs,
         g: &GenerationRow,
         placements: &[ExtentPlacement],
         now: UnixMs,

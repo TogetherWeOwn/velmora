@@ -1381,12 +1381,14 @@ where
             return Ok(report);
         }
         if self.catalog.restore_pending().await? {
-            report.rolled_back = self.catalogue_rolled_back().await?;
+            report.write_fence = self.write_fence().await?.is_some();
+            report.rolled_back = !report.write_fence && self.catalogue_rolled_back().await?;
             return Ok(report);
         }
         match self.stamp_advance(false).await? {
             Advance::RolledBack => {
-                report.rolled_back = true;
+                report.write_fence = self.write_fence().await?.is_some();
+                report.rolled_back = !report.write_fence;
                 return Ok(report);
             }
             Advance::Raised(counter) => {
