@@ -218,11 +218,13 @@ class PlanetScaleRefused(DrillError):
     """A 4xx from the PlanetScale API: the call changed nothing."""
 
 
-def usable_backup(b):
+def usable_backup(b: object) -> bool:
     """A finished automatic backup: an id to restore from, the policy (with
     its id) that took it, and sound times (its start is the restore point)."""
+    if not isinstance(b, dict):
+        return False
     policy = b.get("backup_policy")
-    return bool(isinstance(b, dict) and b.get("state") == "success" and not b.get("deleted_at")
+    return bool(b.get("state") == "success" and not b.get("deleted_at")
                 and isinstance(b.get("id"), str) and b["id"]
                 and isinstance(policy, dict) and isinstance(policy.get("id"), str) and policy["id"]
                 and backup_times_ok(b))
@@ -567,7 +569,7 @@ def psql(pg, sql, *, check=True, timeout=120):
            "PGPASSFILE": "/nonexistent", "PGAPPNAME": "velmora-dr-drill",
            **{k: v for k, v in pg.items() if k in PG_FIELDS}}
     proc = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-f", "-"],
-                          input=sql, env=env, capture_output=True, text=True, timeout=timeout)
+                          input=sql, env=env, capture_output=True, text=True, timeout=timeout, check=False)
     if check and proc.returncode != 0:
         raise DrillError(f"psql failed: {redact(proc.stderr.strip(), pg)}")
     return proc
@@ -720,7 +722,7 @@ def deploy(state, config, secrets_file):
                                   "CLOUDFLARE_API_TOKEN": os.environ["CLOUDFLARE_API_TOKEN"],
                                   "WRANGLER_SEND_METRICS": "false",
                                   "WRANGLER_OUTPUT_FILE_PATH": str(out)},
-                              stdout=stream, stderr=subprocess.STDOUT, timeout=300)
+                              stdout=stream, stderr=subprocess.STDOUT, timeout=300, check=False)
     if proc.returncode != 0:
         codes = re.findall(r"\[code: (\d+)\]", (work / "wrangler.log").read_text(errors="replace"))
         raise DrillError(f"drill Worker deploy failed (Cloudflare codes: {codes[-3:] or 'none'})")
@@ -1378,7 +1380,7 @@ def preflight(args):
     pinned = json.loads((WORKER / "package.json").read_text())["devDependencies"]["wrangler"]
     try:
         version = subprocess.run([str(WRANGLER), "--version", "--env-file", os.devnull],
-                                 cwd=WORKER, env=env, capture_output=True, text=True, timeout=15)
+                                 cwd=WORKER, env=env, capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise DrillError(f"repo-local Wrangler {pinned} is required; run npm ci in the Worker directory") from None
     if version.returncode or version.stdout.strip() != pinned:
@@ -1392,7 +1394,7 @@ def preflight(args):
 def verify_release(release, expected):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     digest = subprocess.run([sys.executable, "-I", str(WORKER / "tools" / "release_digest.py"), release],
-                            env=env, capture_output=True, text=True)
+                            env=env, capture_output=True, text=True, check=False)
     if digest.returncode or not re.fullmatch(r"[0-9a-f]{64}\n", digest.stdout):
         raise DrillError("--release must hold the two archived Worker modules")
     release_digest = digest.stdout.strip()
@@ -1459,13 +1461,13 @@ def bring_up_to_date(state, tag):
     backup is often hours old): apply what the branch lacks."""
     pending = subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"),
                               "--pending"], capture_output=True, text=True, timeout=600,
-                             env=child_env())
+                             env=child_env(), check=False)
     state.fact(**{f"{tag}_pending_exit": pending.returncode,
                   f"{tag}_pending": pending.stdout.split()[:20]})
     if pending.returncode == 3:
         for extra in ([], ["--verify"]):
             done = subprocess.run([str(OPS / "pg-migrate.sh"), str(state.work / f"{tag}-migrate.pgenv"),
-                                   *extra], timeout=3600, capture_output=True, text=True, env=child_env())
+                                   *extra], timeout=3600, capture_output=True, text=True, env=child_env(), check=False)
             if done.returncode != 0:
                 # pg-migrate prints migration names and VL codes, never credentials.
                 raise DrillError(f"pg-migrate {' '.join(extra) or 'apply'} failed: "
@@ -1750,7 +1752,7 @@ def cmd_drill(args):
 def cmd_probe(args):
     """Point-in-time restore of the production branch, then try each role's
     login once a minute until it routes or the window ends."""
-    state, ps, cf = start(args, need_cloudflare=False)
+    state, ps, _cf = start(args, need_cloudflare=False)
     prod = ps.production_branch(args.production_branch)
     stamp = state.data["facts"]["stamp"]
     try:
@@ -1795,10 +1797,11 @@ def cmd_probe(args):
 def lock_work(work):
     """One process per run directory: a run and a teardown, or two runs,
     would delete each other's resources."""
-    lock = open(Path(work) / "lock", "w")
+    lock = (Path(work) / "lock").open("w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         raise DrillError("another process holds this --work directory") from None
     return lock
 

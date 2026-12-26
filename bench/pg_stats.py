@@ -48,7 +48,7 @@ def env():
 
 def psql(sql):
     r = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql], env=env(),
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False)
     if r.returncode:
         sys.exit("pg_stats: psql failed (" + r.stderr.strip().splitlines()[-1][:200] + ")" if r.stderr.strip() else "pg_stats: psql failed")
     return r.stdout.strip()
@@ -69,7 +69,8 @@ def main(argv):
             sys.exit(f"pg_stats: {s['others']} other session(s) use the bench database; its counts would not be this run's")
         print(json.dumps(s))
     elif argv[0] == "after":
-        before = json.load(open(argv[1]))
+        with open(argv[1]) as f:
+            before = json.load(f)
         deadline = time.monotonic() + 30
         probes = 0
         while True:

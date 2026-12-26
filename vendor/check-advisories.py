@@ -93,7 +93,8 @@ def self_test():
              ((0, 8, 0), "<= 0.7", False), ((0, 7, 18), "> 0.7", False), ((0, 8, 0), "> 0.7", True),
              ((0, 7, 18), "= 0.7", True), ((0, 8, 0), "= 0.7", False), ((0, 7, 18), ">= 0.7", True)]
     for version, req, want in cases:
-        assert satisfies(version, req) is want, (version, req)
+        if satisfies(version, req) is not want:
+            raise AssertionError((version, req))
     for unsupported in [">= 0.7.18-alpha.1", "0.7.*", ">= 0.7.18+build", "*"]:
         try:
             satisfies((0, 7, 18), unsupported)
@@ -130,7 +131,8 @@ def main():
                     affected.append(f"{advisory['advisory']['id']} affects {crate} {'.'.join(map(str, version))}")
     if affected:
         sys.exit("\n".join(affected))
-    print(f"vendored crates: no advisory affects {', '.join(f'{c} {'.'.join(map(str, v))}' for c, v in VENDORED.items())} "
+    checked_crates = ", ".join(f"{c} {'.'.join(map(str, v))}" for c, v in VENDORED.items())
+    print(f"vendored crates: no advisory affects {checked_crates} "
           f"({checked} advisories read from {len(dbs)} database(s))")
 
 

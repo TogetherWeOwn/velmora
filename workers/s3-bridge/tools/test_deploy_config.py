@@ -1164,7 +1164,7 @@ class HyperdriveTest(GeneratorCase):
             for value in (None, "", invalid):
                 with self.subTest(name=name, value=value):
                     self.refused({name: value}, name)
-                    code, out, err, written = self.step.run(self.shipped, {name: value})
+                    _code, out, err, _written = self.step.run(self.shipped, {name: value})
                     self.assertNotIn("not-an-id", out + err)
         self.refused({"VELMORA_HYPERDRIVE_READ_ID": HD_WRITE}, "must be different")
 

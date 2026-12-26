@@ -3,16 +3,72 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+py_paths_dir=""
+cleanup() {
+  local dir="$py_paths_dir"
+  py_paths_dir=""
+  if [[ -n "$dir" ]]; then
+    rm -rf -- "$dir"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup; trap - HUP; kill -HUP $$' HUP
+
 if [[ ${1:-} == --staged ]]; then
   diff=(--cached)
   changed=$(git diff --cached --name-only)
 else
   base=${1:-$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse --verify -q HEAD~1 || git hash-object -t tree /dev/null)}
   diff=("$base")
-  changed=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+  py_paths_dir=$(mktemp -d)
+  py_paths_file="$py_paths_dir/changed.nul"
+  git diff --name-only -z "$base" -- > "$py_paths_file"
+  git ls-files --others --exclude-standard -z >> "$py_paths_file"
+  changed_tracked=$(git diff --name-only "$base" --)
+  changed_untracked=$(git ls-files --others --exclude-standard)
+  changed=$(printf '%s\n%s\n' "$changed_tracked" "$changed_untracked" | LC_ALL=C sort -u | sed '/^$/d')
 fi
 
 node .github/scripts/check-comment-length.cjs "${diff[@]}"
+
+if [[ ${1:-} == --staged ]]; then
+  bash scripts/lint-python.sh --staged
+else
+  py_config_changed=0
+  py_files=()
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+        py_config_changed=1
+        ;;
+      *.py)
+        if [[ -f "$path" ]]; then
+          dup=0
+          if [[ "${#py_files[@]}" -gt 0 ]]; then
+            for existing in "${py_files[@]}"; do
+              if [[ "$existing" == "$path" ]]; then
+                dup=1
+                break
+              fi
+            done
+          fi
+          if [[ "$dup" -eq 0 ]]; then
+            py_files+=("$path")
+          fi
+        else
+          py_config_changed=1
+        fi
+        ;;
+    esac
+  done < "$py_paths_file"
+  if [[ "$py_config_changed" -eq 1 ]]; then
+    bash scripts/lint-python.sh
+  elif [[ "${#py_files[@]}" -gt 0 ]]; then
+    bash scripts/lint-python.sh -- "${py_files[@]}"
+  fi
+fi
 
 packages=$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root "$PWD/" --arg changed "$changed" '
   ($changed | split("\n") | map(select(length > 0 and (endswith(".md") | not)))) as $paths

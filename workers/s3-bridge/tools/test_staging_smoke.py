@@ -158,5 +158,18 @@ class StagingSmokeTest(unittest.TestCase):
                 self.assertEqual((self.requests, self.calls), ([], []))
 
 
+    def test_missing_or_malformed_json_boundaries_report_clear_errors(self):
+        with self.assertRaisesRegex(SystemExit, "missing required field 'subdomain'"):
+            staging_smoke.parse_subdomain({})
+        with self.assertRaisesRegex(SystemExit, "missing required field 'uuid'"):
+            staging_smoke.parse_d1_databases([{"name": staging_smoke.FIXTURE}])
+        with self.assertRaisesRegex(SystemExit, "missing required field 'type'"):
+            staging_smoke.parse_wrangler_events(json.dumps({"version_id": VERSION}))
+        with self.assertRaisesRegex(SystemExit, "missing required field 'version_id'"):
+            staging_smoke.parse_wrangler_events(json.dumps({"type": "deploy"}))
+        with self.assertRaisesRegex(SystemExit, "must be a JSON object"):
+            staging_smoke.parse_gc_dry_run(["unexpected"])
+
+
 if __name__ == "__main__":
     unittest.main()
