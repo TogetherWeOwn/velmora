@@ -4782,6 +4782,11 @@ async fn the_walk_goes_on_across_passes_then_rests_for_a_day() {
     assert_eq!(time_at(&w, WALKED_KEY).await, ms(ended));
     assert_eq!(time_at(&w, WANT_KEY).await, ms(NOW - 1));
 
+    let key = "m/art/x_0000";
+    let before = w.e2.get(key).unwrap();
+    let after = w.record(key, b"next").await;
+    assert_eq!(before.len(), after.len());
+
     for (at, starts) in [
         (ended + WALK_INTERVAL_MS - PASS_INTERVAL_MS, false),
         (ended + WALK_INTERVAL_MS, true),
@@ -4793,6 +4798,11 @@ async fn the_walk_goes_on_across_passes_then_rests_for_a_day() {
         assert_eq!(why, None);
         assert_eq!(counts.unwrap().same > 0, starts);
         assert_eq!(w.e2.asked.borrow().iter().any(|a| a.is_empty()), starts);
+        assert_eq!(
+            w.e2.get(key).as_ref(),
+            Some(if starts { &after } else { &before }),
+            "at {at}"
+        );
         let began = if starts { at } else { NOW };
         assert_eq!(time_at(&w, BEGAN_KEY).await, ms(began));
         w.jobs.take();
