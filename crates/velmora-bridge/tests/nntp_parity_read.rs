@@ -2223,55 +2223,103 @@ async fn a_retried_range_read_asks_again_whether_to_fill_the_cache() {
     assert!(!read.cached(), "the retry kept the answer of the first try");
 }
 
-/// The first try finds every connection in use by other reads.
+/// The first try finds all connections that may have the article in use: by
+/// other reads, by another client of the account, or, of two providers, those
+/// of the only one that still keeps it.
 #[tokio::test]
 async fn a_range_read_that_waits_for_a_connection_reads_only_its_articles() {
-    let (waits, freed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
-    let sleeper: Sleeper = {
-        let (waits, freed) = (Rc::clone(&waits), Rc::clone(&freed));
-        Rc::new(move |ms| {
-            if !service_support::cold_get_backoff(ms) {
-                return Box::pin(std::future::pending());
-            }
-            waits.set(true);
-            let freed = Rc::clone(&freed);
-            Box::pin(async move {
-                while !freed.get() {
-                    tokio::task::yield_now().await;
+    for (other_client, one_keeps_it) in [(false, false), (true, false), (false, true)] {
+        let (waits, freed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let sleeper: Sleeper = {
+            let (waits, freed) = (Rc::clone(&waits), Rc::clone(&freed));
+            Rc::new(move |ms| {
+                if !service_support::cold_get_backoff(ms) {
+                    return Box::pin(std::future::pending());
                 }
+                waits.set(true);
+                let freed = Rc::clone(&freed);
+                Box::pin(async move {
+                    while !freed.get() {
+                        tokio::task::yield_now().await;
+                    }
+                })
             })
+        };
+        let read = deferred_with(TEN, !one_keeps_it, one_keeps_it, Some(sleeper), |cfg| {
+            for p in &mut cfg.providers {
+                (p.pool, p.pool_max_conns) = (None, None);
+            }
+            cfg.providers[0].retention_days = one_keeps_it.then_some(4);
         })
-    };
-    let read = deferred(true, Some(sleeper)).await;
-    let bridge = &read.cold.svc.bridge;
-    let (catalog, now) = (&bridge.catalog, bridge.clock.now());
-    let mut held = Vec::new();
-    while let Some(permit) = catalog
-        .acquire_permit(&bridge.cfg.providers[0], PermitClass::Read, "other", now)
-        .await
-        .unwrap()
-    {
-        held.push(permit);
+        .await;
+        let (bridge, nntp) = (&read.cold.svc.bridge, &read.cold.nntp);
+        let (catalog, now) = (&bridge.catalog, bridge.clock.now());
+        if one_keeps_it {
+            copy_to_second_reader(nntp, &read.data[5]).await;
+            let sql = "UPDATE articles SET posted_at = posted_at - 2 * 86400000 WHERE idx = 5";
+            catalog.sql.inner.fixture_script(sql).unwrap();
+        }
+        let holder = bridge.cfg.providers.last().unwrap();
+        let (mut permits, mut clients) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            if other_client {
+                let addr = nntp.server().addr();
+                let cfg = nntp_config(&addr.ip().to_string(), addr.port(), USER, PASS);
+                clients.push(dial(&cfg).await.unwrap());
+            } else {
+                let permit = catalog.acquire_permit(holder, PermitClass::Read, "other", now);
+                permits.push(permit.await.unwrap().unwrap());
+            }
+        }
+        let others = async {
+            while !waits.get() {
+                tokio::task::yield_now().await;
+            }
+            for permit in &permits {
+                catalog.release_permit(permit).await.unwrap();
+            }
+            for client in clients {
+                client.quit().await;
+            }
+            freed.set(true);
+        };
+
+        let both = futures_util::future::join(read.expect(5 * ARTICLE, 4_096), others);
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, both)
+            .await
+            .expect("both finish");
+
+        let (data, parity) = read.asks();
+        assert_eq!(data, only(5..6), "{other_client} {one_keeps_it}");
+        assert!(parity.iter().all(|&asks| asks == 0));
+        assert!(!read.cached());
     }
-    assert!(!held.is_empty());
-    let others = async {
-        while !waits.get() {
-            tokio::task::yield_now().await;
-        }
-        for permit in &held {
-            catalog.release_permit(permit).await.unwrap();
-        }
-        freed.set(true);
-    };
+}
 
-    let both = futures_util::future::join(read.expect(5 * ARTICLE, 4_096), others);
-    let limit = std::time::Duration::from_secs(10);
-    tokio::time::timeout(limit, both)
-        .await
-        .expect("both finish");
+/// The provider that still keeps the article comes after one that does not.
+#[tokio::test]
+async fn a_range_read_goes_on_to_the_next_provider_that_keeps_its_article() {
+    for pooled in [false, true] {
+        let read = deferred_with(TEN, false, true, None, |cfg| {
+            for (p, priority) in cfg.providers.iter_mut().zip(0..) {
+                p.priority = priority;
+                if !pooled {
+                    (p.pool, p.pool_max_conns) = (None, None);
+                }
+            }
+            cfg.providers[0].retention_days = Some(4);
+        })
+        .await;
+        copy_to_second_reader(&read.cold.nntp, &read.data[5]).await;
+        let sql = "UPDATE articles SET posted_at = posted_at - 2 * 86400000 WHERE idx = 5";
+        let catalog = &read.cold.svc.bridge.catalog;
+        catalog.sql.inner.fixture_script(sql).unwrap();
 
-    assert_eq!(read.asks(), (only(5..6), vec![0, 0]));
-    assert!(!read.cached());
+        read.expect(5 * ARTICLE, 4_096).await;
+
+        assert_eq!(read.asks().0[5], 1);
+    }
 }
 
 #[tokio::test]
@@ -2630,4 +2678,68 @@ async fn a_range_read_keeps_the_slots_of_its_open_connections_until_it_ends() {
         () = tokio::time::sleep(WAIT_TIMEOUT) => panic!("the read did not end"),
     }
     assert_eq!(bridge.nntp.dials_to("p1"), 6);
+}
+
+/// A read of the first provider's article finds two strikes of the second
+/// one. A login does not end them, an answer does, and a failure is the third.
+#[tokio::test]
+async fn a_range_read_clears_strikes_only_when_the_provider_answers() {
+    for answers in [true, false] {
+        let read = deferred_with(TEN, false, true, None, |cfg| {
+            for p in &mut cfg.providers {
+                (p.pool, p.pool_max_conns) = (None, None);
+            }
+        })
+        .await;
+        let (bridge, nntp) = (&read.cold.svc.bridge, &read.cold.nntp);
+        for row in &read.data {
+            copy_to_second_reader(nntp, row).await;
+        }
+        let now = bridge.clock.now();
+        for _ in 0..2 {
+            let struck = bridge
+                .catalog
+                .provider_failed("p1", ProviderFault::LoginRefused, now);
+            struck.await.unwrap();
+        }
+        let until = |met: Rc<dyn Fn() -> bool>| -> BodyWait {
+            Box::pin(async move {
+                while !met() {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let second = Rc::new(Cell::new(false));
+        before_login({
+            let asked = Rc::clone(&read.asked);
+            move |id| {
+                let asked = Rc::clone(&asked);
+                (id == "p1").then(|| until(Rc::new(move || !asked.borrow().is_empty())))
+            }
+        });
+        before_body({
+            let (asked, second) = (Rc::clone(&read.asked), Rc::clone(&second));
+            move |provider, id| {
+                asked.borrow_mut().push(id.to_owned());
+                second.set(second.get() || provider == "p1");
+                let second = Rc::clone(&second);
+                (asked.borrow().len() > 1).then(|| until(Rc::new(move || second.get())))
+            }
+        });
+        if !answers {
+            nntp.servers[1].drop_next_bodies(1_000).await;
+        }
+
+        read.expect(5 * ARTICLE, 4_096).await;
+
+        let load = bridge.catalog.provider_load(now).await.unwrap();
+        let load = load.iter().find(|l| l.provider_id == "p1").unwrap();
+        assert_eq!(load.healthy(), answers);
+        assert_eq!(load.cooldown_until > now, !answers);
+
+        let sql = "UPDATE extents SET last_read_at = created_at - 1";
+        bridge.catalog.sql.inner.fixture_script(sql).unwrap();
+        read.expect(5 * ARTICLE, 4_096).await;
+        assert_eq!(read.asks().0, only(5..6));
+    }
 }

@@ -964,7 +964,8 @@ pub(crate) enum RangeRead {
     /// with the SHA-256 of its plan row, but nothing with the digest of the
     /// extent. The other bytes mean nothing: never open or store them.
     Part(Vec<u8>),
-    /// No connection was to be had, so nothing was asked for.
+    /// No connection to a provider that may have them was to be had, so
+    /// nothing was asked for.
     Unasked,
     Whole(ColdFetch),
 }
@@ -1095,8 +1096,9 @@ struct Board {
     providers: usize,
     turn: u64,
     waiting: Vec<core::task::Waker>,
-    /// While set, only these articles are given out. The first one that is
-    /// not intact clears it, and the sockets go on with all the others.
+    /// While set, only these articles are given out. It is cleared when one
+    /// of them is not intact, when a provider with strikes reads too, and
+    /// when those that may have the rest wait for a socket that may not.
     first: Option<core::ops::Range<usize>>,
     /// Sockets that log in before they take one of these.
     logins: usize,
@@ -1287,11 +1289,14 @@ struct Desk<'a> {
     full: Vec<bool>,
     retry_slot: Vec<SlotRetry>,
     breaks: Vec<u32>,
+    /// Whether the provider has strikes on record.
+    struck: Vec<bool>,
     drill: bool,
 }
 
 impl Desk<'_> {
-    /// How a read ends that could not get every article of `rows`.
+    /// How a read ends that could not get every article of `rows`, or of
+    /// those it asked for first.
     /// For each missing article, a counted provider must have answered
     /// missing for that article, not just answered some other request.
     fn short(
@@ -1305,7 +1310,8 @@ impl Desk<'_> {
         let mut unasked = false;
         for &provider in readers {
             let index = self.order.iter().position(|p| p.id == provider.id);
-            for (a, row) in rows.iter().enumerate() {
+            for a in board.first.clone().unwrap_or(0..rows.len()) {
+                let row = &rows[a];
                 if board.have[a] || index.is_some_and(|i| !board.open(a, i)) {
                     continue;
                 }
@@ -1720,6 +1726,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             full,
             retry_slot,
             breaks,
+            struck,
             ..
         } = desk;
         let order = &*order;
@@ -1737,6 +1744,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         };
         let mut offered = vec![false; order.len() * plan.len()];
         'phases: for &phase in phases {
+            let mut idle = false;
             loop {
                 if board.borrow().first_done() {
                     break 'phases;
@@ -1760,8 +1768,16 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         })
                         .collect()
                 };
-                if !(0..order.len()).any(|i| work[i] > 0 && out[i].is_none()) {
+                let first = board.borrow().first.clone();
+                let mut asked = first.unwrap_or(0..plan.len());
+                let left =
+                    |a| (0..order.len()).any(|i| offered[i * plan.len() + a] && out[i].is_none());
+                if !asked.any(left) {
                     break;
+                }
+                if idle {
+                    // Who may have them waits for a socket with other work.
+                    board.borrow_mut().first = None;
                 }
                 let tier = (0..order.len())
                     .filter(|&i| work[i] > 0 && out[i].is_none())
@@ -1831,6 +1847,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     free_pool_slot(s.provider, order, full);
                 }
                 ProviderSession::close_all(other).await;
+                // Only an answer clears strikes, not a login. A provider that
+                // has some gets the work of a whole read, and may answer.
+                if self
+                    .sessions
+                    .iter()
+                    .any(|s| index(s).is_some_and(|i| struck[i]))
+                {
+                    board.borrow_mut().first = None;
+                }
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
                     let provider = index(session).filter(|&i| out[i].is_none());
@@ -1857,9 +1882,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                             s.health = s.health.filter(|health| health.is_ok());
                         }
                     }
-                } else {
-                    board.borrow_mut().first = None;
                 }
+                idle = ended.iter().all(|end| end.is_ok());
                 let mut live = Vec::with_capacity(self.sessions.len());
                 let mut dead = Vec::new();
                 let mut stops: Vec<(usize, Stop)> = Vec::new();
@@ -2246,6 +2270,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             full: vec![false; order.len()],
             retry_slot: Vec::new(),
             breaks: vec![0; order.len()],
+            struck: order.iter().map(|p| !pool.healthy(p)).collect(),
             order,
         };
         let starts = spans.iter().map(|span| span.start as usize).collect();
@@ -2279,7 +2304,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             let answered = |article: usize| (0..data.providers).any(|i| data.asks(article, i) > 0);
             if !(0..plan.len()).all(|a| data.have[a] || answered(a)) {
                 return Ok(match end {
-                    ColdFetch::Busy if data.first.is_some() => RangeRead::Unasked,
+                    ColdFetch::Busy if data.first.is_some() && !data.have.contains(&true) => {
+                        RangeRead::Unasked
+                    }
                     end => RangeRead::Whole(end),
                 });
             }

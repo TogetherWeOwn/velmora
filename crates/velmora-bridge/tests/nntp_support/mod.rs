@@ -36,7 +36,7 @@ thread_local! {
 }
 
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
-type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
+pub type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
 type BeforeAsk = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
