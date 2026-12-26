@@ -110,7 +110,8 @@ the same PR.
 
 ## Deploy path
 
-Every push to `main` runs `.github/workflows/deploy-production.yml`. There is no
+Every push to `main` that changes more than `crates/*/tests/`, `workers/*/tests/` or that
+file runs `.github/workflows/deploy-production.yml`. There is no
 staging stage and no manual gate. `deploy-build` packages the Worker with no secrets;
 the `deploy` job (environment `production`, which admits only `main`) works in this
 order:
