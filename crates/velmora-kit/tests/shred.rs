@@ -236,15 +236,33 @@ fn erases_source_copy_historical_version_and_segment_but_keeps_tombstones() {
 
 #[test]
 fn refuses_to_erase_when_a_live_or_unpublished_generation_also_holds_the_wrap() {
-    let mut f = Fixture::new();
-    f.remove(&[6]);
-    f.add(
-        format!("m/{KEEP}"),
-        None,
-        true,
-        &generation(KEEP, "keep", "x_target"),
-    );
-    assert!(matches!(f.plan(), Err(Error::Coverage)));
+    let unchanged_plan = Ok((3, vec![0, 1, 3], vec![2]));
+    for (version_id, current, extent, expected) in [
+        (None, true, "x_target", Err(Error::Coverage)),
+        (Some("holder"), true, "x_target", Err(Error::Coverage)),
+        (Some("holder"), false, "x_target", Err(Error::Coverage)),
+        (Some("holder"), false, "x_other", unchanged_plan),
+    ] {
+        let mut f = Fixture::new();
+        if current {
+            f.remove(&[6]);
+        } else {
+            f.versions[6].version_id = Some("current".into());
+            f.versions[6].marker = true;
+            f.bytes[6].clear();
+        }
+        f.add(
+            format!("m/{KEEP}"),
+            version_id,
+            current,
+            &generation(KEEP, "keep", extent),
+        );
+        assert_eq!(
+            f.plan().map(|plan| (plan.wraps, plan.heads, plan.segments)),
+            expected,
+            "version_id={version_id:?}, current={current}, extent={extent}",
+        );
+    }
 }
 
 #[test]
