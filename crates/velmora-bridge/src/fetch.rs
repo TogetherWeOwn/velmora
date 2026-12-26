@@ -1839,6 +1839,15 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                     continue;
                 }
+                // Only an answer clears strikes, not a login. A provider that
+                // has some gets the work of a whole read, and may answer.
+                if self
+                    .sessions
+                    .iter()
+                    .any(|s| index(s).is_some_and(|i| out[i].is_none() && struck[i]))
+                {
+                    board.borrow_mut().first = None;
+                }
                 let (kept, other): (Vec<_>, Vec<_>) = core::mem::take(&mut self.sessions)
                     .into_iter()
                     .partition(|s| index(s).is_some_and(|i| out[i].is_none()));
@@ -1847,15 +1856,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     free_pool_slot(s.provider, order, full);
                 }
                 ProviderSession::close_all(other).await;
-                // Only an answer clears strikes, not a login. A provider that
-                // has some gets the work of a whole read, and may answer.
-                if self
-                    .sessions
-                    .iter()
-                    .any(|s| index(s).is_some_and(|i| struck[i]))
-                {
-                    board.borrow_mut().first = None;
-                }
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
                     let provider = index(session).filter(|&i| out[i].is_none());
