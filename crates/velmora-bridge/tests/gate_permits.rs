@@ -1142,6 +1142,7 @@ async fn a_pool_changes_hands_as_a_whole() {
     assert!(take(&new, &w, &b, JOB, "new-job").await.is_none());
     assert!(take(&new, &w, &other, JOB, "new-job").await.is_some());
     assert_eq!(w.held("permits:account.other:0", "other").await, 1);
+    assert!(old.renew_permit(&held, w.now()).await.unwrap());
 
     old.release_permit(&held).await.unwrap();
     w.pass(SEIZE_EVERY_MS);

@@ -3415,6 +3415,10 @@ mod open_write {
             if !fills {
                 cfg.cold_fill = config::ColdFill::Reread;
             }
+            for p in &mut cfg.providers {
+                p.pool = Some("bundle".into());
+                p.pool_max_conns = Some(p.max_conns);
+            }
         })
         .await;
         let keys = ["slow", "gone", "left", "repair"];

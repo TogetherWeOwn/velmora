@@ -1143,13 +1143,16 @@ async fn an_acquire_under_every_limit_is_one_statement() {
         .unwrap();
     assert_eq!(slots[0][0], SqlValue::Int(4));
 
-    p.id = "p2".into();
+    // Only a limit that others share needs its expired slots freed first.
     p.max_ips = None;
-    c.seed_permits(core::slice::from_ref(&p)).await.unwrap();
-    let before = sent();
-    let granted = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
-    assert!(granted.unwrap().is_some());
-    assert_eq!(sent(), (before.0 + 1, before.1));
+    for (id, pool, frees) in [("p2", p.pool.clone(), 1), ("p3", None, 0)] {
+        (p.id, p.pool) = (id.into(), pool);
+        c.seed_permits(core::slice::from_ref(&p)).await.unwrap();
+        let before = sent();
+        let granted = c.acquire_permit(&p, PermitClass::Read, "c", T0).await;
+        assert!(granted.unwrap().is_some());
+        assert_eq!(sent(), (before.0 + 1, before.1 + frees));
+    }
 }
 
 fn with_drill(mut p: ProviderConfig, drill_conns: u32) -> ProviderConfig {
@@ -1293,17 +1296,23 @@ async fn lowered_drill_conns_is_obeyed() {
     assert_eq!(acquire(&c, &narrow, PermitClass::Drill, later).await, None);
 }
 
-/// A second caller asks one millisecond after a lease would have ended, while
-/// the renewal that extends it is not committed yet. In a rollout and in a
-/// rollback either side may be a Worker of the version before.
-#[cfg(feature = "testkit-pg")]
+/// A renewal reads its clock one millisecond before the lease ends, and a
+/// second caller asks one millisecond after. Whoever commits first keeps the
+/// place. In a rollout and in a rollback either side may be an older Worker.
 mod renewal_beside_an_acquire {
     use super::*;
-    use futures_util::future::{select, Either};
-    use std::{pin::pin, time::Duration};
+    use futures_util::future::{join, select, Either};
+    use std::{future::Future, pin::pin, time::Duration};
 
-    /// A Worker from before permits left the catalogue's writer lock.
+    /// A Worker from before permits left the catalogue's writer lock, before an
+    /// acquire freed the expired permits of its pool, and before a renewal
+    /// looked for a later caller in it.
     struct Older<'a>(&'a TestSql);
+
+    const RENEWAL: &str = "THEN ?4 ELSE ?6";
+    const OLDER_RENEWAL: &str = "UPDATE provider_permits \
+        SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
+        WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5";
 
     impl Sql for Older<'_> {
         fn dialect(&self) -> Dialect {
@@ -1313,25 +1322,53 @@ mod renewal_beside_an_acquire {
             self.0.query(sql, params).await
         }
         async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
+            if sql.contains(RENEWAL) {
+                return self.0.exec(OLDER_RENEWAL, &params[..6]).await;
+            }
+            if sql.contains("pool = ?3") && params[2] != SqlValue::Null {
+                return Ok(0);
+            }
             self.0.exec(sql, params).await
         }
-        async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+        async fn batch(&self, mut stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
+            for (sql, params) in stmts.iter_mut().filter(|(sql, _)| sql.contains(RENEWAL)) {
+                *sql = OLDER_RENEWAL;
+                params.truncate(6);
+            }
             self.0.batch(stmts).await
         }
     }
 
-    /// Keeps a renewal open until `renewal_gate` has a row. The sequence tells
-    /// which session it is.
-    const HOLD_RENEWAL: &str = "CREATE SEQUENCE renewal_pid; CREATE TABLE renewal_gate (); \
-        CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-            PERFORM setval('renewal_pid', pg_backend_pid()); \
-            WHILE NOT EXISTS (SELECT FROM renewal_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+    /// A job renews its permits with its lease, a read its permit alone.
+    async fn renew<S: Sql>(c: &SqlCatalog<S>, p: &Permit, now: UnixMs) -> Result<bool> {
+        if p.class != PermitClass::Background {
+            return c.renew_permit(p, now).await;
+        }
+        let lease = Lease {
+            extent: ExtentId::mint([7; 13]),
+            generation: GenerationId::mint(T0, [7; 8]),
+            stage: OutboxStage::Post,
+            token: 1,
+            attempts: 0,
+            cursor: 0,
+            claimed_at: T0,
+        };
+        let permits = std::slice::from_ref(p);
+        Ok(c.renew_all(&lease, permits, now).await?.1[0])
+    }
+
+    /// Keeps the first of the two writes open until `gate` has a row. The
+    /// sequence tells which session it is.
+    const HOLD_FIRST: &str = "CREATE SEQUENCE first_pid; CREATE TABLE gate (); \
+        CREATE FUNCTION hold_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            IF (SELECT is_called FROM first_pid) THEN RETURN NULL; END IF; \
+            PERFORM setval('first_pid', pg_backend_pid()); \
+            WHILE NOT EXISTS (SELECT FROM gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
             RETURN NULL; END $$; \
-        CREATE TRIGGER hold_renewal AFTER UPDATE ON provider_permits FOR EACH ROW \
-            WHEN (NEW.token = OLD.token AND NEW.lease_until > OLD.lease_until) \
-            EXECUTE FUNCTION hold_renewal()";
-    const IS_OPEN: &str = "SELECT count(*) FROM renewal_pid WHERE is_called";
-    const BLOCKS: &str = "SELECT count(*) FROM pg_stat_activity, renewal_pid \
+        CREATE TRIGGER hold_first AFTER UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (NEW.lease_until > OLD.lease_until) EXECUTE FUNCTION hold_first()";
+    const IS_OPEN: &str = "SELECT count(*) FROM first_pid WHERE is_called";
+    const BLOCKS: &str = "SELECT count(*) FROM pg_stat_activity, first_pid \
         WHERE last_value = ANY(pg_blocking_pids(pid))";
 
     async fn until_some(c: &SqlCatalog<TestSql>, sql: &str) {
@@ -1340,56 +1377,80 @@ mod renewal_beside_an_acquire {
         }
     }
 
-    /// What went wrong, if a second permit was granted or the first was lost.
+    /// Runs `late` while the write of `first` is not committed yet, or after it
+    /// where writes cannot overlap.
+    async fn in_order<L: Future<Output = Result<bool>>>(
+        c: &SqlCatalog<TestSql>,
+        first: impl Future<Output = Result<bool>>,
+        late: impl Fn() -> L,
+    ) -> (bool, bool) {
+        if !TestSql::postgres_selected() || TestSql::compares_transports() {
+            return (first.await.unwrap(), late().await.unwrap());
+        }
+        c.sql.fixture_script(HOLD_FIRST).unwrap();
+        let second = async {
+            until_some(c, IS_OPEN).await;
+            let (waits, blocked) = (pin!(late()), pin!(until_some(c, BLOCKS)));
+            let early = select(waits, blocked).await;
+            let open = "INSERT INTO gate DEFAULT VALUES";
+            c.sql.fixture_script(open).unwrap();
+            let done = match early {
+                Either::Left((done, _)) => done,
+                Either::Right((_, waits)) => waits.await,
+            };
+            match done {
+                Ok(done) => done,
+                // It waited longer than its lock timeout, and asks again.
+                Err(_) => late().await.unwrap(),
+            }
+        };
+        let (first, second) = join(first, second).await;
+        (first.unwrap(), second)
+    }
+
+    /// What went wrong, unless exactly the first of the two got the place.
     async fn race(
         [p, q]: &[ProviderConfig; 2],
         class: PermitClass,
+        renewal_first: bool,
         [old_renewal, old_acquire]: [bool; 2],
     ) -> Option<String> {
-        let c = catalog();
+        // The older renewal is not one of the catalogue's statements now.
+        let c = SqlCatalog::new(TestSql::with_schema_unrecorded().unwrap());
         let older = SqlCatalog::new(Older(&c.sql));
         c.seed_permits(&[p.clone(), q.clone()]).await.unwrap();
-        c.sql.fixture_script(HOLD_RENEWAL).unwrap();
         let first = c.acquire_permit(p, class, "first", T0).await.unwrap();
         let first = first.unwrap();
         let ends = i64::from(class.permit_secs()) * 1000;
         let (renews, asks) = (T0.plus_ms(ends - 1), T0.plus_ms(ends + 1));
 
-        let renewal = async {
+        let renewal = || async {
             match old_renewal {
-                true => older.renew_permit(&first, renews).await,
-                false => c.renew_permit(&first, renews).await,
+                true => renew(&older, &first, renews).await,
+                false => renew(&c, &first, renews).await,
             }
         };
         let ask = || async {
-            match old_acquire {
-                true => older.acquire_permit(q, class, "second", asks).await,
-                false => c.acquire_permit(q, class, "second", asks).await,
-            }
+            let granted = match old_acquire {
+                true => older.acquire_permit(q, class, "second", asks).await?,
+                false => c.acquire_permit(q, class, "second", asks).await?,
+            };
+            Ok(granted.is_some())
         };
-        let asked = async {
-            until_some(&c, IS_OPEN).await;
-            let (mut asked, blocked) = (pin!(ask()), pin!(until_some(&c, BLOCKS)));
-            let early = select(asked.as_mut(), blocked).await;
-            let open = "INSERT INTO renewal_gate DEFAULT VALUES";
-            c.sql.fixture_script(open).unwrap();
-            match early {
-                Either::Left((granted, _)) => granted,
-                Either::Right(_) => asked.await,
-            }
+        let (renewed, granted) = if renewal_first {
+            let (renewed, granted) = in_order(&c, renewal(), ask).await;
+            (renewed, granted || ask().await.unwrap())
+        } else {
+            let (granted, renewed) = in_order(&c, ask(), renewal).await;
+            (renewed, granted)
         };
-        let (renewed, granted) = tokio::join!(renewal, asked);
-        let (renewed, granted) = (renewed.unwrap(), granted.unwrap());
-        let again = ask().await.unwrap();
-        (!renewed || granted.is_some() || again.is_some() || held(&c, asks).await != 1)
-            .then(|| format!("renewed {renewed}, granted {granted:?}, then {again:?}"))
+        let held = held(&c, asks).await;
+        ((renewed, granted, held) != (renewal_first, !renewal_first, 1))
+            .then(|| format!("renewed {renewed}, granted {granted}, {held} held"))
     }
 
     #[tokio::test]
-    async fn no_version_grants_a_second_permit_beside_an_open_renewal() {
-        if !TestSql::postgres_selected() || TestSql::compares_transports() {
-            return;
-        }
+    async fn no_version_grants_a_permit_too_many_in_either_order() {
         use PermitClass::{Background, Drill, Read};
         let pool = |limit| ["p", "q"].map(|id| pooled(id, 2, "pool", limit));
         let twice = |p: ProviderConfig| [p.clone(), p];
@@ -1403,13 +1464,20 @@ mod renewal_beside_an_acquire {
         ];
         let mut broken = Vec::new();
         for (limit, providers, class) in &limits {
-            for old in [[true, true], [true, false], [false, true], [false, false]] {
-                let [renewal, acquire] = old.map(|old| if old { "old" } else { "new" });
-                if let Some(how) = race(providers, *class, old).await {
-                    broken.push(format!("{limit}: {renewal} renewal, {acquire} ask: {how}"));
+            for first in ["renewal", "ask"] {
+                for old in [[true, true], [true, false], [false, true], [false, false]] {
+                    let [renewal, acquire] = old.map(|old| if old { "old" } else { "new" });
+                    if let Some(how) = race(providers, *class, first == "renewal", old).await {
+                        broken.push(format!(
+                            "{limit}, {first} first, {renewal} renewal, {acquire} ask: {how}"
+                        ));
+                    }
                 }
             }
         }
-        assert!(broken.is_empty(), "{broken:#?}");
+        // Neither of two older Workers knows the rule.
+        let both = "ask first, old renewal, old ask: renewed true, granted true, 2 held";
+        let older = ["pool", "background pool"].map(|limit| format!("{limit}, {both}"));
+        assert_eq!(broken, older);
     }
 }
