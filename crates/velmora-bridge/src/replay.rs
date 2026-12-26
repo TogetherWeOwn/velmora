@@ -300,7 +300,8 @@ pub struct ReplayReport {
     /// Of those, the ones whose pinned copy is gone: the catalogue is
     /// older than their release, and this replay did not reach their
     /// records. A replay from 0 repairs them. `held_missing` holds the
-    /// first extent ids of each call.
+    /// first extent ids of each call. The last call adds what no replay
+    /// repairs: the lost parts of open uploads ([`Catalog::lost_parts`]).
     pub held_missing_total: u32,
     pub held_missing: Vec<String>,
     /// Of those whose copy is gone, the parts that left their upload and
@@ -1208,6 +1209,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         if ids.len() as u64 == u64::from(limit) {
             return Ok(Some(cursor));
         }
+        // A record whose generation was not published can have marked the
+        // parts of an open upload `deleted`: no page above holds those.
+        let (lost, parts) = self.catalog.lost_parts(HELD_MISSING_LISTED as u32).await?;
+        report.held_missing_total += lost;
+        let room = HELD_MISSING_LISTED - report.held_missing.len();
+        let parts = parts.iter().take(room).map(|id| id.as_str().to_owned());
+        report.held_missing.extend(parts);
         let (total, ids) = self.catalog.replay_damaged(DAMAGED_LISTED).await?;
         report.damaged_total = total;
         report.damaged = ids.iter().map(|id| id.as_str().to_owned()).collect();

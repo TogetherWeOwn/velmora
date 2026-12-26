@@ -491,6 +491,43 @@ impl Fx {
             .unwrap()
     }
 
+    async fn outcome(&self, s: &Staged, from_parts: bool) -> PublishOutcome {
+        let g = &s.commit.generation;
+        let t = target(&g.bucket_id, &g.key, &s.id);
+        let record = Recorded::for_test(&g.id);
+        if !from_parts {
+            return self
+                .cat
+                .complete_upload(&t, s.revision, &DIGEST, &s.commit, None, record)
+                .await
+                .unwrap();
+        }
+        let (_, staged) = self.cat.upload(&t).await.unwrap().unwrap();
+        let parts = staged
+            .iter()
+            .filter_map(|row| {
+                let first = &row.extent_id;
+                let position = s.commit.placements.iter().find(|p| &p.extent_id == first)?;
+                Some(PartPlacement {
+                    number: row.part_number,
+                    first: first.clone(),
+                    seq: position.seq,
+                    plain_offset: position.plain_offset,
+                })
+            })
+            .collect();
+        let commit = CompleteUploadParts {
+            headers_sent: false,
+            generation: g.clone(),
+            parts,
+            now: s.commit.now,
+        };
+        self.cat
+            .complete_upload_parts(&t, s.revision, &DIGEST, &commit, None, record)
+            .await
+            .unwrap()
+    }
+
     async fn replayed(&self, sizes: &[u64]) -> Vec<ExtentId> {
         let bucket = Bucket {
             id: self.bucket.clone(),
@@ -967,6 +1004,43 @@ async fn an_extent_of_another_upload_bucket_or_tenant_is_not_adopted() {
     }
 }
 
+/// Issue #412: a replay can leave a part of an open upload staged and
+/// `deleted`. Of `s.extents`, 230 is the first of the sliced part, 232 its last.
+#[tokio::test]
+async fn neither_completion_adopts_an_extent_whose_copy_is_gone() {
+    const SET: &str = "UPDATE extents SET safety_state = ?1 WHERE id = ?2";
+    for from_parts in [false, true] {
+        let fx = Fx::new(false).await;
+        let s = fx.staged_large().await;
+        for at in [0, 150, 230, 232] {
+            let lost = text(s.extents[at].as_str());
+            assert_ne!(fx.run(SET, &[text("deleted"), lost.clone()]).await, 0);
+            let reported = fx.cat.lost_parts(10).await.unwrap();
+            assert_eq!(reported, (1, vec![s.extents[at].clone()]));
+            let before = fx.dump().await;
+            let refused = fx.outcome(&s, from_parts).await;
+            assert!(
+                matches!(refused, PublishOutcome::Refused(_)),
+                "{at}, from parts: {from_parts}"
+            );
+            assert_eq!(fx.dump().await, before, "{at}, from parts: {from_parts}");
+            assert_ne!(fx.run(SET, &[text("held"), lost]).await, 0);
+        }
+        let left_out = "UPDATE extents SET safety_state = 'deleted' WHERE id = \
+                        (SELECT extent_id FROM upload_parts \
+                          WHERE upload_id = ?1 AND part_number = 232)";
+        assert_ne!(fx.run(left_out, &[text(s.id.as_str())]).await, 0);
+        let first = text(s.extents[0].as_str());
+        assert_ne!(fx.run(SET, &[text("deleted"), first.clone()]).await, 0);
+        let (total, listed) = fx.cat.lost_parts(1).await.unwrap();
+        assert_eq!((total, listed.len()), (2, 1));
+        assert_ne!(fx.run(SET, &[text("held"), first]).await, 0);
+        let applied = fx.outcome(&s, from_parts).await;
+        assert!(matches!(applied, PublishOutcome::Applied), "{from_parts}");
+        assert_eq!(fx.cat.lost_parts(1).await.unwrap(), (0, vec![]));
+    }
+}
+
 #[tokio::test]
 async fn a_replay_takes_no_extent_of_another_bucket() {
     let fx = Fx::new(false).await;
@@ -1369,40 +1443,8 @@ async fn completing_from_part_starts_writes_the_same_number_of_rows() {
     for from_parts in [false, true] {
         let fx = Fx::new(false).await;
         let s = fx.staged_large().await;
-        let g = &s.commit.generation;
-        let target = target(&g.bucket_id, &g.key, &s.id);
-        let record = Recorded::for_test(&g.id);
-        let (_, staged) = fx.cat.upload(&target).await.unwrap().unwrap();
-        let parts = staged
-            .iter()
-            .filter_map(|row| {
-                let first = &row.extent_id;
-                let position = s.commit.placements.iter().find(|p| &p.extent_id == first)?;
-                Some(PartPlacement {
-                    number: row.part_number,
-                    first: first.clone(),
-                    seq: position.seq,
-                    plain_offset: position.plain_offset,
-                })
-            })
-            .collect();
         fx.sql().db.sqlite().meter_writes().unwrap();
-        let applied = if from_parts {
-            let commit = CompleteUploadParts {
-                headers_sent: false,
-                generation: g.clone(),
-                parts,
-                now: s.commit.now,
-            };
-            fx.cat
-                .complete_upload_parts(&target, s.revision, &DIGEST, &commit, None, record)
-                .await
-        } else {
-            fx.cat
-                .complete_upload(&target, s.revision, &DIGEST, &s.commit, None, record)
-                .await
-        }
-        .unwrap();
+        let applied = fx.outcome(&s, from_parts).await;
         assert!(matches!(applied, PublishOutcome::Applied));
         totals.push(fx.sql().db.sqlite().writes().billed());
     }
