@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use velmora::nzb::Parser;
+use velmora::nzb::{EncodedBytes, Parser};
 
 const STRESS_TIME_BOUND: Duration = Duration::from_millis(600);
 
@@ -76,7 +76,9 @@ fn stress_corpus_at_encoded_bytes_cap_parses_under_time_bound() {
         .files
         .iter()
         .all(|f| f.segments.len() == LARGE_SEGMENTS_PER_FILE));
-    let declared = LARGE_FILES as i64 * LARGE_SEGMENTS_PER_FILE as i64 * BYTES_PER_SEGMENT;
+    let declared = EncodedBytes::from_declared(
+        (LARGE_FILES * LARGE_SEGMENTS_PER_FILE) as u64 * BYTES_PER_SEGMENT as u64,
+    );
     assert_eq!(declared, velmora::nzb::MAX_ENCODED_BYTES);
     assert_eq!(doc.encoded_bytes, declared);
     let ids: usize = doc.files.iter().map(|f| f.segments.len()).sum();
@@ -119,7 +121,10 @@ fn single_file_two_gib_declared_parses_under_time_bound() {
     let (doc, elapsed) = parse_timed(&xml);
     assert_eq!(doc.files.len(), 1);
     assert_eq!(doc.files[0].segments.len(), 2048);
-    assert_eq!(doc.encoded_bytes, 2048 * BYTES_PER_SEGMENT);
+    assert_eq!(
+        doc.encoded_bytes,
+        EncodedBytes::from_declared(2048 * BYTES_PER_SEGMENT as u64)
+    );
     assert_eq!(doc.segment_digest, expected_digest(1, 2048));
     assert!(
         elapsed <= STRESS_TIME_BOUND,

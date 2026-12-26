@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod fixture;
 mod probe;
 mod run;
@@ -89,7 +91,9 @@ pub fn parse_config(json: &str) -> Result<Config, &'static str> {
     {
         return Err("load configuration cannot schedule minimum reads per type in both phases");
     }
-    let largest = cfg.mix.keys().map(|f| f.batches()).max().unwrap();
+    let Some(largest) = cfg.mix.keys().map(|f| f.batches()).max() else {
+        return Err("load configuration outside supported bounds");
+    };
     let tolerance = cfg.batches_per_minute / 20;
     if 2 * (largest - 1) > tolerance {
         let mut planned = vec![0_u32; cfg.minutes as usize];

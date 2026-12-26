@@ -28,8 +28,15 @@ pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "const fn calendar day/month stay in 1..=31 and 1..=12"
+    )]
+    let (day, month) = (
+        (doy - (153 * mp + 2) / 5 + 1) as u32,
+        if mp < 10 { mp + 3 } else { mp - 9 } as u32,
+    );
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
     (year, month, day)
 }
@@ -49,8 +56,10 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 
 fn push_two_digits(out: &mut String, value: u32) {
     debug_assert!(value < 100);
-    out.push(char::from(b'0' + (value / 10) as u8));
-    out.push(char::from(b'0' + (value % 10) as u8));
+    let tens = u8::try_from(value / 10).expect("two-digit tens fits in u8");
+    let ones = u8::try_from(value % 10).expect("two-digit ones fits in u8");
+    out.push(char::from(b'0' + tens));
+    out.push(char::from(b'0' + ones));
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,7 +78,7 @@ impl Civil {
             return None;
         }
         let (year, month, day) = civil_from_days(secs.div_euclid(SECS_PER_DAY));
-        let tod = secs.rem_euclid(SECS_PER_DAY) as u32;
+        let tod = u32::try_from(secs.rem_euclid(SECS_PER_DAY)).expect("seconds in day fit in u32");
         Some(Self {
             year,
             month,
@@ -108,7 +117,7 @@ impl Civil {
 
     fn weekday(&self) -> &'static str {
         // 1970-01-01 was a Thursday.
-        WEEKDAYS[(self.days() + 4).rem_euclid(7) as usize]
+        WEEKDAYS[usize::try_from((self.days() + 4).rem_euclid(7)).expect("weekday index in 0..7")]
     }
 
     fn month_name(&self) -> &'static str {
@@ -189,8 +198,9 @@ pub(crate) fn iso_ms(unix_ms: i64) -> Option<String> {
     out.push('T');
     t.push_hms(&mut out);
     out.push('.');
-    let ms = unix_ms.rem_euclid(1000) as u32;
-    out.push(char::from(b'0' + (ms / 100) as u8));
+    let ms = u32::try_from(unix_ms.rem_euclid(1000)).expect("subsecond millis in 0..1000");
+    let hundreds = u8::try_from(ms / 100).expect("hundreds digit fits in u8");
+    out.push(char::from(b'0' + hundreds));
     push_two_digits(&mut out, ms % 100);
     out.push('Z');
     Some(out)
@@ -265,7 +275,7 @@ fn month(name: &[u8]) -> Option<u32> {
     MONTHS
         .iter()
         .position(|m| m.as_bytes() == name)
-        .map(|i| i as u32 + 1)
+        .map(|i| u32::try_from(i).expect("month index fits in u32") + 1)
 }
 
 pub fn http_date(unix_secs: i64) -> Option<String> {

@@ -156,12 +156,14 @@ fn single_link(file: &File) -> io::Result<bool> {
         use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
         let mut info = MaybeUninit::uninit();
-        // The file owns a live handle, and the API initializes the output on success.
+        // SAFETY: file owns a live handle and the API initializes info on success.
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { info.assume_init() }.nNumberOfLinks == 1)
+        // SAFETY: GetFileInformationByHandle succeeded and initialized info.
+        let info = unsafe { info.assume_init() };
+        Ok(info.nNumberOfLinks == 1)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -206,7 +208,7 @@ fn check_stage(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         let m = fs::symlink_metadata(path)?;
-        // geteuid does not access memory, and returns the process's effective UID.
+        // SAFETY: geteuid does not access memory and returns the effective UID.
         let uid = unsafe { libc::geteuid() };
         if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
             return Err(invalid(
@@ -558,7 +560,8 @@ fn extent_hash(
     let mut left = extent.len;
     let mut buf = Zeroizing::new([0u8; 64 * 1024]);
     while left > 0 {
-        let n = left.min(buf.len() as u64) as usize;
+        let n =
+            usize::try_from(left.min(buf.len() as u64)).expect("clamped read length fits in usize");
         match file.read_exact(&mut buf[..n]) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),

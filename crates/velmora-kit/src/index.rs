@@ -111,7 +111,7 @@ impl<W: Write> Framer<'_, W> {
         if len > ENCODED_MAX || self.number >= FRAMES_MAX as u64 {
             return Err(Error::Format);
         }
-        let len = len as u32;
+        let len = u32::try_from(len).map_err(|_| Error::Format)?;
         self.writer
             .write_all(&[flags])
             .and_then(|_| self.writer.write_all(&len.to_be_bytes()))

@@ -13,7 +13,9 @@ fn page_size(target: &Target, name: &str) -> Result<u32> {
         .one(name)?
         .map(|v| decimal(v).map_err(|_| ErrorCode::InvalidArgument))
         .transpose()?
-        .map_or(MAX_PAGE, |n| n.min(u64::from(MAX_PAGE)) as u32))
+        .map_or(MAX_PAGE, |n| {
+            u32::try_from(n.min(u64::from(MAX_PAGE))).unwrap_or(MAX_PAGE)
+        }))
 }
 
 fn url_encoding(target: &Target) -> Result<bool> {

@@ -161,9 +161,9 @@ impl ChunkPort for SocketChunks {
             chunk.copy_to(dst);
         } else {
             // Offsets fit: a chunk is no longer than `u32::MAX`.
-            chunk
-                .subarray(at as u32, (at + dst.len()) as u32)
-                .copy_to(dst);
+            let start = u32::try_from(at).expect("chunk offset fits in u32");
+            let end = u32::try_from(at + dst.len()).expect("chunk end fits in u32");
+            chunk.subarray(start, end).copy_to(dst);
         }
     }
 

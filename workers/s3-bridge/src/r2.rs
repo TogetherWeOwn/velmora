@@ -245,9 +245,10 @@ async fn fill_body_with_capacity<R: BodyReads>(
         Vec::new()
     };
     let mut filled = 0;
+    let max_presize = usize::try_from(MAX_PRESIZE).unwrap_or(usize::MAX);
     loop {
         if filled == bytes.len() {
-            bytes.resize(room.min(filled + MAX_PRESIZE as usize), 0);
+            bytes.resize(room.min(filled.saturating_add(max_presize)), 0);
         }
         match reads.read(&mut bytes[filled..]).await? {
             0 => break,
@@ -308,7 +309,8 @@ impl ByobReads {
                 .byob_reader(&options)
                 .ok()?,
             buffer: Some(ArrayBuffer::new(
-                expected.saturating_add(1).min(MAX_READ) as u32
+                u32::try_from(expected.saturating_add(1).min(MAX_READ))
+                    .expect("MAX_READ fits in u32"),
             )),
         })
     }
@@ -317,7 +319,9 @@ impl ByobReads {
 impl BodyReads for ByobReads {
     async fn read(&mut self, dst: &mut [u8]) -> std::result::Result<usize, BodyError> {
         let buffer = self.buffer.take().ok_or(BodyError::Read)?;
-        let want = buffer.byte_length().min(dst.len() as u32);
+        let want = buffer
+            .byte_length()
+            .min(u32::try_from(dst.len()).unwrap_or(u32::MAX));
         let view = Uint8Array::new_with_byte_offset_and_length(&buffer, 0, want);
         let promise = self
             .reader
@@ -402,7 +406,7 @@ impl velmora_bridge::audit::AuditSource for R2Blobs {
                 .map(|o| AuditEntry {
                     key: o.key(),
                     size: o.size(),
-                    uploaded: velmora_bridge::UnixMs(o.uploaded().as_millis() as i64),
+                    uploaded: crate::unix_ms_from_u64(o.uploaded().as_millis()),
                 })
                 .collect(),
             truncated: page.truncated(),
@@ -622,7 +626,7 @@ impl BlobStore for R2Blobs {
         let mut cursor: Option<String> = None;
         // R2 may return a short page that is not the last one.
         while (keys.len() as u64) < u64::from(limit) {
-            let want = limit - keys.len() as u32;
+            let want = limit - u32::try_from(keys.len()).expect("keys.len() < limit");
             let mut req = self.bucket.list().prefix(prefix).limit(want);
             req = match &cursor {
                 Some(c) => req.cursor(c.clone()),
@@ -654,7 +658,7 @@ impl BlobStore for R2Blobs {
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
         while (entries.len() as u64) < u64::from(limit) {
-            let want = limit - entries.len() as u32;
+            let want = limit - u32::try_from(entries.len()).expect("entries.len() < limit");
             let mut req = self.bucket.list().prefix(prefix).limit(want);
             req = match &cursor {
                 Some(c) => req.cursor(c.clone()),

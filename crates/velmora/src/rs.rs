@@ -182,7 +182,10 @@ pub fn coefficient(row: u16, data_index: usize) -> Result<u16, RsError> {
             count: data_index.saturating_add(1),
         });
     }
-    let denominator = (0x8000 | row) ^ (data_index as u16);
+    let idx = u16::try_from(data_index).map_err(|_| RsError::TooManyDataShards {
+        count: data_index.saturating_add(1),
+    })?;
+    let denominator = (0x8000 | row) ^ idx;
     gf16::inv(denominator).ok_or(RsError::SingularMatrix)
 }
 

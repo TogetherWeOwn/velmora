@@ -3,6 +3,12 @@ members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-gu
 resolver = "2"
 exclude = ["vendor/tokio-postgres-0.7.18"]
 
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+
 [profile.test.package."*"]
 opt-level = 3
 

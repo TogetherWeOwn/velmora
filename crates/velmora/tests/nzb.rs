@@ -1,4 +1,4 @@
-use velmora::nzb::{digest_message_ids, normalize_message_id, parse, Limits, Parser};
+use velmora::nzb::{digest_message_ids, normalize_message_id, parse, EncodedBytes, Limits, Parser};
 
 const BASIC: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
@@ -26,7 +26,7 @@ fn parses_basic_document() {
     let doc = parse(BASIC.as_bytes()).unwrap();
     assert_eq!(doc.files.len(), 2);
     assert!(!doc.has_password);
-    assert_eq!(doc.encoded_bytes, 400);
+    assert_eq!(doc.encoded_bytes, EncodedBytes::from_declared(400));
     assert_eq!(doc.posted_at_unix, 1699999999);
 
     let f0 = &doc.files[0];
@@ -127,7 +127,7 @@ fn enforces_limits() {
         .parse(BASIC.as_bytes())
         .is_err());
     let limits = Limits {
-        encoded_bytes: 100,
+        encoded_bytes: EncodedBytes::from_declared(100),
         ..Limits::default()
     };
     assert!(Parser::new(limits)

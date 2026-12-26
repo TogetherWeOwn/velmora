@@ -87,3 +87,6 @@ harness = false
 [lib]
 name = "velmora"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

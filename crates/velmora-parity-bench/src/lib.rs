@@ -1,3 +1,14 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -19,6 +30,11 @@ impl SplitMix {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    fn next_u16(&mut self) -> u16 {
+        let bytes = self.next().to_le_bytes();
+        u16::from_le_bytes([bytes[0], bytes[1]])
     }
 }
 
@@ -45,7 +61,7 @@ fn article_lens(plain: u64) -> Vec<usize> {
             ARTICLE_PAYLOAD_BYTES
         };
         let len = full.min(cipher - start);
-        lens.push(len as usize);
+        lens.push(usize::try_from(len).expect("article len fits in usize"));
         start += len;
     }
     lens
@@ -79,15 +95,16 @@ fn round_trip(
             }
         })
         .collect();
-    let live: Vec<ParityShard<'_>> = parity
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| !lost_parity.contains(j))
-        .map(|(j, bytes)| ParityShard {
-            row: j as u16,
+    let mut live = Vec::with_capacity(parity.len());
+    for (j, bytes) in parity.iter().enumerate() {
+        if lost_parity.contains(&j) {
+            continue;
+        }
+        live.push(ParityShard {
+            row: u16::try_from(j).ok()?,
             bytes,
-        })
-        .collect();
+        });
+    }
     let rebuilt = reconstruct(&shards, &live).ok()?;
     if rebuilt.len() != lost.len() {
         return None;
@@ -124,9 +141,9 @@ fn kernel_agrees() -> bool {
     let mut lengths: Vec<usize> = (0..=40).collect();
     lengths.extend([255, 256, 257, 4_099, 360_560]);
     for words in lengths {
-        let src: Vec<u16> = (0..words).map(|_| rng.next() as u16).collect();
-        let start: Vec<u16> = (0..words).map(|_| rng.next() as u16).collect();
-        for factor in [1u16, 2, 0x8000, 0xFFFF, rng.next() as u16 | 1] {
+        let src: Vec<u16> = (0..words).map(|_| rng.next_u16()).collect();
+        let start: Vec<u16> = (0..words).map(|_| rng.next_u16()).collect();
+        for factor in [1u16, 2, 0x8000, 0xFFFF, rng.next_u16() | 1] {
             let mut fast = start.clone();
             gf16::madd(&mut fast, &src, factor);
             let mut slow = start.clone();
@@ -152,7 +169,7 @@ pub fn fingerprint() -> Option<String> {
     let mut hash = Sha256::new();
     for (at, (plain, m)) in GEOMETRIES.into_iter().enumerate() {
         let k = article_lens(plain).len();
-        let rows: Vec<u16> = (0..m as u16).collect();
+        let rows: Vec<u16> = (0..u16::try_from(m).ok()?).collect();
 
         let small: Vec<usize> = (0..k)
             .map(|i| match i {
@@ -223,11 +240,16 @@ pub extern "C" fn simd128() -> u32 {
 pub extern "C" fn setup(plain_bytes: u32, parity: u32) -> u32 {
     let lens = article_lens(u64::from(plain_bytes));
     let data = stripe(42, &lens);
-    let rows: Vec<u16> = (0..parity as u16).collect();
+    let Ok(parity_rows) = u16::try_from(parity) else {
+        return 0;
+    };
+    let rows: Vec<u16> = (0..parity_rows).collect();
     let Ok(shards) = encode(&refs(&data), &rows) else {
         return 0;
     };
-    let articles = data.len() as u32;
+    let Ok(articles) = u32::try_from(data.len()) else {
+        return 0;
+    };
     let Ok(mut bench) = BENCH.lock() else {
         return 0;
     };
@@ -248,7 +270,10 @@ pub extern "C" fn bench_encode() -> u32 {
         return 0;
     };
     match encode(&refs(&b.data), &b.rows) {
-        Ok(parity) => parity.iter().map(|p| p.len() as u32).sum(),
+        Ok(parity) => parity
+            .iter()
+            .map(|p| u32::try_from(p.len()).unwrap_or(u32::MAX))
+            .sum(),
         Err(_) => 0,
     }
 }
@@ -281,7 +306,10 @@ pub extern "C" fn bench_decode(lost: u32) -> u32 {
         .map(|(&row, bytes)| ParityShard { row, bytes })
         .collect();
     match reconstruct(&shards, &parity) {
-        Ok(rebuilt) => rebuilt.iter().map(|r| r.len() as u32).sum(),
+        Ok(rebuilt) => rebuilt
+            .iter()
+            .map(|r| u32::try_from(r.len()).unwrap_or(u32::MAX))
+            .sum(),
         Err(_) => 0,
     }
 }

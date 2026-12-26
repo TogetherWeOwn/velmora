@@ -6,6 +6,17 @@
 //! socket does into a `Uint8Array`. No TLS is involved: the in-Worker TLS
 //! of a proxied provider is not part of this benchmark.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -30,7 +41,7 @@ impl FillRandom for FixedRng {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
-            *b = (self.0 >> 32) as u8;
+            *b = self.0.to_le_bytes()[4];
         }
         Ok(())
     }
@@ -152,11 +163,11 @@ impl Bench {
     pub fn new(plain_len: usize) -> Self {
         let mut rng = FixedRng(0x9E37_79B9_7F4A_7C15);
         let mut plain = vec![0u8; plain_len];
-        rng.fill_bytes(&mut plain).unwrap();
+        rng.fill_bytes(&mut plain).expect("fixed rng fills plain");
         let bdk = DataKey::from_bytes([7u8; 32]);
         let bucket = BucketId::mint([1; 8]);
         let id = ExtentId::mint([2; 13]);
-        let sealed = seal_extent(&bdk, &bucket, &id, &plain, &mut rng).unwrap();
+        let sealed = seal_extent(&bdk, &bucket, &id, &plain, &mut rng).expect("seal extent");
         let cipher = &sealed.ciphertext;
         let cipher_size = cipher.len() as u64;
         let (_, rows) = plan_seeded(
@@ -166,11 +177,13 @@ impl Bench {
             &id,
             cipher_size,
             |span| {
-                let payload = &cipher[span.start as usize..(span.start + span.len) as usize];
+                let start = usize::try_from(span.start).expect("span start fits in usize");
+                let end = usize::try_from(span.start + span.len).expect("span end fits in usize");
+                let payload = &cipher[start..end];
                 Some(velmora_bridge::post::bench_sha256(payload))
             },
         )
-        .unwrap();
+        .expect("plan seeded articles");
         let extent = ExtentRow {
             id,
             bucket_id: bucket.clone(),
@@ -187,22 +200,27 @@ impl Bench {
             plain_sha256: sealed.plain_sha256,
             cipher_sha256: sealed.cipher_sha256,
             safety_state: SafetyState::Held,
-            article_count: Some(rows.len() as u32),
+            article_count: Some(u32::try_from(rows.len()).expect("article count fits in u32")),
             plan_rev: 0,
             last_verified_at: None,
             release_evidence: None,
             released_at: None,
             created_at: UnixMs(0),
         };
-        let total = rows.len() as u32;
+        let total = u32::try_from(rows.len()).expect("article count fits in u32");
         let mut articles = Vec::new();
         let mut bodies = Vec::new();
         let mut post_script = GREETING.to_vec();
         let mut body_script = GREETING.to_vec();
         for row in &rows {
             let payload = payload_of(cipher, row);
-            let article = bench_render_article(row, total, cipher_size, payload).unwrap();
-            let at = article.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let article =
+                bench_render_article(row, total, cipher_size, payload).expect("render article");
+            let at = article
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("article header separator")
+                + 4;
             let body = article[at..].to_vec();
             post_script.extend_from_slice(b"340 send\r\n240 posted\r\n");
             body_script
@@ -241,7 +259,8 @@ impl Bench {
     pub fn ingest(&self) -> u8 {
         let mut rng = FixedRng(1);
         let id = ExtentId::mint([3; 13]);
-        let sealed = seal_extent(&self.bdk, &self.bucket, &id, &self.plain, &mut rng).unwrap();
+        let sealed =
+            seal_extent(&self.bdk, &self.bucket, &id, &self.plain, &mut rng).expect("seal extent");
         sealed.cipher_sha256[0] ^ sealed.plain_md5[0] ^ sealed.plain_sha256[0]
     }
 
@@ -256,13 +275,13 @@ impl Bench {
     }
 
     pub fn post_render(&self) -> usize {
-        let total = self.rows.len() as u32;
+        let total = u32::try_from(self.rows.len()).expect("article count fits in u32");
         self.rows
             .iter()
             .map(|row| {
                 let payload = payload_of(self.cipher(), row);
                 bench_render_article(row, total, self.extent.cipher_size, payload)
-                    .unwrap()
+                    .expect("render article")
                     .len()
             })
             .sum()
@@ -271,9 +290,14 @@ impl Bench {
     pub fn post_send(&self, chunk: usize) -> usize {
         now(async {
             let mem = Mem::new(&self.post_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             for (row, article) in self.rows.iter().zip(&self.articles) {
-                let out = client.post_article(&row.message_id, article).await.unwrap();
+                let out = client
+                    .post_article(&row.message_id, article)
+                    .await
+                    .expect("post article");
                 assert!(matches!(out, PostOutcome::Posted));
             }
             self.articles.len()
@@ -282,20 +306,22 @@ impl Bench {
 
     pub fn post(&self, chunk: usize) -> usize {
         assert!(self.post_load_check());
-        let total = self.rows.len() as u32;
+        let total = u32::try_from(self.rows.len()).expect("article count fits in u32");
         now(async {
             let mem = Mem::new(&self.post_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             let mut sent = 0;
             for row in &self.rows {
                 let payload = payload_of(self.cipher(), row);
                 assert!(velmora_bridge::post::bench_sha256(payload) == row.payload_sha256);
-                let article =
-                    bench_render_article(row, total, self.extent.cipher_size, payload).unwrap();
+                let article = bench_render_article(row, total, self.extent.cipher_size, payload)
+                    .expect("render article");
                 let out = client
                     .post_article(&row.message_id, &article)
                     .await
-                    .unwrap();
+                    .expect("post article");
                 assert!(matches!(out, PostOutcome::Posted));
                 sent += article.len();
             }
@@ -306,12 +332,17 @@ impl Bench {
     pub fn verify_read(&self, chunk: usize) -> usize {
         now(async {
             let mem = Mem::new(&self.body_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             let mut wire = Vec::new();
             let mut read = 0;
             for row in &self.rows {
                 wire.clear();
-                client.body_to(&row.message_id, &mut wire).await.unwrap();
+                client
+                    .body_to(&row.message_id, &mut wire)
+                    .await
+                    .expect("read body");
                 read += wire.len();
             }
             read
@@ -322,20 +353,31 @@ impl Bench {
         self.rows
             .iter()
             .zip(&self.bodies)
-            .map(|(row, body)| bench_check_payload(row, body).unwrap().len())
+            .map(|(row, body)| {
+                bench_check_payload(row, body)
+                    .expect("verify payload")
+                    .len()
+            })
             .sum()
     }
 
     pub fn verify(&self, chunk: usize) -> usize {
         now(async {
             let mem = Mem::new(&self.body_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             let mut wire = Vec::new();
             let mut good = 0;
             for row in &self.rows {
                 wire.clear();
-                client.body_to(&row.message_id, &mut wire).await.unwrap();
-                good += bench_check_payload(row, &wire).unwrap().len();
+                client
+                    .body_to(&row.message_id, &mut wire)
+                    .await
+                    .expect("read body");
+                good += bench_check_payload(row, &wire)
+                    .expect("verify payload")
+                    .len();
             }
             good
         })
@@ -344,12 +386,17 @@ impl Bench {
     pub fn bodies(&self, chunk: usize) -> Vec<u8> {
         now(async {
             let mem = Mem::new(&self.body_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             let mut all = Vec::new();
             let mut wire = Vec::new();
             for row in &self.rows {
                 wire.clear();
-                client.body_to(&row.message_id, &mut wire).await.unwrap();
+                client
+                    .body_to(&row.message_id, &mut wire)
+                    .await
+                    .expect("read body");
                 all.extend_from_slice(&(wire.len() as u64).to_be_bytes());
                 all.extend_from_slice(&wire);
             }
@@ -361,13 +408,19 @@ impl Bench {
         let mut cipher = vec![0u8; self.cipher().len()];
         now(async {
             let mem = Mem::new(&self.body_script, chunk);
-            let mut client = NntpClient::connect(mem, &config()).await.unwrap();
+            let mut client = NntpClient::connect(mem, &config())
+                .await
+                .expect("connect in-memory nntp");
             let mut wire = Vec::new();
             for row in &self.rows {
                 wire.clear();
-                client.body_to(&row.message_id, &mut wire).await.unwrap();
-                let start = row.cipher_offset as usize;
-                let place = &mut cipher[start..start + row.cipher_len as usize];
+                client
+                    .body_to(&row.message_id, &mut wire)
+                    .await
+                    .expect("read body");
+                let start = usize::try_from(row.cipher_offset).expect("cipher offset fits usize");
+                let len = usize::try_from(row.cipher_len).expect("cipher len fits usize");
+                let place = &mut cipher[start..start + len];
                 assert!(bench_place_payload(row, &wire, place));
             }
         });
@@ -386,7 +439,7 @@ impl Bench {
             0,
             &mut plain,
         )
-        .unwrap();
+        .expect("open extent range");
         assert_eq!(n, plain.len());
         plain
     }
@@ -426,14 +479,17 @@ pub fn fingerprint() -> u32 {
         assert_eq!(sha256(payload), row.payload_sha256);
         let (mut fast, mut reference) = (Vec::new(), Vec::new());
         let crc = encode_body_vec(&mut fast, payload);
-        assert_eq!(encode_body(&mut reference, payload).unwrap(), crc);
+        assert_eq!(
+            encode_body(&mut reference, payload).expect("encode yenc"),
+            crc
+        );
         assert!(fast == reference, "yEnc encoders differ");
         all.extend_from_slice(article);
     }
     let mut rng = FixedRng(3);
     for len in (0..400).chain([4095, 4096, 4097, 8191, 70_001]) {
         let mut data = vec![0u8; len];
-        rng.fill_bytes(&mut data).unwrap();
+        rng.fill_bytes(&mut data).expect("fixed rng fills data");
         for dense in [false, true] {
             if dense {
                 for b in data.iter_mut().step_by(3) {
@@ -442,7 +498,10 @@ pub fn fingerprint() -> u32 {
             }
             let (mut fast, mut reference) = (Vec::new(), Vec::new());
             let crc = encode_body_vec(&mut fast, &data);
-            assert_eq!(encode_body(&mut reference, &data).unwrap(), crc);
+            assert_eq!(
+                encode_body(&mut reference, &data).expect("encode yenc"),
+                crc
+            );
             assert!(fast == reference, "yEnc encoders differ at {len} bytes");
             all.extend_from_slice(&fast);
         }
@@ -450,7 +509,7 @@ pub fn fingerprint() -> u32 {
     let mut rng = FixedRng(5);
     let mut roll = move || {
         let mut b = [0u8; 4];
-        rng.fill_bytes(&mut b).unwrap();
+        rng.fill_bytes(&mut b).expect("fixed rng fills roll");
         u32::from_le_bytes(b) as usize
     };
     let (mut accepted, mut refused) = (0, 0);
@@ -466,7 +525,7 @@ pub fn fingerprint() -> u32 {
                 let b = match r % 9 {
                     0 | 1 => b'=',
                     2 => b'}',
-                    _ => match (r >> 8) as u8 {
+                    _ => match r.to_le_bytes()[1] {
                         b'\n' | b'\r' => b'x',
                         b => b,
                     },
@@ -514,7 +573,7 @@ pub fn fingerprint() -> u32 {
         for b in data.iter_mut() {
             *b = match roll() % 4 {
                 0 => [214, 224, 227, 19, 0, 10, 13, 61][roll() % 8],
-                _ => roll() as u8,
+                _ => roll().to_le_bytes()[0],
             };
         }
         let multipart = case % 2 == 1;
@@ -535,7 +594,8 @@ pub fn fingerprint() -> u32 {
             },
         };
         let mut article = Vec::new();
-        velmora::yenc::encode_segment_vec(&mut article, &params, &data).unwrap();
+        velmora::yenc::encode_segment_vec(&mut article, &params, &data)
+            .expect("encode yenc segment");
         let wrong = case % 4 >= 2;
         if wrong {
             let tail = article.len() - 3;
@@ -574,7 +634,7 @@ pub fn fingerprint() -> u32 {
     assert!(good > 100 && bad > 100, "{good} accepted, {bad} refused");
     for _ in 0..200usize {
         let len = 17 + roll() % 3000;
-        let data: Vec<u8> = (0..len).map(|_| roll() as u8).collect();
+        let data: Vec<u8> = (0..len).map(|_| roll().to_le_bytes()[0]).collect();
         let params = velmora::yenc::SegmentParams {
             name: "t".into(),
             part: 2,
@@ -584,7 +644,8 @@ pub fn fingerprint() -> u32 {
             file_size: 1000 + len as u64 + 7,
         };
         let mut article = Vec::new();
-        velmora::yenc::encode_segment_vec(&mut article, &params, &data).unwrap();
+        velmora::yenc::encode_segment_vec(&mut article, &params, &data)
+            .expect("encode yenc segment");
         const CANARY: usize = 32;
         let window = len - 1 - roll() % 16;
         let mut buf = vec![0x5Au8; CANARY + window + CANARY];
@@ -610,12 +671,12 @@ pub fn fingerprint() -> u32 {
     let wire = now(async {
         let mut client = NntpClient::connect(Mem::recording(&script, 4096), &config())
             .await
-            .unwrap();
+            .expect("connect recording nntp");
         for (i, article) in posts.iter().enumerate() {
             let out = client
                 .post_article(&format!("p{i}.m1@bench.invalid"), article)
                 .await
-                .unwrap();
+                .expect("post article");
             assert!(matches!(out, PostOutcome::Posted));
         }
         for (i, article) in refused_posts.iter().enumerate() {
@@ -660,8 +721,9 @@ pub fn fingerprint() -> u32 {
 }
 
 fn payload_of<'a>(cipher: &'a [u8], row: &ArticleRow) -> &'a [u8] {
-    let start = row.cipher_offset as usize;
-    &cipher[start..start + row.cipher_len as usize]
+    let start = usize::try_from(row.cipher_offset).expect("cipher offset fits usize");
+    let len = usize::try_from(row.cipher_len).expect("cipher len fits usize");
+    &cipher[start..start + len]
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -677,77 +739,81 @@ mod exports {
         BENCH.with(|b| f(b.borrow().as_ref().expect("call setup first")))
     }
 
+    fn to_u32(n: usize) -> u32 {
+        u32::try_from(n).expect("wasm32 usize fits in u32")
+    }
+
     #[no_mangle]
     pub extern "C" fn setup(plain_len: u32) -> u32 {
         let bench = Bench::new(plain_len as usize);
-        let n = bench.article_count() as u32;
+        let n = to_u32(bench.article_count());
         BENCH.with(|b| *b.borrow_mut() = Some(bench));
         n
     }
 
     #[no_mangle]
     pub extern "C" fn selfcheck() -> u32 {
-        (super::fingerprint() == super::FINGERPRINT) as u32
+        u32::from(super::fingerprint() == super::FINGERPRINT)
     }
 
     #[no_mangle]
     pub extern "C" fn simd128() -> u32 {
-        cfg!(target_feature = "simd128") as u32
+        u32::from(cfg!(target_feature = "simd128"))
     }
 
     #[no_mangle]
     pub extern "C" fn ingest() -> u32 {
-        with(|b| b.ingest() as u32)
+        with(|b| u32::from(b.ingest()))
     }
 
     #[no_mangle]
     pub extern "C" fn post_load_check() -> u32 {
-        with(|b| b.post_load_check() as u32)
+        with(|b| u32::from(b.post_load_check()))
     }
 
     #[no_mangle]
     pub extern "C" fn post_payload_check() -> u32 {
-        with(|b| b.post_payload_check() as u32)
+        with(|b| u32::from(b.post_payload_check()))
     }
 
     #[no_mangle]
     pub extern "C" fn post_render() -> u32 {
-        with(|b| b.post_render() as u32)
+        with(|b| to_u32(b.post_render()))
     }
 
     #[no_mangle]
     pub extern "C" fn post_send(chunk: u32) -> u32 {
-        with(|b| b.post_send(chunk as usize) as u32)
+        with(|b| to_u32(b.post_send(chunk as usize)))
     }
 
     #[no_mangle]
     pub extern "C" fn post(chunk: u32) -> u32 {
-        with(|b| b.post(chunk as usize) as u32)
+        with(|b| to_u32(b.post(chunk as usize)))
     }
 
     #[no_mangle]
     pub extern "C" fn verify_read(chunk: u32) -> u32 {
-        with(|b| b.verify_read(chunk as usize) as u32)
+        with(|b| to_u32(b.verify_read(chunk as usize)))
     }
 
     #[no_mangle]
     pub extern "C" fn verify_check() -> u32 {
-        with(|b| b.verify_check() as u32)
+        with(|b| to_u32(b.verify_check()))
     }
 
     #[no_mangle]
     pub extern "C" fn verify(chunk: u32) -> u32 {
-        with(|b| b.verify(chunk as usize) as u32)
+        with(|b| to_u32(b.verify(chunk as usize)))
     }
 
     #[no_mangle]
     pub extern "C" fn cold(chunk: u32) -> u32 {
-        with(|b| b.cold(chunk as usize) as u32)
+        with(|b| u32::from(b.cold(chunk as usize)))
     }
 
     #[no_mangle]
     pub extern "C" fn cold_open() -> u32 {
-        with(|b| b.cold_open() as u32)
+        with(|b| u32::from(b.cold_open()))
     }
 }
 

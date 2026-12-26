@@ -680,7 +680,7 @@ async fn handle_connection(
                 {
                     let mut spool = shared.spool.lock().await;
                     if let (Some(d), "HEAD") = (spool.reported_size, cmd.as_str()) {
-                        let size = (article.raw.len() as i64).saturating_add(d).max(0);
+                        let size = reported_article_size(article.raw.len(), d);
                         let stored = payload.strip_suffix(b"\r\n").unwrap_or(payload);
                         let name = match spool.size_carried {
                             true => "X-Received-Bytes",
@@ -813,7 +813,7 @@ async fn handle_connection(
                     let _ = writer.write_all(b"430 No such article\r\n").await;
                     continue;
                 };
-                let size = (article.raw.len() as i64).saturating_add(d).max(0);
+                let size = reported_article_size(article.raw.len(), d);
                 let answer = format!("225 Header information follows\r\n0 {size}\r\n.\r\n");
                 let _ = writer.write_all(answer.as_bytes()).await;
             }
@@ -839,7 +839,7 @@ async fn handle_connection(
                     let _ = writer.write_all(b"430 No such article\r\n").await;
                     continue;
                 };
-                let size = (article.raw.len() as i64).saturating_add(d).max(0);
+                let size = reported_article_size(article.raw.len(), d);
                 let answer = format!(
                     "224 Overview information follows\r\n0\tsubject\tfrom\tdate\t{}\t\t{size}\t1\r\n.\r\n",
                     article.message_id
@@ -1146,13 +1146,20 @@ async fn write_paced(
     true
 }
 
+fn reported_article_size(raw_len: usize, delta: i64) -> i64 {
+    i64::try_from(raw_len)
+        .unwrap_or(i64::MAX)
+        .saturating_add(delta)
+        .max(0)
+}
+
 async fn write_throttled(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     data: &[u8],
     bytes_per_sec: u64,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
-    let bps = bytes_per_sec.max(1) as usize;
+    let bps = usize::try_from(bytes_per_sec.max(1)).unwrap_or(usize::MAX);
     let stuffed = dot_stuff(data);
     let mut offset = 0;
     while offset < stuffed.len() {

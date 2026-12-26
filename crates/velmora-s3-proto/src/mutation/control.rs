@@ -377,7 +377,7 @@ pub fn parse_complete(
                     if n == 0 {
                         return Err(ErrorCode::InvalidPart);
                     }
-                    number = Some(n as u16);
+                    number = Some(u16::try_from(n).map_err(|_| ErrorCode::InvalidArgument)?);
                 }
                 "ETag" if etag.is_none() => etag = Some(text.to_owned()),
                 name if value.is_none() => {

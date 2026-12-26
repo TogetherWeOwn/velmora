@@ -28,14 +28,61 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
+/// Wire-encoded article byte count (headers, yEnc body, framing),
+/// distinct from decoded payload byte counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EncodedBytes(u64);
+
+impl EncodedBytes {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn from_declared(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    pub fn of_article(raw_article: &[u8]) -> Self {
+        Self(u64::try_from(raw_article.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Conservative upper bound for an encoded article from its decoded
+    /// payload length, covering yEnc escaping, CRLF, and headers.
+    pub const fn upper_bound_for_payload(decoded_payload_bytes: u64) -> Self {
+        let escaped = decoded_payload_bytes.saturating_mul(2);
+        let line_breaks = escaped.div_ceil(128).saturating_mul(2);
+        Self(escaped.saturating_add(line_breaks).saturating_add(2048))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.0.checked_add(rhs.0).map(Self)
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.0.checked_sub(rhs.0).map(Self)
+    }
+
+    fn to_bound_limit(self) -> i64 {
+        i64::try_from(self.0).unwrap_or(i64::MAX)
+    }
+}
+
+impl std::fmt::Display for EncodedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Compiled-in absolute bounds. [`Limits`] values must be positive and within
 /// these.
 pub const MAX_FILES: usize = 1024;
 pub const MAX_SEGMENTS_PER_FILE: usize = 4096;
-pub const MAX_ENCODED_BYTES: i64 = 64 << 30;
+pub const MAX_ENCODED_BYTES: EncodedBytes = EncodedBytes::from_declared(64 << 30);
 pub const MAX_DOCUMENT_BYTES: u64 = 32 << 20;
 pub const MAX_PROLOG_BYTES: u64 = 4096;
-pub const MAX_SEGMENT_BYTES: i64 = (1 << 31) - 1;
+pub const MAX_SEGMENT_BYTES: EncodedBytes = EncodedBytes::from_declared((1 << 31) - 1);
 pub const MAX_SEGMENT_TEXT_BYTES: usize = 1 << 20;
 pub const MAX_METADATA_DEPTH: usize = 64;
 
@@ -43,7 +90,7 @@ pub const MAX_METADATA_DEPTH: usize = 64;
 pub struct Limits {
     pub files: usize,
     pub segments_per_file: usize,
-    pub encoded_bytes: i64,
+    pub encoded_bytes: EncodedBytes,
     pub document_bytes: u64,
 }
 
@@ -64,7 +111,7 @@ impl Limits {
             || self.files > MAX_FILES
             || self.segments_per_file == 0
             || self.segments_per_file > MAX_SEGMENTS_PER_FILE
-            || self.encoded_bytes < 1
+            || self.encoded_bytes == EncodedBytes::ZERO
             || self.encoded_bytes > MAX_ENCODED_BYTES
             || self.document_bytes == 0
             || self.document_bytes > MAX_DOCUMENT_BYTES
@@ -86,7 +133,7 @@ pub struct Segment {
     /// Normalised bare Message-ID (no brackets, no whitespace).
     pub message_id: String,
     /// Declared `bytes=` (encoded size on the wire).
-    pub encoded_bytes: i64,
+    pub encoded_bytes: EncodedBytes,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +163,15 @@ pub struct Document {
     /// Earliest file `date=` as Unix seconds.
     pub posted_at_unix: i64,
     pub has_password: bool,
-    pub encoded_bytes: i64,
+    pub encoded_bytes: EncodedBytes,
+}
+
+fn bound_limit_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn bound_limit_usize(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 pub fn parse(xml: &[u8]) -> Result<Document> {
@@ -141,7 +196,8 @@ impl<R: BufRead> BufRead for BoundedReader<R> {
                 "NZB document byte limit exceeded",
             ));
         }
-        let len = (bytes.len() as u64).min(self.remaining) as usize;
+        let len = usize::try_from((bytes.len() as u64).min(self.remaining))
+            .expect("clamped fill_buf slice fits in usize");
         Ok(&bytes[..len])
     }
 
@@ -195,7 +251,7 @@ impl Parser {
         if bounded.exceeded {
             Err(Error::Bounds {
                 bound: "document bytes",
-                limit: self.limits.document_bytes as i64,
+                limit: bound_limit_u64(self.limits.document_bytes),
             })
         } else {
             result
@@ -213,7 +269,7 @@ impl Parser {
                     if reader.buffer_position() > MAX_PROLOG_BYTES {
                         return Err(Error::Bounds {
                             bound: "XML prolog bytes",
-                            limit: MAX_PROLOG_BYTES as i64,
+                            limit: bound_limit_u64(MAX_PROLOG_BYTES),
                         });
                     }
                     break local_name(&e.name());
@@ -253,7 +309,7 @@ impl Parser {
             segment_digest: [0u8; 32],
             posted_at_unix: 0,
             has_password: false,
-            encoded_bytes: 0,
+            encoded_bytes: EncodedBytes::ZERO,
         };
         let mut message_ids: Vec<String> = Vec::new();
 
@@ -272,7 +328,7 @@ impl Parser {
                             if doc.files.len() >= self.limits.files {
                                 return Err(Error::Bounds {
                                     bound: "file count",
-                                    limit: self.limits.files as i64,
+                                    limit: bound_limit_usize(self.limits.files),
                                 });
                             }
                             let ordinal = doc.files.len();
@@ -371,7 +427,7 @@ impl Parser {
         buf: &mut Vec<u8>,
         attrs: HashMap<String, String>,
         ordinal: usize,
-        total_encoded: &mut i64,
+        total_encoded: &mut EncodedBytes,
     ) -> Result<(File, Vec<String>)> {
         let date: i64 = attrs
             .get("date")
@@ -414,18 +470,28 @@ impl Parser {
                     if file.segments.len() >= self.limits.segments_per_file {
                         return Err(Error::Bounds {
                             bound: "segments in file",
-                            limit: self.limits.segments_per_file as i64,
+                            limit: bound_limit_usize(self.limits.segments_per_file),
                         });
                     }
                     let segment =
                         parse_segment(reader, buf, child_attrs, file.segments.len(), ordinal)?;
-                    if segment.encoded_bytes > self.limits.encoded_bytes - *total_encoded {
+                    let remaining = self
+                        .limits
+                        .encoded_bytes
+                        .checked_sub(*total_encoded)
+                        .unwrap_or(EncodedBytes::ZERO);
+                    if segment.encoded_bytes > remaining {
                         return Err(Error::Bounds {
                             bound: "declared encoded bytes",
-                            limit: self.limits.encoded_bytes,
+                            limit: self.limits.encoded_bytes.to_bound_limit(),
                         });
                     }
-                    *total_encoded += segment.encoded_bytes;
+                    *total_encoded = total_encoded
+                        .checked_add(segment.encoded_bytes)
+                        .ok_or_else(|| Error::Bounds {
+                            bound: "declared encoded bytes",
+                            limit: self.limits.encoded_bytes.to_bound_limit(),
+                        })?;
                     message_ids.push(segment.message_id.clone());
                     file.segments.push(segment);
                 }
@@ -536,7 +602,7 @@ fn copy_metadata<R: BufRead>(
     if depth > MAX_METADATA_DEPTH {
         return Err(Error::Bounds {
             bound: "metadata nesting depth",
-            limit: MAX_METADATA_DEPTH as i64,
+            limit: bound_limit_usize(MAX_METADATA_DEPTH),
         });
     }
     let mut has_password = is_password_meta(name, &attrs);
@@ -547,7 +613,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -563,7 +629,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -606,7 +672,7 @@ fn skip_element<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 if matches!(event, Event::Start(_)) {
@@ -635,15 +701,18 @@ fn parse_segment<R: BufRead>(
     ordinal: usize,
     file_ordinal: usize,
 ) -> Result<Segment> {
-    let encoded_bytes: i64 = attrs
+    let raw_bytes: i64 = attrs
         .get("bytes")
         .and_then(|b| b.parse().ok())
         .filter(|&b| b >= 1)
         .ok_or_else(|| Error::Malformed("segment has invalid bytes".into()))?;
+    let encoded_bytes = EncodedBytes::from_declared(
+        u64::try_from(raw_bytes).expect("validated positive segment byte count fits in u64"),
+    );
     if encoded_bytes > MAX_SEGMENT_BYTES {
         return Err(Error::Bounds {
             bound: "encoded bytes in one segment",
-            limit: MAX_SEGMENT_BYTES,
+            limit: MAX_SEGMENT_BYTES.to_bound_limit(),
         });
     }
     let number: usize = attrs
@@ -851,7 +920,9 @@ pub fn digest_message_ids(message_ids: &[String]) -> Result<[u8; 32]> {
             )));
         }
         previous = Some(id);
-        hash.update((id.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id.len())
+            .map_err(|_| Error::Malformed("Message-ID length overflows u32".into()))?;
+        hash.update(id_len.to_be_bytes());
         hash.update(id.as_bytes());
     }
     Ok(hash.finalize().into())

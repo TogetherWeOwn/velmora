@@ -23,8 +23,13 @@ mod simd {
         // loads are used throughout so no alignment requirement.
         unsafe {
             let v = _mm_loadu_si128(input as *const __m128i);
-            let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'=' as i8));
-            _mm_movemask_epi8(eq) as u32
+            let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(i8::from_ne_bytes(*b"=")));
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "_mm_movemask_epi8 yields a 16-bit non-negative mask"
+            )]
+            let mask = _mm_movemask_epi8(eq) as u32;
+            mask
         }
     }
 
@@ -52,14 +57,19 @@ mod simd {
             let hit = _mm_or_si128(
                 _mm_or_si128(
                     _mm_cmpeq_epi8(v, _mm_setzero_si128()),
-                    _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\n' as i8)),
+                    _mm_cmpeq_epi8(v, _mm_set1_epi8(i8::from_ne_bytes(*b"\n"))),
                 ),
                 _mm_or_si128(
-                    _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\r' as i8)),
-                    _mm_cmpeq_epi8(v, _mm_set1_epi8(b'=' as i8)),
+                    _mm_cmpeq_epi8(v, _mm_set1_epi8(i8::from_ne_bytes(*b"\r"))),
+                    _mm_cmpeq_epi8(v, _mm_set1_epi8(i8::from_ne_bytes(*b"="))),
                 ),
             );
-            _mm_movemask_epi8(hit) as u32
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "_mm_movemask_epi8 yields a 16-bit non-negative mask"
+            )]
+            let mask = _mm_movemask_epi8(hit) as u32;
+            mask
         }
     }
 
@@ -91,7 +101,10 @@ mod simd {
         // SAFETY: caller guarantees 16 readable bytes at `input`.
         unsafe {
             let v = v128_load(input as *const v128);
-            i8x16_bitmask(i8x16_eq(v, i8x16_splat(b'=' as i8))) as u32
+            u32::from(i8x16_bitmask(i8x16_eq(
+                v,
+                i8x16_splat(i8::from_ne_bytes(*b"=")),
+            )))
         }
     }
 
@@ -118,14 +131,14 @@ mod simd {
             let hit = v128_or(
                 v128_or(
                     i8x16_eq(v, i8x16_splat(0)),
-                    i8x16_eq(v, i8x16_splat(b'\n' as i8)),
+                    i8x16_eq(v, i8x16_splat(i8::from_ne_bytes(*b"\n"))),
                 ),
                 v128_or(
-                    i8x16_eq(v, i8x16_splat(b'\r' as i8)),
-                    i8x16_eq(v, i8x16_splat(b'=' as i8)),
+                    i8x16_eq(v, i8x16_splat(i8::from_ne_bytes(*b"\r"))),
+                    i8x16_eq(v, i8x16_splat(i8::from_ne_bytes(*b"="))),
                 ),
             );
-            i8x16_bitmask(hit) as u32
+            u32::from(i8x16_bitmask(hit))
         }
     }
 
@@ -545,7 +558,7 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
     };
 
     let declared_size = begin_header_int(begin_line, "size=")
-        .filter(|&v| v >= 0)
+        .and_then(|v| u64::try_from(v).ok())
         .ok_or_else(|| malformed(message_id, "=ybegin missing or invalid size="))?;
     let multipart = begin_line
         .split(|&b| b == b' ' || b == b'\t')
@@ -555,12 +568,13 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
         Some(
             begin_header_int(begin_line, "part=")
                 .filter(|&n| n > 0)
-                .ok_or_else(|| malformed(message_id, "invalid part number"))? as u64,
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| malformed(message_id, "invalid part number"))?,
         )
     } else {
         None
     };
-    if !multipart && declared_size as u64 > dst.len() as u64 {
+    if !multipart && declared_size > dst.len() as u64 {
         return Err(malformed(
             message_id,
             &format!(
@@ -572,7 +586,7 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
 
     let mut written = 0usize;
     let trailer: &[u8];
-    let (mut ypart_begin, mut ypart_end) = (0i64, 0i64);
+    let (mut ypart_begin, mut ypart_end) = (0u64, 0u64);
     let mut ypart_seen = false;
     let mut body_started = false;
     loop {
@@ -592,7 +606,10 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
                 return Err(malformed(message_id, "duplicate =ypart line"));
             }
             let (begin, end) = match (header_int(content, "begin="), header_int(content, "end=")) {
-                (Some(b), Some(e)) if b >= 1 && e >= b => (b, e),
+                (Some(b), Some(e)) if b >= 1 && e >= b => (
+                    u64::try_from(b).expect("verified positive ypart begin"),
+                    u64::try_from(e).expect("verified positive ypart end"),
+                ),
                 _ => {
                     return Err(malformed(
                         message_id,
@@ -625,7 +642,7 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
     }
     if ypart_seen {
         let part_len = ypart_end - ypart_begin + 1;
-        if part_len as u64 > dst.len() as u64 {
+        if part_len > dst.len() as u64 {
             return Err(malformed(
                 message_id,
                 &format!(
@@ -640,7 +657,7 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
                 &format!("file size {declared_size} smaller than part end {ypart_end}"),
             ));
         }
-        if written as i64 != part_len {
+        if written as u64 != part_len {
             return Err(malformed(
                 message_id,
                 &format!(
@@ -648,7 +665,7 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
                 ),
             ));
         }
-    } else if written as i64 != declared_size {
+    } else if written as u64 != declared_size {
         return Err(malformed(
             message_id,
             &format!("decoded {written} bytes, header declared size={declared_size}"),
@@ -658,13 +675,17 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
         return Err(malformed(message_id, "=yend line is not valid UTF-8"));
     }
     if let Some(trailer_size_text) = header_value(trailer, "size=") {
-        let Some(trailer_size) = trailer_size_text.parse::<i64>().ok().filter(|&v| v >= 0) else {
+        let Some(trailer_size) = trailer_size_text
+            .parse::<i64>()
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+        else {
             return Err(malformed(
                 message_id,
                 "=yend declared size= is not a valid non-negative integer",
             ));
         };
-        if trailer_size != written as i64 {
+        if trailer_size != written as u64 {
             return Err(malformed(
                 message_id,
                 &format!("decoded {written} bytes, trailer declared size={trailer_size}"),
@@ -694,12 +715,8 @@ pub fn decode_part_to(message_id: &str, article: &[u8], dst: &mut [u8]) -> Resul
 
     Ok(DecodedPart {
         written,
-        file_size: declared_size as u64,
-        offset: if multipart {
-            (ypart_begin - 1) as u64
-        } else {
-            0
-        },
+        file_size: declared_size,
+        offset: if multipart { ypart_begin - 1 } else { 0 },
         multipart,
         part_number,
     })

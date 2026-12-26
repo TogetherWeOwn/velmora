@@ -18,7 +18,7 @@
 use crate::error::{Error, Result};
 
 use super::gf16;
-use super::{MAX_BLOCK_SIZE, MAX_PAR2_RECOVERY_SLICES};
+use super::{BlockSize, MAX_PAR2_RECOVERY_SLICES};
 
 pub const REDUNDANCY_PERCENT: u32 = 10;
 
@@ -42,33 +42,21 @@ pub const MAX_RECOVERY_SCRATCH_BYTES: u64 = 64 << 20;
 
 const ZERO_CHUNK_SIZE: usize = 8192;
 
-/// Round an article payload down to a usable PAR2 slice size (a multiple of
-/// [`SLICE_ALIGNMENT`]). Errors on payloads below one alignment unit (which
-/// would round to zero) and on sizes past [`MAX_BLOCK_SIZE`].
-pub fn slice_size_for_article_payload(payload_bytes: u64) -> Result<u64> {
+/// Round an article payload down to a validated PAR2 slice size (a multiple of
+/// [`SLICE_ALIGNMENT`]). Errors below one alignment unit or past [`super::MAX_BLOCK_SIZE`].
+pub fn slice_size_for_article_payload(payload_bytes: u64) -> Result<BlockSize> {
     let slice = payload_bytes & !(SLICE_ALIGNMENT - 1);
     if slice == 0 {
         return Err(Error::Malformed(format!(
             "par2 creator: article payload {payload_bytes} is below one slice alignment unit ({SLICE_ALIGNMENT})"
         )));
     }
-    if slice > MAX_BLOCK_SIZE {
-        return Err(Error::Malformed(format!(
-            "par2 creator: slice size {slice} exceeds the supported bound of {MAX_BLOCK_SIZE}"
-        )));
-    }
-    Ok(slice)
+    BlockSize::new(slice)
 }
 
 /// Number of data slices for `total_len` bytes at `slice_size`.
-///
-/// # Panics
-///
-/// Panics if `slice_size` is zero (integer division by zero). Callers must
-/// validate first — [`Par2Creator::new`] rejects a zero slice size before
-/// reaching this.
-pub fn data_slice_count(total_len: u64, slice_size: u64) -> u64 {
-    total_len.div_ceil(slice_size)
+pub fn data_slice_count(total_len: u64, slice_size: BlockSize) -> u64 {
+    total_len.div_ceil(slice_size.as_u64())
 }
 
 /// Recovery slices for `data_slices` data slices: 10% rounded up, minimum
@@ -121,7 +109,7 @@ fn check_filename(name: &[u8]) -> Result<()> {
 pub struct CreatedSet {
     pub set_id: [u8; 16],
     pub file_id: [u8; 16],
-    pub block_size: u64,
+    pub block_size: BlockSize,
     pub data_slices: u64,
     pub recovery_slices: u64,
     /// Packets in emission order: Main, FileDesc, IFSC, then one RecvSlic per
@@ -138,10 +126,15 @@ impl CreatedSet {
     /// `(exponent, data)` pairs for the recovery slices, in exponent order.
     /// Each data slice is exactly [`Self::block_size`] bytes.
     pub fn recovery_pairs(&self) -> Vec<(u16, Vec<u8>)> {
-        let mut out = Vec::with_capacity(self.recovery_slices as usize);
+        let mut out = Vec::with_capacity(usize::try_from(self.recovery_slices).unwrap_or(0));
         for packet in self.packets.iter().skip(3) {
             let body = &packet[64..];
-            let exponent = u32::from_le_bytes(body[..4].try_into().unwrap()) as u16;
+            let exponent = u16::try_from(u32::from_le_bytes(
+                *body
+                    .first_chunk::<4>()
+                    .expect("created recovery packet carries 4-byte exponent"),
+            ))
+            .expect("created recovery exponent fits in u16");
             out.push((exponent, body[4..].to_vec()));
         }
         out
@@ -155,6 +148,7 @@ impl CreatedSet {
 pub struct Par2Creator {
     filename_bytes: Vec<u8>,
     total_len: u64,
+    block_size: BlockSize,
     slice_size: usize,
     slice_words: usize,
     data_slices: u64,
@@ -179,29 +173,18 @@ impl Par2Creator {
     /// (the obfuscated name the posting stage assigns; treated as opaque
     /// identity bytes, never logged). `slice_size` must already be aligned
     /// (see [`slice_size_for_article_payload`]).
-    pub fn new(filename: &[u8], total_len: u64, slice_size: u64) -> Result<Self> {
+    pub fn new(filename: &[u8], total_len: u64, slice_size: BlockSize) -> Result<Self> {
         check_filename(filename)?;
-        if slice_size == 0 || !slice_size.is_multiple_of(4) {
-            return Err(malformed(format!(
-                "slice size {slice_size} is not a non-zero multiple of 4"
-            )));
-        }
-        if slice_size > MAX_BLOCK_SIZE {
-            return Err(malformed(format!(
-                "slice size {slice_size} exceeds the supported bound of {MAX_BLOCK_SIZE}"
-            )));
-        }
         if total_len == 0 {
             return Err(malformed("cannot build a recovery set for an empty file"));
         }
-        let slice_size_usize = usize::try_from(slice_size)
-            .map_err(|_| malformed(format!("slice size {slice_size} overflows usize")))?;
+        let slice_size_usize = slice_size.as_usize();
         let data_slices = data_slice_count(total_len, slice_size);
         let recovery_slices = recovery_slice_count(data_slices)?;
         let recovery_usize = usize::try_from(recovery_slices)
             .map_err(|_| malformed("recovery slice count overflows usize"))?;
         let acc_bytes = recovery_slices
-            .checked_mul(slice_size)
+            .checked_mul(slice_size.as_u64())
             .ok_or_else(|| malformed("recovery accumulator size overflows u64"))?;
         if acc_bytes > MAX_ACCUMULATOR_BYTES {
             return Err(malformed(format!(
@@ -216,6 +199,7 @@ impl Par2Creator {
         Ok(Self {
             filename_bytes: filename.to_vec(),
             total_len,
+            block_size: slice_size,
             slice_size: slice_size_usize,
             slice_words,
             data_slices,
@@ -287,7 +271,8 @@ impl Par2Creator {
             let zeros = [0u8; ZERO_CHUNK_SIZE];
             let mut left = pad as u64;
             while left > 0 {
-                let take = left.min(zeros.len() as u64) as usize;
+                let take = usize::try_from(left.min(zeros.len() as u64))
+                    .expect("clamped padding chunk fits in usize");
                 self.slice_md5.consume(&zeros[..take]);
                 self.slice_crc.update(&zeros[..take]);
                 left -= take as u64;
@@ -307,7 +292,8 @@ impl Par2Creator {
         }
         let base = self.bases[index];
         for e in 0..self.recovery_slices {
-            let factor = gf16::pow(base, e as u32);
+            let exp = u32::try_from(e).expect("recovery slice count fits in u32");
+            let factor = gf16::pow(base, exp);
             if factor == 0 {
                 continue;
             }
@@ -346,9 +332,9 @@ impl Par2Creator {
         seed.extend_from_slice(&self.filename_bytes);
         let file_id = md5::compute(&seed).0;
 
-        let block_size = self.slice_size as u64;
+        let block_size = self.block_size;
         let mut main_body = Vec::new();
-        main_body.extend_from_slice(&block_size.to_le_bytes());
+        main_body.extend_from_slice(&block_size.as_u64().to_le_bytes());
         main_body.extend_from_slice(&1u32.to_le_bytes());
         main_body.extend_from_slice(&file_id);
         let set_id = md5::compute(&main_body).0;
@@ -382,7 +368,8 @@ impl Par2Creator {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
             let mut body = Vec::with_capacity(4 + self.slice_size);
-            body.extend_from_slice(&(e as u32).to_le_bytes());
+            let exp = u32::try_from(e).expect("recovery slice count fits in u32");
+            body.extend_from_slice(&exp.to_le_bytes());
             body.extend_from_slice(&row_bytes);
             packets.push(packet(&set_id, &ptype(b"RecvSlic"), &body));
         }
@@ -398,7 +385,11 @@ impl Par2Creator {
     }
 }
 
-pub fn create_single_file(filename: &[u8], data: &[u8], slice_size: u64) -> Result<CreatedSet> {
+pub fn create_single_file(
+    filename: &[u8],
+    data: &[u8],
+    slice_size: BlockSize,
+) -> Result<CreatedSet> {
     let mut creator = Par2Creator::new(filename, data.len() as u64, slice_size)?;
     creator.push(data)?;
     creator.finish()
@@ -423,15 +414,13 @@ pub fn create_single_file(filename: &[u8], data: &[u8], slice_size: u64) -> Resu
 /// [`MAX_RECOVERY_SCRATCH_BYTES`], or on a singular matrix (which honest
 /// sets never produce).
 pub fn recover_slices(
-    block_size: usize,
+    block_size: BlockSize,
     data_count: usize,
     present: &[(u32, Vec<u8>)],
     recovery: &[(u16, Vec<u8>)],
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    if block_size == 0 || !block_size.is_multiple_of(2) {
-        return Err(malformed("recovery needs a non-zero even block size"));
-    }
-    if data_count == 0 || data_count > MAX_DATA_SLICES as usize {
+    let block_size = block_size.as_usize();
+    if data_count == 0 || (data_count as u64) > MAX_DATA_SLICES {
         return Err(malformed("recovery needs a sane data slice count"));
     }
     let mut is_present = vec![false; data_count];
@@ -515,7 +504,12 @@ pub fn recover_slices(
     Ok(missing
         .into_iter()
         .zip(out)
-        .map(|(i, w)| (i as u32, words_to_bytes(&w)))
+        .map(|(i, w)| {
+            (
+                u32::try_from(i).expect("data slice index fits in u32"),
+                words_to_bytes(&w),
+            )
+        })
         .collect())
 }
 

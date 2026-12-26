@@ -107,8 +107,9 @@ pub async fn run(
 ) -> Option<JobOutcome> {
     let running = TABLE.with(|t| t.run(now, job));
     if !(post && abandon_this_one()) {
-        let clock = || UnixMs(worker::Date::now().as_millis() as i64);
-        let beat = || worker::Delay::from(Duration::from_millis(JOB_BEAT_MS as u64));
+        let clock = || crate::unix_ms_from_u64(worker::Date::now().as_millis());
+        let beat_ms = u64::try_from(JOB_BEAT_MS).unwrap_or(0);
+        let beat = || worker::Delay::from(Duration::from_millis(beat_ms));
         return match running.marked(now, clock, beat).await {
             Ran::Done(outcome) => Some(outcome),
             Ran::Dropped { unmarked_ms } => {

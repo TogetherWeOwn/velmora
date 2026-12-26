@@ -268,8 +268,8 @@ fn generated_nzb_sizes_distinguish_encoded_articles_from_decoded_payloads() {
         assert_ne!(single.raw.len(), single.payload.len());
         let document = velmora::nzb::parse(text.as_bytes()).unwrap();
         let segment = &document.files[0].segments[0];
-        assert_eq!(segment.encoded_bytes, single.raw.len() as i64);
-        assert_ne!(segment.encoded_bytes, single.payload.len() as i64);
+        assert_eq!(segment.encoded_bytes, single.encoded_bytes());
+        assert_ne!(segment.encoded_bytes.get(), single.payload.len() as u64);
         assert!(validate_nzb_against_corpus(&text).is_empty());
 
         let decoded_size = text.replace(
@@ -647,7 +647,7 @@ fn assert_xml_sensitive_ids_round_trip(render: fn(&[&Article], &str) -> String) 
     for file in &document.files {
         assert_eq!(file.subject, articles[0].subject);
         for segment in &file.segments {
-            assert_eq!(segment.encoded_bytes, articles[0].raw.len() as i64);
+            assert_eq!(segment.encoded_bytes, articles[0].encoded_bytes());
         }
     }
 }
@@ -745,7 +745,10 @@ async fn generated_nzb_parses_fetches_and_decodes_via_production_pipeline() {
             .iter()
             .find(|f| f.message_id == segment.message_id)
             .unwrap_or_else(|| panic!("no fetched article for {}", segment.message_id));
-        assert_eq!(article.article.len() as i64, segment.encoded_bytes);
+        assert_eq!(
+            velmora::nzb::EncodedBytes::of_article(&article.article),
+            segment.encoded_bytes
+        );
         let body = article_body(&article.article);
         let begin: usize = framing_param(body, "=ypart", "begin")
             .expect("multipart begin")

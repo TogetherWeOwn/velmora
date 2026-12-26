@@ -25,6 +25,7 @@ fn observe_exit(process: &mut Process) {
 fn assert_eventually_reaped(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: asks only about our direct child without reaping or signalling.
         let result = unsafe {
@@ -279,20 +280,18 @@ fn signals_only_while_leader_is_reserved_never_after_reap() {
     let targets = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&targets);
     process.signal_spy = Some(Box::new(move |target| {
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: WNOWAIT observes our zombie, never consumes its reservation.
-        assert_eq!(
-            unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            },
-            0,
-            "signal attempted after reap"
-        );
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "signal attempted after reap");
         // SAFETY: successful waitid initialized info.
         assert_eq!(unsafe { info.si_pid() }, pid as libc::pid_t);
         captured.borrow_mut().push(target);

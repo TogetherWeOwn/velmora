@@ -70,7 +70,8 @@ pub fn to_s3_request(mut req: Request) -> Result<Incoming, IngressError> {
 /// own task; a BYOB read fills up to this much at once. It is one plain
 /// chunk, inside the item allowance of a streamed upload's charge
 /// (`ingress::STREAM_ITEM_ALLOWANCE`).
-const BODY_READ: u32 = velmora::media::PLAIN_CHUNK_SIZE as u32;
+const BODY_READ: u32 = 64 * 1024;
+const _: () = assert!(velmora::media::PLAIN_CHUNK_SIZE == 64 * 1024);
 const BODY_PROBE: u32 = 4096;
 
 fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, Option<u64>) {
@@ -102,7 +103,7 @@ fn body_lengths(method: &Method, headers: &[(String, String)]) -> (Option<u64>, 
 fn body_read_cap(declared_len: Option<u64>) -> u32 {
     match declared_len {
         // Even an empty body needs a non-empty view to read its end.
-        Some(n) => n.clamp(1, u64::from(BODY_READ)) as u32,
+        Some(n) => u32::try_from(n.clamp(1, u64::from(BODY_READ))).unwrap_or(BODY_READ),
         // An undeclared body can be an uncharged CopyObject body probe.
         None => BODY_PROBE,
     }

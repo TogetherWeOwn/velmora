@@ -179,13 +179,13 @@ fn decode(value: &str) -> Result<Vec<u8>> {
         if b == b'%' {
             let a = iter
                 .next()
-                .and_then(|c| (c as char).to_digit(16))
+                .and_then(crate::hex_nibble)
                 .ok_or(ErrorCode::InvalidRequest)?;
             let b = iter
                 .next()
-                .and_then(|c| (c as char).to_digit(16))
+                .and_then(crate::hex_nibble)
                 .ok_or(ErrorCode::InvalidRequest)?;
-            out.push((a * 16 + b) as u8);
+            out.push((a << 4) | b);
         } else {
             out.push(b);
         } // '+' is a literal plus, never form-url-encoded space.

@@ -70,7 +70,7 @@ impl UploadSha256 {
             Backend::Worker(hash) => {
                 let digest = hash.digest().map_err(|_| ErrorCode::InternalError)?;
                 let mut out = [0; 32];
-                if digest.length() != out.len() as u32 {
+                if usize::try_from(digest.length()) != Ok(out.len()) {
                     return Err(ErrorCode::InternalError);
                 }
                 digest.copy_to(&mut out);
