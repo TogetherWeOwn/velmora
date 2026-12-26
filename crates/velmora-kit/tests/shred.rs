@@ -315,3 +315,135 @@ fn refuses_a_tombstone_in_the_window_for_a_different_key() {
     );
     assert!(matches!(f.plan(), Err(Error::Coverage)));
 }
+
+fn held_tombstone(id: &str, key: &str, generation: &str, void: bool) -> recovery::HeldTombstone {
+    recovery::HeldTombstone {
+        v: 2,
+        id: id.into(),
+        bucket_id: "b_fixture".into(),
+        key: key.into(),
+        deleted_at: 4,
+        generation: generation.into(),
+        void,
+    }
+}
+
+#[test]
+fn noncurrent_held_tombstone_behind_current_v1_allows_shred_plan() {
+    let keep_held = "g_00000000000060000000000000000";
+    let keep_void = "g_00000000000070000000000000000";
+    for void in [false, true] {
+        let mut f = Fixture::new();
+        let source_del = format!("m/del/{SOURCE_DELETE}");
+        let current = f
+            .versions
+            .iter_mut()
+            .find(|v| v.name == source_del)
+            .unwrap();
+        current.version_id = Some("current".into());
+        f.add(
+            source_del,
+            Some("held"),
+            false,
+            &held_tombstone(SOURCE_DELETE, "source", SOURCE, void),
+        );
+        f.add(
+            format!("m/del/{keep_held}"),
+            None,
+            true,
+            &held_tombstone(keep_held, "keep", KEEP, false),
+        );
+        f.add(
+            format!("m/del/{keep_void}"),
+            None,
+            true,
+            &held_tombstone(keep_void, "keep", KEEP, true),
+        );
+        let plan = f.plan().unwrap();
+        assert_eq!(plan.wraps, 3);
+        assert_eq!(plan.heads, [0, 1, 3]);
+        assert_eq!(plan.segments, [2]);
+    }
+}
+
+#[test]
+fn held_or_void_tombstone_never_authorizes_erasure_and_malformed_fails_closed() {
+    for void in [false, true] {
+        let mut f = Fixture::new();
+        f.remove(&[4]);
+        f.add(
+            format!("m/del/{SOURCE_DELETE}"),
+            None,
+            true,
+            &held_tombstone(SOURCE_DELETE, "source", SOURCE, void),
+        );
+        assert!(matches!(f.plan(), Err(Error::Coverage)));
+
+        let mut f = Fixture::new();
+        f.remove(&[4]);
+        f.add(
+            format!("m/del/{SOURCE_DELETE}"),
+            Some("old"),
+            false,
+            &recovery::Tombstone {
+                v: 1,
+                id: SOURCE_DELETE.into(),
+                bucket_id: "b_fixture".into(),
+                key: "source".into(),
+                deleted_at: 4,
+            },
+        );
+        f.add(
+            format!("m/del/{SOURCE_DELETE}"),
+            Some("current"),
+            true,
+            &held_tombstone(SOURCE_DELETE, "source", SOURCE, void),
+        );
+        assert!(matches!(f.plan(), Err(Error::Coverage)));
+    }
+
+    let bad = [
+        serde_json::json!({
+            "v": 3, "id": SOURCE_DELETE, "bucket_id": "b_fixture",
+            "key": "source", "deleted_at": 4, "generation": SOURCE, "void": false,
+        }),
+        serde_json::json!({
+            "v": 2, "id": SOURCE_DELETE, "bucket_id": "b_fixture",
+            "key": "source", "deleted_at": 4, "generation": SOURCE,
+        }),
+        serde_json::json!({
+            "v": 2, "id": SOURCE_DELETE, "bucket_id": "b_fixture",
+            "key": "source", "deleted_at": 4, "generation": "bad-gen", "void": false,
+        }),
+        serde_json::json!({
+            "v": 2, "id": SOURCE, "bucket_id": "b_fixture",
+            "key": "source", "deleted_at": 4, "generation": SOURCE, "void": true,
+        }),
+    ];
+    for current_case in [true, false] {
+        for case in &bad {
+            let mut f = Fixture::new();
+            let source_del = format!("m/del/{SOURCE_DELETE}");
+            if current_case {
+                f.remove(&[4]);
+                f.add(source_del, None, true, case);
+            } else {
+                f.versions[4].version_id = Some("current".into());
+                f.add(source_del, Some("bad"), false, case);
+            }
+            assert!(matches!(f.plan(), Err(Error::Record)), "{case}");
+        }
+    }
+
+    let mut f = Fixture::new();
+    let source_del = format!("m/del/{SOURCE_DELETE}");
+    f.versions[4].version_id = Some("current".into());
+    f.add(
+        source_del,
+        Some("held"),
+        false,
+        &held_tombstone(SOURCE_DELETE, "source", SOURCE, false),
+    );
+    f.bytes.last_mut().unwrap()[0] ^= 1;
+    assert!(matches!(f.plan(), Err(Error::Authentication)));
+}
