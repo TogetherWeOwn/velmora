@@ -518,7 +518,7 @@ async fn a_backbone_this_job_did_not_ask_is_asked_before_the_release() {
 
 #[tokio::test]
 async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
-    let rig = rig_on().await;
+    let mut rig = rig_on().await;
     let (s, plan) = rig.on_two(8).await;
     let n = plan.len();
     rig.first_backbone_verified(&s).await;
@@ -551,6 +551,7 @@ async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
     for permit in held {
         catalog.release_permit(&permit).await.unwrap();
     }
+    rig.bridge.cfg.providers[0].id = "p2".into();
     rig.bridge.clock.advance_secs(1);
     assert_eq!(
         rig.logged(&s, OutboxStage::Release, 0).await,
@@ -558,6 +559,29 @@ async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
     );
     assert_eq!(rig.calls(), (0, 2 * n, 0));
     assert!(rig.released(&s));
+
+    let extent = catalog.extent(&s.extent);
+    let evidence: Vec<serde_json::Value> =
+        serde_json::from_str(extent.release_evidence.as_deref().unwrap()).unwrap();
+    let mut checks: Vec<_> = evidence
+        .iter()
+        .map(|e| {
+            (
+                e["backbone"].as_str().unwrap(),
+                e["kind"].as_str().unwrap(),
+                e["provider"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    checks.sort_unstable();
+    assert_eq!(
+        checks,
+        [
+            ("bb0", "body", "p0"),
+            ("bb0", "stat", "p2"),
+            ("bb1", "stat", "p1"),
+        ]
+    );
 }
 
 #[tokio::test]
