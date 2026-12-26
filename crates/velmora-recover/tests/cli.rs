@@ -1,22 +1,28 @@
-#![cfg(feature = "recovery-cli")]
-
+#[cfg(feature = "recovery-cli")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "recovery-cli")]
 use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+#[cfg(feature = "recovery-cli")]
 use velmora::rng::{FillRandom, SystemRng};
+#[cfg(feature = "recovery-cli")]
 use velmora_bridge::{
     crypto,
     ports::Kek,
     types::{BucketId, ExtentId, KekBytes},
 };
+#[cfg(feature = "recovery-cli")]
 use velmora_kit as kit;
+#[cfg(feature = "recovery-cli")]
 use velmora_recover::catalogue::hex;
 
+#[cfg(feature = "recovery-cli")]
 struct TestKey(KekBytes);
+#[cfg(feature = "recovery-cli")]
 impl Kek for TestKey {
     fn active(&self) -> (u32, &KekBytes) {
         (1, &self.0)
@@ -26,13 +32,16 @@ impl Kek for TestKey {
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 struct Fixture(PathBuf);
+#[cfg(feature = "recovery-cli")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 impl Fixture {
     fn new() -> Self {
         let mut suffix = [0; 16];
@@ -124,8 +133,10 @@ impl Fixture {
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 const DECRYPT: &[&str] = &["decrypt", "--from-dir", "downloads", "--out", "output"];
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn standalone_cli_reads_sealed_kit_and_recovers_ciphertext_offline() {
     let kit = Fixture::new();
@@ -145,6 +156,7 @@ fn standalone_cli_reads_sealed_kit_and_recovers_ciphertext_offline() {
         .contains("\"md5_status\":\"verified\""));
 }
 
+#[cfg(feature = "recovery-cli")]
 fn assert_closed(kit: &Path, result: Output) {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
@@ -153,6 +165,7 @@ fn assert_closed(kit: &Path, result: Output) {
     assert!(!kit.join("output").exists());
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn wrong_kek_fails_before_creating_output() {
     let kit = Fixture::new();
@@ -160,6 +173,7 @@ fn wrong_kek_fails_before_creating_output() {
     assert_closed(&kit.0, kit.run("wrong", DECRYPT));
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn changed_and_truncated_authenticated_index_frames_create_no_output() {
     let kit = Fixture::new();
@@ -173,6 +187,7 @@ fn changed_and_truncated_authenticated_index_frames_create_no_output() {
     assert_closed(&kit.0, kit.run("key", DECRYPT));
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn single_restore_does_not_require_packs_but_full_verification_does() {
     let kit = Fixture::new();
@@ -202,20 +217,65 @@ fn single_restore_does_not_require_packs_but_full_verification_does() {
 
 #[test]
 fn verify_kit_accepts_the_builder_detached_checksum() {
-    let kit = Fixture::new();
-    kit.fixture();
-    let checksum = kit.0.join("manifest.json.sha256");
-    let digest = fs::read_to_string(&checksum).unwrap();
-    fs::write(checksum, format!("{digest}  manifest.json\n")).unwrap();
+    #[cfg(not(feature = "recovery-cli"))]
+    {
+        let run = std::process::Command::new(env!("CARGO"))
+            .args(["test", "--locked", "--offline", "--features=recovery-cli"])
+            .args([
+                "--test=cli",
+                "--",
+                "--exact",
+                "verify_kit_accepts_the_builder_detached_checksum",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
 
-    let verify = kit.run("key", &["verify-kit"]);
-    assert!(
-        verify.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verify.stderr)
-    );
+    #[cfg(feature = "recovery-cli")]
+    {
+        let kit = Fixture::new();
+        kit.fixture();
+        let manifest = kit.0.join("manifest.json");
+        let checksum = kit.0.join("manifest.json.sha256");
+        let verify_with_checksum = |bytes: &[u8]| {
+            let digest = hex(&Sha256::digest(bytes));
+            fs::write(&checksum, format!("{digest}  manifest.json\n")).unwrap();
+            let verify = kit.run("key", &["verify-kit"]);
+            assert!(
+                verify.status.success(),
+                "{}",
+                String::from_utf8_lossy(&verify.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&verify.stdout).unwrap(),
+                serde_json::json!({"verified": true})
+            );
+        };
+
+        let mut bytes = fs::read(&manifest).unwrap();
+        verify_with_checksum(&bytes);
+
+        bytes.push(b'\n');
+        fs::write(&manifest, &bytes).unwrap();
+        let stale = kit.run("key", &["verify-kit"]);
+        assert!(!stale.status.success(), "accepted a stale builder checksum");
+        assert!(stale.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&stale.stderr),
+            "recovery failed: kit manifest SHA-256 mismatch\n"
+        );
+
+        verify_with_checksum(&bytes);
+    }
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn verify_kit_accepts_binary_mode_and_legacy_bare_checksums() {
     let kit = Fixture::new();
@@ -238,6 +298,7 @@ fn verify_kit_accepts_binary_mode_and_legacy_bare_checksums() {
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn verify_kit_rejects_malformed_detached_checksums() {
     let kit = Fixture::new();
@@ -281,6 +342,7 @@ fn verify_kit_rejects_malformed_detached_checksums() {
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn verify_kit_rejects_an_undeclared_record_pack() {
     let kit = Fixture::new();
@@ -297,6 +359,7 @@ fn verify_kit_rejects_an_undeclared_record_pack() {
     assert!(kit.run("key", DECRYPT).status.success());
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn decrypt_continues_after_a_whole_object_md5_mismatch() {
     let fixture = Fixture::new();
@@ -329,6 +392,7 @@ fn decrypt_continues_after_a_whole_object_md5_mismatch() {
         .contains("\"failed\":1,\"recovered\":1"));
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn keyring_recovers_an_older_bucket_from_a_newer_index() {
     use velmora_bridge::config::KekRing;
@@ -369,6 +433,7 @@ fn keyring_recovers_an_older_bucket_from_a_newer_index() {
     );
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn selecting_active_version_one_keeps_a_version_two_bucket_key_available() {
     let fixture = Fixture::new();
@@ -416,6 +481,7 @@ fn selecting_active_version_one_keeps_a_version_two_bucket_key_available() {
     );
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn unmapped_conflict_and_unposted_object_do_not_abort_later_objects() {
     let fixture = Fixture::new();
@@ -473,6 +539,7 @@ fn unmapped_conflict_and_unposted_object_do_not_abort_later_objects() {
     assert!(stdout.contains("\"failed\":2,\"recovered\":1"));
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn same_size_overwrite_recovers_current_bytes_despite_stale_source_md5() {
     let fixture = Fixture::new();
@@ -505,9 +572,12 @@ fn same_size_overwrite_recovers_current_bytes_despite_stale_source_md5() {
     );
 }
 
+#[cfg(feature = "recovery-cli")]
 const COMPOSITE_CHECKSUM: &str = r#"{"algorithm":"SHA256","type":"COMPOSITE","value":"unused-2"}"#;
+#[cfg(feature = "recovery-cli")]
 const CHECKSUM_WARNING: &str = "stored checksum is not a valid FULL_OBJECT checksum";
 
+#[cfg(feature = "recovery-cli")]
 fn with_fixture_index(edit: impl FnOnce(&mut Vec<kit::Entry>)) -> Fixture {
     let fixture = Fixture::new();
     let index = fixture.fixture();
@@ -520,6 +590,7 @@ fn with_fixture_index(edit: impl FnOnce(&mut Vec<kit::Entry>)) -> Fixture {
     fixture
 }
 
+#[cfg(feature = "recovery-cli")]
 fn fixture_object(entries: &mut [kit::Entry]) -> &mut kit::Object {
     entries
         .iter_mut()
@@ -530,6 +601,7 @@ fn fixture_object(entries: &mut [kit::Entry]) -> &mut kit::Object {
         .unwrap()
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn unrelated_composite_checksum_does_not_block_targeted_restore() {
     let fixture = with_fixture_index(|entries| {
@@ -568,6 +640,7 @@ fn unrelated_composite_checksum_does_not_block_targeted_restore() {
     );
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn selected_composite_checksum_restores_using_authenticated_extent_hashes() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -611,6 +684,7 @@ fn selected_composite_checksum_restores_using_authenticated_extent_hashes() {
     }
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn authenticated_full_object_checksum_mismatch_blocks_only_its_object() {
     let fixture = with_fixture_index(|entries| {
@@ -632,6 +706,7 @@ fn authenticated_full_object_checksum_mismatch_blocks_only_its_object() {
     );
 }
 
+#[cfg(feature = "recovery-cli")]
 #[test]
 fn malformed_keyring_assignment_is_not_silently_ignored() {
     let fixture = Fixture::new();
