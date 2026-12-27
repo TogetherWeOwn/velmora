@@ -284,6 +284,38 @@ test("renames, additions, test=false, required-features, collisions, and empty s
   assert.throws(() => plan(missingPkg, "bridge-native", 2), /unknown package velmora-s3-proto/);
 });
 
+test("shards honor required features of active dependencies by their Cargo names", () => {
+  const metadata = makeWorkspace([
+    { name: "velmora", features: { "native-tls": [], other: [] }, targets: [] },
+    { name: "velmora-s3-proto", features: { default: ["extra"], extra: [] }, targets: [] },
+    {
+      name: "velmora-bridge",
+      features: { "testkit-pg": [], "pg-test-record": [] },
+      dependencies: [
+        { name: "velmora", path: "../velmora", kind: "dev", features: ["native-tls"] },
+        { name: "velmora-s3-proto", path: "../velmora-s3-proto", rename: "kit", optional: true },
+      ],
+      targets: [
+        { name: "velmora_bridge", kind: ["lib"] },
+        { name: "sql_idem", kind: ["test"], req: ["velmora/native-tls"] },
+        { name: "disabled", kind: ["test"], req: ["velmora/other"] },
+        { name: "optional", kind: ["test"], req: ["kit/extra"] },
+      ],
+    },
+  ]);
+  const job = "bridge-postgres";
+  const list = flags(metadata, job, 1, 1);
+  assert.deepEqual(list, ["-p", "velmora-bridge", "--lib", "--test", "sql_idem"]);
+  assert.ok(simulateCargoTargets(metadata, job, [list]).includes("velmora-bridge::test::sql_idem"));
+
+  const bridge = metadata.packages[2];
+  assert.deepEqual(plan(metadata, "bridge-native", 1)[0].files, ["sql_idem"]);
+  bridge.features["testkit-pg"].push("dep:kit");
+  assert.deepEqual(plan(metadata, job, 1)[0].files, ["optional", "sql_idem"]);
+  bridge.targets[1]["required-features"] = ["external/unknown"];
+  assert.throws(() => plan(metadata, job, 1), /external\/unknown/);
+});
+
 test("feature resolution handles target-gated workspace deps and implicit optional dep features", () => {
   const mk = (depTarget, features, optDeps) =>
     makeWorkspace([
@@ -452,6 +484,29 @@ test("PostgreSQL SQL collection and merge handle retries without hiding failures
 
     writeFileSync(join(uploaded, "stray.jsonl"), '{"sql":"X"}\n');
     assert.throws(() => mergeSql(uploaded, merged, 3), /unexpected SQL recording file stray\.jsonl/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("merge-sql replaces stale shard files and preserves unrelated output", () => {
+  const dir = mkdtempSync(join(tmpdir(), "velmora-shards-"));
+  try {
+    const input = join(dir, "input");
+    const output = join(dir, "output");
+    mkdirSync(input);
+    mkdirSync(output);
+    writeFileSync(join(input, "shard-1-attempt-1.jsonl"), '{"sql":"SELECT 1"}\n');
+    writeFileSync(join(output, "report.txt"), "keep");
+    writeFileSync(join(output, "shard-2.jsonl"), "stale");
+    mergeSql(input, output, 1);
+    assert.deepEqual(readdirSync(output).sort(), ["report.txt", "shard-1.jsonl"]);
+    assert.equal(readFileSync(join(output, "report.txt"), "utf8"), "keep");
+
+    writeFileSync(join(output, "other.jsonl"), "keep");
+    assert.throws(() => mergeSql(input, output, 1), /other\.jsonl/);
+    assert.equal(readFileSync(join(output, "other.jsonl"), "utf8"), "keep");
+    assert.equal(readFileSync(join(output, "shard-1.jsonl"), "utf8"), '{"sql":"SELECT 1"}\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

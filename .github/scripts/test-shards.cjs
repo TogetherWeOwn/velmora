@@ -101,6 +101,7 @@ function resolveFeatures(metadata, selected, featureSpecs) {
   const byName = new Map(metadata.packages.map((p) => [p.name, p]));
   const roots = new Set(selected.map((p) => p.name));
   const active = new Set();
+  const activeDeps = new Set();
   const enabled = new Map(metadata.packages.map((p) => [p.name, new Set()]));
   let changed = false;
 
@@ -122,6 +123,12 @@ function resolveFeatures(metadata, selected, featureSpecs) {
       enable(pkgName, "default");
     }
     for (const f of depFeatures) enable(pkgName, f);
+  };
+  const activateDep = (dep) => {
+    if (activeDeps.has(dep)) return;
+    activeDeps.add(dep);
+    changed = true;
+    activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
   };
 
   for (const pkg of selected) activate(pkg.name, true, []);
@@ -155,12 +162,12 @@ function resolveFeatures(metadata, selected, featureSpecs) {
         (pkg.dependencies ?? []).filter((d) => d.optional).map((d) => d.rename ?? d.name),
       );
       for (const dep of wsDeps) {
-        if (!dep.optional) activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
+        if (!dep.optional) activateDep(dep);
       }
       for (const feat of [...enabled.get(pkgName)]) {
         for (const dep of wsDeps) {
           if (dep.optional && (dep.rename ?? dep.name) === feat) {
-            activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
+            activateDep(dep);
           }
         }
         for (const item of pkg.features?.[feat] ?? []) {
@@ -168,7 +175,7 @@ function resolveFeatures(metadata, selected, featureSpecs) {
             const key = item.slice(4);
             for (const dep of wsDeps) {
               if (dep.optional && (dep.rename ?? dep.name) === key) {
-                activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
+                activateDep(dep);
               }
             }
           } else if (item.includes("/")) {
@@ -180,13 +187,29 @@ function resolveFeatures(metadata, selected, featureSpecs) {
             }
             for (const dep of wsDeps) {
               if ((dep.rename ?? dep.name) !== key) continue;
-              if (!weak) activate(dep.name, dep.uses_default_features !== false, dep.features ?? []);
-              if (!weak || active.has(dep.name)) enable(dep.name, depFeat);
+              if (!weak) activateDep(dep);
+              if (activeDeps.has(dep)) enable(dep.name, depFeat);
             }
           } else {
             enable(pkgName, item);
           }
         }
+      }
+    }
+  }
+
+  // Cargo checks dep/feature against the active dependency's unified features.
+  for (const pkg of selected) {
+    const required = new Set((pkg.targets ?? []).flatMap((t) => t["required-features"] ?? []));
+    for (const spec of required) {
+      if (!spec.includes("/")) continue;
+      const [key, feature] = spec.split("/");
+      const deps = (pkg.dependencies ?? []).filter((d) => (d.rename ?? d.name) === key);
+      if (!deps.length || deps.some((d) => !d.path || !byName.has(d.name) || d.kind === "build")) {
+        throw new Error(`${pkg.name}: unsupported required feature ${spec}`);
+      }
+      if (deps.some((d) => activeDeps.has(d) && enabled.get(d.name).has(feature))) {
+        enabled.get(pkg.name).add(spec);
       }
     }
   }
@@ -415,8 +438,12 @@ function mergeSql(inputDir, outputDir, totalShards) {
     throw new Error(`incomplete PostgreSQL SQL recordings: ${problems.join("; ")}`);
   }
 
-  rmSync(outputDir, { recursive: true, force: true });
   mkdirSync(outputDir, { recursive: true });
+  // The catalogue checker reads every JSONL file in this directory.
+  const recordings = readdirSync(outputDir).filter((name) => name.endsWith(".jsonl"));
+  const stray = recordings.find((name) => !/^shard-[1-9]\d*\.jsonl$/.test(name));
+  if (stray) throw new Error(`unexpected SQL recording file ${stray} in ${outputDir}`);
+  for (const name of recordings) rmSync(join(outputDir, name));
   for (const [shard, entry] of selected) {
     writeFileSync(join(outputDir, `shard-${shard}.jsonl`), entry.content, "utf8");
   }
