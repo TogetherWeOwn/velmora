@@ -602,6 +602,10 @@ impl Output<'_, '_> {
     pub fn path(&self) -> &Path {
         &self.dest
     }
+    /// The finished file was in the output directory before this run.
+    pub fn already_restored(&self) -> bool {
+        self.done.is_some()
+    }
 
     pub fn verified(&mut self, ordinal: usize) -> io::Result<bool> {
         let extent = self
