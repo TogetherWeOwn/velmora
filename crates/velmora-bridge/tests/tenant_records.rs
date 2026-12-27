@@ -82,14 +82,13 @@ async fn replay(rig: &Rig, records: u32) -> StateReplay {
         out.steps += 1;
         let before = rig.bridge.safety.inner.gets();
         let r = rig
-            .bridge
-            .replay_step_within(
+            .in_replay(rig.bridge.replay_step_within(
                 cursor,
                 ReplayLimits {
                     records,
                     extents: 100,
                 },
-            )
+            ))
             .await
             .unwrap();
         out.most_reads = out.most_reads.max(rig.bridge.safety.inner.gets() - before);
@@ -723,8 +722,10 @@ async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
     };
     let before = rig.bridge.safety.inner.gets();
     let first = rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), limits)
+        .in_replay(
+            rig.bridge
+                .replay_step_within(ReplayCursor::start(UnixMs(0)), limits),
+        )
         .await
         .unwrap();
     assert_eq!((first.disables, first.tenants), (49, 1));
@@ -733,7 +734,10 @@ async fn a_phase_boundary_does_not_raise_the_names_of_one_call() {
     assert_eq!(next.phase, ReplayPhase::Tenants);
 
     let before = rig.bridge.safety.inner.gets();
-    let second = rig.bridge.replay_step_within(next, limits).await.unwrap();
+    let second = rig
+        .in_replay(rig.bridge.replay_step_within(next, limits))
+        .await
+        .unwrap();
     assert_eq!((second.disables, second.tenants), (0, 48));
     assert_eq!(rig.bridge.safety.inner.gets() - before, 48);
     let objects = second.next.unwrap();
@@ -993,9 +997,10 @@ async fn a_row_another_call_writes_meanwhile_is_not_counted_as_replayed() {
         records: 50,
         extents: 100,
     };
-    let mut step = pin!(rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), limits));
+    let mut step = pin!(rig.in_replay(
+        rig.bridge
+            .replay_step_within(ReplayCursor::start(UnixMs(0)), limits)
+    ));
     tokio::time::timeout(
         Duration::from_secs(5),
         std::future::poll_fn(|cx| {

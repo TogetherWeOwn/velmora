@@ -124,7 +124,10 @@ async fn replay(rig: &Rig, limits: ReplayLimits) -> (ReplayReport, u32) {
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         total.manifests += step.manifests;
         total.published += step.published;
@@ -279,7 +282,7 @@ async fn default_replay_preserves_main_reports_and_catalogue_bytes() {
     let mut cursor = Some(ReplayCursor::start(UnixMs(0)));
     let mut reports = Vec::new();
     while let Some(at) = cursor {
-        let report = rig.bridge.replay_step(at).await.unwrap();
+        let report = rig.in_replay(rig.bridge.replay_step(at)).await.unwrap();
         cursor = report.next.clone();
         reports.push(report);
         assert!(reports.len() <= 10, "default restore did not finish");
@@ -879,7 +882,10 @@ async fn replay_into(rig: &Rig, limits: ReplayLimits, at: u32) -> ReplayCursor {
         if cursor.extent >= at {
             return cursor;
         }
-        let step = rig.bridge.replay_step_within(cursor, limits).await.unwrap();
+        let step = rig
+            .in_replay(rig.bridge.replay_step_within(cursor, limits))
+            .await
+            .unwrap();
         cursor = step.next.expect("the replay goes on");
     }
     panic!("the replay does not come to extent {at}");
@@ -892,7 +898,10 @@ async fn replay_from(rig: &Rig, limits: ReplayLimits, cursor: ReplayCursor) -> V
     while let Some(at) = next {
         calls += 1;
         assert!(calls < 1000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         next = step.next.take();
         unreadable.extend(step.unreadable);
     }
@@ -964,7 +973,10 @@ async fn a_record_under_two_names_is_replayed_from_the_one_that_reads() {
         let mut cursor = cursor;
         let mut unreadable = Vec::new();
         while cursor.name == name {
-            let step = rig.bridge.replay_step_within(cursor, limits).await.unwrap();
+            let step = rig
+                .in_replay(rig.bridge.replay_step_within(cursor, limits))
+                .await
+                .unwrap();
             unreadable.extend(step.unreadable);
             cursor = step.next.expect("the replay goes on");
         }
@@ -1053,7 +1065,10 @@ async fn a_count_is_not_carried_to_the_other_name_of_a_record() {
                     .inner
                     .corrupt(&name, |b| b.truncate(b.len() / 2)));
             }
-            let step = rig.bridge.replay_step_within(cursor, limits).await.unwrap();
+            let step = rig
+                .in_replay(rig.bridge.replay_step_within(cursor, limits))
+                .await
+                .unwrap();
             assert_eq!(step.unreadable.contains(&name), !removed, "{case}");
             let cursor = step.next.expect("the replay goes on");
             assert_eq!(cursor.name, twin, "{case}: {cursor:?}");
@@ -1084,7 +1099,10 @@ async fn a_cursor_without_a_name_goes_on_in_a_record_in_one_part() {
         assert!(!wire.contains("name"), "{wire}");
         let cursor: ReplayCursor = serde_json::from_str(&wire).unwrap();
         let rows = rig.count("extents");
-        let step = rig.bridge.replay_step_within(cursor, limits).await.unwrap();
+        let step = rig
+            .in_replay(rig.bridge.replay_step_within(cursor, limits))
+            .await
+            .unwrap();
         assert_eq!(rig.count("extents"), rows + 10);
         let cursor = step.next.expect("the replay goes on");
         assert_eq!((cursor.extent, &cursor.name), (40, &name), "{cursor:?}");
@@ -1118,7 +1136,10 @@ async fn a_count_in_a_record_that_is_gone_is_not_used_in_the_next() {
         let cursor = replay_into(&rig, limits, 30).await;
         assert_eq!(cursor.name, gone);
         assert!(rig.bridge.safety.inner.lose(&gone));
-        let step = rig.bridge.replay_step_within(cursor, limits).await.unwrap();
+        let step = rig
+            .in_replay(rig.bridge.replay_step_within(cursor, limits))
+            .await
+            .unwrap();
         assert_eq!(step.unpublishable, Vec::<String>::new(), "{step:?}");
         let cursor = step.next.expect("the replay goes on");
         assert_eq!((cursor.extent, cursor.name.as_str()), (0, ""), "{cursor:?}");
@@ -1157,7 +1178,10 @@ async fn a_call_stops_at_the_segments_it_may_read() {
     let mut next = Some(ReplayCursor::start(UnixMs(0)));
     while let Some(at) = next {
         assert!(stops.len() < 20, "{stops:?}");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         assert_eq!(step.unreadable, Vec::<String>::new());
         next = step.next.take();
         if let Some(cursor) = next.as_ref().filter(|c| !c.name.is_empty()) {
@@ -1203,7 +1227,10 @@ async fn a_record_that_does_not_fit_in_a_call_is_left_to_the_next() {
         calls += 1;
         assert!(calls < 20);
         let before = rig.bridge.safety.inner.gets_under("m/seg/");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         assert_eq!(step.unreadable, Vec::<String>::new());
         most = most.max(rig.bridge.safety.inner.gets_under("m/seg/") - before);
         next = step.next.take();
