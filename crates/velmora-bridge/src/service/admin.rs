@@ -1109,14 +1109,16 @@ struct CreateKeyBody {
     /// `crate::entry`). Kept as raw JSON so that an explicit `null` or a
     /// non-string is a `400`, not an S3 key.
     #[serde(default, deserialize_with = "present")]
-    kind: Option<serde_json::Value>,
+    kind: Option<KindField>,
 }
+
+type KindField = serde_json::Value;
 
 /// `Some` for a field that is present, `null` included (`Option`'s own
 /// deserializer reads `null` as absent).
 fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
+) -> Result<Option<KindField>, D::Error> {
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 

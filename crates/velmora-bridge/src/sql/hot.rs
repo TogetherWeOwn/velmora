@@ -194,6 +194,20 @@ pub const EVICT_WINDOW_SCRUB_AFTER_PG: &str = evict_window!(
     "last_read_at ASC NULLS FIRST, id"
 );
 
+macro_rules! after_unread {
+    ($loss:expr, $order:literal) => {
+        evict_window!($loss, " AND (last_read_at IS NOT NULL OR id > ?2)", $order)
+    };
+}
+const UNREAD: &str = after_unread!("0", "last_read_at, id");
+const UNREAD_SCRUB: &str =
+    after_unread!(loss_flag!("value FROM json_each(?3)"), "last_read_at, id");
+const UNREAD_PG: &str = after_unread!("0", "last_read_at ASC NULLS FIRST, id");
+const UNREAD_SCRUB_PG: &str = after_unread!(
+    loss_flag!("jsonb_array_elements_text(CAST(?3 AS jsonb))"),
+    "last_read_at ASC NULLS FIRST, id"
+);
+
 // With the scrub on, an extent eviction keeps for want of a release under
 // the backbones that count now is looked at by the scrub soon (its own
 // deadline, unless it has one): the re-verify writes a safety copy, which
@@ -324,25 +338,34 @@ pub(super) async fn evict_window<S: Sql>(
     take: u32,
     rule: &EvictRule,
 ) -> Result<EvictWindow> {
-    let pg = c.sql.dialect() == crate::ports::Dialect::Postgres;
+    let dialect = c.sql.dialect();
     let mut params = vec![SqlValue::Int(i64::from(window))];
-    if let EvictCursor::After(read, id) = cursor {
-        params.push(SqlValue::Int(*read));
-        params.push(text(id));
-    }
-    if rule.scrub {
+    let (plain, scrub) = match cursor {
+        EvictCursor::After(read, id) => {
+            params.push(SqlValue::Int(*read));
+            params.push(text(id));
+            (
+                dialect.pick(EVICT_WINDOW_AFTER, EVICT_WINDOW_AFTER_PG),
+                dialect.pick(EVICT_WINDOW_SCRUB_AFTER, EVICT_WINDOW_SCRUB_AFTER_PG),
+            )
+        }
+        EvictCursor::AfterUnread(id) => {
+            params.push(text(id));
+            (
+                dialect.pick(UNREAD, UNREAD_PG),
+                dialect.pick(UNREAD_SCRUB, UNREAD_SCRUB_PG),
+            )
+        }
+        EvictCursor::Start | EvictCursor::Sweep(..) | EvictCursor::Promote(_) => (
+            dialect.pick(EVICT_WINDOW, EVICT_WINDOW_PG),
+            dialect.pick(EVICT_WINDOW_SCRUB, EVICT_WINDOW_SCRUB_PG),
+        ),
+    };
+    let sql = if rule.scrub {
         params.push(labels(&rule.counting)?);
-    }
-    let after = matches!(cursor, EvictCursor::After(..));
-    let sql = match (rule.scrub, after, pg) {
-        (false, false, false) => EVICT_WINDOW,
-        (false, true, false) => EVICT_WINDOW_AFTER,
-        (true, false, false) => EVICT_WINDOW_SCRUB,
-        (true, true, false) => EVICT_WINDOW_SCRUB_AFTER,
-        (false, false, true) => EVICT_WINDOW_PG,
-        (false, true, true) => EVICT_WINDOW_AFTER_PG,
-        (true, false, true) => EVICT_WINDOW_SCRUB_PG,
-        (true, true, true) => EVICT_WINDOW_SCRUB_AFTER_PG,
+        scrub
+    } else {
+        plain
     };
     let rows = c.sql.query(sql, &params).await?;
     let full = rows.len() as u64 >= u64::from(window);
@@ -352,7 +375,7 @@ pub(super) async fn evict_window<S: Sql>(
         more: full,
         unproven: Vec::new(),
     };
-    let mut last = None;
+    let mut last = cursor.clone();
     for row in rows {
         let mut r = Cols::new(row);
         let candidate = EvictCandidate {
@@ -367,17 +390,12 @@ pub(super) async fn evict_window<S: Sql>(
         let plan_rev: u32 = r.num()?;
         let state = r.text()?;
         let loss = r.num::<i64>()? != 0;
-        let resume = match read {
-            None => EvictCursor::Start,
-            Some(_) => last.clone().unwrap_or_else(|| cursor.clone()),
+        let resume = last;
+        let id = candidate.extent.as_str().to_owned();
+        last = match read {
+            Some(at) => EvictCursor::After(at, id),
+            None => EvictCursor::AfterUnread(id),
         };
-        last = Some(EvictCursor::After(
-            read.unwrap_or(i64::MIN),
-            match read {
-                Some(_) => candidate.extent.as_str().to_owned(),
-                None => String::new(),
-            },
-        ));
         let may = candidate.pinned || releasable_now(evidence.as_deref(), plan_rev, loss, rule);
         if !may {
             // Only a released extent's fill is promoted: `deleted` names a
@@ -386,7 +404,7 @@ pub(super) async fn evict_window<S: Sql>(
             if !candidate.pinned && !loss {
                 out.unproven.push(crate::types::EvictKept {
                     row: candidate.clone(),
-                    resume: resume.clone(),
+                    resume,
                     promote: state == "released",
                 });
             }
@@ -399,7 +417,7 @@ pub(super) async fn evict_window<S: Sql>(
         }
     }
     if out.more {
-        out.next = last.unwrap_or(EvictCursor::Start);
+        out.next = last;
     }
     Ok(out)
 }
@@ -889,6 +907,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (BEGIN_EVICT_UNPINNED.to_owned(), vec![T, I, I, I]),
         (EVICT_SAFETY_STILL_OK.to_owned(), vec![T, I]),
         (EVICT_SAFETY_STILL_OK_SCRUB_PG.to_owned(), vec![T, I, T]),
+        (UNREAD_PG.to_owned(), vec![I, T]),
+        (UNREAD_SCRUB_PG.to_owned(), vec![I, T, T]),
         (EVICT_WINDOW_PG.to_owned(), vec![I]),
         (EVICT_WINDOW_AFTER_PG.to_owned(), vec![I, I, T]),
         (EVICT_WINDOW_SCRUB_PG.to_owned(), vec![I, T]),
