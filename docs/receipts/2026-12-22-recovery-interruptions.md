@@ -14,7 +14,7 @@ gaps found, #546, #547 and #548, were fixed afterwards.
 cargo test -p velmora-recover --features recovery-cli --test interruption_494
 ```
 
-All 23 tests pass and none is ignored.
+All 24 tests pass and none is ignored.
 
 The tests compare everything a client can see with a written expectation: the
 bytes, content type and metadata of each file, its listed versions, and what an

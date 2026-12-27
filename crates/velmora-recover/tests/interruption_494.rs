@@ -962,6 +962,39 @@ async fn a_file_no_provider_could_be_asked_for_is_not_called_lost() {
     assert_eq!(w.check().await, unasked);
 }
 
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_posted_file_whose_plan_record_does_not_open_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    let safety = &w.rig.bridge.safety.inner;
+    let plans: Vec<String> = safety.keys();
+    let plans = plans.iter().filter(|key| key.contains("m/art/"));
+    let mut torn = 0;
+    for key in plans {
+        let was = safety.stored(key).unwrap();
+        let garbage = b"not a sealed record".to_vec();
+        let meta = BlobMeta {
+            bucket: &was.bucket,
+            extent: &was.extent,
+            cipher_sha256: &sha256(&garbage),
+        };
+        safety.put(key, garbage.clone(), &meta).await.unwrap();
+        torn += 1;
+    }
+    assert_ne!(torn, 0, "there were plans to tear");
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let unknown = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unknown);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_started_during_a_check_ends_it() {
     let mut w = World::empty().await;

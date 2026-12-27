@@ -6,6 +6,7 @@
 use super::*;
 use crate::articles::article_spans;
 use crate::fetch::plan_covers;
+use crate::recovery::read_article_plan;
 use crate::replay::RecordRef;
 use serde::Serialize;
 
@@ -45,11 +46,11 @@ struct CheckReport {
     unchecked_total: Option<u64>,
     whole: u32,
     /// Every configured provider was asked for what is missing, none had it
-    /// intact, and the parity does not cover it. Or there is no article plan:
-    /// it was never posted, and the replay found no other copy.
+    /// intact, and the parity does not cover it. Or neither the catalogue nor
+    /// the records have an article plan, and the replay found no other copy.
     lost: Vec<Unread>,
     /// Not read, and not known to be lost: a provider is off, posts only, is
-    /// busy or failed, or its article plan is not whole.
+    /// busy or failed, or its article plan is not whole or cannot be read.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
 }
@@ -57,7 +58,7 @@ struct CheckReport {
 enum Found {
     Whole,
     Missing,
-    NoPlan,
+    NeverPlanned,
     Unknown,
 }
 
@@ -137,7 +138,7 @@ pub(super) async fn check<
                 report.whole += 1;
                 continue;
             }
-            Found::NoPlan => &mut report.lost,
+            Found::NeverPlanned => &mut report.lost,
             Found::Missing if all_asked => &mut report.lost,
             Found::Missing | Found::Unknown => &mut report.unresolved,
         };
@@ -173,7 +174,13 @@ async fn unread<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     };
     let posted = plan.rows.iter().all(|a| a.state == ArticleState::Posted);
     if plan.rows.is_empty() {
-        Found::NoPlan
+        // A replay restores an extent without its plan when the record does
+        // not open, and its articles may be posted all the same.
+        let record = read_article_plan(&bridge.safety, &bridge.kek, &extent.id).await;
+        match record {
+            Ok(read) if read.record.is_none() && read.unreadable.is_empty() => Found::NeverPlanned,
+            _ => Found::Unknown,
+        }
     } else if posted && plan_covers(&plan.rows, &article_spans(extent.cipher_size)) {
         Found::Missing
     } else {
