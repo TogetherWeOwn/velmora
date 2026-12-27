@@ -28,6 +28,7 @@ from ops_lib import (  # noqa: E402
 )
 
 CI_MSG_RE = re.compile(r"^ci\s+(\d+)\.(\d+)\s+([0-9a-f]{7,40})\b")
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 MAX_PUSH_AGE_DAYS = 7
 MAX_EXTRA_S3_HOSTS = 8
 
@@ -124,9 +125,19 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             )
         )
         if m and args.main_sha:
-            sha = m.group(3)
-            matches = args.main_sha.startswith(sha) or sha.startswith(args.main_sha)
-            checks.append(CheckResult("main_tip_matches_serving", matches, f"serving={sha} main={args.main_sha}"))
+            if not HEX_SHA_RE.fullmatch(args.main_sha):
+                checks.append(
+                    CheckResult(
+                        "main_sha_format",
+                        False,
+                        f"main_sha={args.main_sha!r} must be 7-40 hex chars",
+                    )
+                )
+            else:
+                sha = m.group(3).lower()
+                main_sha = args.main_sha.lower()
+                matches = main_sha.startswith(sha) or sha.startswith(main_sha)
+                checks.append(CheckResult("main_tip_matches_serving", matches, f"serving={sha} main={args.main_sha}"))
         checks.append(
             CheckResult(
                 "push_run_created_at_provided",
@@ -142,6 +153,8 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 now = datetime.fromisoformat(args.now_iso.replace("Z", "+00:00")) if args.now_iso else datetime.now(timezone.utc)
             except ValueError as exc:
                 raise OpsRefusal(f"invalid ISO timestamp: {exc}") from exc
+            if dt.tzinfo is None or now.tzinfo is None:
+                raise OpsRefusal("ISO timestamps must include a timezone offset (e.g. Z or +00:00)")
             age_days = (now - dt).total_seconds() / 86400.0
             checks.append(
                 CheckResult(
@@ -234,7 +247,8 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         after_sha_ok = bool(
             after_m
             and args.main_sha
-            and (args.main_sha.startswith(after_m.group(3)) or after_m.group(3).startswith(args.main_sha))
+            and HEX_SHA_RE.fullmatch(args.main_sha)
+            and (args.main_sha.lower().startswith(after_m.group(3).lower()) or after_m.group(3).lower().startswith(args.main_sha.lower()))
         )
         ok_target = after_vars.get(args.switch_var) == args.target_value
         after_drift = {
@@ -382,9 +396,10 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
                 )
             )
             # A Worker from before the write fence obeys one but cannot lift it, and doesn't report the field.
+            fence_reported = "write_fence" in status
             fence = status.get("write_fence")
-            ctx["fence_down"] = fence is None
-            checks.append(CheckResult("write_fence_down", fence is None, f"write_fence={fence}"))
+            ctx["fence_down"] = fence_reported and fence is None
+            checks.append(CheckResult("write_fence_down", ctx["fence_down"], f"write_fence={fence} reported={fence_reported}"))
         versions = _fetch_all_versions(args)
         checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
         # Versions arrive newest-first; secret triggers inherit the preceding version's commit.
@@ -481,13 +496,19 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
                     else args.sandbox_probe_url
                 )
                 sresp = client.request("GET", sandbox_url)
+                status_ok = sresp.status == 200
                 nosniff = sresp.headers.get("x-content-type-options", "").lower() == "nosniff"
-                csp = "sandbox" in sresp.headers.get("content-security-policy", "").lower()
+                csp_directives = [
+                    parts[0]
+                    for directive in sresp.headers.get("content-security-policy", "").split(";")
+                    if (parts := directive.strip().lower().split())
+                ]
+                csp = "sandbox" in csp_directives
                 checks.append(
                     CheckResult(
                         f"customer_sandbox_headers_{idx}",
-                        nosniff and csp,
-                        f"{sandbox_url} nosniff={nosniff} sandbox_csp={csp}",
+                        status_ok and nosniff and csp,
+                        f"{sandbox_url} status={sresp.status} nosniff={nosniff} sandbox_csp={csp}",
                     )
                 )
         return checks

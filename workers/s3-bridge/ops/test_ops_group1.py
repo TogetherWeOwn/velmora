@@ -1267,6 +1267,7 @@ class Group1OpsTest(unittest.TestCase):
             "held_missing_total": 0,
             "damaged_total": 0,
             "other_bucket_total": 0,
+            "unchecked_total": 0,
             "held_missing": [],
             "damaged": [],
             "other_bucket": [],
@@ -2494,6 +2495,319 @@ class Group1OpsTest(unittest.TestCase):
             self.assertNotIn("--key-id AKVLtenstay", cmd_d9)
             self.assertIn("--key-id AKVLadmstay --bucket bkt-adm --perm rw", cmd_d9)
             self.assertIn("ownership only; per-grant path limits verified via PostgreSQL", rep_d9["actions"][0]["detail"])
+
+    def test_coderabbit_582_fixes(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+
+        with self.subTest("rollback-floor refuses when write_fence is absent from /_admin/status"):
+            repo = self.tmp / "cr_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("1", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            ver_f = self.tmp / "cr_versions.json"
+            ver_f.write_text(json.dumps([{"id": "v1", "annotations": {"workers/message": f"ci 1.1 {c1}"}}]), encoding="utf-8")
+            self.state.status.pop("write_fence", None)
+            rc, rep = _run_cli(
+                "ops_deploy.py",
+                ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base],
+            )
+            self.assertEqual(rc, 2, rep)
+            self.assertIn("write_fence_down", rep["error"])
+            self.assertIn("reported=False", rep["error"])
+            self.assertNotIn("wrangler rollback", rep["rollback"]["command"])
+
+        with self.subTest("diff-damaged-unpublished refuses missing or nonzero unchecked_total"):
+            rep_base = {
+                "held_missing_total": 0,
+                "damaged_total": 0,
+                "other_bucket_total": 0,
+                "held_missing": [],
+                "damaged": [],
+                "other_bucket": [],
+                "unreadable": [],
+                "unpublishable": [],
+                "twins": [],
+                "damaged_unpublished": [],
+            }
+            for label, payload in (
+                ("missing_unchecked", rep_base),
+                ("nonzero_unchecked", {**rep_base, "unchecked_total": 1}),
+            ):
+                rf = self.tmp / f"{label}.json"
+                rf.write_text(json.dumps(payload), encoding="utf-8")
+                rc, rep = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(rf), "--replay-exit", "2"])
+                self.assertEqual(rc, 2, f"{label}: {rep}")
+                self.assertIn("unchecked", rep["error"], label)
+
+        with self.subTest("switch-check refuses short main-sha and naive timestamps"):
+            serving = self.tmp / "cr_serving.json"
+            serving.write_text(
+                json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": {"RECORD_LAYOUT": "flat"}}),
+                encoding="utf-8",
+            )
+            desired = self.tmp / "cr_desired.json"
+            desired.write_text(json.dumps({"RECORD_LAYOUT": "tenant"}), encoding="utf-8")
+            secrets_f = self.tmp / "cr_secrets.json"
+            secrets_f.write_text("[]", encoding="utf-8")
+            rc_sha, rep_sha = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "tenant",
+                    "--desired-vars-json",
+                    str(desired),
+                    "--serving-version-json",
+                    str(serving),
+                    "--secrets-json",
+                    str(secrets_f),
+                    "--main-sha",
+                    "a",
+                    "--push-run-created-at",
+                    "2026-12-23T00:00:00Z",
+                    "--now-iso",
+                    "2026-12-24T00:00:00Z",
+                ],
+            )
+            self.assertEqual(rc_sha, 2, rep_sha)
+            self.assertIn("main_sha_format", rep_sha["error"])
+            p_tz = subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_deploy.py"),
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "tenant",
+                    "--desired-vars-json",
+                    str(desired),
+                    "--serving-version-json",
+                    str(serving),
+                    "--secrets-json",
+                    str(secrets_f),
+                    "--main-sha",
+                    "abc12345",
+                    "--push-run-created-at",
+                    "2026-12-23T00:00:00",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_tz.returncode, 2, p_tz.stdout + p_tz.stderr)
+            self.assertEqual(p_tz.stderr, "")
+            self.assertIn("timezone", json.loads(p_tz.stdout)["error"].lower())
+
+        with self.subTest("probe-s3-hosts requires HTTP 200 and a real sandbox CSP directive"):
+            for label, code, csp in (
+                ("non_200", 500, "sandbox"),
+                ("report_uri_only", 200, "default-src 'none'; report-uri /sandbox-reports"),
+            ):
+                fake_resp = ops_lib.HttpResponse(status=403, headers={}, body=b"AccessDenied")
+                fake_sbx = ops_lib.HttpResponse(
+                    status=code,
+                    headers={"x-content-type-options": "nosniff", "content-security-policy": csp},
+                    body=b"x",
+                )
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(ops_lib.AdminClient, "request", side_effect=[fake_resp, fake_resp, fake_sbx]),
+                    mock.patch.object(sys, "stdout", buf),
+                ):
+                    rc_sb = ops_deploy.main(
+                        [
+                            "probe-s3-hosts",
+                            "--scheme",
+                            "https",
+                            "--primary-host",
+                            "s3.example.test",
+                            "--s3-hosts",
+                            "cust.example.test=customer",
+                            "--sandbox-probe-path",
+                            "/sbx",
+                        ]
+                    )
+                rep_sb = json.loads(buf.getvalue())
+                self.assertEqual(rc_sb, 2, f"{label}: {rep_sb}")
+                self.assertIn("customer_sandbox_headers_2", rep_sb["error"], label)
+
+        with self.subTest("AdminClient transport error redacts signed query credentials"):
+            with mock.patch.object(ops_lib._NO_REDIRECT_OPENER, "open", side_effect=OSError("boom http://127.0.0.1:1/obj?X-Amz-Signature=secret123")):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc_pre = ops_deploy.main(
+                        [
+                            "probe-mgmt",
+                            "--presign-url",
+                            "http://127.0.0.1:1/obj?X-Amz-Signature=secret123&X-Amz-Credential=cred456",
+                        ]
+                    )
+            rep_pre = json.loads(buf.getvalue())
+            self.assertEqual(rc_pre, 1, rep_pre)
+            self.assertNotIn("secret123", buf.getvalue())
+            self.assertNotIn("cred456", buf.getvalue())
+            self.assertIn("?<redacted>", rep_pre["error"])
+
+        with self.subTest("restore-kek resolves relative --wrangler-bin from caller cwd"):
+            kek_val = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+            esc = _write_0600(self.tmp / "rel_kek.escrow", f"VELMORA_KEK_1={kek_val}\n")
+            rel_store = self.tmp / "rel_secrets.json"
+            rel_w = self.tmp / "rel_wrangler.py"
+            rel_w.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                f"store = pathlib.Path({str(rel_store)!r})\n"
+                "data = json.loads(store.read_text()) if store.exists() else []\n"
+                "if sys.argv[1:3] == ['secret', 'put']:\n"
+                "    data.append({'name': sys.argv[3]})\n"
+                "    store.write_text(json.dumps(data))\n"
+                "elif sys.argv[1:3] == ['secret', 'list']:\n"
+                "    print(json.dumps(data))\n",
+                encoding="utf-8",
+            )
+            os.chmod(rel_w, 0o755)
+            p_rel = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_restore.py"), "restore-kek", "--escrow-file", str(esc), "--active-version", "1", "--wrangler-bin", "./rel_wrangler.py"],
+                cwd=str(self.tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_rel.returncode, 0, p_rel.stdout + p_rel.stderr)
+            self.assertIn(str(rel_w.resolve()), json.loads(p_rel.stdout)["rollback"]["command"])
+
+        with self.subTest("grant-key records applied grant on non-JSON HTTP 200"):
+            class BadGrantH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def _send(self, code: int, raw: bytes) -> None:
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/_admin/status":
+                        self._send(200, json.dumps({"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}).encode())
+                    elif self.path.startswith("/_admin/keys"):
+                        self._send(200, json.dumps({"keys": [{"access_key_id": "AKVLg1", "kind": "s3", "grants": [{"bucket": "bkt-a", "perm": "ro"}]}], "next": None}).encode())
+                    else:
+                        self._send(404, b"{}")
+
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        self.rfile.read(n)
+                    self._send(200, b"not-json")
+
+            gsrv = ThreadingHTTPServer(("127.0.0.1", 0), BadGrantH)
+            threading.Thread(target=gsrv.serve_forever, daemon=True).start()
+            self.addCleanup(gsrv.server_close)
+            self.addCleanup(gsrv.shutdown)
+            rc_bg, rep_bg = _run_cli(
+                "ops_access.py",
+                ["grant-key", "--base-url", f"http://127.0.0.1:{gsrv.server_port}", "--token-file", str(self.tok), "--key-id", "AKVLg1", "--bucket", "bkt-a", "--perm", "rw"],
+            )
+            self.assertEqual(rc_bg, 1, rep_bg)
+            self.assertEqual(len(rep_bg["actions"]), 1, rep_bg)
+            self.assertTrue(rep_bg["actions"][0]["applied"])
+            self.assertEqual(rep_bg["actions"][0]["data"]["pre_change_grants"], [{"bucket": "bkt-a", "perm": "ro"}])
+
+        with self.subTest("assign-tenant preserves saved_grants on HTTP 503 after retries"):
+            class FailAssignH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def _send(self, code: int, body: dict) -> None:
+                    raw = json.dumps(body).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/_admin/status":
+                        self._send(200, {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False})
+                    elif self.path.startswith("/_admin/keys"):
+                        self._send(200, {"keys": [{"access_key_id": "AKVLt1", "kind": "s3", "grants": [{"bucket": "bkt-a", "perm": "ro"}]}], "next": None})
+                    else:
+                        self._send(404, {})
+
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        self.rfile.read(n)
+                    self._send(503, {"error": "stamp_failed"})
+
+            asrv = ThreadingHTTPServer(("127.0.0.1", 0), FailAssignH)
+            threading.Thread(target=asrv.serve_forever, daemon=True).start()
+            self.addCleanup(asrv.server_close)
+            self.addCleanup(asrv.shutdown)
+            rc_fa, rep_fa = _run_cli(
+                "ops_access.py",
+                [
+                    "assign-tenant",
+                    "--base-url",
+                    f"http://127.0.0.1:{asrv.server_port}",
+                    "--token-file",
+                    str(self.tok),
+                    "--tenant",
+                    "t_0123456789abcdef",
+                    "--previous-owner",
+                    "admin",
+                    "--bucket",
+                    "bkt-a",
+                    "--retry-delay-s",
+                    "0",
+                ],
+            )
+            self.assertEqual(rc_fa, 1, rep_fa)
+            self.assertEqual(len(rep_fa["actions"]), 1, rep_fa)
+            self.assertFalse(rep_fa["actions"][0]["applied"])
+            self.assertEqual(rep_fa["actions"][0]["data"]["http_status"], 503)
+            self.assertEqual(rep_fa["actions"][0]["data"]["saved_grants"][0]["key_id"], "AKVLt1")
+
+        with self.subTest("mint-key and assign-tenant rollback quote token paths with spaces"):
+            spaced_dir = self.tmp / "ops creds"
+            spaced_dir.mkdir()
+            spaced_tok = _write_0600(spaced_dir / "admin.tok", "a" * 40)
+            rc_m, rep_m = _run_cli(
+                "ops_access.py",
+                ["mint-key", "--base-url", self.url, "--token-file", str(spaced_tok), "--bucket", "bkt-a", "--perm", "ro", "--dry-run"],
+            )
+            self.assertEqual(rc_m, 0, rep_m)
+            self.assertIn(shlex.quote(str(spaced_tok)), rep_m["rollback"]["command"])
+            self.assertEqual(shlex.split(rep_m["rollback"]["command"])[6], str(spaced_tok))
+            rc_a, rep_a = _run_cli(
+                "ops_access.py",
+                [
+                    "assign-tenant",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(spaced_tok),
+                    "--tenant",
+                    "t_0123456789abcdef",
+                    "--previous-owner",
+                    "admin",
+                    "--bucket",
+                    "bkt-a",
+                    "--dry-run",
+                ],
+            )
+            self.assertEqual(rc_a, 0, rep_a)
+            self.assertIn(shlex.quote(str(spaced_tok)), rep_a["rollback"]["command"])
+            self.assertEqual(shlex.split(rep_a["rollback"]["command"])[6], str(spaced_tok))
 
     @unittest.skipUnless(
         os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",

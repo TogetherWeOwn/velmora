@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import urllib.parse
 
@@ -28,6 +29,11 @@ from ops_lib import (  # noqa: E402
 )
 
 TENANT_RE = re.compile(r"^(?:admin|t_[0-9a-f]{16})$")
+SAFE_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:/-]+$")
+
+
+def _sh_arg(val: str) -> str:
+    return val if SAFE_URL_RE.fullmatch(val) else shlex.quote(val)
 
 
 def _decode_pg_prefix_map(raw_json: str | None) -> dict[str, str] | None:
@@ -294,15 +300,15 @@ def _replacement_lines(
     if principal and principal != "admin":
         if is_app_password:
             lines = [
-                f"python3 ops/ops_access.py mint-key --base-url {base_url} "
-                f"--token-file {token_file} --bucket <admin-bucket> --perm ro --kind app_password --out-file <0600-creds-file>",
-                f"python3 ops/ops_access.py assign-tenant --base-url {base_url} "
-                f"--token-file {token_file} --tenant {principal} --previous-owner admin --key <new-key-id> --drop-other-grants",
+                f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
+                f"--token-file {_sh_arg(token_file)} --bucket <admin-bucket> --perm ro --kind app_password --out-file <0600-creds-file>",
+                f"python3 ops/ops_access.py assign-tenant --base-url {_sh_arg(base_url)} "
+                f"--token-file {_sh_arg(token_file)} --tenant {_sh_arg(principal)} --previous-owner admin --key <new-key-id> --drop-other-grants",
             ]
             for g in grants:
                 lines.append(
-                    f"python3 ops/ops_access.py grant-key --base-url {base_url} "
-                    f"--token-file {token_file} --key-id <new-key-id> --bucket {g['bucket']} --perm {g.get('perm', 'ro')}"
+                    f"python3 ops/ops_access.py grant-key --base-url {_sh_arg(base_url)} "
+                    f"--token-file {_sh_arg(token_file)} --key-id <new-key-id> --bucket {_sh_arg(g['bucket'])} --perm {_sh_arg(g.get('perm', 'ro'))}"
                 )
             return lines, "tenant_app_password", True
         return [
@@ -315,24 +321,24 @@ def _replacement_lines(
             f"though PostgreSQL wrap_version=1 confirmed no per-grant path limits. Recorded grants: [{grant_desc}]. "
             "Pass --owner or verify ownership from independent records before recreating."
         ], "unknown_owner", False
-    b_flags = " ".join(f"--bucket {g['bucket']}" for g in grants)
+    b_flags = " ".join(f"--bucket {_sh_arg(g['bucket'])}" for g in grants)
     rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
     ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
     if rw_buckets and ro_buckets:
         lines = [
-            f"python3 ops/ops_access.py mint-key --base-url {base_url} "
-            f"--token-file {token_file} {b_flags} --perm ro --kind {kind} --out-file <0600-creds-file>"
+            f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
+            f"--token-file {_sh_arg(token_file)} {b_flags} --perm ro --kind {_sh_arg(kind)} --out-file <0600-creds-file>"
         ]
         for b in rw_buckets:
             lines.append(
-                f"python3 ops/ops_access.py grant-key --base-url {base_url} "
-                f"--token-file {token_file} --key-id <new-key-id> --bucket {b} --perm rw"
+                f"python3 ops/ops_access.py grant-key --base-url {_sh_arg(base_url)} "
+                f"--token-file {_sh_arg(token_file)} --key-id <new-key-id> --bucket {_sh_arg(b)} --perm rw"
             )
         return lines, "admin", True
     perm = "rw" if rw_buckets else "ro"
     return [
-        f"python3 ops/ops_access.py mint-key --base-url {base_url} "
-        f"--token-file {token_file} {b_flags} --perm {perm} --kind {kind} --out-file <0600-creds-file>"
+        f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
+        f"--token-file {_sh_arg(token_file)} {b_flags} --perm {perm} --kind {_sh_arg(kind)} --out-file <0600-creds-file>"
     ], "admin", True
 
 
@@ -568,8 +574,8 @@ def cmd_mint_key(args: argparse.Namespace) -> int:
         extra = " --confirm-permanent" if args.kind == "app_password" else ""
         return RollbackPlan(
             command=(
-                f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} --key-id {akid}{extra}"
+                f"python3 ops/ops_access.py revoke-key --base-url {_sh_arg(args.base_url)} "
+                f"--token-file {_sh_arg(args.token_file)} --key-id {_sh_arg(akid)}{extra}"
             ),
             notes="Revocation writes a permanent m/rk/ record and deletes the key.",
             automated=True,
@@ -846,13 +852,29 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
                 f"permission only; per-grant path limit unverified — any retained prefix on {args.key_id} "
                 f"for {args.bucket} still applies (verify via management API or --pg-env)"
             )
+        try:
+            response_payload = resp.json()
+        except OpsFailure:
+            ctx.setdefault("_actions", []).append(
+                ActionRecord(
+                    f"POST {path}",
+                    True,
+                    f"HTTP 200 received for grant on {args.bucket} with unexpected response body; grant applied, inspect server state",
+                    data={
+                        "pre_change_grants": (ctx.get("key_before") or {}).get("grants", []),
+                        "path_limit_status": path_status,
+                        "effective_prefix": eff_prefix,
+                    },
+                )
+            )
+            raise
         return [
             ActionRecord(
                 f"POST {path}",
                 True,
                 f"granted {args.perm} on {args.bucket} ({limit_detail})",
                 data={
-                    "response": resp.json(),
+                    "response": response_payload,
                     "pre_change_grants": (ctx.get("key_before") or {}).get("grants", []),
                     "path_limit_status": path_status,
                     "effective_prefix": eff_prefix,
@@ -915,8 +937,8 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         if is_exact_cli:
             extra = " --confirm-permanent" if kind == "app_password" else ""
             lines = [
-                f"python3 ops/ops_access.py revoke-key --base-url {args.base_url} "
-                f"--token-file {args.token_file} --key-id {args.key_id}{extra}",
+                f"python3 ops/ops_access.py revoke-key --base-url {_sh_arg(args.base_url)} "
+                f"--token-file {_sh_arg(args.token_file)} --key-id {_sh_arg(args.key_id)}{extra}",
                 *repl_lines,
             ]
         else:
@@ -1175,6 +1197,14 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         if resp.status == 409:
             raise OpsRefusal(f"assign refused (HTTP 409): {resp.text()[:400]}")
         if resp.status != 200:
+            ctx.setdefault("_actions", []).append(
+                ActionRecord(
+                    f"POST {path}",
+                    False,
+                    f"HTTP {resp.status} received; assignment may have committed before stamp error, inspect server state and restore saved_grants if committed",
+                    data={"request": body, "http_status": resp.status, **snapshot_data},
+                )
+            )
             raise OpsFailure(f"POST {path} returned HTTP {resp.status}: {resp.text()[:240]}")
         try:
             payload = resp.json()
@@ -1237,9 +1267,9 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         internal = ctx.get("saved_internal_grants", [])
         pg_extra = ""
         if args.pg_env:
-            pg_extra = f" --pg-env {args.pg_env}"
+            pg_extra = f" --pg-env {_sh_arg(args.pg_env)}"
             if args.psql_bin != "psql":
-                pg_extra += f" --psql-bin {args.psql_bin}"
+                pg_extra += f" --psql-bin {_sh_arg(args.psql_bin)}"
 
         def _fmt_grant_rec(g: dict) -> str:
             base = f"{g['key_id']}:{g['bucket']}={g['perm']}"
@@ -1280,13 +1310,13 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         lines: list[str] = []
         for prior in sorted(by_prior):
             p_bkts, p_keys = by_prior[prior]
-            b_flags = " ".join(f"--bucket {b}" for b in p_bkts)
-            k_flags = " ".join(f"--key {k}" for k in p_keys)
+            b_flags = " ".join(f"--bucket {_sh_arg(b)}" for b in p_bkts)
+            k_flags = " ".join(f"--key {_sh_arg(k)}" for k in p_keys)
             cmd_parts = [
-                f"python3 ops/ops_access.py assign-tenant --base-url {args.base_url}",
-                f"--token-file {args.token_file}",
-                f"--tenant {prior}",
-                f"--previous-owner {args.tenant}",
+                f"python3 ops/ops_access.py assign-tenant --base-url {_sh_arg(args.base_url)}",
+                f"--token-file {_sh_arg(args.token_file)}",
+                f"--tenant {_sh_arg(prior)}",
+                f"--previous-owner {_sh_arg(args.tenant)}",
             ]
             if pg_extra:
                 cmd_parts.append(pg_extra.strip())
@@ -1304,8 +1334,8 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         unverified_grants = [g for g in dropped if g.get("path_limit_status") != "verified_none"]
         for g in exact_grants:
             lines.append(
-                f"python3 ops/ops_access.py grant-key --base-url {args.base_url} "
-                f"--token-file {args.token_file}{pg_extra} --key-id {g['key_id']} --bucket {g['bucket']} --perm {g['perm']}"
+                f"python3 ops/ops_access.py grant-key --base-url {_sh_arg(args.base_url)} "
+                f"--token-file {_sh_arg(args.token_file)}{pg_extra} --key-id {_sh_arg(g['key_id'])} --bucket {_sh_arg(g['bucket'])} --perm {_sh_arg(g['perm'])}"
             )
 
         notes_parts = []
