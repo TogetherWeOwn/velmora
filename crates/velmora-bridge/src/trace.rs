@@ -13,7 +13,7 @@
 
 use core::fmt;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use crate::types::{ExtentId, UnixMs};
 
@@ -57,26 +57,28 @@ impl fmt::Display for PostTrace {
 }
 
 thread_local! {
-    static RECORDS: RefCell<BTreeMap<String, PostTrace>> = const { RefCell::new(BTreeMap::new()) };
+    // Keep start order because clocks from different invocations can disagree.
+    static RECORDS: RefCell<VecDeque<(ExtentId, PostTrace)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(crate) fn begin(extent: &ExtentId, now: UnixMs) {
     RECORDS.with(|r| {
         let mut r = r.borrow_mut();
-        if r.len() >= MAX_RECORDS && !r.contains_key(extent.as_str()) {
-            r.clear();
+        r.retain(|(id, _)| id != extent);
+        if r.len() >= MAX_RECORDS {
+            r.pop_front();
         }
         let trace = PostTrace {
             started: now.0,
             ..PostTrace::default()
         };
-        r.insert(extent.as_str().to_string(), trace);
+        r.push_back((extent.clone(), trace));
     });
 }
 
 pub(crate) fn note(extent: &ExtentId, f: impl FnOnce(&mut PostTrace)) {
     RECORDS.with(|r| {
-        if let Some(t) = r.borrow_mut().get_mut(extent.as_str()) {
+        if let Some((_, t)) = r.borrow_mut().iter_mut().rfind(|(id, _)| id == extent) {
             f(t);
         }
     });
@@ -92,10 +94,8 @@ pub(crate) fn finish(extent: &ExtentId, now: UnixMs) {
 pub fn take(extent: &ExtentId) -> Option<PostTrace> {
     RECORDS.with(|r| {
         let mut r = r.borrow_mut();
-        match r.get(extent.as_str()) {
-            Some(t) if t.finished => r.remove(extent.as_str()),
-            _ => None,
-        }
+        let at = r.iter().rposition(|(id, t)| id == extent && t.finished)?;
+        r.remove(at).map(|(_, t)| t)
     })
 }
 
@@ -141,6 +141,23 @@ mod tests {
         for extent in &extents[1..] {
             assert_eq!(take(extent).expect("unrelated trace").total_ms, 5);
         }
+    }
+
+    #[test]
+    fn a_new_post_preserves_an_overlapping_retry_at_capacity() {
+        let retry = ExtentId::new("x_retry");
+        let new = ExtentId::new("x_new");
+        begin(&retry, UnixMs(0));
+        for i in 1..MAX_RECORDS {
+            begin(&ExtentId::new(format!("x_{i}")), UnixMs(0));
+        }
+
+        begin(&retry, UnixMs(100));
+        begin(&new, UnixMs(120));
+        finish(&new, UnixMs(125));
+        assert_eq!(take(&new).map(|t| t.total_ms), Some(5));
+        finish(&retry, UnixMs(129));
+        assert_eq!(take(&retry).map(|t| t.total_ms), Some(29));
     }
 
     #[test]
