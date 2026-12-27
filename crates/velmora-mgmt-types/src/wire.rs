@@ -75,21 +75,36 @@ pub enum Access {
 
 /// A grant in a request: a bucket by id, and the access.
 ///
-/// A prefix, an expiry or an address list (`prefix`, `expires_at_ms`,
-/// `ip_list`) is not served yet and answers `400 grant_limits_not_served`.
-/// The fields are named here so that the refusal is that code, and not
-/// `bad_request` for an unknown field.
+/// Managed keys may narrow one bucket to a slash-ended path. Principals
+/// still refuse limits, as do all grants with expiry or IP restrictions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantIn {
     pub bucket_id: String,
     pub access: Access,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "present_prefix",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_list: Option<Value>,
+}
+
+// Explicit null must not silently request the whole bucket.
+fn present_prefix<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+pub fn valid_grant_prefix(prefix: &str) -> bool {
+    valid_object_key(prefix)
+        && !prefix.chars().any(char::is_control)
+        && prefix
+            .strip_suffix('/')
+            .is_some_and(|p| p.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
 impl GrantIn {
@@ -107,11 +122,18 @@ impl GrantIn {
 /// A grant list of a request: at most [`MAX_GRANTS`], one per bucket id,
 /// each id of its form, and none with a limit.
 pub fn validate_grants(grants: &[GrantIn]) -> Result<(), Code> {
+    check_grants(grants, false)
+}
+
+fn check_grants(grants: &[GrantIn], key: bool) -> Result<(), Code> {
     for (i, g) in grants.iter().enumerate() {
         check(valid_bucket_id(&g.bucket_id))?;
         check(!grants[..i].iter().any(|h| h.bucket_id == g.bucket_id))?;
-        if g.prefix.is_some() || g.expires_at_ms.is_some() || g.ip_list.is_some() {
+        if (!key && g.prefix.is_some()) || g.expires_at_ms.is_some() || g.ip_list.is_some() {
             return Err(Code::GrantLimitsNotServed);
+        }
+        if let Some(prefix) = &g.prefix {
+            check(valid_grant_prefix(prefix))?;
         }
     }
     if grants.len() > MAX_GRANTS {
@@ -127,6 +149,8 @@ pub struct Grant {
     pub bucket_id: String,
     pub bucket_name: Option<String>,
     pub access: Access,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 /// The initial release serves no data-location jurisdiction. This is
@@ -526,7 +550,7 @@ impl Validate for KeyCreate {
                 )?;
             }
         }
-        validate_grants(&self.grants)
+        check_grants(&self.grants, true)
     }
 }
 
@@ -582,7 +606,7 @@ impl Validate for KeyUpdate {
         check(self.name.is_some() || self.grants.is_some())?;
         check(self.name.as_deref().is_none_or(valid_key_name))?;
         if let Some(g) = &self.grants {
-            validate_grants(g)?;
+            check_grants(g, true)?;
         }
         safe(self.if_seq)
     }
