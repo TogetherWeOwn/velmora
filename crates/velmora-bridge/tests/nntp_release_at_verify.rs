@@ -518,6 +518,11 @@ async fn a_backbone_this_job_did_not_ask_is_asked_before_the_release() {
 
 #[tokio::test]
 async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
+    check_release_after_slots_reopen("p0").await;
+    check_release_after_slots_reopen("p2").await;
+}
+
+async fn check_release_after_slots_reopen(provider: &str) {
     let mut rig = rig_on().await;
     let (s, plan) = rig.on_two(8).await;
     let n = plan.len();
@@ -551,7 +556,7 @@ async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
     for permit in held {
         catalog.release_permit(&permit).await.unwrap();
     }
-    rig.bridge.cfg.providers[0].id = "p2".into();
+    rig.bridge.cfg.providers[0].id = provider.into();
     rig.bridge.clock.advance_secs(1);
     assert_eq!(
         rig.logged(&s, OutboxStage::Release, 0).await,
@@ -578,7 +583,7 @@ async fn without_a_slot_for_its_last_question_the_release_stage_asks() {
         checks,
         [
             ("bb0", "body", "p0"),
-            ("bb0", "stat", "p2"),
+            ("bb0", "stat", provider),
             ("bb1", "stat", "p1"),
         ]
     );

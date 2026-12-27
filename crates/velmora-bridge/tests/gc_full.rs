@@ -227,11 +227,18 @@ async fn every_copy_alias_needs_its_own_aged_tombstone() {
 
 #[tokio::test]
 async fn full_final_window_reaches_the_resting_cursor() {
+    check_final_window(1, 8).await;
+    check_final_window(8, 1).await;
+}
+
+async fn check_final_window(keys: usize, overwrites_per_key: usize) {
     let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
-    for n in 0..8 {
+    for n in 0..keys {
         let key = format!("overwritten-{n}");
         put(&rig, &bucket, &signer, &key).await;
-        put(&rig, &bucket, &signer, &key).await;
+        for _ in 0..overwrites_per_key {
+            put(&rig, &bucket, &signer, &key).await;
+        }
     }
     let due = rig
         .bridge

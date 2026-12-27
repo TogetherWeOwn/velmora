@@ -183,6 +183,11 @@ async fn head_failures_stay_bodyless_and_report_stage_and_size() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
+    check_multipart("1", b"payload").await;
+    check_multipart("2", b"updated").await;
+}
+
+async fn check_multipart(number: &str, selected: &[u8]) {
     let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let target = path(BUCKET, KEY);
@@ -201,8 +206,7 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
             body.to_vec(),
         )
     };
-    let selected = b"updated";
-    let part = || upload_part("2", selected);
+    let part = || upload_part(number, selected);
     let sql = &rig.bridge.catalog.sql;
     *sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
     observed(&rig, part(), "PUT", 500, &["lookup", "unknown"])
@@ -218,10 +222,12 @@ async fn multipart_failures_are_redacted_and_successes_are_unchanged() {
     observed(&rig, part(), "PUT", 500, &["commit", "unknown"])
         .await
         .expect_error(500, "InternalError");
-    observed(&rig, upload_part("1", b"payload"), "PUT", 200, &[]).await;
+    if number == "2" {
+        observed(&rig, upload_part("1", b"payload"), "PUT", 200, &[]).await;
+    }
     let uploaded = observed(&rig, part(), "PUT", 200, &[]).await;
     let etag = uploaded.header("etag").unwrap();
-    let xml = format!("<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
+    let xml = format!("<CompleteMultipartUpload><Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
     let complete = || {
         signer.sign(
             rig.now(),
