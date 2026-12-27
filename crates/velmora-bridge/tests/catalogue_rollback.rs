@@ -68,7 +68,7 @@ damaged: 503 ServiceUnavailable
 
 const CLOSED: &str = "\
 catalogue: rolled back, replay unfinished
-owner: read
+owner: read, writes closed
 reader: read
 revoked: refused
 later: refused
@@ -98,7 +98,7 @@ damaged: 500 InternalError
 
 const STOPPED: &str = "\
 catalogue: replay unfinished
-owner: read
+owner: read, writes closed
 reader: read
 revoked: refused
 later: refused
@@ -162,11 +162,12 @@ async fn may(rig: &Rig, signer: &Signer) -> String {
     let target = path(BUCKET, "probe");
     let write = rig.call(signer, Method::Put, &target, &[], &wrong, b"x");
     let write = write.await;
-    match (read.status, read.code().as_str(), write.code().as_str()) {
-        (200, _, "BadDigest") => "read, write".to_owned(),
-        (200, _, "AccessDenied" | "ServiceUnavailable") => "read".to_owned(),
-        (403, "InvalidAccessKeyId", "InvalidAccessKeyId") => "refused".to_owned(),
-        (status, one, other) if one == other => format!("{status} {one}"),
+    match (served(&read).as_str(), served(&write).as_str()) {
+        ("kept-1", "400 BadDigest") => "read, write".to_owned(),
+        ("kept-1", "403 AccessDenied") => "read".to_owned(),
+        ("kept-1", "503 ServiceUnavailable") => "read, writes closed".to_owned(),
+        ("403 InvalidAccessKeyId", "403 InvalidAccessKeyId") => "refused".to_owned(),
+        (one, other) if one == other => one.to_owned(),
         other => panic!("{}: {other:?}", signer.akid),
     }
 }
@@ -291,7 +292,7 @@ async fn clean_up(rig: &Rig) {
 #[derive(Debug, Default, PartialEq)]
 struct Replayed {
     unreadable: usize,
-    damaged: usize,
+    damaged: Vec<String>,
 }
 
 /// `Err` holds the body to send again.
@@ -304,10 +305,11 @@ async fn replay(rig: &Rig, mut body: Value) -> std::result::Result<Replayed, Val
             resp.expect(500);
             return Err(body);
         }
-        let step: Value = serde_json::from_slice(&resp.body).unwrap();
+        let mut step: Value = serde_json::from_slice(&resp.body).unwrap();
         found.unreadable += step["unreadable"].as_array().unwrap().len();
         if step["next"].is_null() {
-            found.damaged = step["damaged"].as_array().unwrap().len();
+            found.damaged = serde_json::from_value(step["damaged"].take()).unwrap();
+            assert_eq!(step["damaged_total"], found.damaged.len());
             return Ok(found);
         }
         body = json!({ "cursor": step["next"] });
@@ -328,6 +330,7 @@ async fn checksums_keys_and_failures_are_the_same_after_a_rollback_and_its_repla
          (SELECT generation_id FROM objects) ORDER BY extent_id",
     );
     let added = column(&rig, "SELECT id FROM generations WHERE key = 'added'").remove(0);
+    let lost = column(&rig, "SELECT id FROM generations WHERE key = 'lost'").remove(0);
     assert_eq!(view(&rig).await, BEFORE, "before");
 
     rollback(&rig);
@@ -356,7 +359,7 @@ async fn checksums_keys_and_failures_are_the_same_after_a_rollback_and_its_repla
     let found = replay(&rig, from_the_start()).await.unwrap();
     let nothing_opened = Replayed {
         unreadable: 9,
-        damaged: 0,
+        damaged: vec![],
     };
     assert_eq!(found, nothing_opened, "8 writes and a delete");
     assert_eq!(view(&rig).await, WRONG_KEK, "replayed with a wrong KEK");
@@ -373,7 +376,7 @@ async fn checksums_keys_and_failures_are_the_same_after_a_rollback_and_its_repla
     let found = replay(&rig, stopped).await.unwrap();
     let only_the_lost_copy = Replayed {
         unreadable: 0,
-        damaged: 1,
+        damaged: vec![lost],
     };
     assert_eq!(found, only_the_lost_copy);
     bridge(&mut rig).cfg.maintenance = Maintenance::Off;
@@ -391,4 +394,43 @@ async fn checksums_keys_and_failures_are_the_same_after_a_rollback_and_its_repla
     let cleaned: Vec<_> = kept.keys().filter(|k| !left.contains_key(*k)).collect();
     assert!(!retired.is_empty());
     assert_eq!(cleaned, retired.iter().collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_gets_the_bytes_and_etag_of_the_version_in_the_catalogue() {
+    let rig = world().await;
+    let reader = Signer::new(READER, secret());
+    let newest = intent_support::get(&rig, &reader, "changed").await;
+    assert_eq!(served(&newest), "changed-2");
+    rollback(&rig);
+    let earlier = intent_support::get(&rig, &reader, "changed").await;
+    assert_eq!(served(&earlier), "changed-1");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_owner_is_told_to_retry_a_valid_put_while_closed() {
+    let rig = world().await;
+    rollback(&rig);
+    clean_up(&rig).await;
+    let put = async |id| {
+        let signer = Signer::new(id, secret());
+        rig.put(&signer, BUCKET, "probe", b"x").await
+    };
+    put(OWNER).await.expect_writes_refused();
+    put(READER).await.expect_error(403, "AccessDenied");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn replay_names_lost_generations_written_on_either_side_of_the_snapshot() {
+    let mut rig = world().await;
+    assert!(rig.bridge.safety.lose(&pinned_copy(&rig, "added")));
+    let lost = column(
+        &rig,
+        "SELECT id FROM generations WHERE key IN ('lost', 'added') ORDER BY id",
+    );
+    rollback(&rig);
+    bridge(&mut rig).cfg.maintenance = Maintenance::Restore;
+    let mut found = replay(&rig, from_the_start()).await.unwrap();
+    found.damaged.sort();
+    assert_eq!(found.damaged, lost);
 }
