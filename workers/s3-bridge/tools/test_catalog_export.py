@@ -1934,6 +1934,17 @@ class CatalogueReplayScript(unittest.TestCase):
                 self.assertEqual((result.returncode, slept), (code, []), result.stderr)
                 self.assertIn(said, result.stderr)
 
+        # Earlier damage is still reported when the last answer omits the count.
+        worker = self.answering([
+            dict(unreadable=["r1"], held_missing_total=1, next=held),
+            {},
+        ])
+        result, slept = self.run_replay(worker)
+        self.assertEqual((result.returncode, slept), (1, []), result.stderr)
+        self.assertIn("does not say how many", result.stderr)
+        self.assertIn("older than the release", result.stderr)
+        self.assertIn("finished with damage", result.stderr)
+
         worker = self.answering([None, dict(unchecked_total=3)])
         self.assertEqual(self.run_replay(worker)[0].returncode, 3)
 
