@@ -3844,12 +3844,11 @@ down the rest. An answer with a repeated field is not clear.
 
 One kind of answer can close the record without a person: the API's own
 well-formed report of a failure with status 400, 401, 403 or 422
-(`refused` in `state.json`). Teardown then looks once for the name. If a
-whole listing lacks it and no earlier page showed an id, the record is
+(`refused` in `state.json`). Teardown then looks once for the name. If a whole listing lacks it and no page showed an id, the record is
 closed as `never created`. If an id is listed on any page, the record
 stays open like any other below. If the lookup fails, for example because
 the token may not read the listing, the record stays open until a later
-teardown can read it, keeping any id seen on earlier pages. One gap
+teardown can read it, keeping any readable id seen on a page it read. One gap
 remains: a resource that was made despite the refusal and is listed only
 after that lookup stays behind, and teardown does not report it. Whether
 Cloudflare ever does this was not checked.
@@ -3860,7 +3859,8 @@ is not. So after a create without a clear answer the run uses nothing of
 the name and teardown deletes nothing of it. Each time, teardown looks
 once for the name, reports the ids, exits with an error and leaves the
 record open, whatever it finds; only a refusal can be closed (above). In `state.json`, `kept` holds every id seen under the name so far, saved
-as each page is read, and `listed` holds those of the last lookup saved
+as each page is read (even if that page fails pagination checks), and
+`listed` holds those of the last lookup saved
 there, or null when that lookup failed or was interrupted after saving a
 new id. An interrupted lookup that saw no new id is not saved, so
 `listed` can still show an earlier one. They are

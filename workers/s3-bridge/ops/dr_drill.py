@@ -491,12 +491,15 @@ class Cloudflare:
             raise DrillError(f"Cloudflare {path.split('?')[0]}: a listing can have more pages; read it with rows()")
         return result
 
-    def pages(self, path, key):
+    def pages(self, path, key, on_rows=None):
         """The rows of a listing, one page at a time. `key` names the id of a row."""
         def read(page):
             answer = self.answer("GET", f"{path}?per_page=100&page={page}")
+            rows = answer.get("result")
+            if on_rows is not None and isinstance(rows, list):
+                on_rows(rows)
             info = answer.get("result_info") or {}
-            return answer.get("result"), info.get("page"), info.get("total_count"), info.get("total_pages"), None
+            return rows, info.get("page"), info.get("total_count"), info.get("total_pages"), None
         return every_page(f"Cloudflare {path}", key, read)
 
     def rows(self, path, key):
@@ -551,9 +554,10 @@ class Cloudflare:
         """Deletes a resource by the id its own create returned. Without that
         nothing shows whose a resource of the name is, not even the id in an
         older version's record. Then it only collects the ids for a person:
-        `kept` has all seen so far (saved as each page is read), `listed` those
-        of this lookup (None until a whole listing is read). A refused create
-        counts as never carried out once a whole listing lacks its name and no
+        `kept` has all seen so far (saved as each page arrives, even before
+        inconsistent pagination fails the lookup), `listed` those of this
+        lookup (None until a whole listing is read). A refused create counts
+        as never carried out once a whole listing lacks its name and no
         earlier one showed it."""
         kind, own = entry["kind"], entry.get("id")
         if entry.get("answered") is True:
@@ -561,15 +565,17 @@ class Cloudflare:
             return
         kept = list(dict.fromkeys([*([own] if own else []), *entry.get("kept", [])]))
         entry.update(kept=kept, listed=None)
-        listed = []
-        for ids in self.named_pages(kind, entry["name"]):
-            listed.extend(ids)
-            if ids:
-                merged = list(dict.fromkeys([*entry["kept"], *ids]))
-                if merged != entry["kept"]:
-                    entry["kept"] = merged
-                    if state is not None:
-                        state.save()
+
+        def remember(ids):
+            if not ids:
+                return
+            merged = list(dict.fromkeys([*entry["kept"], *ids]))
+            if merged != entry["kept"]:
+                entry["kept"] = merged
+                if state is not None:
+                    state.save()
+
+        listed = [rid for ids in self.named_pages(kind, entry["name"], on_rows=remember) for rid in ids]
         entry["listed"] = listed
         refused = entry.get("refused") is True
         if refused and not entry["kept"]:
@@ -593,13 +599,17 @@ class Cloudflare:
         if self.call("GET", f"hyperdrive/configs/{config_id}", ok=(200, 404)) is not None:
             raise DrillError(f"Hyperdrive config {config_id} still exists")
 
-    def named_pages(self, kind, name):
+    def named_pages(self, kind, name, on_rows=None):
         """Matching ids under a drill resource's name, one listing page at a time."""
         if not name.startswith(DRILL_PREFIX):
             raise DrillError(f"refusing to look up {name}: not a drill resource")
         path, key, named = (("hyperdrive/configs", "id", "name") if kind == "hyperdrive"
                             else ("queues", "queue_id", "queue_name"))
-        for rows in self.pages(path, key):
+        seen_rows = (lambda rows: on_rows([
+            row[key] for row in rows
+            if isinstance(row, dict) and isinstance(row.get(key), str) and row.get(named) == name
+        ])) if on_rows is not None else None
+        for rows in self.pages(path, key, on_rows=seen_rows):
             yield [row[key] for row in rows if row[named] == name]
 
     def ids_named(self, kind, name):

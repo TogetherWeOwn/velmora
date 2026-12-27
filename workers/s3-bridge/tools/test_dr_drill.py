@@ -747,6 +747,75 @@ class LateListingTest(unittest.TestCase):
                 self.assertEqual(self.record(state, name)["deleted"], "never created")
                 self.assertEqual((provider.created, provider.deleted), ([name], []))
 
+    def test_a_refusal_keeps_ids_on_a_page_with_inconsistent_pagination(self):
+        class DriftListing(FakeCloudflare):
+            pages_by_num = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == "GET" and self.pages_by_num is not None:
+                    page = int(re.search(r"\bpage=(\d+)", path)[1])
+                    rows, total = self.pages_by_num[page]
+                    return self.answer(200, rows, result_info={"page": page, "total_count": total})
+                return super().https(host, method, path, *args, **kwargs)
+
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for direction in ("rising", "falling"):
+                    with self.subTest(kind=kind, status=status, direction=direction):
+                        provider = DriftListing(f"lost:{status}")
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        own = f"{kind}-1"
+                        unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                        bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                        page1 = [bodies[rid] for rid in unrelated[:100]]
+                        if direction == "rising":
+                            provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]], bodies[own]], 102)}
+                        else:
+                            provider.pages_by_num = {1: (page1, 102), 2: ([bodies[own]], 101)}
+                        log = self.teardown(state)
+                        self.assert_open(state, log, name, own)
+                        self.assertIsNone(self.record(state, name)["listed"])
+                        self.assertIn("the total went from", log[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                        self.assertIn(own, provider.held)
+                        # Retry lists only the 101 unrelated rows while the provider still holds `own`.
+                        provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                        retry = self.teardown(state)
+                        self.assert_open(state, retry, name, own)
+                        self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                         ([own], []))
+                        self.assertIn("its create was refused", retry[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: none", retry[-2]["failures"][0])
+                        self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                        self.assertIn(own, provider.held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+            for extra_case in ("repeated_row", "unreadable_total_and_sibling"):
+                with self.subTest(kind=kind, case=extra_case):
+                    provider = DriftListing("lost:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    own = f"{kind}-1"
+                    unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                    bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                    page1 = [bodies[rid] for rid in unrelated[:100]]
+                    if extra_case == "repeated_row":
+                        provider.pages_by_num = {1: (page1, 102), 2: ([bodies[unrelated[99]], bodies[own]], 102)}
+                    else:
+                        provider.pages_by_num = {1: (page1, 102), 2: ([None, bodies[own]], "102")}
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name, own)
+                    self.assertIsNone(self.record(state, name)["listed"])
+                    self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                    provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                    retry = self.teardown(state)
+                    self.assert_open(state, retry, name, own)
+                    self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                     ([own], []))
+                    self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                    self.assertIn(own, provider.held)
+                    self.assertEqual((provider.created, provider.deleted), ([name], []))
+
     def test_the_record_holds_no_password_or_login(self):
         for step in ("ok", "lost", "killed"):
             with self.subTest(step=step):
