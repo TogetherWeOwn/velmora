@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use velmora_bridge::{
     articles::article_spans,
+    config::MAX_KEK_VERSION,
     crypto::open_manifest,
     parity, plan,
     ports::Kek,
@@ -16,6 +17,7 @@ use velmora_bridge::{
     },
     types::{ArticleState, ExtentId},
 };
+use zeroize::Zeroizing;
 
 #[derive(Default, Deserialize)]
 pub struct BuildAnnotations {
@@ -138,6 +140,17 @@ fn load_checked(
     Ok(sealed)
 }
 
+/// The version in a record's header is not authenticated without its key. One
+/// that no key ring can hold is damage, not a missing key.
+fn open_record(kek: &impl Kek, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    open_manifest(kek, name, sealed).map_err(|_| {
+        match sealed.first_chunk().map(|v| u32::from_be_bytes(*v)) {
+            Some(v @ 1..=MAX_KEK_VERSION) if kek.version(v).is_none() => Error::MissingKek(v),
+            _ => Error::Authentication,
+        }
+    })
+}
+
 /// Build the full index from one immutable listing of a record store. A
 /// store may be a local staging directory; the library performs no writes.
 /// The caller cross-checks source listings and uses exactly those names for
@@ -185,7 +198,7 @@ pub fn build_entries_with_stats(
         if !valid_generation(record.id) {
             return Err(Error::Record);
         }
-        let plain = open_manifest(kek, &name, &sealed).map_err(|_| Error::Authentication)?;
+        let plain = open_record(kek, &name, &sealed)?;
         let (object, id, generation) = match record.kind {
             RecordKind::Generation => {
                 let ident: GenerationIdentity =
@@ -219,8 +232,7 @@ pub fn build_entries_with_stats(
                         // A record can exist in both layouts; equal identities
                         // must not silently select different object data.
                         let prior = load_checked(&mut get, &records, b)?;
-                        let prior =
-                            open_manifest(kek, b, &prior).map_err(|_| Error::Authentication)?;
+                        let prior = open_record(kek, b, &prior)?;
                         if a == b || *plain != *prior {
                             return Err(Error::Record);
                         }
@@ -252,7 +264,7 @@ pub fn build_entries_with_stats(
             continue;
         };
         let sealed = load_checked(&mut get, &records, &name)?;
-        let plain = open_manifest(kek, &name, &sealed).map_err(|_| Error::Authentication)?;
+        let plain = open_record(kek, &name, &sealed)?;
         let ident: GenerationIdentity =
             serde_json::from_slice(&plain).map_err(|_| Error::Record)?;
         let (bucket_record, g, placement) = if ident.v == 2 {
@@ -276,7 +288,7 @@ pub fn build_entries_with_stats(
             return Err(Error::Record);
         }
         if kek.version(bucket_record.kek_version).is_none() {
-            return Err(Error::Authentication);
+            return Err(Error::MissingKek(bucket_record.kek_version));
         }
         let bucket = Bucket {
             id: bucket_record.id,
@@ -330,8 +342,7 @@ pub fn build_entries_with_stats(
                         let mut candidates = Vec::new();
                         for name in names.iter() {
                             let sealed = load_checked(&mut get, &records, name)?;
-                            let plain = open_manifest(kek, name, &sealed)
-                                .map_err(|_| Error::Authentication)?;
+                            let plain = open_record(kek, name, &sealed)?;
                             let plan: ArticleManifest =
                                 serde_json::from_slice(&plain).map_err(|_| Error::Record)?;
                             if plan.v != 1 || plan.extent_id != id || plan.plan_rev == 0 {

@@ -350,7 +350,11 @@ impl Relayed {
         }
         let mut next = Some(ReplayCursor::start(UnixMs(0)));
         while let Some(at) = next {
-            next = other.bridge.replay_step(at).await.unwrap().next;
+            next = other
+                .in_replay(other.bridge.replay_step(at))
+                .await
+                .unwrap()
+                .next;
         }
         other
     }

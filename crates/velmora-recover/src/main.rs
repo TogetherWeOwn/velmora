@@ -11,6 +11,7 @@ use velmora_recover::{
     extent::BodySource,
     keys::{read_keyring, read_secret, RecoveryKeys},
     kit::Kit,
+    measure::Measured,
     nzb::write_nzb,
     resume::OutputRoot,
     source::{Downloads, NntpSource, RelaySource},
@@ -168,19 +169,24 @@ async fn restore(
     catalogue: &Catalogue,
     objects: &[Selection<'_>],
     kek: &RecoveryKeys,
-    source: &mut impl BodySource,
+    source: impl BodySource,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if objects.is_empty() {
         return Err("no matching live objects".into());
     }
     let mut output = OutputRoot::open(path)?;
-    let (mut recovered, mut failed, mut unmapped) = (0, 0, 0);
+    let mut source = Measured::start(source);
+    let (mut recovered, mut failed, mut unmapped, mut reused) = (0, 0, 0, 0);
     for choice in objects {
-        match catalogue.restore(choice, kek, source, &mut output).await {
+        match catalogue
+            .restore(choice, kek, &mut source, &mut output)
+            .await
+        {
             Ok(result) => {
                 recovered += 1;
                 unmapped += usize::from(result.unmapped);
+                reused += result.reused_extents;
                 emit(
                     serde_json::json!({"bucket": choice.bucket.name, "key": choice.object.key, "generation_id": choice.object.generation, "result": result}),
                 )?;
@@ -199,7 +205,20 @@ async fn restore(
             }
         }
     }
-    emit(serde_json::json!({"recovered": recovered, "failed": failed, "unmapped": unmapped}))?;
+    let counts = source.counts();
+    emit(serde_json::json!({
+        "recovered": recovered,
+        "failed": failed,
+        "unmapped": unmapped,
+        "run": {
+            "covers_selection": failed == 0 && reused == 0,
+            "elapsed_ms": source.elapsed_ms(),
+            "attempts": counts.attempts,
+            "retries": counts.retries,
+            "article_bytes": counts.article_bytes,
+            "reused_extents": reused,
+        },
+    }))?;
     if failed > 0 {
         return Err("one or more objects could not be recovered".into());
     }
@@ -275,12 +294,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             let items = filter.select(&catalogue);
             match network.open()? {
-                Source::Nntp(mut source) => {
-                    restore(&catalogue, &items, &kek, &mut source, &out).await?
-                }
-                Source::Relay(mut source) => {
-                    restore(&catalogue, &items, &kek, &mut source, &out).await?
-                }
+                Source::Nntp(source) => restore(&catalogue, &items, &kek, source, &out).await?,
+                Source::Relay(source) => restore(&catalogue, &items, &kek, source, &out).await?,
             }
         }
         Command::Decrypt {
@@ -289,14 +304,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             out,
         } => {
             let items = filter.select(&catalogue);
-            restore(
-                &catalogue,
-                &items,
-                &kek,
-                &mut Downloads::open(&from_dir)?,
-                &out,
-            )
-            .await?;
+            restore(&catalogue, &items, &kek, Downloads::open(&from_dir)?, &out).await?;
         }
         Command::Check { sample, network } => {
             let mut items = catalogue.select(None, None, None);
