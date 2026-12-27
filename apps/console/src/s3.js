@@ -103,6 +103,13 @@ export function createClient(cfg) {
     return res;
   }
 
+  async function headHeaders(bucket, key, { allowMissing = false } = {}) {
+    const res = await send({ operation: "head", method: "HEAD", bucket, key });
+    if (allowMissing && res.status === 404) return null;
+    if (!res.ok) throw new UpstreamError(res.status, res.status === 404 ? "NoSuchKey" : `HTTP${res.status}`, "");
+    return res.headers;
+  }
+
   async function xmlBody(bodyText) {
     const bytes = new TextEncoder().encode(bodyText);
     return { body: bytes, payloadHash: await sha256Hex(bytes), checksum: await sha256Base64(bytes) };
@@ -156,10 +163,10 @@ export function createClient(cfg) {
       return { folders, files, truncated: next !== null, next };
     },
 
+    headHeaders,
+
     async head(bucket, key) {
-      const res = await send({ operation: "head", method: "HEAD", bucket, key });
-      if (!res.ok) throw new UpstreamError(res.status, res.status === 404 ? "NoSuchKey" : `HTTP${res.status}`, "");
-      const h = res.headers;
+      const h = await headHeaders(bucket, key);
       return {
         size: Number(h.get("content-length") ?? 0),
         etag: h.get("etag"),
