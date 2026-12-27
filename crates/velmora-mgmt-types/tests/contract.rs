@@ -597,6 +597,7 @@ fn grant_lists() {
 fn the_largest_key_fits_the_stored_answer() {
     let grants = (0..MAX_GRANTS)
         .map(|i| Grant {
+            prefix: None,
             bucket_id: format!("b_{i:016x}"),
             bucket_name: Some(format!("{}{i:02}", "a".repeat(61))),
             access: Access::Rw,
