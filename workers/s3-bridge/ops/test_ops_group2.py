@@ -1462,6 +1462,80 @@ class Group2OpsTest(unittest.TestCase):
                 self.assertEqual(rc, 2, f"{label}: got rc={rc} rep={rep}")
                 self.assertIn(expected_text, (rep.get("error") or "").lower(), label)
 
+    def test_usage_recount_adopt_verifies_finished_adopted(self) -> None:
+        def _start_recount(reply_body: dict) -> str:
+            class RecountH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+                def _send(self, code: int, body: dict) -> None:
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/_admin/status":
+                        self._send(200, {"maintenance": "off", "replay_unfinished": False})
+                    elif self.path == "/_admin/ops-snapshot":
+                        self._send(200, {"seeded": True})
+                    else:
+                        self._send(404, {"error": "not_found"})
+
+                def do_POST(self) -> None:
+                    if self.path.startswith("/_admin/usage/recount"):
+                        self._send(200, reply_body)
+                    else:
+                        self._send(404, {"error": "not_found"})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RecountH)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return f"http://127.0.0.1:{srv.server_port}"
+
+        with self.subTest("--adopt fails when finished.adopted is false"):
+            u = _start_recount({"started": False, "rows": 18, "finished": {"adopted": False, "drift": 500, "rows": 18}})
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertFalse(rep["ok"], rep)
+            chk = next((c for c in rep["post_checks"] if c["name"] == "counters_adopted"), None)
+            self.assertIsNotNone(chk, rep)
+            self.assertFalse(chk["ok"], rep)
+            self.assertIn("not changed", (rep.get("error") or "").lower(), rep)
+            self.assertIn("--restart --adopt", (rep.get("error") or "").lower(), rep)
+            self.assertIn("--restart --adopt", rep["rollback"]["command"], rep)
+            self.assertNotIn("usage-off", rep["rollback"]["command"], rep)
+
+        with self.subTest("--adopt succeeds when finished.adopted is true"):
+            u = _start_recount({"started": True, "rows": 18, "finished": {"adopted": True, "drift": 0, "rows": 18}})
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(rep["ok"], rep)
+            chk = next((c for c in rep["post_checks"] if c["name"] == "counters_adopted"), None)
+            self.assertIsNotNone(chk, rep)
+            self.assertTrue(chk["ok"], rep)
+            self.assertTrue(rep["actions"][0]["data"]["adopted"], rep)
+
+        for label, bad_fin in (
+            ("missing_adopted", {}),
+            ("bool_finished", True),
+            ("non_bool_adopted", {"adopted": "true"}),
+        ):
+            with self.subTest(f"--adopt fails on {label}"):
+                u = _start_recount({"started": False, "rows": 18, "finished": bad_fin})
+                rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+                self.assertEqual(rc, 1, rep)
+                self.assertFalse(rep["ok"], rep)
+
+        with self.subTest("without --adopt succeeds when finished.adopted is false"):
+            u = _start_recount({"started": True, "rows": 18, "finished": {"adopted": False, "drift": 0, "rows": 18}})
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(rep["ok"], rep)
+
 
 if __name__ == "__main__":
     unittest.main()

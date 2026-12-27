@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -88,6 +89,8 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
             fin_raw = body["finished"]
             if fin_raw is not None and not isinstance(fin_raw, (bool, dict)):
                 raise OpsFailure("POST /_admin/usage/recount field 'finished' must be null, object, or boolean")
+            if isinstance(fin_raw, dict) and "adopted" in fin_raw and not isinstance(fin_raw["adopted"], bool):
+                raise OpsFailure("POST /_admin/usage/recount field 'finished.adopted' must be a boolean")
             if "rows" in body:
                 require_nonneg_int(body, "rows", label="POST /_admin/usage/recount")
             if "started" in body and not isinstance(body["started"], bool):
@@ -97,22 +100,67 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
             partial.append(ActionRecord(f"POST /_admin/usage/recount (call {calls})", True, f"finished={step_fin}"))
             if step_fin:
                 finished = True
+                ctx["adopted"] = fin_raw.get("adopted") if isinstance(fin_raw, dict) else None
+                ctx["finished_payload"] = fin_raw
                 break
         ctx["recount_calls"] = calls
         ctx["finished"] = finished
-        return [ActionRecord("POST /_admin/usage/recount", True, f"calls={calls} finished={finished}")]
+        return [
+            ActionRecord(
+                "POST /_admin/usage/recount",
+                True,
+                f"calls={calls} finished={finished} adopted={ctx.get('adopted')}",
+                data={
+                    "calls": calls,
+                    "finished": finished,
+                    "adopted": ctx.get("adopted"),
+                    "finished_payload": ctx.get("finished_payload"),
+                },
+            )
+        ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
         client: AdminClient = ctx["client"]
         _, raw_snap = client.get_json("/_admin/ops-snapshot")
         snap = json_object(raw_snap, label="GET /_admin/ops-snapshot")
         seeded = require_bool(snap, "seeded", label="GET /_admin/ops-snapshot")
-        return [
+        checks = [
             CheckResult("recount_finished", bool(ctx.get("finished")), f"finished={ctx.get('finished')}"),
             CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
         ]
+        if args.adopt:
+            adopted = ctx.get("adopted")
+            remedy = (
+                f"python3 ops/ops_observe.py usage-recount --base-url {args.base_url} "
+                f"--token-file {shlex.quote(args.token_file)} --restart --adopt"
+            )
+            if adopted is True:
+                adopt_detail = "finished.adopted=true (counters updated)"
+            elif adopted is False:
+                adopt_detail = (
+                    "finished.adopted=false; an earlier comparison pass was already open so the server ignored "
+                    f"adopt=1 and the counters were not changed. Run `{remedy}` (or rerun with --adopt now that "
+                    "the comparison pass has ended) to replace the counters."
+                )
+            else:
+                adopt_detail = (
+                    f"finished.adopted={adopted!r}; counters were not confirmed changed. "
+                    f"Run `{remedy}` to force a fresh adopting recount."
+                )
+            checks.append(CheckResult("counters_adopted", adopted is True, adopt_detail))
+        return checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        if args.adopt and ctx.get("adopted") is not True:
+            remedy = (
+                f"python3 ops/ops_observe.py usage-recount --base-url {args.base_url} "
+                f"--token-file {shlex.quote(args.token_file)} --restart --adopt"
+            )
+            return RollbackPlan(
+                command=f"Counters were not changed (finished.adopted={ctx.get('adopted')!r}). To replace them, run: {remedy}",
+                notes="An earlier comparison pass was already open so adopt=1 was ignored; --restart --adopt (or a second --adopt run) updates the counters.",
+                automated=False,
+            )
         return RollbackPlan(
             command=f"python3 ops/ops_observe.py usage-off --base-url {args.base_url} --token-file {args.token_file}",
             notes="POST /_admin/usage/off disables usage counters cleanly.",
