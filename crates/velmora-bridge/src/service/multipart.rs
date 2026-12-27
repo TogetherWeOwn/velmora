@@ -53,7 +53,7 @@ use crate::config::{BridgeConfig, Maintenance};
 use velmora::media::HEADER_SIZE;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
+use crate::crypto::{seal_extent, unwrap_bdk, WrappedKey};
 use crate::ingress::{
     body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
     upload_part_lengths, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -439,6 +439,7 @@ where
         .map_err(|refusal| header_refused(&refusal))?;
 
     let mut authority = OneKey::default();
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut bucket = None;
     let mut replaying = None;
     let mut upload_status = None;
@@ -478,13 +479,8 @@ where
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
         {
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .inspect_err(observed.on_error(Stage::Auth))?;
+            let opened = crate::crypto::open_key(&bridge.kek, &row)
+                .inspect_err(observed.on_error(Stage::Auth))?;
             bucket = found.bucket.filter(|b| b.name == target.bucket);
             let perm = match &bucket {
                 Some(_) => found.perm,
@@ -499,10 +495,11 @@ where
             authority.granted = perm.is_some();
             authority.writable_bucket =
                 (perm == Some(Perm::Rw) && own).then(|| target.bucket.clone());
+            prefixes = opened.prefixes;
             authority.key = Some(KeyMaterial {
                 access_key_id: row.access_key_id,
                 principal: row.principal,
-                secret,
+                secret: opened.secret,
             });
         }
     }
@@ -527,6 +524,7 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)?;
     if let Some(key) = authority.key.filter(|key| {
         key.access_key_id
             .starts_with(crate::entry::SCOPED_KEY_PREFIX)

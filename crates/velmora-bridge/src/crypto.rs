@@ -383,6 +383,81 @@ pub fn unwrap_secret<K: Kek>(
     unwrap_bytes(key.expose(), &aad, wrapped)
 }
 
+// A restricted key carries public grant metadata as authenticated data.
+// 02 | JSON map of bucket id to prefix | NUL | ordinary wrap with extended AAD.
+// Older readers reject 02. Removing the header invalidates the tag.
+pub(crate) type GrantPrefixes = std::collections::BTreeMap<String, String>;
+
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) fn parse_prefixes(json: &[u8]) -> Result<GrantPrefixes> {
+    let prefixes: GrantPrefixes = serde_json::from_slice(json).map_err(|_| ERR_UNWRAP)?;
+    if prefixes.is_empty()
+        || !prefixes
+            .values()
+            .all(|p| velmora_mgmt_types::wire::valid_grant_prefix(p))
+    {
+        return Err(ERR_UNWRAP);
+    }
+    Ok(prefixes)
+}
+
+pub(crate) struct OpenedKey {
+    pub secret: Zeroizing<Vec<u8>>,
+    pub prefixes: GrantPrefixes,
+}
+
+pub(crate) fn open_key<K: Kek>(kek: &K, row: &crate::types::AccessKeyRow) -> Result<OpenedKey> {
+    let id = &row.access_key_id;
+    let version = row.kek_version;
+    let bytes = row.secret_wrapped.as_slice();
+    #[cfg(feature = "tenancy-catalogue")]
+    if let Some(header) = bytes.strip_prefix(&[2]) {
+        let n = header.iter().position(|b| *b == 0).ok_or(ERR_UNWRAP)?;
+        let json = std::str::from_utf8(&header[..n]).map_err(|_| ERR_UNWRAP)?;
+        let aad = format!("{}|grants|{json}", access_key_aad(id, version)?);
+        let key = kek_version(kek, version)?;
+        let secret = unwrap_bytes(key.expose(), &aad, &header[n + 1..])?;
+        if secret.is_empty() || secret.len() > MAX_SECRET_LEN {
+            return Err(ERR_UNWRAP);
+        }
+        return Ok(OpenedKey {
+            secret,
+            prefixes: parse_prefixes(json.as_bytes())?,
+        });
+    }
+    Ok(OpenedKey {
+        secret: unwrap_secret(kek, version, id, bytes)?,
+        prefixes: GrantPrefixes::new(),
+    })
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) fn bind_prefixes<K: Kek>(
+    kek: &K,
+    row: &crate::types::AccessKeyRow,
+    prefixes: &GrantPrefixes,
+) -> Result<Vec<u8>> {
+    let opened = open_key(kek, row)?;
+    let key = kek_version(kek, row.kek_version)?;
+    let mut aad = access_key_aad(&row.access_key_id, row.kek_version)?;
+    let mut bytes = Vec::new();
+    if !prefixes.is_empty() {
+        let json = serde_json::to_string(prefixes).map_err(|_| ERR_UNWRAP)?;
+        bytes.push(2);
+        bytes.extend_from_slice(json.as_bytes());
+        bytes.push(0);
+        aad.push_str("|grants|");
+        aad.push_str(&json);
+    }
+    bytes.extend(wrap_bytes(
+        key.expose(),
+        &aad,
+        &opened.secret,
+        &mut velmora::rng::SystemRng,
+    )?);
+    Ok(bytes)
+}
+
 pub struct ListTokenKey(Zeroizing<[u8; KEY_LEN]>);
 
 pub fn list_token_key(kek: &KekBytes) -> ListTokenKey {
