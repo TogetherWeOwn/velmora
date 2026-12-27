@@ -21,6 +21,7 @@ from test_pg_copy import BEFORE, D1_ID, LIMIT, cutover_ops, migrations, run
 from pg_catalog import sqlite_boundaries
 
 START = 1_000_000
+COPY_ROW = "a row of the COPY"
 # Stands in for `wrangler d1 execute --local`: one SQL file against one SQLite file.
 WRANGLER = """#!/usr/bin/env python3
 import json, sqlite3, sys
@@ -32,7 +33,7 @@ print(json.dumps([dict(success=True, results=rows)]))
 """
 # Runs one of the tools and kills its whole process group in front of step
 # KILL_AT. Without KILL_AT it writes the name of every step to STEPS.
-KILLER = r"""
+KILLER = rf"""
 import builtins, os, re, runpy, signal, subprocess, sys
 import psycopg
 
@@ -68,7 +69,7 @@ statement = lambda text: re.sub(r'"[a-z_0-9]+"', "_", " ".join(str(text).split()
 before(psycopg.Connection, "execute", lambda db, sql, *_: statement(sql))
 before(psycopg.Cursor, "copy", lambda cursor, sql, *_: "COPY")
 before(psycopg.Cursor, "stream", lambda cursor, sql, *_: "read back")
-before(psycopg.Copy, "write_row", lambda copy, row: "a row of the COPY")
+before(psycopg.Copy, "write_row", lambda copy, row: "{COPY_ROW}")
 before(os, "link", lambda *_: "publish the loaded export")
 before(builtins, "print", lambda *_: "report")
 sys.argv = sys.argv[1:]
@@ -172,6 +173,25 @@ def read_back(db, store):
 
 def contents(folder):
     return {file.name: file.read_bytes() for file in folder.iterdir()}
+
+
+def cut_numbers(steps, every_step=False):
+    if every_step:
+        return range(len(steps))
+    cuts = {}
+    for number, name in enumerate(steps):
+        # The hook runs before write_row. Wait for a prior write in this COPY.
+        if name == COPY_ROW and (not number or steps[number - 1] != COPY_ROW):
+            continue
+        cuts.setdefault(name, number)
+    return cuts.values()
+
+
+class CutTests(unittest.TestCase):
+    def test_default_cut_between_writes_in_the_same_copy(self):
+        steps = ["COPY", COPY_ROW, "COPY", COPY_ROW, COPY_ROW]
+        self.assertEqual(list(cut_numbers(steps)), [0, 4])
+        self.assertEqual(list(cut_numbers(steps, every_step=True)), [0, 1, 2, 3, 4])
 
 
 class Rehearsal(unittest.TestCase):
@@ -302,14 +322,13 @@ class Rehearsal(unittest.TestCase):
     def test_a_migration_killed_at_any_step_rolls_back_to_every_file_and_key(self):
         path = self.source("whole")
         self.freeze(path)
-        cuts, seen = [], set()
+        cuts = []
+        every_step = bool(os.environ.get("WP5_TEST_EVERY_STEP"))
         with self.target() as (conn, env):
             for stage, command in enumerate(self.stages(path, env)):
                 self.ok(self.step_through(path, command))
-                for number, name in enumerate((path / "steps").read_text().split("\n")):
-                    if os.environ.get("WP5_TEST_EVERY_STEP") or (stage, name) not in seen:
-                        cuts.append((name, stage, number))
-                    seen.add((stage, name))
+                steps = (path / "steps").read_text().split("\n")
+                cuts.extend((steps[i], stage, i) for i in cut_numbers(steps, every_step))
             self.assertEqual(self.check_target(conn, path, env), "active")
         self.ok(self.fence(path))
         self.check_source(path, whole=True)
