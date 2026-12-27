@@ -73,7 +73,9 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
             CheckResult(
                 "bucket_versioning_off",
                 args.bucket_versioning == "off",
-                f"BUCKET_VERSIONING={args.bucket_versioning}",
+                f"BUCKET_VERSIONING={args.bucket_versioning}"
+                if args.bucket_versioning is not None
+                else "BUCKET_VERSIONING unknown (pass --bucket-versioning off|on)",
             )
         ]
         if args.last_undone_restore_ms is not None:
@@ -213,7 +215,13 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
         return [
             CheckResult("maintenance_restore", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}"),
             CheckResult("gc_mode_off", status.get("gc_mode") == "off", f"gc_mode={status.get('gc_mode')}"),
-            CheckResult("gc_orphans_off", args.gc_orphans == "off", f"GC_ORPHANS={args.gc_orphans}"),
+            CheckResult(
+                "gc_orphans_off",
+                args.gc_orphans == "off",
+                f"GC_ORPHANS={args.gc_orphans}"
+                if args.gc_orphans is not None
+                else "GC_ORPHANS unknown (pass --gc-orphans off|on)",
+            ),
             CheckResult("open_uploads_listed", True, f"open_uploads={len(ctx['upload_ids'])}"),
         ]
 
@@ -364,7 +372,9 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
             CheckResult(
                 "defer_part_stamps_off",
                 args.defer_part_stamps == "off",
-                f"DEFER_PART_STAMPS={args.defer_part_stamps}",
+                f"DEFER_PART_STAMPS={args.defer_part_stamps}"
+                if args.defer_part_stamps is not None
+                else "DEFER_PART_STAMPS unknown (pass --defer-part-stamps off|on)",
             ),
             CheckResult(
                 "no_unreplayed_kept_writes",
@@ -589,24 +599,87 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
 def cmd_feature_switch_check(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         feat = args.feature
-        checks = [CheckResult("catalog_backend", True, f"CATALOG_BACKEND={args.catalog_backend}")]
+        checks = [
+            CheckResult(
+                "catalog_backend",
+                True,
+                f"CATALOG_BACKEND={args.catalog_backend}"
+                if args.catalog_backend is not None
+                else "CATALOG_BACKEND=unspecified",
+            )
+        ]
         if feat == "BUCKET_CORS":
-            checks.append(CheckResult("requires_pg", args.catalog_backend == "pg", f"backend={args.catalog_backend}"))
+            checks.append(
+                CheckResult(
+                    "requires_pg",
+                    args.catalog_backend == "pg",
+                    f"backend={args.catalog_backend}"
+                    if args.catalog_backend is not None
+                    else "backend unknown (pass --catalog-backend pg|...)",
+                )
+            )
             checks.append(CheckResult("migration_0004_applied", "0004" in (args.applied_stage or []), "requires PG stage 0004"))
         elif feat == "BUCKET_VERSIONING":
-            checks.append(CheckResult("requires_pg", args.catalog_backend == "pg", f"backend={args.catalog_backend}"))
-            checks.append(CheckResult("gc_mode_not_full", args.gc_mode != "full", f"GC_MODE={args.gc_mode}"))
+            checks.append(
+                CheckResult(
+                    "requires_pg",
+                    args.catalog_backend == "pg",
+                    f"backend={args.catalog_backend}"
+                    if args.catalog_backend is not None
+                    else "backend unknown (pass --catalog-backend pg|...)",
+                )
+            )
+            checks.append(
+                CheckResult(
+                    "gc_mode_not_full",
+                    args.gc_mode is not None and args.gc_mode != "full",
+                    f"GC_MODE={args.gc_mode}"
+                    if args.gc_mode is not None
+                    else "GC_MODE unknown (pass --gc-mode off|dry-run|full)",
+                )
+            )
             stages = set(args.applied_stage or [])
             checks.append(
                 CheckResult("migrations_0014_to_0016", {"0014", "0015", "0016"}.issubset(stages), f"stages={sorted(stages)}")
             )
         elif feat == "RELEASE_AT_VERIFY":
-            checks.append(CheckResult("requires_pg_or_0026", args.catalog_backend == "pg" or "0026" in (args.applied_stage or []), "schema ready"))
+            schema_ok = args.catalog_backend == "pg" or "0026" in (args.applied_stage or [])
+            checks.append(
+                CheckResult(
+                    "requires_pg_or_0026",
+                    schema_ok,
+                    "schema ready" if schema_ok else "pass --catalog-backend pg or --applied-stage 0026",
+                )
+            )
         elif feat == "DEFER_PART_STAMPS":
-            checks.append(CheckResult("gc_mode_off", args.gc_mode == "off", f"GC_MODE={args.gc_mode}"))
-            checks.append(CheckResult("intent_sweep_off", args.intent_sweep == "off", f"INTENT_SWEEP={args.intent_sweep}"))
+            checks.append(
+                CheckResult(
+                    "gc_mode_off",
+                    args.gc_mode == "off",
+                    f"GC_MODE={args.gc_mode}"
+                    if args.gc_mode is not None
+                    else "GC_MODE unknown (pass --gc-mode off|dry-run|full)",
+                )
+            )
+            checks.append(
+                CheckResult(
+                    "intent_sweep_off",
+                    args.intent_sweep == "off",
+                    f"INTENT_SWEEP={args.intent_sweep}"
+                    if args.intent_sweep is not None
+                    else "INTENT_SWEEP unknown (pass --intent-sweep off|on)",
+                )
+            )
         elif feat == "LARGE_OBJECTS":
-            checks.append(CheckResult("record_layout_tenant", args.record_layout == "tenant", f"RECORD_LAYOUT={args.record_layout}"))
+            checks.append(
+                CheckResult(
+                    "record_layout_tenant",
+                    args.record_layout == "tenant",
+                    f"RECORD_LAYOUT={args.record_layout}"
+                    if args.record_layout is not None
+                    else "RECORD_LAYOUT unknown (pass --record-layout tenant|flat)",
+                )
+            )
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -646,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--token-file", required=True)
     sp.add_argument("--pg-env")
     sp.add_argument("--psql-bin", default="psql")
-    sp.add_argument("--bucket-versioning", default="off")
+    sp.add_argument("--bucket-versioning", default=None, help="Explicit BUCKET_VERSIONING setting (must be off).")
     sp.add_argument("--last-undone-restore-ms", type=int)
     sp.add_argument("--now-ms", type=int)
     sp.add_argument("--dry-run", action="store_true")
@@ -664,7 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--token-file", required=True)
     sp.add_argument("--pg-env", required=True)
     sp.add_argument("--psql-bin", default="psql")
-    sp.add_argument("--gc-orphans", default="off")
+    sp.add_argument("--gc-orphans", default=None, help="Explicit GC_ORPHANS setting (must be off).")
     sp.add_argument("--now-ms", type=int)
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_abort_stale_uploads)
@@ -684,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--token-file", required=True)
     sp.add_argument("--pg-env")
     sp.add_argument("--psql-bin", default="psql")
-    sp.add_argument("--defer-part-stamps", default="off")
+    sp.add_argument("--defer-part-stamps", default=None, help="Explicit DEFER_PART_STAMPS setting (must be off).")
     sp.add_argument("--allow-kept-writes", action="store_true")
     sp.add_argument("--mark-kept-from-records")
     sp.add_argument("--dry-run", action="store_true")
@@ -711,10 +784,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("feature-switch-check", help="Check preconditions for BUCKET_CORS, BUCKET_VERSIONING, RELEASE_AT_VERIFY, DEFER_PART_STAMPS, LARGE_OBJECTS.")
     sp.add_argument("--feature", choices=("BUCKET_CORS", "BUCKET_VERSIONING", "RELEASE_AT_VERIFY", "DEFER_PART_STAMPS", "LARGE_OBJECTS"), required=True)
-    sp.add_argument("--catalog-backend", default="pg")
-    sp.add_argument("--gc-mode", default="off")
-    sp.add_argument("--intent-sweep", default="off")
-    sp.add_argument("--record-layout", default="tenant")
+    sp.add_argument("--catalog-backend", default=None, help="Explicit CATALOG_BACKEND setting.")
+    sp.add_argument("--gc-mode", default=None, help="Explicit GC_MODE setting.")
+    sp.add_argument("--intent-sweep", default=None, help="Explicit INTENT_SWEEP setting.")
+    sp.add_argument("--record-layout", default=None, help="Explicit RECORD_LAYOUT setting.")
     sp.add_argument("--applied-stage", action="append")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_feature_switch_check)

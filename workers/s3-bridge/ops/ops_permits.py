@@ -90,8 +90,20 @@ def cmd_switch_mode(args: argparse.Namespace) -> int:
         ctx["gate_holders"] = gates
         checks = [
             CheckResult("dedicated_deploy", not args.provider_or_pool_changes, "provider limits and pools must stay unchanged in a mode switch"),
-            CheckResult("no_traffic_split", args.traffic_split_percent == 100, f"traffic_percent={args.traffic_split_percent}"),
-            CheckResult("permit_gate_binding_present", args.has_permit_gate_binding, "PERMIT_GATE binding must stay attached during both d1 and do"),
+            CheckResult(
+                "no_traffic_split",
+                args.traffic_split_percent == 100,
+                f"traffic_percent={args.traffic_split_percent}"
+                if args.traffic_split_percent is not None
+                else "traffic_percent unknown (pass --traffic-split-percent <0-100>)",
+            ),
+            CheckResult(
+                "permit_gate_binding_present",
+                args.has_permit_gate_binding is True,
+                "PERMIT_GATE binding must stay attached during both d1 and do"
+                if args.has_permit_gate_binding is not None
+                else "PERMIT_GATE binding unknown (pass --has-permit-gate-binding or --no-permit-gate-binding)",
+            ),
         ]
         if args.target_mode == "d1" and args.require_drained:
             checks.append(
@@ -210,9 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--psql-bin", default="psql")
     sp.add_argument("--target-mode", choices=("d1", "do"), required=True)
     sp.add_argument("--provider-or-pool-changes", action="store_true")
-    sp.add_argument("--traffic-split-percent", type=int, default=100)
-    sp.add_argument("--has-permit-gate-binding", action="store_true", default=True)
-    sp.add_argument("--no-permit-gate-binding", dest="has_permit_gate_binding", action="store_false")
+    sp.add_argument("--traffic-split-percent", type=int, default=None, help="Explicit traffic split percentage (must be 100).")
+    pg_binding = sp.add_mutually_exclusive_group()
+    pg_binding.add_argument("--has-permit-gate-binding", action="store_true", help="Confirm PERMIT_GATE binding stays attached.")
+    pg_binding.add_argument("--no-permit-gate-binding", dest="has_permit_gate_binding", action="store_false", help="Report missing PERMIT_GATE binding.")
+    sp.set_defaults(has_permit_gate_binding=None)
     sp.add_argument("--require-drained", action="store_true")
     sp.add_argument("--changing-sharding", action="store_true")
     sp.add_argument("--dry-run", action="store_true")

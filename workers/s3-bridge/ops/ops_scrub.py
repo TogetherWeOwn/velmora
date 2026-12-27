@@ -467,8 +467,20 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
         ctx["client"] = client
         if action == "rollback-precheck":
             checks = [
-                CheckResult("replan_off", args.scrub_replan == "off", f"SCRUB_REPLAN={args.scrub_replan}"),
-                CheckResult("replan_recovery_zero", args.scrub_replan_recovery == 0, f"SCRUB_REPLAN_RECOVERY={args.scrub_replan_recovery}"),
+                CheckResult(
+                    "replan_off",
+                    args.scrub_replan == "off",
+                    f"SCRUB_REPLAN={args.scrub_replan}"
+                    if args.scrub_replan is not None
+                    else "SCRUB_REPLAN unknown (pass --scrub-replan off|on)",
+                ),
+                CheckResult(
+                    "replan_recovery_zero",
+                    args.scrub_replan_recovery == 0,
+                    f"SCRUB_REPLAN_RECOVERY={args.scrub_replan_recovery}"
+                    if args.scrub_replan_recovery is not None
+                    else "SCRUB_REPLAN_RECOVERY unknown (pass --scrub-replan-recovery <n>)",
+                ),
                 CheckResult("wait_15m_elapsed", args.elapsed_secs >= REPLAN_ROLLBACK_WAIT_SECS, f"elapsed={args.elapsed_secs}s min={REPLAN_ROLLBACK_WAIT_SECS}s"),
             ]
             if psql is None:
@@ -995,8 +1007,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-batch", type=int, default=8)
     sp.add_argument("--chunk-bytes", type=int, default=16 * 1024 * 1024)
     sp.add_argument("--retry-delay-s", type=float, default=600.0)
-    sp.add_argument("--scrub-replan", default="off")
-    sp.add_argument("--scrub-replan-recovery", type=int, default=0)
+    sp.add_argument("--scrub-replan", default=None, help="Explicit SCRUB_REPLAN setting (required for rollback-precheck).")
+    sp.add_argument("--scrub-replan-recovery", type=int, default=None, help="Explicit SCRUB_REPLAN_RECOVERY setting (required for rollback-precheck).")
     sp.add_argument("--elapsed-secs", type=int, default=0)
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_replan_batch)

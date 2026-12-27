@@ -390,23 +390,23 @@ class Group2OpsTest(unittest.TestCase):
         # gc-preflight happy path + 409 blocked refusal.
         rc, rep = _run_cli(
             "ops_storage.py",
-            ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--now-ms", "1700000000000"],
+            ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--bucket-versioning", "off", "--now-ms", "1700000000000"],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(rep["actions"][0]["data"]["pages"], 2)
         self.state.gc_blocked = True
-        rc, _ = _run_cli("ops_storage.py", ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok)])
+        rc, _ = _run_cli("ops_storage.py", ["gc-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--bucket-versioning", "off"])
         self.assertEqual(rc, 2)
 
         # orphan-check + abort-stale-uploads (refused outside maintenance, works in maintenance).
         rc, _ = _run_cli("ops_storage.py", ["orphan-check", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--now-ms", "1700000000000"])
         self.assertEqual(rc, 0)
-        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--gc-orphans", "off"])
         self.assertEqual(rc, 2)
         self.state.status["maintenance"] = "restore"
-        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--dry-run"])
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--gc-orphans", "off", "--dry-run"])
         self.assertEqual(rc, 0)
-        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
+        rc, _ = _run_cli("ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--gc-orphans", "off"])
         self.assertEqual(rc, 0)
         self.state.status["maintenance"] = "off"
 
@@ -417,7 +417,7 @@ class Group2OpsTest(unittest.TestCase):
 
         recs = self.tmp / "recs.json"
         recs.write_text(json.dumps(["x_def_1"]), encoding="utf-8")
-        rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--mark-kept-from-records", str(recs)])
+        rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
         self.assertEqual(rc, 0)
 
         rc, rep = _run_cli("ops_storage.py", ["quota-preflight", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
@@ -434,9 +434,9 @@ class Group2OpsTest(unittest.TestCase):
         rc, _ = _run_cli("ops_storage.py", ["check-client-config", "--inflight-budget-bytes", "1000"])
         self.assertEqual(rc, 2)
 
-        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--gc-mode", "full", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
+        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--catalog-backend", "pg", "--gc-mode", "full", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
         self.assertEqual(rc, 2)
-        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--gc-mode", "off", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
+        rc, _ = _run_cli("ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--catalog-backend", "pg", "--gc-mode", "off", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"])
         self.assertEqual(rc, 0)
 
     def test_permit_gate_commands(self) -> None:
@@ -445,7 +445,7 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(len(rep["actions"][0]["data"]["gate_holders"]), 1)
 
         # Sharding change refused while do-gate rows remain.
-        rc, _ = _run_cli("ops_permits.py", ["switch-mode", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--target-mode", "d1", "--changing-sharding"])
+        rc, _ = _run_cli("ops_permits.py", ["switch-mode", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--target-mode", "d1", "--traffic-split-percent", "100", "--has-permit-gate-binding", "--changing-sharding"])
         self.assertEqual(rc, 2)
 
         # clear-stranded refuses under 125 s, succeeds at >=125 s with confirmation.
@@ -529,7 +529,7 @@ class Group2OpsTest(unittest.TestCase):
         undo_targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, "live_at": 1700000123456}]), encoding="utf-8")
         rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "undo", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(undo_targets), "--retry-delay-s", "0"])
         self.assertEqual(rc, 0)
-        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--elapsed-secs", "900"])
+        rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--scrub-replan", "off", "--scrub-replan-recovery", "0", "--elapsed-secs", "900"])
         self.assertEqual(rc, 0)
 
     def test_observe_usage_analytics_wasm_cx_and_recovery_site(self) -> None:
@@ -652,7 +652,7 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertIn("malformed key_floors row", rep_bad["error"])
         with self.subTest("intent-sweep-check refuses unchecked deferred intents without --mark-kept-from-records"):
-            rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg])
+            rc, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off"])
             self.assertEqual(rc, 2)
         with self.subTest("partial failures preserve already-committed actions"):
             # abort-stale-uploads partial failure
@@ -665,7 +665,7 @@ class Group2OpsTest(unittest.TestCase):
             db["fail_index"] = "extents_scrub_pending"
             self.db_file.write_text(json.dumps(db), encoding="utf-8")
             self.state.status["maintenance"] = "restore"
-            rc_u, rep_u = _run_cli("ops_storage.py", ["abort-stale-uploads", *base, *pg])
+            rc_u, rep_u = _run_cli("ops_storage.py", ["abort-stale-uploads", *base, *pg, "--gc-orphans", "off"])
             self.assertEqual(rc_u, 1)
             self.assertEqual(len(rep_u["actions"]), 1)
             self.assertIn("up_1", rep_u["actions"][0]["action"])
@@ -673,7 +673,7 @@ class Group2OpsTest(unittest.TestCase):
             # intent-sweep-check partial failure
             recs = self.tmp / "recs2.json"
             recs.write_text(json.dumps(["x_def_1", "x_def_2"]), encoding="utf-8")
-            rc_i, rep_i = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            rc_i, rep_i = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
             self.assertEqual(rc_i, 1)
             self.assertEqual(len(rep_i["actions"]), 1)
             self.assertIn("x_def_1", rep_i["actions"][0]["action"])
@@ -695,12 +695,12 @@ class Group2OpsTest(unittest.TestCase):
                 recs.write_text(json.dumps(bad_body), encoding="utf-8")
                 rc_r, rep_r = _run_cli(
                     "ops_storage.py",
-                    ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)],
+                    ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)],
                 )
                 self.assertEqual(rc_r, 2, f"expected refusal for {bad_body!r}")
                 self.assertFalse(rep_r["ok"])
             recs.write_text("{not valid json", encoding="utf-8")
-            rc_inv, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            rc_inv, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
             self.assertEqual(rc_inv, 2)
             # Valid {"extents": [...]} shape is still accepted.
             db = json.loads(self.db_file.read_text(encoding="utf-8"))
@@ -708,10 +708,10 @@ class Group2OpsTest(unittest.TestCase):
             db.pop("fail_intent", None)
             self.db_file.write_text(json.dumps(db), encoding="utf-8")
             recs.write_text(json.dumps({"extents": ["x_def_ok"]}), encoding="utf-8")
-            rc_ok, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)])
+            rc_ok, _ = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
             self.assertEqual(rc_ok, 0)
         with self.subTest("rollback-precheck refuses when --pg-env is omitted"):
-            rc_rb, rep_rb = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--elapsed-secs", "900"])
+            rc_rb, rep_rb = _run_cli("ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", "--scrub-replan", "off", "--scrub-replan-recovery", "0", "--elapsed-secs", "900"])
             self.assertEqual(rc_rb, 2)
             self.assertIn("pg_env_provided", rep_rb["error"])
         with self.subTest("pack-plans preserves call records when connection drops on call 3"):
@@ -1005,7 +1005,7 @@ class Group2OpsTest(unittest.TestCase):
                 return 404, {"error": "not_found"}
 
             u = _start_custom(_gc_h)
-            proc, rep = _run_raw("ops_storage.py", ["gc-preflight", "--base-url", u, "--token-file", str(self.tok)])
+            proc, rep = _run_raw("ops_storage.py", ["gc-preflight", "--base-url", u, "--token-file", str(self.tok), "--bucket-versioning", "off"])
             self.assertEqual(proc.returncode, 1, label)
             self.assertFalse(rep["ok"], label)
 
@@ -1426,6 +1426,41 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(rep["actions"][0]["data"], {"action": "undo", "http_status": None, "outcome_verified": False, "extents": ["x_1"]})
         self.assertIn("can be sent again", rep["actions"][0]["detail"])
+
+    def test_omitted_safety_flags_never_default_to_safe(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+        recs = self.tmp / "recs_safe.json"
+        recs.write_text(json.dumps(["x_def_1"]), encoding="utf-8")
+
+        cases = [
+            ("gc-preflight omits --bucket-versioning", "ops_storage.py", ["gc-preflight", *base, *pg, "--now-ms", "1700000000000"], "bucket_versioning"),
+            ("abort-stale-uploads omits --gc-orphans", "ops_storage.py", ["abort-stale-uploads", *base, *pg], "gc_orphans"),
+            ("intent-sweep-check omits --defer-part-stamps", "ops_storage.py", ["intent-sweep-check", *base, *pg, "--mark-kept-from-records", str(recs)], "defer_part_stamps"),
+            ("feature-switch-check LARGE_OBJECTS omits --record-layout", "ops_storage.py", ["feature-switch-check", "--feature", "LARGE_OBJECTS"], "record_layout"),
+            (
+                "feature-switch-check BUCKET_VERSIONING omits --catalog-backend and --gc-mode",
+                "ops_storage.py",
+                ["feature-switch-check", "--feature", "BUCKET_VERSIONING", "--applied-stage", "0014", "--applied-stage", "0015", "--applied-stage", "0016"],
+                "gc_mode",
+            ),
+            ("feature-switch-check BUCKET_CORS omits --catalog-backend", "ops_storage.py", ["feature-switch-check", "--feature", "BUCKET_CORS", "--applied-stage", "0004"], "requires_pg"),
+            ("feature-switch-check DEFER_PART_STAMPS omits --gc-mode and --intent-sweep", "ops_storage.py", ["feature-switch-check", "--feature", "DEFER_PART_STAMPS"], "gc_mode"),
+            ("replan-batch rollback-precheck omits --scrub-replan and --scrub-replan-recovery", "ops_scrub.py", ["replan-batch", "--action", "rollback-precheck", *pg, "--elapsed-secs", "900"], "replan_off"),
+            ("switch-mode omits --traffic-split-percent and permit-gate binding", "ops_permits.py", ["switch-mode", *pg, "--target-mode", "d1"], "no_traffic_split"),
+            ("switch-mode with --traffic-split-percent 100 omits permit-gate binding", "ops_permits.py", ["switch-mode", *pg, "--target-mode", "d1", "--traffic-split-percent", "100"], "permit_gate_binding"),
+            ("switch-mode with --has-permit-gate-binding omits --traffic-split-percent", "ops_permits.py", ["switch-mode", *pg, "--target-mode", "d1", "--has-permit-gate-binding"], "no_traffic_split"),
+        ]
+        for label, script, args, expected_text in cases:
+            with self.subTest(label):
+                if script == "ops_storage.py" and args[0] == "abort-stale-uploads":
+                    self.state.status["maintenance"] = "restore"
+                try:
+                    rc, rep = _run_cli(script, args)
+                finally:
+                    self.state.status["maintenance"] = "off"
+                self.assertEqual(rc, 2, f"{label}: got rc={rc} rep={rep}")
+                self.assertIn(expected_text, (rep.get("error") or "").lower(), label)
 
 
 if __name__ == "__main__":
