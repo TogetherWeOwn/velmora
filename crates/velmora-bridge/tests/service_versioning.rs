@@ -461,6 +461,52 @@ async fn deleting_each_page_of_versions_empties_the_bucket() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn resuming_after_deleting_the_current_null_version_lists_the_new_latest() {
+    let (rig, _, signer) = enabled_rig().await;
+    let oldest = version(&put(&rig, &signer, "k", b"one").await);
+    let newest = version(&put(&rig, &signer, "k", b"two").await);
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    assert_eq!(version(&put(&rig, &signer, "k", b"current").await), "null");
+
+    let first = list(&rig, &signer, &[("max-keys", "1")]).await;
+    assert_eq!(listed(&first), [("k".into(), "null".into(), true, false)]);
+    assert_eq!(first.values("IsTruncated"), ["true"]);
+    let key = first.values("NextKeyMarker").remove(0);
+    let id = first.values("NextVersionIdMarker").remove(0);
+    let resume = [
+        ("key-marker", key.as_str()),
+        ("version-id-marker", id.as_str()),
+    ];
+    assert_eq!(
+        listed(&list(&rig, &signer, &resume).await),
+        [
+            ("k".into(), newest.clone(), false, false),
+            ("k".into(), oldest.clone(), false, false),
+        ]
+    );
+
+    delete(&rig, &signer, "k", &[("versionId", "null")])
+        .await
+        .expect(204);
+    let current = get(&rig, &signer, "k", &[]).await;
+    current.expect(200);
+    assert_eq!(version(&current), newest);
+    assert_eq!(current.body, b"two");
+    let survivors = [
+        ("k".into(), newest, true, false),
+        ("k".into(), oldest, false, false),
+    ];
+    assert_eq!(listed(&list(&rig, &signer, &[]).await), survivors);
+    for _ in 0..2 {
+        let next = list(&rig, &signer, &resume).await;
+        assert_eq!(listed(&next), survivors);
+        assert_eq!(next.values("IsTruncated"), ["false"]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_listing_goes_on_below_a_null_version_deleted_since() {
     let (rig, _, signer) = enabled_rig().await;
     let oldest = version(&put(&rig, &signer, "k", b"oldest").await);

@@ -239,10 +239,28 @@ async fn versions<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek
     let mut null_key = null_passed
         .then(|| after.as_ref().map(|(key, _)| key.clone()))
         .flatten();
-    let mut seen = after
-        .as_ref()
-        .filter(|(_, below)| below.is_some())
-        .map(|(key, _)| key.clone());
+    let mut seen = match &after {
+        Some((key, Some(below))) if page.wants_more() => {
+            let has_entry_at_or_above_marker = null_passed
+                || bridge
+                    .catalog
+                    .list_versions(
+                        &bucket.id,
+                        &VersionQuery {
+                            prefix: key.clone(),
+                            after: None,
+                            skip_prefix: None,
+                            limit: 1,
+                        },
+                    )
+                    .await
+                    .map_err(catalog_error)?
+                    .first()
+                    .is_some_and(|row| row.key == *key && row.id >= *below);
+            has_entry_at_or_above_marker.then(|| key.clone())
+        }
+        _ => None,
+    };
     let mut exhausted = false;
     let mut queries = 0;
     while page.wants_more() && queries < QUERY_BUDGET {
