@@ -606,19 +606,215 @@ class LateListingTest(unittest.TestCase):
                     self.assert_open(state, self.teardown(state), name, f"{kind}-1")
                     self.assertEqual(provider.deleted, [])
 
-    def test_a_definite_refusal_leaves_nothing_to_look_for(self):
-        for make, kind, name in ((self.pools, "hyperdrive", self.POOL), (self.queues, "queue", self.QUEUE)):
-            for status in (400, 401, 403, 422):
+    def test_a_real_refusal_is_looked_up_once_and_ends_clean(self):
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
                 with self.subTest(kind=kind, status=status):
                     provider = FakeCloudflare(f"refused:{status}")
                     state, cf = self.run_with(provider)
-                    other = provider.put(kind, name)
+                    unrelated = provider.put(kind, "other-name")
                     self.assertIsNone(self.attempt(make, state, cf))
-                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     log = self.teardown(state)
                     self.assert_done(log)
+                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     self.assertNotIn(name, [e.get("name") for e in log])
-                    self.assertEqual((provider.created, provider.lists, list(provider.held)), ([name], 0, [other]))
+                    self.assert_later_teardowns_finish(provider, state, name, unrelated)
+                    self.assertEqual((provider.created, provider.lists, provider.deleted), ([name], 1, []))
+
+    def test_a_refused_create_whose_name_is_listed_stays_open(self):
+        """Carried out after all, or another owner's: the listing does not
+        show which, so the id is named and nothing is deleted."""
+        self.assertEqual(sorted(dr_drill.REFUSALS), [400, 401, 403, 422])
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for step, others in (("lost", 0), ("lost", 1), ("refused", 1)):
+                    with self.subTest(kind=kind, status=status, step=step, others=others):
+                        provider = FakeCloudflare(f"{step}:{status}")
+                        state, cf = self.run_with(provider)
+                        for _ in range(others):
+                            provider.put(kind, name)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        held = list(provider.held)
+                        self.assertEqual(len(held), others + (step == "lost"))
+                        for lookups in (1, 2):
+                            log = self.teardown(state)
+                            self.assert_open(state, log, name, *held)
+                            self.assertIn("its create was refused", log[-2]["failures"][0])
+                            self.assertEqual((provider.lists, list(provider.held)), (lookups, held))
+                        provider.held.clear()
+                        self.assert_open(state, self.teardown(state), name, *held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+
+    def test_a_refusal_is_not_closed_before_a_whole_listing_was_read(self):
+        def interrupted(rows):
+            raise KeyboardInterrupt
+        for make, kind, name in self.both():
+            for step in ("lost", "refused"):
+                with self.subTest(kind=kind, step=step):
+                    provider = FakeCloudflare(f"{step}:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    provider.listing = b"<html></html>"
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name)
+                    self.assertIn("; seen so far: none; listed now: unknown", log[-2]["failures"][0])
+                    provider.listing, provider.shown = None, interrupted
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.teardown(state)
+                    provider.shown = lambda rows: rows
+                    if step == "lost":
+                        self.assert_open(state, self.teardown(state), name, f"{kind}-1")
+                    else:
+                        self.assert_later_teardowns_finish(provider, state, name)
+                    self.assertEqual(provider.deleted, [])
+
+    def test_a_refusal_keeps_ids_seen_before_a_later_page_fails_or_stops(self):
+        class Page2Fault(FakeCloudflare):
+            fault = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == "GET" and re.search(r"\bpage=2\b", path) and self.fault is not None:
+                    if isinstance(self.fault, int):
+                        return self.answer(self.fault)
+                    raise self.fault
+                return super().https(host, method, path, *args, **kwargs)
+
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for fault_name, fault in (("error", 500), ("interrupt", KeyboardInterrupt())):
+                    with self.subTest(kind=kind, status=status, fault=fault_name):
+                        provider = Page2Fault(f"lost:{status}")
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        own = f"{kind}-1"
+                        for i in range(100):
+                            provider.put(kind, f"other-{i}")
+                        provider.fault = fault
+                        if fault_name == "interrupt":
+                            with self.assertRaises(KeyboardInterrupt):
+                                self.teardown(state)
+                            rec = self.record(state, name)
+                            self.assertNotIn("deleted", rec)
+                            self.assertEqual((rec["kept"], rec["listed"]), ([own], None))
+                        else:
+                            log = self.teardown(state)
+                            self.assert_open(state, log, name, own)
+                            self.assertIsNone(self.record(state, name)["listed"])
+                            self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                        provider.fault = None
+                        provider.held.clear()
+                        retry = self.teardown(state)
+                        self.assert_open(state, retry, name, own)
+                        self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                         ([own], []))
+                        self.assertIn("its create was refused", retry[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: none", retry[-2]["failures"][0])
+                        self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+            with self.subTest(kind=kind, case="deduplicated_across_partial_retries"):
+                provider = Page2Fault("lost:403")
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(make, state, cf))
+                own, other = f"{kind}-1", provider.put(kind, name)
+                for i in range(100):
+                    provider.put(kind, f"other-{i}")
+                provider.fault = 500
+                for _ in range(2):
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name, own, other)
+                    self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                     ([own, other], None))
+                    self.assertIn(f"; seen so far: {own}, {other}; listed now: unknown", log[-2]["failures"][0])
+                provider.fault = None
+                provider.held.clear()
+                retry = self.teardown(state)
+                self.assert_open(state, retry, name, own, other)
+                self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                 ([own, other], []))
+                self.assertEqual((provider.created, provider.deleted), ([name], []))
+            with self.subTest(kind=kind, case="clean_multipage_no_match"):
+                provider = Page2Fault("refused:403")
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(make, state, cf))
+                unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                provider.fault = 500
+                log = self.teardown(state)
+                self.assert_open(state, log, name)
+                self.assertIsNone(self.record(state, name)["listed"])
+                self.assertIn("; seen so far: none; listed now: unknown", log[-2]["failures"][0])
+                provider.fault = None
+                self.assert_later_teardowns_finish(provider, state, name, *unrelated)
+                self.assertEqual(self.record(state, name)["deleted"], "never created")
+                self.assertEqual((provider.created, provider.deleted), ([name], []))
+
+    def test_a_refusal_keeps_ids_on_a_page_with_inconsistent_pagination(self):
+        class DriftListing(FakeCloudflare):
+            pages_by_num = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == "GET" and self.pages_by_num is not None:
+                    page = int(re.search(r"\bpage=(\d+)", path)[1])
+                    rows, total = self.pages_by_num[page]
+                    return self.answer(200, rows, result_info={"page": page, "total_count": total})
+                return super().https(host, method, path, *args, **kwargs)
+
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for direction in ("rising", "falling"):
+                    with self.subTest(kind=kind, status=status, direction=direction):
+                        provider = DriftListing(f"lost:{status}")
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        own = f"{kind}-1"
+                        unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                        bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                        page1 = [bodies[rid] for rid in unrelated[:100]]
+                        if direction == "rising":
+                            provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]], bodies[own]], 102)}
+                        else:
+                            provider.pages_by_num = {1: (page1, 102), 2: ([bodies[own]], 101)}
+                        log = self.teardown(state)
+                        self.assert_open(state, log, name, own)
+                        self.assertIsNone(self.record(state, name)["listed"])
+                        self.assertIn("the total went from", log[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                        self.assertIn(own, provider.held)
+                        # Retry lists only the 101 unrelated rows while the provider still holds `own`.
+                        provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                        retry = self.teardown(state)
+                        self.assert_open(state, retry, name, own)
+                        self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                         ([own], []))
+                        self.assertIn("its create was refused", retry[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: none", retry[-2]["failures"][0])
+                        self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                        self.assertIn(own, provider.held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+            for extra_case in ("repeated_row", "unreadable_total_and_sibling"):
+                with self.subTest(kind=kind, case=extra_case):
+                    provider = DriftListing("lost:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    own = f"{kind}-1"
+                    unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                    bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                    page1 = [bodies[rid] for rid in unrelated[:100]]
+                    if extra_case == "repeated_row":
+                        provider.pages_by_num = {1: (page1, 102), 2: ([bodies[unrelated[99]], bodies[own]], 102)}
+                    else:
+                        provider.pages_by_num = {1: (page1, 102), 2: ([None, bodies[own]], "102")}
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name, own)
+                    self.assertIsNone(self.record(state, name)["listed"])
+                    self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                    provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                    retry = self.teardown(state)
+                    self.assert_open(state, retry, name, own)
+                    self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                     ([own], []))
+                    self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                    self.assertIn(own, provider.held)
+                    self.assertEqual((provider.created, provider.deleted), ([name], []))
 
     def test_the_record_holds_no_password_or_login(self):
         for step in ("ok", "lost", "killed"):
@@ -1384,7 +1580,8 @@ class ListingTest(unittest.TestCase):
                     self.others("a", "b", "c", "d")
                     self.change = lambda page, answer: {"success": True, **change(page, answer)}
                     entry = self.lost_create(kind)
-                    self.assertEqual((entry["kept"], entry["listed"]), ([], None))
+                    seen = [f"id-{self.NAME}"] if case == "a total never reached" else []
+                    self.assertEqual((entry["kept"], entry["listed"]), (seen, None))
 
     def test_a_role_is_dropped_from_a_later_page_and_never_on_a_guess(self):
         self.others("a", "b", "c", "d", self.ROLE)
