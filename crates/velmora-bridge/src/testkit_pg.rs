@@ -1,13 +1,13 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use sha2::{Digest, Sha256};
-use tokio::runtime::{Builder, Handle, Id, Runtime};
+use tokio::runtime::{Builder, Handle, Id};
 use tokio::task::JoinHandle;
 use tokio_postgres::{
     config::{Host, SslMode},
@@ -333,7 +333,6 @@ pub struct TestPostgres {
     lock_key: i64,
     pub(super) sql: PgSql<NativePgConnect>,
     fixture_sql: PgSql<NativePgConnect>,
-    pooled: NativePgConnect,
     pooled_fixture_sql: PgSql<NativePgConnect>,
     /// The test may have functions of its own: no fixture shares a session.
     own_functions: Cell<bool>,
@@ -443,8 +442,7 @@ impl TestPostgres {
             lock_key,
             sql: catalog,
             fixture_sql: sql(connector.clone(), fixture_write_tx),
-            pooled_fixture_sql: sql(pooled.clone(), fixture_write_tx),
-            pooled,
+            pooled_fixture_sql: sql(pooled, fixture_write_tx),
             own_functions: Cell::new(false),
             connector,
             catalog_pool,
@@ -535,11 +533,8 @@ impl TestPostgres {
     }
 
     pub(super) fn fixture_query_now(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        let connector = if self.may_share_session(sql) {
-            self.pooled.clone()
-        } else {
-            self.connector.clone()
-        };
+        // Use a one-shot session so the writer lock cannot outlive this runtime.
+        let connector = self.connector.clone();
         let lock_key = self.lock_key;
         let sql = sql.to_owned();
         let params = params.to_vec();
@@ -602,50 +597,24 @@ async fn run_script(config: &Config, context: &str, script: &str) -> Result<()> 
     ran.map_err(|error| pg_error(context, error))
 }
 
-type ManagementJob = Box<dyn FnOnce(&Runtime) + Send>;
-
-/// A thread with a runtime of its own, for as long as the sender lives.
-fn management_thread() -> mpsc::Sender<ManagementJob> {
-    let (jobs, queue) = mpsc::channel::<ManagementJob>();
-    std::thread::spawn(move || {
-        let rt = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("pg testkit: initialize management runtime");
-        for job in queue {
-            job(&rt);
-        }
-    });
-    jobs
-}
-
 // Existing native test constructors and destructors are synchronous and run
 // inside current-thread runtimes. Keep schema I/O off that runtime rather
-// than attempting to run a nested Tokio executor. One thread serves all the
-// calls of a test thread, so that a pooled session outlives a call.
+// than attempting to run a nested Tokio executor.
 fn management<F, Fut, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T>>,
     T: Send + 'static,
 {
-    thread_local! {
-        static THREAD: RefCell<mpsc::Sender<ManagementJob>> = RefCell::new(management_thread());
-    }
-    let (done, result) = mpsc::channel();
-    let job: ManagementJob = Box::new(move |rt| {
-        let _ = done.send(rt.block_on(f()));
-    });
-    THREAD.with_borrow_mut(|jobs| {
-        // A panic in an earlier call ended that thread.
-        if let Err(mpsc::SendError(job)) = jobs.send(job) {
-            *jobs = management_thread();
-            let _ = jobs.send(job);
-        }
-    });
-    result
-        .recv()
-        .map_err(|_| BridgeError::Sql("pg testkit: management thread panicked".into()))?
+    std::thread::spawn(move || {
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| BridgeError::Sql("pg testkit: initialize management runtime".into()))?;
+        rt.block_on(f())
+    })
+    .join()
+    .map_err(|_| BridgeError::Sql("pg testkit: management thread panicked".into()))?
 }
 
 #[cfg(test)]
