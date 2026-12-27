@@ -740,11 +740,18 @@ older Worker cannot enforce it on a direct replay call.
    - 2: `lost_files` names the files that are lost: every configured
      provider was asked, and the parity does not cover what is missing.
      Settle each one before step 6. Of an extent that more than 100
-     versions share, `lost_files_unlisted` counts the ones not named.
+     versions share, `lost_files_unlisted` counts the ones not named:
+     while it is above 0, the list is not all that is lost, so do not go
+     on by the list alone. Read `unresolved` too: status 2 takes the
+     place of 4, and what is said there holds for those files.
    - 4: nothing is known to be lost, but the files under `unresolved`
      could not be read now, or a configured provider is disabled or only
      posts and was not asked. This is not a success. Bring the providers
-     back and run it again.
+     back and run it again until `unresolved` is empty. An extent that
+     stays there with every provider up may have no whole article plan in
+     its record, so that no provider can be asked: settle its files as
+     lost ones. `files_total` above the number of `files` means that some
+     are not named.
 
    The check starts from the first extent each time, and a replay that is
    started later ends it. An extent that is `released` in the catalogue
@@ -3789,8 +3796,9 @@ operator-owned directory (`umask 077`).
   census.json`. Pass the returned `since_ms` and `margin_ms` to `catalog-replay.sh`
   (margin 0; the tool already subtracts ten minutes). If `held_missing_total`
   is nonzero, replay again from zero. Status 4 is the usual end here: go on as
-  "Restore", step 4, says, and run `catalog-check.sh` until it ends with 0 or
-  every file it names is settled. Keep maintenance on through clean replay,
+  "Restore", step 4, says, and run `catalog-check.sh` until it ends with 0, or
+  until every file under `lost_files` and `unresolved` is settled and none is
+  left unnamed. Keep maintenance on through clean replay,
   that check and read verification; do not reopen with unresolved damage or wrong-bucket
   results. Restore the recorded queue/runner states after rollback and verify
   their progress.

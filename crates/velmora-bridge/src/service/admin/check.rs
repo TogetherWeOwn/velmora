@@ -4,6 +4,8 @@
 //! providers, as any read does.
 
 use super::*;
+use crate::articles::article_spans;
+use crate::fetch::plan_covers;
 use crate::replay::RecordRef;
 use serde::Serialize;
 
@@ -46,9 +48,15 @@ struct CheckReport {
     /// intact, and the parity does not cover it.
     lost: Vec<Unread>,
     /// Not read, and not known to be lost: a provider is off, posts only, is
-    /// busy or failed.
+    /// busy or failed, or the catalogue has no whole article plan to ask with.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
+}
+
+enum Found {
+    Whole,
+    Missing,
+    Unknown,
 }
 
 pub(super) async fn check<
@@ -95,7 +103,12 @@ pub(super) async fn check<
         let (mut charge, mut articles, mut retries) = (Some(charge), 0, 0);
         let counts = (&mut articles, &mut retries);
         let read = drill_extent(bridge, &mut reader, extent, (&mut charge, bytes), counts);
-        reads.push((&extent.id, read.await.map(|cipher| cipher.is_some())));
+        let found = match read.await {
+            Ok(Some(_)) => Found::Whole,
+            Ok(None) if askable(bridge, extent).await => Found::Missing,
+            Ok(None) | Err(_) => Found::Unknown,
+        };
+        reads.push((&extent.id, found));
         if bridge.clock.now() >= until {
             break;
         }
@@ -116,14 +129,14 @@ pub(super) async fn check<
             after,
         }),
     };
-    for (extent, read) in reads {
-        let list = match read {
-            Ok(true) => {
+    for (extent, found) in reads {
+        let list = match found {
+            Found::Whole => {
                 report.whole += 1;
                 continue;
             }
-            Ok(false) if all_asked => &mut report.lost,
-            Ok(false) | Err(_) => &mut report.unresolved,
+            Found::Missing if all_asked => &mut report.lost,
+            Found::Missing | Found::Unknown => &mut report.unresolved,
         };
         let files = bridge.catalog.extent_files(extent, FILES_NAMED);
         let (files_total, files) = files.await.or_internal()?;
@@ -136,5 +149,25 @@ pub(super) async fn check<
     if first || report.next.is_none() {
         report.unchecked_total = Some(bridge.catalog.replay_unchecked().await.or_internal()?);
     }
+    // A replay that began during the reads makes them say nothing about it.
+    if bridge.catalog.replay_ended().await.or_internal()? != Some(run) {
+        return Err(refused(
+            "A replay was started during this check. Start again once it has ended.",
+        ));
+    }
+    still_covers(bridge, run).await?;
     Ok(ok(&json!(report)))
+}
+
+/// Whether the drill could ask providers for this extent at all. Without a
+/// whole plan of posted articles it gives up before it asks any.
+async fn askable<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    extent: &ExtentRow,
+) -> bool {
+    let plan = bridge.catalog.stored_plan(&extent.id).await;
+    plan.is_ok_and(|plan| {
+        plan_covers(&plan.rows, &article_spans(extent.cipher_size))
+            && plan.rows.iter().all(|a| a.state == ArticleState::Posted)
+    })
 }

@@ -1829,7 +1829,7 @@ class CatalogueReplayScript(unittest.TestCase):
 
     @classmethod
     def answering(cls, answers, whole=None):
-        """Answers each call with the next report; `None` is a 500."""
+        """Answers each call with the next report; `None` is a 500, bytes are a 200 as they are."""
         whole = whole or cls.report
         left = iter(answers)
 
@@ -1840,7 +1840,10 @@ class CatalogueReplayScript(unittest.TestCase):
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
                 fields = next(left)
-                data = json.dumps({} if fields is None else whole(**fields)).encode()
+                if isinstance(fields, bytes):
+                    data = fields
+                else:
+                    data = json.dumps({} if fields is None else whole(**fields)).encode()
                 self.send_response(500 if fields is None else 200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -1968,7 +1971,11 @@ class CatalogueReplayScript(unittest.TestCase):
             ([dict(unchecked_total=2, lost=[extent("a")], unresolved=[extent("b")])], 2, "files are lost"),
             ([first, dict(unchecked_total=3)], 1, "does not match"),
             ([first, dict(unchecked_total=4, whole=1)], 1, "does not match"),
-            ([dict(whole=1)], 1, "does not match"),
+            ([dict(whole=1)], 1, "no whole answer"),
+            ([dict(first, unchecked_total=None), dict(unchecked_total=3, whole=1)], 1, "no whole answer"),
+            ([first, dict(whole=1)], 1, "no whole answer"),
+            ([first, dict(whole=1, next=more), dict(unchecked_total=3)], 0, "read back whole"),
+            ([first, b""], 1, "no whole answer"),
             ([dict(unchecked_total=0, lost=None)], 1, "no whole answer"),
             ([None] * 6, 1, "answered 500"),
         ):

@@ -942,6 +942,46 @@ async fn only_bytes_that_were_read_count_as_whole() {
     assert_eq!(w.check().await, found(0, vec![], album()));
 }
 
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_no_provider_could_be_asked_for_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let db = &w.rig.bridge.catalog.sql.inner;
+    db.fixture_script("DELETE FROM articles; UPDATE extents SET plan = NULL;")
+        .unwrap();
+    let unasked = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unasked);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_started_during_a_check_ends_it() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let again = json!({ "since_ms": 0, "margin_ms": 0 });
+    let (check, replay) = tokio::join!(
+        w.admin(Method::Post, "/restore/check", json!({})),
+        w.admin(Method::Post, "/restore", again),
+    );
+    replay.expect(200);
+    let said: Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(check.status, 409, "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("during this check"), "{why}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_check_belongs_to_the_last_replay_and_runs_only_after_it() {
     let mut w = World::empty().await;
