@@ -1,5 +1,18 @@
 use velmora_bridge::ingress;
 use velmora_bridge::metrics::{RequestError, RequestObservation};
+use worker::ResponseBody;
+
+/// The body bytes an answer sends. The runtime adds the `Content-Length` of
+/// a buffered body only after the record is written, so its own length counts;
+/// `declared` is the length of a streamed one, 0 when unknown.
+pub fn bytes_out(method: &str, body: &ResponseBody, declared: u64) -> u64 {
+    match body {
+        _ if method == "HEAD" => 0,
+        ResponseBody::Empty => 0,
+        ResponseBody::Body(bytes) => bytes.len() as u64,
+        ResponseBody::Stream(_) => declared,
+    }
+}
 
 pub struct Answered<'a> {
     pub method: &'a str,
@@ -98,6 +111,19 @@ mod tests {
 
     fn json(line: &str) -> serde_json::Value {
         serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+
+    #[test]
+    fn bytes_out_is_the_body_the_answer_sends() {
+        use worker::wasm_bindgen::{JsCast, JsValue};
+        let listing = ResponseBody::Body(b"<ListBucketResult/>".to_vec());
+        assert_eq!(bytes_out("GET", &listing, 0), 19);
+        assert_eq!(bytes_out("HEAD", &listing, 0), 0);
+        assert_eq!(bytes_out("HEAD", &ResponseBody::Empty, 4_194_304), 0);
+        assert_eq!(bytes_out("GET", &ResponseBody::Empty, 0), 0);
+        let object = ResponseBody::Stream(JsValue::NULL.unchecked_into());
+        assert_eq!(bytes_out("GET", &object, 4_194_304), 4_194_304);
+        assert_eq!(bytes_out("GET", &object, 0), 0);
     }
 
     #[test]
