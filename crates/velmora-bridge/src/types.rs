@@ -2069,6 +2069,19 @@ pub fn safe_request_id(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
+/// The ray ID in a `cf-ray` value, without the data center suffix it has in
+/// answers (`<16 hex>-XXX`). `None` for any other value; `entry.mjs` reads
+/// the same two forms.
+pub fn ray_id(value: &str) -> Option<&str> {
+    let (id, colo) = match value.split_once('-') {
+        Some((id, colo)) => (id, Some(colo)),
+        None => (value, None),
+    };
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let is_colo = |c: &str| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase());
+    (id.len() == 16 && id.bytes().all(hex) && colo.is_none_or(is_colo)).then_some(id)
+}
+
 pub fn local_request_id(now_ms: u64, random: u32) -> String {
     format!("{now_ms:011x}{random:08x}-local")
 }
