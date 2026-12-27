@@ -13,6 +13,7 @@ import { observeConsole } from "./telemetry.js";
 export const PART_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_DELETE_KEYS = 1000;
+const MOVE_DELETE_TRIES = 3;
 
 const BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js";
 const BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum";
@@ -368,14 +369,23 @@ async function api(request, env, s3, claims, url, observation) {
       }
       throw e;
     }
-    try {
-      await s3.deleteObject(bucket, from, etag);
-    } catch (e) {
-      if (e instanceof UpstreamError && e.status === 412) {
-        return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
+    // The copy now exists, so a repeated move would be refused. `If-Match`
+    // makes the delete safe to repeat here instead.
+    for (let tries = 1; ; tries++) {
+      try {
+        await s3.deleteObject(bucket, from, etag);
+        break;
+      } catch (e) {
+        const status = e instanceof UpstreamError ? e.status : 500;
+        if (status === 412) {
+          return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
+        }
+        if (status === 404) break;
+        if (status < 500 || status === 501 || tries === MOVE_DELETE_TRIES) {
+          return error(502, "SourceNotRemoved", `Copied to ${to}, but the original could not be removed. Delete it to finish the move.`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250 * tries));
       }
-      if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
-      throw e;
     }
     return json(200, { from, to });
   }

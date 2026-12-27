@@ -1,6 +1,6 @@
 use super::intents::guard_stamp;
 use super::objects::{text, Cols};
-use super::replay::guard_no_replay;
+use super::replay::{guard_no_replay, replay_batch};
 use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::ports::{Guard, KeyOwnership, Sql, SqlValue};
@@ -231,10 +231,11 @@ pub(super) async fn owner_change_forget<S: Sql>(
 }
 
 /// See [`crate::ports::Catalog::replay_owner_change`]. One batch,
-/// guarded by the sequence number only: a replay runs while the
-/// catalogue refuses other writes.
+/// guarded by the sequence number and by the replay it belongs to: a
+/// replay runs while the catalogue refuses other writes.
 pub(super) async fn replay_owner_change<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     change: &OwnerChangeRecorded,
 ) -> Result<bool> {
     if change.withdrawn() {
@@ -246,7 +247,8 @@ pub(super) async fn replay_owner_change<S: Sql>(
     stmts.push((META_STORE, vec![text(SEQ_KEY), seq.clone()]));
     stmts.push((META_STORE, vec![text(&change.commit_key()), seq]));
     stmts.push((META_DELETE, vec![text(&change.void_key())]));
-    Ok(matches!(guarded(c, stmts).await?, Guard::Applied(())))
+    let applied = replay_batch(c, run, stmts).await?;
+    Ok(matches!(applied, Guard::Applied(())))
 }
 
 const KEY_OWNERSHIP: &str = "SELECT k.principal, b.id, b.name, b.owner FROM access_keys k \

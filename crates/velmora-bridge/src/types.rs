@@ -13,6 +13,7 @@ use core::fmt;
 
 use futures_util::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
+use velmora_s3_proto::ChecksumAlgorithm;
 use zeroize::Zeroize;
 
 pub type Result<T> = core::result::Result<T, BridgeError>;
@@ -41,6 +42,9 @@ pub enum BridgeError {
     /// records is under way, and the batch wrote nothing. A distinct
     /// failure, so the caller knows the reason without reading it again.
     CatalogueClosed,
+    /// A write of a replay came after that replay had ended, or after a
+    /// later one had taken its place. Its batch wrote nothing.
+    ReplayOver,
     /// The customer quota check rejected the transaction.
     CustomerQuota(CustomerQuotaRefusal),
     NotImplemented(&'static str),
@@ -67,6 +71,9 @@ impl fmt::Display for BridgeError {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
             BridgeError::CatalogueClosed => {
                 f.write_str("the catalogue takes no create while a replay is under way")
+            }
+            BridgeError::ReplayOver => {
+                f.write_str("the replay this write belongs to is no longer under way")
             }
             BridgeError::CustomerQuota(reason) => f.write_str(match reason {
                 CustomerQuotaRefusal::BucketLimit => "customer bucket limit reached",
@@ -1022,6 +1029,9 @@ pub struct UploadPartRow {
     pub etag: String,
     /// Base64 SHA-256, present only when validated against the upload body.
     pub checksum_sha256: Option<String>,
+    /// The checksum of another algorithm the upload body was validated
+    /// against. Only CompleteMultipartUpload compares it.
+    pub checksum_other: Option<(ChecksumAlgorithm, String)>,
     pub uploaded_at: UnixMs,
 }
 
@@ -1725,6 +1735,7 @@ pub struct DispatchReport {
     pub redrive_failed: bool,
     pub evict_failed: bool,
     pub rolled_back: bool,
+    pub write_fence: bool,
     pub stamp_failed: bool,
     pub sweeps_enqueued: u32,
     pub sweep_failed: bool,
@@ -2067,6 +2078,19 @@ pub fn safe_request_id(id: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
     .then_some(id)
+}
+
+/// The ray ID in a `cf-ray` value, without the data center suffix it has in
+/// answers (`<16 hex>-XXX`). `None` for any other value; `entry.mjs` reads
+/// the same two forms.
+pub fn ray_id(value: &str) -> Option<&str> {
+    let (id, colo) = match value.split_once('-') {
+        Some((id, colo)) => (id, Some(colo)),
+        None => (value, None),
+    };
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let is_colo = |c: &str| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase());
+    (id.len() == 16 && id.bytes().all(hex) && colo.is_none_or(is_colo)).then_some(id)
 }
 
 pub fn local_request_id(now_ms: u64, random: u32) -> String {

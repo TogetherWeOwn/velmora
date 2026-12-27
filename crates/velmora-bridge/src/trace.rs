@@ -63,7 +63,7 @@ thread_local! {
 pub(crate) fn begin(extent: &ExtentId, now: UnixMs) {
     RECORDS.with(|r| {
         let mut r = r.borrow_mut();
-        if r.len() >= MAX_RECORDS {
+        if r.len() >= MAX_RECORDS && !r.contains_key(extent.as_str()) {
             r.clear();
         }
         let trace = PostTrace {
@@ -123,6 +123,24 @@ mod tests {
         let line = take(&extent).expect("record").to_string();
         assert!(!line.contains("secretive"), "{line}");
         assert!(line.starts_with("wait_ms=0 ") && line.contains(" total_ms=5 "));
+    }
+
+    #[test]
+    fn retry_at_capacity_preserves_other_traces() {
+        let extents: Vec<_> = (0..MAX_RECORDS)
+            .map(|i| ExtentId::new(format!("x_{i}")))
+            .collect();
+        for extent in &extents {
+            begin(extent, UnixMs(0));
+            finish(extent, UnixMs(5));
+        }
+
+        begin(&extents[0], UnixMs(100));
+        finish(&extents[0], UnixMs(191));
+        assert_eq!(take(&extents[0]).expect("retry").total_ms, 91);
+        for extent in &extents[1..] {
+            assert_eq!(take(extent).expect("unrelated trace").total_ms, 5);
+        }
     }
 
     #[test]

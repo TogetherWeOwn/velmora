@@ -1,0 +1,1916 @@
+#!/usr/bin/env python3
+"""Stand-in tests for Group 1 ops commands (ops_access, ops_restore, ops_deploy)."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.parse
+
+OPS_DIR = Path(__file__).resolve().parent
+PYTHON = sys.executable
+sys.path.insert(0, str(OPS_DIR))
+import ops_access  # noqa: E402
+import ops_deploy  # noqa: E402
+import ops_lib  # noqa: E402
+
+
+def _write_0600(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def _run_cli(script: str, args: list[str]) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [PYTHON, "-I", str(OPS_DIR / script), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return proc.returncode, payload
+
+
+class StandInState:
+    def __init__(self) -> None:
+        self.status = {
+            "maintenance": "off",
+            "replay_unfinished": False,
+            "catalogue_rolled_back": False,
+            "catalogue_id_mismatch": False,
+        }
+        self.keys: dict[str, dict] = {
+            "AKVLexisting": {
+                "access_key_id": "AKVLexisting",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1700000000000,
+                "grants": [{"bucket": "bkt-a", "perm": "rw"}],
+            },
+            "APVLwebdav": {
+                "access_key_id": "APVLwebdav",
+                "kind": "app_password",
+                "status": "active",
+                "created_at": 1700000000000,
+                "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+            },
+            "AIVLinternal01": {
+                "access_key_id": "AIVLinternal01",
+                "kind": "internal",
+                "status": "active",
+                "created_at": 1700000000000,
+                "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+            },
+        }
+        self.key_owners: dict[str, str] = {"AKVLexisting": "admin", "APVLwebdav": "admin", "AIVLinternal01": "admin"}
+        self.minted_secret = secrets.token_hex(20)
+        self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
+        self.buckets: dict[str, dict] = {"bkt-a": {"empty": False}, "bkt-stale": {"empty": True}}
+        self.revoke_fail_once = False
+        self.revoke_always_fail = False
+        self.assign_fail_once = False
+        self.assign_committed = threading.Event()
+        self.assign_hold: threading.Event | None = None
+        self.fail_next_list_keys = False
+        self.cf_versions: list[dict] = []
+        self.requests: list[tuple[str, str]] = []
+
+
+def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send(self, code: int, body: bytes | str | dict, headers: dict[str, str] | None = None) -> None:
+            if isinstance(body, dict):
+                raw = json.dumps(body).encode("utf-8")
+                ctype = "application/json"
+            elif isinstance(body, str):
+                raw = body.encode("utf-8")
+                ctype = "text/plain"
+            else:
+                raw = body
+                ctype = "application/octet-stream"
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+        def _signed_by_existing_key(self) -> bool:
+            """Check SigV4 over the path as sent, as the Worker does."""
+            m = re.fullmatch(
+                r"AWS4-HMAC-SHA256 Credential=AKVLexisting/(\d{8}/auto/s3/aws4_request), SignedHeaders=([^,]+), Signature=(\w+)",
+                self.headers.get("Authorization", ""),
+            )
+            if not m:
+                return False
+            scope, signed, signature = m.groups()
+            fields = "".join(f"{n}:{self.headers[n]}\n" for n in signed.split(";"))
+            canonical = "\n".join(["GET", self.path, "", fields, signed, self.headers["x-amz-content-sha256"]])
+            digest = hashlib.sha256(canonical.encode()).hexdigest()
+            to_sign = "\n".join(["AWS4-HMAC-SHA256", self.headers["x-amz-date"], scope, digest])
+            mac = ("AWS4" + state.sigv4_seed).encode()
+            for part in (*scope.split("/"), to_sign):
+                mac = hmac.digest(mac, part.encode(), "sha256")
+            return hmac.compare_digest(mac.hex(), signature)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            state.requests.append(("GET", parsed.path))
+            if parsed.path in ("/presign/test.txt", "/sandbox/test.html") and "Authorization" in self.headers:
+                self._send(400, "<Error><Code>InvalidRequest</Code></Error>")
+            elif parsed.path.startswith("/recent/") and not self._signed_by_existing_key():
+                self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+            elif parsed.path == "/_admin/status":
+                self._send(200, state.status)
+            elif parsed.path == "/_admin/keys":
+                if state.fail_next_list_keys:
+                    state.fail_next_list_keys = False
+                    self._send(500, {"error": "InternalError"})
+                    return
+                # Match admin.rs list_keys shape strictly (never includes principal/tenant).
+                wire_keys = [
+                    {
+                        "access_key_id": k["access_key_id"],
+                        "kind": k["kind"],
+                        "status": k.get("status", "active"),
+                        "created_at": k.get("created_at", 1),
+                        "grants": k.get("grants", []),
+                    }
+                    for k in state.keys.values()
+                ]
+                self._send(200, {"keys": wire_keys, "next": None})
+            elif parsed.path == "/v1/readiness":
+                auth = self.headers.get("Authorization", "")
+                if not auth:
+                    self._send(401, {"error": "unauthenticated"})
+                else:
+                    self._send(200, {"status": "ready"})
+            elif parsed.path == "/presign/test.txt":
+                self._send(200, b"hello")
+            elif parsed.path == "/sandbox/test.html":
+                self._send(
+                    200,
+                    b"<h1>hi</h1>",
+                    {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
+                )
+            elif parsed.path in ("/recent/object.txt", "/recent/r%C3%A9sum%C3%A9%201%2B1.txt"):
+                self._send(200, b"ok")
+            elif parsed.path.startswith("/recent/"):
+                self._send(404, "<Error><Code>NoSuchKey</Code></Error>")
+            elif parsed.path == "/no-grant/object.txt":
+                self._send(404, "<Error><Code>NoSuchBucket</Code></Error>")
+            elif parsed.path.startswith("/accounts/") and parsed.path.endswith("/versions"):
+                self._send(200, {"result": {"items": state.cf_versions}})
+            elif parsed.path == "/redirect-trap":
+                self._send(302, b"", {"Location": "http://127.0.0.1:9/leak"})
+            elif parsed.path == "/":
+                self._send(403, "<Error><Code>AccessDenied</Code></Error>")
+            else:
+                self._send(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            state.requests.append(("POST", parsed.path))
+            body = self._read_json()
+            if parsed.path == "/_admin/keys":
+                akid = "AKVLminted001"
+                grants = [{"bucket": b, "perm": body["perm"]} for b in body["buckets"]]
+                state.keys[akid] = {
+                    "access_key_id": akid,
+                    "kind": body.get("kind", "s3"),
+                    "status": "active",
+                    "grants": grants,
+                }
+                self._send(201, {"access_key_id": akid, "secret": state.minted_secret, "perm": body["perm"], "kind": body.get("kind", "s3")})
+            elif parsed.path.startswith("/_admin/keys/") and parsed.path.endswith("/grants"):
+                akid = parsed.path.split("/")[3]
+                k = state.keys.get(akid)
+                if not k:
+                    self._send(404, {"error": "NoSuchAccessKey"})
+                    return
+                for g in k["grants"]:
+                    if g["bucket"] == body["bucket"]:
+                        g["perm"] = body["perm"]
+                        self._send(200, {"access_key_id": akid, "bucket": body["bucket"], "perm": body["perm"]})
+                        return
+                k["grants"].append({"bucket": body["bucket"], "perm": body["perm"]})
+                self._send(200, {"access_key_id": akid, "bucket": body["bucket"], "perm": body["perm"]})
+            elif parsed.path.startswith("/_admin/tenants/") and parsed.path.endswith("/assign"):
+                if state.assign_fail_once:
+                    state.assign_fail_once = False
+                    self._send(503, {"error": "SlowDown"})
+                    return
+                tenant = parsed.path.split("/")[3]
+                missing_b = [b for b in body.get("buckets", []) if b not in state.buckets]
+                if missing_b:
+                    self._send(404, {"error": "NoSuchBucket", "bucket": missing_b[0]})
+                    return
+                missing_k = [k for k in body.get("keys", []) if k not in state.keys]
+                if missing_k:
+                    self._send(404, {"error": "NoSuchAccessKey", "key": missing_k[0]})
+                    return
+                for b in body.get("buckets", []):
+                    state.buckets[b]["owner"] = tenant
+                for k in body.get("keys", []):
+                    state.key_owners[k] = tenant
+                state.assign_committed.set()
+                if state.assign_hold is not None:
+                    state.assign_hold.wait(60)
+                    self.close_connection = True
+                    return
+                self._send(200, {"tenant": tenant, "buckets": body.get("buckets", []), "keys": body.get("keys", []), "drop_other_grants": body.get("drop_other_grants", False)})
+            else:
+                self._send(404, {"error": "not_found"})
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            state.requests.append(("DELETE", parsed.path))
+            if parsed.path.startswith("/_admin/keys/"):
+                if state.revoke_always_fail:
+                    self._send(500, {"error": "InternalError"})
+                    return
+                if state.revoke_fail_once:
+                    state.revoke_fail_once = False
+                    self._send(500, {"error": "InternalError"})
+                    return
+                akid = parsed.path.split("/")[3]
+                if akid in state.keys:
+                    del state.keys[akid]
+                    self._send(204, b"")
+                else:
+                    self._send(404, {"error": "NoSuchAccessKey"})
+            elif parsed.path.startswith("/"):
+                bkt = parsed.path.lstrip("/")
+                info = state.buckets.get(bkt)
+                if not info:
+                    self._send(404, "NoSuchBucket")
+                elif not info["empty"]:
+                    self._send(409, "BucketNotEmpty")
+                else:
+                    del state.buckets[bkt]
+                    self._send(204, b"")
+            else:
+                self._send(404, {"error": "not_found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+class Group1OpsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.td.name)
+        self.tok = _write_0600(self.tmp / "admin.tok", "a" * 40)
+        self.state = StandInState()
+        self.srv, self.url = _start_server(self.state)
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.td.cleanup()
+
+    def test_access_mint_grant_assign_revoke_lifecycle(self) -> None:
+        out_creds = self.tmp / "minted.env"
+        # Dry run makes no POST.
+        rc, rep = _run_cli(
+            "ops_access.py",
+            ["mint-key", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-a", "--perm", "ro", "--dry-run"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(rep["actions"][0]["applied"])
+        self.assertNotIn("AKVLminted001", self.state.keys)
+
+        # Apply mints and writes secret only to 0600 file.
+        rc, rep = _run_cli(
+            "ops_access.py",
+            ["mint-key", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(out_creds)],
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(stat.S_IMODE(out_creds.stat().st_mode), 0o600)
+        self.assertIn(f"SECRET_ACCESS_KEY={self.state.minted_secret}", out_creds.read_text(encoding="utf-8"))
+        self.assertNotIn(self.state.minted_secret, json.dumps(rep))
+
+        # Narrowing rw -> ro is refused in pre-check (exit 2).
+        rc, rep = _run_cli(
+            "ops_access.py",
+            ["grant-key", "--base-url", self.url, "--token-file", str(self.tok), "--key-id", "AKVLexisting", "--bucket", "bkt-a", "--perm", "ro"],
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse(rep["ok"])
+
+        # Widening ro -> rw succeeds and verifies via post-check.
+        rc, rep = _run_cli(
+            "ops_access.py",
+            ["grant-key", "--base-url", self.url, "--token-file", str(self.tok), "--key-id", "AKVLminted001", "--bucket", "bkt-a", "--perm", "rw"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["ok"])
+
+        # Assign retries transient 503 and emits inverse rollback command.
+        self.state.assign_fail_once = True
+        rc, rep = _run_cli(
+            "ops_access.py",
+            [
+                "assign-tenant",
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+                "--tenant",
+                "t_0123456789abcdef",
+                "--bucket",
+                "bkt-a",
+                "--key",
+                "AKVLminted001",
+                "--retry-delay-s",
+                "0",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.state.buckets["bkt-a"].get("owner"), "t_0123456789abcdef")
+        self.assertEqual(self.state.key_owners.get("AKVLminted001"), "t_0123456789abcdef")
+        self.assertIn("--tenant admin --bucket bkt-a --key AKVLminted001", rep["rollback"]["command"])
+        self.assertNotIn("grant-key --base-url", "\n".join(l for l in rep["rollback"]["command"].splitlines() if "AIVLinternal01" in l))
+        self.assertIn("AIVLinternal01", rep["rollback"]["notes"])
+
+        # App password revoke refuses without --confirm-permanent.
+        rc, _ = _run_cli(
+            "ops_access.py",
+            ["revoke-key", "--base-url", self.url, "--token-file", str(self.tok), "--key-id", "APVLwebdav"],
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("APVLwebdav", self.state.keys)
+
+        # Standard revoke retries 500 and post-checks absence.
+        self.state.revoke_fail_once = True
+        rc, rep = _run_cli(
+            "ops_access.py",
+            ["revoke-key", "--base-url", self.url, "--token-file", str(self.tok), "--key-id", "AKVLminted001", "--retry-delay-s", "0"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("AKVLminted001", self.state.keys)
+
+    def test_assign_tenant_killed_before_the_answer_leaves_the_way_back(self) -> None:
+        # Nothing in the process runs after SIGKILL, so what is read here was written before the answer.
+        self.state.assign_hold = threading.Event()
+        self.addCleanup(self.state.assign_hold.set)
+        args = ["--base-url", self.url, "--token-file", str(self.tok), "--tenant", "t_0123456789abcdef"]
+        with subprocess.Popen(
+            [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "assign-tenant", *args, "--bucket", "bkt-a", "--key", "AKVLexisting"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            committed = self.state.assign_committed.wait(30)
+            proc.kill()
+            out, err = proc.communicate(timeout=30)
+        self.assertTrue(committed, err)
+        self.assertEqual(out, "")
+        self.assertIn("--tenant admin --bucket bkt-a --key AKVLexisting\n", err)
+        self.assertIn("--key-id AKVLexisting --bucket bkt-a --perm rw\n", err)
+        self.assertIn("--key-id APVLwebdav --bucket bkt-a --perm ro\n", err)
+        self.assertIn("AIVLinternal01:bkt-a=ro", err)
+
+    def test_verify_restore_post_reads_the_object_as_an_s3_client(self) -> None:
+        good = _write_0600(self.tmp / "good.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+        wrong = _write_0600(self.tmp / "wrong.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={secrets.token_hex(20)}\n")
+        base = ["verify-restore-post", "--base-url", self.url, "--token-file", str(self.tok)]
+        obj = "/recent/object.txt"
+        for label, extra, want_rc, want_text in (
+            ("plain key", ["--probe-object-path", obj, "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("raw key", ["--probe-object-path", "/recent/résumé 1+1.txt", "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("encoded key", ["--probe-object-path", "/recent/r%C3%A9sum%C3%A9%201%2B1.txt", "--s3-creds-file", str(good)], 0, "HTTP 200"),
+            ("missing object", ["--probe-object-path", "/recent/gone.txt", "--s3-creds-file", str(good)], 2, 'HTTP 404 NoSuchKey"'),
+            ("no grant", ["--probe-object-path", "/no-grant/object.txt", "--s3-creds-file", str(good)], 2, "HTTP 404 NoSuchBucket; before another replay"),
+            ("wrong secret", ["--probe-object-path", obj, "--s3-creds-file", str(wrong)], 2, "HTTP 403 AccessDenied; before another replay"),
+            ("no credentials", ["--probe-object-path", obj], 2, "required together"),
+            ("no object", ["--s3-creds-file", str(good)], 2, "required together"),
+            ("presigned path", ["--probe-object-path", f"{obj}?X-Amz-Expires=60", "--s3-creds-file", str(good)], 2, "pass no presigned URL"),
+            ("no inputs", [], 2, "--probe-object-path with --s3-creds-file"),
+        ):
+            with self.subTest(label):
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_restore.py", [*base, *extra])
+                self.assertEqual(rc, want_rc, rep)
+                self.assertIn(want_text, json.dumps(rep["pre_checks"]))
+                sent = any(path.endswith(".txt") for _, path in self.state.requests)
+                self.assertEqual(sent, "HTTP" in want_text)
+
+    def test_printed_way_back_restores_what_was_there(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        self.state.buckets["billing"] = {"empty": False}
+        self.state.buckets["app"] = {"empty": False}
+        self.state.keys["AKVLmix"] = {
+            "access_key_id": "AKVLmix",
+            "kind": "s3",
+            "grants": [{"bucket": "app", "perm": "rw"}, {"bucket": "billing", "perm": "ro"}],
+        }
+        with self.subTest("assign-tenant fails on unknown bucket and names saved grants on valid bucket"):
+            rc_404, rep_404 = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "no-such-bucket"])
+            self.assertEqual(rc_404, 1)
+            self.assertIn("404", rep_404["error"])
+            rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "billing"])
+            self.assertEqual(rc, 0)
+            self.assertIn("restore 1 recorded grant", rep["rollback"]["notes"])
+            self.assertIn("AKVLmix", json.dumps(rep))
+            self.assertEqual(
+                rep["actions"][0]["data"]["saved_grants"],
+                [{"key_id": "AKVLmix", "bucket": "billing", "perm": "ro"}],
+            )
+        with self.subTest("revoke-key does not widen billing"):
+            rc, rep = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLmix"])
+            self.assertEqual(rc, 0)
+            cmd = rep["rollback"]["command"]
+            self.assertNotRegex(cmd, r"--bucket billing.*--perm rw")
+            lines = cmd.splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("--perm ro", lines[0])
+            self.assertIn("--bucket app --perm rw", lines[1])
+            # Execute the exact printed replacement commands and verify exact grants without widening.
+            repl_creds = self.tmp / "repl.env"
+            mint_argv = shlex.split(lines[0].replace("<0600-creds-file>", str(repl_creds)))[2:]
+            rc_m, rep_m = _run_cli("ops_access.py", mint_argv)
+            self.assertEqual(rc_m, 0)
+            new_id = rep_m["actions"][0]["data"]["access_key_id"]
+            grant_argv = shlex.split(lines[1].replace("<new-key-id>", new_id))[2:]
+            rc_g, _ = _run_cli("ops_access.py", grant_argv)
+            self.assertEqual(rc_g, 0)
+            grants = {g["bucket"]: g["perm"] for g in self.state.keys[new_id]["grants"]}
+            self.assertEqual(grants, {"app": "rw", "billing": "ro"})
+        with self.subTest("mint-key checks out-file before minting and app_password rollback works"):
+            before_keys = set(self.state.keys)
+            rc, _ = _run_cli("ops_access.py", ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(set(self.state.keys), before_keys)
+            missing_dir_file = self.tmp / "no_such_dir" / "creds.env"
+            rc, _ = _run_cli("ops_access.py", ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(missing_dir_file)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(set(self.state.keys), before_keys)
+            ap_creds = self.tmp / "ap.env"
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--kind", "app_password", "--out-file", str(ap_creds)],
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("--confirm-permanent", rep["rollback"]["command"])
+            ap_id = rep["actions"][0]["data"]["access_key_id"]
+            # Existing credential file is refused unless --overwrite is explicitly set.
+            prior_text = ap_creds.read_text(encoding="utf-8")
+            rc_exist, rep_exist = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(ap_creds)],
+            )
+            self.assertEqual(rc_exist, 2)
+            self.assertIn("--overwrite", rep_exist["error"])
+            self.assertEqual(ap_creds.read_text(encoding="utf-8"), prior_text)
+            rc_ow, _ = _run_cli(
+                "ops_access.py",
+                ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(ap_creds), "--overwrite"],
+            )
+            self.assertEqual(rc_ow, 0)
+            self.assertEqual(stat.S_IMODE(ap_creds.stat().st_mode), 0o600)
+            rc_rev, _ = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", ap_id, "--confirm-permanent"])
+            self.assertEqual(rc_rev, 0)
+        with self.subTest("post-mint file write failure auto-revokes or names live key without leaking secret"):
+            fail_out = self.tmp / "post_mint_fail.env"
+            buf = io.StringIO()
+            with mock.patch.object(ops_access, "write_private_file", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                with mock.patch.object(sys, "stdout", buf):
+                    rc_auto = ops_access.main(["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(fail_out)])
+            rep_auto = json.loads(buf.getvalue())
+            self.assertEqual(rc_auto, 1)
+            self.assertFalse(rep_auto["ok"])
+            self.assertNotIn(self.state.minted_secret, buf.getvalue())
+            auto_id = rep_auto["actions"][0]["data"]["access_key_id"]
+            self.assertNotIn(auto_id, self.state.keys)
+            self.assertIn(auto_id, rep_auto["error"])
+
+            self.state.revoke_always_fail = True
+            buf2 = io.StringIO()
+            try:
+                with mock.patch.object(ops_access, "write_private_file", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    with mock.patch.object(sys, "stdout", buf2):
+                        rc_live = ops_access.main(["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(fail_out), "--retry-delay-s", "0"])
+            finally:
+                self.state.revoke_always_fail = False
+            rep_live = json.loads(buf2.getvalue())
+            self.assertEqual(rc_live, 1)
+            self.assertNotIn(self.state.minted_secret, buf2.getvalue())
+            live_id = rep_live["actions"][0]["data"]["access_key_id"]
+            self.assertIn(live_id, self.state.keys)
+            self.assertIn(live_id, rep_live["rollback"]["command"])
+            self.assertIn("revoke-key", rep_live["rollback"]["command"])
+        with self.subTest("grant-key rollback preserves pre-change grants and app_password confirm, real key shape names tenant route"):
+            rc_gw, rep_gw = _run_cli(
+                "ops_access.py",
+                ["grant-key", *base, "--key-id", "APVLwebdav", "--bucket", "bkt-a", "--perm", "rw"],
+            )
+            self.assertEqual(rc_gw, 0)
+            self.assertIn("--confirm-permanent", rep_gw["rollback"]["command"])
+            self.assertIn("--perm ro", rep_gw["rollback"]["command"])
+            self.assertIn("assign-tenant", rep_gw["rollback"]["notes"])
+            self.assertNotIn("POST /v1/tenants/", rep_gw["rollback"]["notes"])
+            self.assertEqual(rep_gw["actions"][0]["data"]["pre_change_grants"], [{"bucket": "bkt-a", "perm": "ro"}])
+            # Real GET /_admin/keys response shape (5 fields only, no principal/tenant).
+            self.state.keys["AKVLten"] = {
+                "access_key_id": "AKVLten",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "rw"}],
+            }
+            rc_tr, rep_tr = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLten"])
+            self.assertEqual(rc_tr, 0)
+            self.assertIn("/v1/tenants/", json.dumps(rep_tr["rollback"]))
+            self.assertIn("unknown", rep_tr["rollback"]["notes"].lower())
+            # With authoritative --pg-env lookup, tenant S3, APVL, and scoped ASVL keys get exact kind/scope guidance.
+            pg_owner_env = _write_0600(self.tmp / "pg_owner.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+            fake_owner_psql = self.tmp / "fake_owner_psql.py"
+            fake_owner_psql.write_text("#!/usr/bin/env python3\nprint('t_0123456789abcdef')\n", encoding="utf-8")
+            os.chmod(fake_owner_psql, 0o755)
+            self.state.keys["AKVLten2"] = {
+                "access_key_id": "AKVLten2",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "ro"}],
+            }
+            rc_tr2, rep_tr2 = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "AKVLten2", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_tr2, 0)
+            self.assertIn("/v1/tenants/t_0123456789abcdef/keys", rep_tr2["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep_tr2["rollback"]["command"])
+            self.state.keys["APVLten01"] = {
+                "access_key_id": "APVLten01",
+                "kind": "app_password",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "rw"}],
+            }
+            rc_ap, rep_ap = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "APVLten01", "--confirm-permanent", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_ap, 0)
+            self.assertNotIn("POST /v1/tenants/", rep_ap["rollback"]["command"])
+            self.assertIn("--kind app_password", rep_ap["rollback"]["command"])
+            self.assertIn("--drop-other-grants", rep_ap["rollback"]["command"])
+            self.state.keys["ASVLscoped01"] = {
+                "access_key_id": "ASVLscoped01",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "ro"}],
+            }
+            rc_as, rep_as = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "ASVLscoped01", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_owner_psql)],
+            )
+            self.assertEqual(rc_as, 0)
+            self.assertIn("original scope", rep_as["rollback"]["command"].lower())
+            self.assertIn("prefixes", rep_as["rollback"]["command"].lower())
+            self.assertIn("expires_at_ms", rep_as["rollback"]["command"].lower())
+            self.assertIn("operations", rep_as["rollback"]["command"].lower())
+            self.assertNotIn("prefix and", rep_as["rollback"]["command"].lower())
+            # Admin-owned ASVL key gets explicit manual recovery guidance (never /v1/tenants/admin or <tenant_id> as direct route, never unscoped mint-key).
+            self.state.keys["ASVLadmin01"] = {
+                "access_key_id": "ASVLadmin01",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+            }
+            rc_asa, rep_asa = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "ASVLadmin01", "--owner", "admin"],
+            )
+            self.assertEqual(rc_asa, 0)
+            self.assertIn("manual recovery", rep_asa["rollback"]["command"].lower())
+            self.assertIn("prefixes", rep_asa["rollback"]["command"].lower())
+            self.assertIn("expires_at_ms", rep_asa["rollback"]["command"].lower())
+            self.assertIn("operations", rep_asa["rollback"]["command"].lower())
+            self.assertNotIn("/v1/tenants/admin/keys", rep_asa["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep_asa["rollback"]["command"])
+            # Unknown-owner ASVL key requires owner verification and names full KeyScope fields.
+            self.state.keys["ASVLunk01"] = {
+                "access_key_id": "ASVLunk01",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+            }
+            rc_asu, rep_asu = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "ASVLunk01"],
+            )
+            self.assertEqual(rc_asu, 0)
+            self.assertIn("owner verification", rep_asu["rollback"]["command"].lower())
+            self.assertIn("prefixes", rep_asu["rollback"]["command"].lower())
+            self.assertIn("operations", rep_asu["rollback"]["command"].lower())
+            self.assertNotIn("ops_access.py mint-key", rep_asu["rollback"]["command"])
+        with self.subTest("post-check 500 after mint lists mint action once"):
+            out_once = self.tmp / "once.env"
+            orig_list = ops_lib.AdminClient.list_all_keys
+            list_calls = {"n": 0}
+
+            def _fail_second_list(client_self):
+                list_calls["n"] += 1
+                if list_calls["n"] == 2:
+                    raise ops_lib.OpsFailure("GET /_admin/keys returned HTTP 500")
+                return orig_list(client_self)
+
+            buf_once = io.StringIO()
+            with mock.patch.object(ops_lib.AdminClient, "list_all_keys", _fail_second_list):
+                with mock.patch.object(sys, "stdout", buf_once):
+                    rc_once = ops_access.main(
+                        ["mint-key", *base, "--bucket", "bkt-a", "--perm", "ro", "--out-file", str(out_once)]
+                    )
+            rep_once = json.loads(buf_once.getvalue())
+            self.assertEqual(rc_once, 1)
+            self.assertEqual(len(rep_once["actions"]), 1)
+        with self.subTest("connection drop on assign-tenant and concurrent key creation on mint-key"):
+            def _start_lossy(
+                keys_list: list[dict],
+                drop: tuple[str, int],
+                *,
+                concurrent_key: dict | None = None,
+                fail_status: int | None = None,
+            ):
+                hits: dict[str, int] = {}
+
+                class LossyH(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: object) -> None:
+                        pass
+
+                    def _go(self):
+                        n = int(self.headers.get("Content-Length") or 0)
+                        if n:
+                            self.rfile.read(n)
+                        path = self.path.split("?")[0]
+                        hits[path] = hits.get(path, 0) + 1
+                        if self.command == "POST" and path.endswith(drop[0]) and hits[path] >= drop[1]:
+                            if drop[0] == "/assign":
+                                for k in keys_list:
+                                    k["grants"] = []
+                            elif drop[0] == "/keys" and concurrent_key is not None:
+                                keys_list.append(dict(concurrent_key))
+                            if fail_status is not None:
+                                raw_err = json.dumps({"error": "InternalError"}).encode()
+                                self.send_response(fail_status)
+                                self.send_header("Content-Length", str(len(raw_err)))
+                                self.end_headers()
+                                self.wfile.write(raw_err)
+                                return
+                            self.close_connection = True
+                            return
+                        out = (
+                            {"keys": keys_list, "next": None}
+                            if path == "/_admin/keys"
+                            else {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}
+                        )
+                        raw = json.dumps(out).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    do_GET = do_POST = _go
+
+                s = ThreadingHTTPServer(("127.0.0.1", 0), LossyH)
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                return s, f"http://127.0.0.1:{s.server_address[1]}"
+
+            lsrv, lurl = _start_lossy(
+                [{"access_key_id": "AKVLstay", "kind": "s3", "status": "active", "created_at": 1, "grants": [{"bucket": "billing", "perm": "ro"}]}],
+                ("/assign", 1),
+            )
+            self.addCleanup(lsrv.server_close)
+            self.addCleanup(lsrv.shutdown)
+            p_assign = subprocess.run(
+                [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "assign-tenant", "--base-url", lurl, "--token-file", str(self.tok), "--tenant", "t_0123456789abcdef", "--bucket", "billing", "--retry-delay-s", "0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_assign.returncode, 1)
+            self.assertNotIn("Traceback", p_assign.stderr)
+            self.assertIn("AKVLstay", p_assign.stdout)
+
+            # Non-dict JSON or malformed JSON on HTTP 200 assign MUST fail cleanly (exit 1, no AttributeError) while preserving saved_grants and rollback.
+            for bad_label, bad_raw in (
+                ("json_array", b'["unexpected"]'),
+                ("json_string", b'"unexpected"'),
+                ("malformed_json", b'not-json'),
+            ):
+                class BadAssignH(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: object) -> None:
+                        pass
+
+                    def _go(self):
+                        n = int(self.headers.get("Content-Length") or 0)
+                        if n:
+                            self.rfile.read(n)
+                        path = self.path.split("?")[0]
+                        if self.command == "POST" and path.endswith("/assign"):
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(bad_raw)))
+                            self.end_headers()
+                            self.wfile.write(bad_raw)
+                            return
+                        out = (
+                            {
+                                "keys": [
+                                    {
+                                        "access_key_id": "AKVLstay2",
+                                        "kind": "s3",
+                                        "status": "active",
+                                        "created_at": 1,
+                                        "grants": [{"bucket": "billing", "perm": "ro"}],
+                                    }
+                                ],
+                                "next": None,
+                            }
+                            if path == "/_admin/keys"
+                            else {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}
+                        )
+                        raw = json.dumps(out).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    do_GET = do_POST = _go
+
+                bsrv = ThreadingHTTPServer(("127.0.0.1", 0), BadAssignH)
+                threading.Thread(target=bsrv.serve_forever, daemon=True).start()
+                self.addCleanup(bsrv.server_close)
+                self.addCleanup(bsrv.shutdown)
+                burl = f"http://127.0.0.1:{bsrv.server_address[1]}"
+                p_bad = subprocess.run(
+                    [
+                        PYTHON,
+                        "-I",
+                        str(OPS_DIR / "ops_access.py"),
+                        "assign-tenant",
+                        "--base-url",
+                        burl,
+                        "--token-file",
+                        str(self.tok),
+                        "--tenant",
+                        "t_0123456789abcdef",
+                        "--bucket",
+                        "billing",
+                        "--retry-delay-s",
+                        "0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_bad.returncode, 1, bad_label)
+                self.assertNotIn("Traceback", p_bad.stderr, bad_label)
+                rep_bad = json.loads(p_bad.stdout)
+                self.assertFalse(rep_bad["ok"], bad_label)
+                self.assertIn("AKVLstay2", json.dumps(rep_bad["actions"]), bad_label)
+                self.assertIn("AKVLstay2", rep_bad["rollback"]["command"], bad_label)
+
+            # Ambiguous mint (lost connection or HTTP 500) + concurrent key creation (different or identical grants):
+            # report unconfirmed candidate(s) without recommending revocation.
+            for case_name, f_status, ckey, exp_match in (
+                (
+                    "lost_request_different_grants",
+                    None,
+                    {"access_key_id": "AKVLcustomer", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "their-bucket", "perm": "rw"}]},
+                    False,
+                ),
+                (
+                    "lost_request_identical_grants",
+                    None,
+                    {"access_key_id": "AKVLdropped01", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "billing", "perm": "ro"}]},
+                    True,
+                ),
+                (
+                    "http_500_identical_grants",
+                    500,
+                    {"access_key_id": "AKVL500row", "kind": "s3", "status": "active", "created_at": 2, "grants": [{"bucket": "billing", "perm": "ro"}]},
+                    True,
+                ),
+            ):
+                msrv, murl = _start_lossy([], ("/keys", 1), concurrent_key=ckey, fail_status=f_status)
+                self.addCleanup(msrv.server_close)
+                self.addCleanup(msrv.shutdown)
+                p_mint = subprocess.run(
+                    [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "mint-key", "--base-url", murl, "--token-file", str(self.tok), "--bucket", "billing", "--perm", "ro", "--out-file", str(self.tmp / f"{case_name}.env"), "--retry-delay-s", "0"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_mint.returncode, 1, case_name)
+                self.assertEqual(p_mint.stderr, "", case_name)
+                rep_mint = json.loads(p_mint.stdout)
+                cid = ckey["access_key_id"]
+                self.assertFalse(rep_mint["rollback"]["automated"], case_name)
+                self.assertNotIn("revoke-key", rep_mint["rollback"]["command"], case_name)
+                self.assertNotIn(cid, rep_mint["rollback"]["command"], case_name)
+                self.assertNotIn("revoke using rollback", rep_mint["error"].lower(), case_name)
+                self.assertIn(cid, rep_mint["error"], case_name)
+                act_data = rep_mint["actions"][0]["data"]
+                self.assertFalse(act_data["provenance_confirmed"], case_name)
+                self.assertEqual(act_data["unconfirmed_candidate_keys"][0]["access_key_id"], cid, case_name)
+                self.assertEqual(act_data["unconfirmed_candidate_keys"][0]["grants_match_request"], exp_match, case_name)
+        with self.subTest("AdminClient blocks non-loopback HTTP auth and does not follow redirects"):
+            remote_client = ops_lib.AdminClient("http://example.invalid", "tok123")
+            with self.assertRaises(ops_lib.OpsRefusal):
+                remote_client.request("GET", "/_admin/status")
+            local_client = ops_lib.AdminClient(self.url, "tok123")
+            r302 = local_client.request("GET", "/redirect-trap")
+            self.assertEqual(r302.status, 302)
+
+    def test_restore_commands_with_fake_psql_and_wrangler(self) -> None:
+        pg_env = _write_0600(self.tmp / "pg.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+        fake_psql = self.tmp / "fake_psql.py"
+        fake_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sql = sys.argv[-1]\n"
+            "if 'restore_state' in sql:\n"
+            "    print('replaying\\t-1')\n"
+            "elif 'rollback_stamp' in sql:\n"
+            "    print('42\\tother')\n"
+            "elif 'FROM tenants' in sql:\n"
+            "    print('t_1111111111111111' if 'ext-ok' in sql else '')\n"
+            "elif 'mgmt_tokens_disabled' in sql:\n"
+            "    print('1')\n"
+            "elif 'FROM buckets WHERE name' in sql:\n"
+            "    print('bkt_stale_cat_id')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_psql, 0o755)
+
+        # Rollback stamp uses row's catalogue_id and returns JSON reports on bad files/psql.
+        rc, rep = _run_cli(
+            "ops_restore.py",
+            [
+                "check-rollback-stamp",
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+                "--pg-env",
+                str(pg_env),
+                "--psql-bin",
+                str(fake_psql),
+                "--stamp-body-ms",
+                "1700000500000",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        data = rep["actions"][0]["data"]
+        self.assertTrue(data["double_restore_detected"])
+        self.assertEqual(data["stamp_key"], "rs/other/00000000000000000042")
+        self.assertEqual(data["recommended_since_ms"], 1700000200000)
+
+        rc_missing_pg, rep_missing_pg = _run_cli(
+            "ops_restore.py",
+            ["check-rollback-stamp", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.tmp / "absent.env")],
+        )
+        self.assertEqual(rc_missing_pg, 2)
+        self.assertFalse(rep_missing_pg["ok"])
+        bad_mode_pg = self.tmp / "bad_mode.env"
+        bad_mode_pg.write_text("PGHOST=127.0.0.1\n", encoding="utf-8")
+        os.chmod(bad_mode_pg, 0o644)
+        rc_bad_mode, rep_bad_mode = _run_cli(
+            "ops_restore.py",
+            ["check-rollback-stamp", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(bad_mode_pg)],
+        )
+        self.assertEqual(rc_bad_mode, 2)
+        self.assertFalse(rep_bad_mode["ok"])
+        rc_no_psql, rep_no_psql = _run_cli(
+            "ops_restore.py",
+            ["check-rollback-stamp", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(pg_env), "--psql-bin", str(self.tmp / "no-psql")],
+        )
+        self.assertEqual(rc_no_psql, 1)
+        self.assertFalse(rep_no_psql["ok"])
+
+        # PsqlRunner.query_tsv preserves CR and Unicode line separators (U+0085, U+2028) inside fields.
+        uni_psql = self.tmp / "uni_psql.py"
+        uni_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.buffer.write('bkt\\ta\\u0085b\\tf1\\nbkt\\tc\\u2028d\\tf2\\nbkt\\te\\rf\\tf3\\n'.encode('utf-8'))\n",
+            encoding="utf-8",
+        )
+        os.chmod(uni_psql, 0o755)
+        rows = ops_lib.PsqlRunner(pg_env, psql_bin=str(uni_psql)).query_tsv("SELECT 1;")
+        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"], ["bkt", "e\rf", "f3"]])
+
+        # resolve-other-bucket with real replay write record IDs, catalog-replay.sh stdout, and ambiguity checks.
+        rec1 = "g_" + secrets.token_hex(12)
+        rec2 = "g_" + secrets.token_hex(12)
+        real_stdout = self.tmp / "replay_stdout.txt"
+        real_stdout.write_text(
+            "catalog-replay: complete after 3 calls\n"
+            + json.dumps({"other_bucket": [rec1, rec2], "other_bucket_total": 2})
+            + "\n",
+            encoding="utf-8",
+        )
+        ev_good = self.tmp / "ev_good.json"
+        ev_good.write_text(
+            json.dumps(
+                [
+                    {"id": rec1, "bucket": "bkt-stale", "bucket_id": "bkt_real_owner"},
+                    {"id": rec2, "bucket": "bkt-stale", "bucket_id": "bkt_real_owner"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # Refused outside maintenance.
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-stale", "--replay-report", str(real_stdout), "--record-evidence", str(ev_good)],
+        )
+        self.assertEqual(rc, 2)
+
+        self.state.status["maintenance"] = "restore"
+        # Refused without --record-evidence.
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-stale", "--replay-report", str(real_stdout)],
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("bkt-stale", self.state.buckets)
+        # Refused when passing a raw write record ID as --bucket.
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", rec1, "--replay-report", str(real_stdout), "--record-evidence", str(ev_good)],
+        )
+        self.assertEqual(rc, 2)
+        # Refused when a listed record ID is unlinked (incomplete evidence).
+        ev_partial = self.tmp / "ev_partial.json"
+        ev_partial.write_text(json.dumps([{"id": rec1, "bucket": "bkt-stale", "bucket_id": "bkt_real_owner"}]), encoding="utf-8")
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-stale", "--replay-report", str(real_stdout), "--record-evidence", str(ev_partial)],
+        )
+        self.assertEqual(rc, 2)
+        # Refused when evidence links records to multiple buckets (ambiguous target).
+        ev_multi_bkt = self.tmp / "ev_multi_bkt.json"
+        ev_multi_bkt.write_text(
+            json.dumps([{"id": rec1, "bucket": "bkt-stale"}, {"id": rec2, "bucket": "bkt-other"}]),
+            encoding="utf-8",
+        )
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-stale", "--replay-report", str(real_stdout), "--record-evidence", str(ev_multi_bkt)],
+        )
+        self.assertEqual(rc, 2)
+        # Refused when two distinct bucket_ids share the target name (ambiguous owner).
+        ev_multi_id = self.tmp / "ev_multi_id.json"
+        ev_multi_id.write_text(
+            json.dumps(
+                [
+                    {"id": rec1, "bucket": "bkt-stale", "bucket_id": "b_one"},
+                    {"id": rec2, "bucket": "bkt-stale", "bucket_id": "b_two"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc, _ = _run_cli(
+            "ops_restore.py",
+            ["resolve-other-bucket", "--base-url", self.url, "--token-file", str(self.tok), "--bucket", "bkt-stale", "--replay-report", str(real_stdout), "--record-evidence", str(ev_multi_id)],
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("bkt-stale", self.state.buckets)
+        # Succeeds when all listed record IDs link unambiguously to bkt-stale.
+        rc, rep = _run_cli(
+            "ops_restore.py",
+            [
+                "resolve-other-bucket",
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+                "--bucket",
+                "bkt-stale",
+                "--replay-report",
+                str(real_stdout),
+                "--record-evidence",
+                str(ev_good),
+                "--pg-env",
+                str(pg_env),
+                "--psql-bin",
+                str(fake_psql),
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("bkt-stale", self.state.buckets)
+
+        # Follow-up replay fails closed on exit-0 malformed, empty, missing-total, or non-zero outputs while preserving DELETE.
+        for f_name, f_out, exp_rc in (
+            ("malformed", "not valid json", 1),
+            ("empty", "", 1),
+            ("missing_total", json.dumps({"other_bucket": []}), 1),
+            ("nonzero_total", json.dumps({"other_bucket_total": 1, "other_bucket": ["g_left"]}), 1),
+            ("valid_control", "catalog-replay: complete after 1 calls\n" + json.dumps({"other_bucket_total": 0, "other_bucket": []}), 0),
+        ):
+            self.state.buckets["bkt-stale"] = {"empty": True}
+            f_cmd = self.tmp / f"followup_{f_name}.py"
+            f_cmd.write_text(f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({f_out!r})\n", encoding="utf-8")
+            os.chmod(f_cmd, 0o755)
+            rc_f, rep_f = _run_cli(
+                "ops_restore.py",
+                [
+                    "resolve-other-bucket",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                    "--bucket",
+                    "bkt-stale",
+                    "--replay-report",
+                    str(real_stdout),
+                    "--record-evidence",
+                    str(ev_good),
+                    "--replay-after-cmd",
+                    str(f_cmd),
+                ],
+            )
+            self.assertEqual(rc_f, exp_rc, f"follow-up case {f_name}")
+            self.assertTrue(
+                any(a["action"] == "DELETE /bkt-stale" and a["applied"] for a in rep_f["actions"]),
+                f"DELETE action missing for {f_name}",
+            )
+            if exp_rc == 0:
+                self.assertTrue(any(c["name"] == "other_bucket_cleared" and c["ok"] for c in rep_f["post_checks"]))
+            else:
+                self.assertFalse(rep_f["ok"], f_name)
+
+        # diff-damaged-unpublished enforces step 6 (required --replay-exit, complete shape, no other lists, and resolution).
+        clean_replay = {
+            "held_missing_total": 0,
+            "damaged_total": 0,
+            "other_bucket_total": 0,
+            "held_missing": [],
+            "damaged": [],
+            "other_bucket": [],
+            "unreadable": [],
+            "unpublishable": [],
+            "twins": [],
+            "damaged_unpublished": [],
+        }
+        cur = self.tmp / "cur.json"
+        cur.write_text(
+            "catalog-replay: complete after 2 calls\n"
+            + json.dumps({**clean_replay, "damaged_unpublished": [{"id": "g1", "bucket": "b", "key": "k1"}]})
+            + "\n",
+            encoding="utf-8",
+        )
+        ack = self.tmp / "ack.jsonl"
+        ack.write_text(json.dumps({"bucket": "b", "key": "k1"}) + "\n", encoding="utf-8")
+        # Omitting --replay-exit, exit 3, empty object, or /_admin/status JSON must be refused.
+        clean_f = self.tmp / "clean_replay.json"
+        clean_f.write_text(json.dumps(clean_replay), encoding="utf-8")
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f)])
+        self.assertEqual(rc, 2)
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f), "--replay-exit", "3"])
+        self.assertEqual(rc, 2)
+        for bad_name, bad_payload in (
+            ("empty", {}),
+            ("status", {"maintenance": "restore", "replay_unfinished": False}),
+        ):
+            bf = self.tmp / f"{bad_name}.json"
+            bf.write_text(json.dumps(bad_payload), encoding="utf-8")
+            rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(bf), "--replay-exit", "0"])
+            self.assertEqual(rc, 2, f"expected refusal for {bad_name}")
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_f), "--replay-exit", "0"])
+        self.assertEqual(rc, 0)
+        # Acknowledged loss stops.
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2", "--ack-log", str(ack)])
+        self.assertEqual(rc, 2)
+        # Unresolved new entry without resolutions or prior report stops.
+        rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2"])
+        self.assertEqual(rc, 2)
+        # Non-empty other_bucket_total, unreadable, unpublishable, or twins stops.
+        for bad_field, bad_val in (
+            ("other_bucket_total", 1),
+            ("unreadable", ["m/art/x"]),
+            ("unpublishable", ["g2"]),
+            ("twins", ["m/x"]),
+        ):
+            bad_rep = self.tmp / f"bad_{bad_field}.json"
+            bad_rep.write_text(
+                json.dumps({**clean_replay, bad_field: bad_val}),
+                encoding="utf-8",
+            )
+            rc, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(bad_rep), "--replay-exit", "2"])
+            self.assertEqual(rc, 2, f"expected refusal for {bad_field}")
+        # Resolved new entry passes when acknowledged is false and resolution note is recorded.
+        res_f = self.tmp / "resolutions.jsonl"
+        res_f.write_text(json.dumps({"id": "g1", "acknowledged": False, "resolution": "aborted upload verified in client logs"}) + "\n", encoding="utf-8")
+        # Passing raw replay report as --prior-report without resolution evidence MUST fail closed.
+        rc_raw_prior, _ = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--prior-report", str(cur), "--replay-exit", "2"])
+        self.assertEqual(rc_raw_prior, 2)
+        rc, rep = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--replay-exit", "2", "--resolutions-file", str(res_f)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(rep["actions"][0]["data"]["resolved_unacknowledged"]), 1)
+        # Saved validated classification report carries recorded resolution forward via --prior-report.
+        prior_cls = self.tmp / "prior_classified.json"
+        prior_cls.write_text(json.dumps(rep), encoding="utf-8")
+        rc_cls, rep_cls = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(cur), "--prior-report", str(prior_cls), "--replay-exit", "2"])
+        self.assertEqual(rc_cls, 0)
+        self.assertEqual(len(rep_cls["actions"][0]["data"]["known_unacknowledged"]), 1)
+        # Unescaped U+0085 and U+2028 in replay JSON and JSONL resolution files stay intact (LF-only split).
+        uni_cur = self.tmp / "uni_cur.json"
+        uni_cur.write_text(
+            "catalog-replay: complete after 1 calls\n"
+            + json.dumps({**clean_replay, "damaged_unpublished": [{"id": "g_uni", "bucket": "b", "key": "a\u0085b\u2028c"}]}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        uni_res = self.tmp / "uni_res.jsonl"
+        uni_res.write_text(
+            json.dumps({"id": "g_uni", "acknowledged": False, "resolution": "checked\u0085and\u2028verified"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        rc_uni, rep_uni = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(uni_cur), "--replay-exit", "2", "--resolutions-file", str(uni_res)])
+        self.assertEqual(rc_uni, 0)
+        self.assertEqual(rep_uni["actions"][0]["data"]["resolved_unacknowledged"][0]["key"], "a\u0085b\u2028c")
+
+        # verify-restore-post requires --pg-env with lists and requires lists (or explicit --no-*) with --pg-env.
+        tenants_f = self.tmp / "tenants.txt"
+        tenants_f.write_text("ext-ok\n", encoding="utf-8")
+        tokens_f = self.tmp / "tokens.txt"
+        tokens_f.write_text(secrets.token_hex(32) + "\n", encoding="utf-8")
+        revoked_f = self.tmp / "revoked.txt"
+        revoked_f.write_text("AKVLgone\n", encoding="utf-8")
+        rc_no_pg, _ = _run_cli(
+            "ops_restore.py",
+            ["verify-restore-post", "--base-url", self.url, "--token-file", str(self.tok), "--tenants-file", str(tenants_f), "--disabled-tokens-file", str(tokens_f)],
+        )
+        self.assertEqual(rc_no_pg, 2)
+        rc_no_lists, _ = _run_cli(
+            "ops_restore.py",
+            ["verify-restore-post", "--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(pg_env), "--psql-bin", str(fake_psql)],
+        )
+        self.assertEqual(rc_no_lists, 2)
+        rc, rep = _run_cli(
+            "ops_restore.py",
+            [
+                "verify-restore-post",
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+                "--pg-env",
+                str(pg_env),
+                "--psql-bin",
+                str(fake_psql),
+                "--tenants-file",
+                str(tenants_f),
+                "--disabled-tokens-file",
+                str(tokens_f),
+                "--revoked-keys-file",
+                str(revoked_f),
+                "--probe-object-path",
+                "/recent/object.txt",
+                "--s3-creds-file",
+                str(_write_0600(self.tmp / "s3.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")),
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn(self.state.sigv4_seed, json.dumps(rep))
+
+        # restore-kek dry-run, worker-dir anchoring, rollback arg preservation, partial failure reporting, and clean apply.
+        kek_val1 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        kek_val2 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        escrow = _write_0600(self.tmp / "kek.escrow", f"VELMORA_KEK_1={kek_val1}\nVELMORA_KEK_2={kek_val2}\n")
+        store_file = self.tmp / "secrets.json"
+        cwd_file = self.tmp / "wrangler_cwds.txt"
+        fake_wrangler = self.tmp / "fake_wrangler.py"
+        fake_wrangler.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            f"store = pathlib.Path({str(store_file)!r})\n"
+            f"cwd_log = pathlib.Path({str(cwd_file)!r})\n"
+            "with cwd_log.open('a', encoding='utf-8') as f:\n"
+            "    f.write(os.getcwd() + '\\n')\n"
+            "data = json.loads(store.read_text()) if store.exists() else []\n"
+            "if sys.argv[1:3] == ['secret', 'put']:\n"
+            "    name = sys.argv[3]\n"
+            "    val = sys.stdin.read()\n"
+            "    assert len(val) == 44\n"
+            "    if '--fail-second' in sys.argv and name == 'VELMORA_KEK_2':\n"
+            "        sys.exit(1)\n"
+            "    data.append({'name': name})\n"
+            "    store.write_text(json.dumps(data))\n"
+            "elif sys.argv[1:3] == ['secret', 'list']:\n"
+            "    print(json.dumps(data))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_wrangler, 0o755)
+        rc, rep = _run_cli("ops_restore.py", ["restore-kek", "--escrow-file", str(escrow), "--active-version", "2", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(kek_val1, json.dumps(rep))
+        rc_part, rep_part = _run_cli(
+            "ops_restore.py",
+            [
+                "restore-kek",
+                "--escrow-file",
+                str(escrow),
+                "--active-version",
+                "2",
+                "--wrangler-bin",
+                str(fake_wrangler),
+                "--wrangler-arg=--env",
+                "--wrangler-arg=prod",
+                "--wrangler-arg=--fail-second",
+            ],
+        )
+        self.assertEqual(rc_part, 1)
+        self.assertEqual(len(rep_part["actions"]), 1)
+        self.assertIn("VELMORA_KEK_1", rep_part["actions"][0]["action"])
+        self.assertNotIn(kek_val1, json.dumps(rep_part))
+        self.assertNotIn(kek_val2, json.dumps(rep_part))
+        self.assertIn(str(fake_wrangler), rep_part["rollback"]["command"])
+        self.assertIn("--wrangler-arg=--env", rep_part["rollback"]["command"])
+        self.assertIn("--wrangler-arg=prod", rep_part["rollback"]["command"])
+        self.assertIn("--active-version 2", rep_part["rollback"]["command"])
+        store_file.unlink()
+        cwd_file.unlink()
+        # Running from an unrelated cwd still anchors wrangler subprocesses in workers/s3-bridge.
+        p_kek = subprocess.run(
+            [
+                PYTHON,
+                "-I",
+                str(OPS_DIR / "ops_restore.py"),
+                "restore-kek",
+                "--escrow-file",
+                str(escrow),
+                "--active-version",
+                "2",
+                "--wrangler-bin",
+                str(fake_wrangler),
+            ],
+            cwd=str(self.tmp),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_kek.returncode, 0)
+        rep = json.loads(p_kek.stdout)
+        self.assertTrue(rep["ok"])
+        logged_cwds = [line.strip() for line in cwd_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(logged_cwds, [str(OPS_DIR.parent)] * 3)
+
+    def test_deploy_switch_guard_rollback_floor_and_probes(self) -> None:
+        serving = self.tmp / "serving.json"
+        serving.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": "ci 100.1 abc12345"},
+                    "vars": {"RECORD_LAYOUT": "flat", "EVICTION": "paused", "CATALOG_BACKEND": "pg"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        secrets = self.tmp / "secrets.json"
+        secrets.write_text(json.dumps([{"name": "ADMIN_TOKEN"}]), encoding="utf-8")
+
+        # Unrelated drift (dropping EVICTION=paused during active repair!) MUST be refused.
+        drifted = self.tmp / "drifted.json"
+        drifted.write_text(json.dumps({"RECORD_LAYOUT": "tenant", "CATALOG_BACKEND": "pg"}), encoding="utf-8")
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "RECORD_LAYOUT",
+                "--target-value",
+                "tenant",
+                "--desired-vars-json",
+                str(drifted),
+                "--serving-version-json",
+                str(serving),
+                "--secrets-json",
+                str(secrets),
+                "--main-sha",
+                "abc12345deadbeef",
+            ],
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("EVICTION", rep["error"])
+
+        # Missing --main-sha or --push-run-created-at MUST be refused.
+        clean = self.tmp / "clean.json"
+        clean.write_text(
+            json.dumps({"RECORD_LAYOUT": "tenant", "EVICTION": "paused", "CATALOG_BACKEND": "pg"}),
+            encoding="utf-8",
+        )
+        rc_omit, rep_omit = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "RECORD_LAYOUT",
+                "--target-value",
+                "tenant",
+                "--desired-vars-json",
+                str(clean),
+                "--serving-version-json",
+                str(serving),
+                "--secrets-json",
+                str(secrets),
+            ],
+        )
+        self.assertEqual(rc_omit, 2)
+        self.assertIn("main_sha_provided", rep_omit["error"])
+        self.assertIn("push_run_created_at_provided", rep_omit["error"])
+
+        # Clean switch with matching post-deploy version (including CI message matching main SHA) passes.
+        after = self.tmp / "after.json"
+        after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": "ci 100.2 abc12345"},
+                    "vars": {"RECORD_LAYOUT": "tenant", "EVICTION": "paused", "CATALOG_BACKEND": "pg"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "RECORD_LAYOUT",
+                "--target-value",
+                "tenant",
+                "--desired-vars-json",
+                str(clean),
+                "--serving-version-json",
+                str(serving),
+                "--after-version-json",
+                str(after),
+                "--secrets-json",
+                str(secrets),
+                "--main-sha",
+                "abc12345deadbeef",
+                "--push-run-created-at",
+                "2026-12-23T00:00:00Z",
+                "--now-iso",
+                "2026-12-24T00:00:00Z",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["ok"])
+
+        # Post-deploy version with wrong commit SHA or missing CI message MUST fail post-check.
+        wrong_sha_after = self.tmp / "wrong_sha_after.json"
+        wrong_sha_after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": "ci 100.2 99999999"},
+                    "vars": {"RECORD_LAYOUT": "tenant", "EVICTION": "paused", "CATALOG_BACKEND": "pg"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_wsha, rep_wsha = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "RECORD_LAYOUT",
+                "--target-value",
+                "tenant",
+                "--desired-vars-json",
+                str(clean),
+                "--serving-version-json",
+                str(serving),
+                "--after-version-json",
+                str(wrong_sha_after),
+                "--secrets-json",
+                str(secrets),
+                "--main-sha",
+                "abc12345deadbeef",
+                "--push-run-created-at",
+                "2026-12-23T00:00:00Z",
+                "--now-iso",
+                "2026-12-24T00:00:00Z",
+            ],
+        )
+        self.assertEqual(rc_wsha, 1)
+        self.assertIn("after_ci_message_matches_main", rep_wsha["error"])
+
+        # Post-deploy drift on an unrelated variable MUST fail post-check.
+        bad_after = self.tmp / "bad_after.json"
+        bad_after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": "ci 100.2 abc12345"},
+                    "vars": {"RECORD_LAYOUT": "tenant", "EVICTION": "on", "CATALOG_BACKEND": "pg"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_drift, rep_drift = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "RECORD_LAYOUT",
+                "--target-value",
+                "tenant",
+                "--desired-vars-json",
+                str(clean),
+                "--serving-version-json",
+                str(serving),
+                "--after-version-json",
+                str(bad_after),
+                "--secrets-json",
+                str(secrets),
+                "--main-sha",
+                "abc12345deadbeef",
+                "--push-run-created-at",
+                "2026-12-23T00:00:00Z",
+                "--now-iso",
+                "2026-12-24T00:00:00Z",
+            ],
+        )
+        self.assertEqual(rc_drift, 1)
+        self.assertIn("EVICTION", rep_drift["error"])
+
+        # Presign rule rejects first customer host == workers.dev (even if second host is custom).
+        presign_serving = self.tmp / "presign_serving.json"
+        presign_serving.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": "ci 100.1 abc12345"},
+                    "vars": {"MGMT_OBJECTS_PRESIGN": "false", "MGMT_ENTRY": "on", "S3_HOSTS": "workers.dev=customer,dl.example.test=customer"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        presign_desired = self.tmp / "presign_desired.json"
+        presign_desired.write_text(
+            json.dumps({"MGMT_OBJECTS_PRESIGN": "true", "MGMT_ENTRY": "on", "S3_HOSTS": "workers.dev=customer,dl.example.test=customer"}),
+            encoding="utf-8",
+        )
+        rc_wdev, _ = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var",
+                "MGMT_OBJECTS_PRESIGN",
+                "--target-value",
+                "true",
+                "--desired-vars-json",
+                str(presign_desired),
+                "--serving-version-json",
+                str(presign_serving),
+                "--secrets-json",
+                str(secrets),
+                "--main-sha",
+                "abc12345deadbeef",
+                "--push-run-created-at",
+                "2026-12-23T00:00:00Z",
+                "--now-iso",
+                "2026-12-24T00:00:00Z",
+            ],
+        )
+        self.assertEqual(rc_wdev, 2)
+
+        # Rollback floor against real local git repo.
+        repo = self.tmp / "gitrepo"
+        repo.mkdir()
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=git_env)
+        (repo / "a").write_text("1", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], check=True, env=git_env)
+        c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        (repo / "a").write_text("2", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-am", "c2"], check=True, env=git_env)
+        c2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        versions_f = self.tmp / "versions.json"
+        versions_f.write_text(
+            json.dumps(
+                [
+                    {"id": "v-secret-after-manual", "annotations": {"workers/triggered_by": "secret"}},
+                    {"id": "v-manual-unknown", "annotations": {"workers/message": "manual upload"}},
+                    {"id": "v-secret", "annotations": {"workers/triggered_by": "secret"}},
+                    {"id": "v-floor", "annotations": {"workers/message": f"ci 2.1 {c2}"}},
+                    {"id": "v-old", "annotations": {"workers/message": f"ci 1.1 {c1}"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # Rollback floor refuses when --base-url/--token-file omitted or replay unfinished.
+        self.state.status["replay_unfinished"] = True
+        rc_no_url, rep_no_url = _run_cli(
+            "ops_deploy.py",
+            ["rollback-floor", "--repo", str(repo), "--floor-commit", c2, "--versions-json", str(versions_f)],
+        )
+        self.assertEqual(rc_no_url, 2)
+        self.assertNotIn("wrangler rollback", rep_no_url["rollback"]["command"])
+        rc_unfin, rep_unfin = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_unfin, 2)
+        self.assertNotIn("wrangler rollback", rep_unfin["rollback"]["command"])
+        self.state.status["replay_unfinished"] = False
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["actions"][0]["data"]["id"], "v-floor")
+        floor_check = next(c for c in rep["pre_checks"] if c["name"] == "floor_version_found")
+        self.assertEqual(floor_check["data"]["safe_count"], 2)
+
+        # File input accepts valid envelope objects and rejects malformed envelopes, items, ids, and annotations.
+        env_versions_f = self.tmp / "versions_env.json"
+        env_versions_f.write_text(
+            json.dumps({"success": True, "result": {"items": [{"id": "v-env", "annotations": {"workers/message": f"ci 2.1 {c2}"}}]}}),
+            encoding="utf-8",
+        )
+        rc_env, rep_env = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(env_versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_env, 0)
+        self.assertEqual(rep_env["actions"][0]["data"]["id"], "v-env")
+        for f_label, bad_file_payload in (
+            ("file_string", "not-an-array-or-object"),
+            ("file_empty_obj", {}),
+            ("file_result_null", {"result": None}),
+            ("file_items_null", {"result": {"items": None}}),
+            ("file_item_non_dict", [1]),
+            ("file_missing_id", [{"annotations": {"workers/message": f"ci 2.1 {c2}"}}]),
+            ("file_empty_id", [{"id": "   ", "annotations": {"workers/message": f"ci 2.1 {c2}"}}]),
+            ("file_bad_annotations", [{"id": "v1", "annotations": ["bad"]}]),
+            ("file_bad_message_type", [{"id": "v1", "annotations": {"workers/message": 42}}]),
+        ):
+            bf = self.tmp / f"{f_label}.json"
+            bf.write_text(json.dumps(bad_file_payload), encoding="utf-8")
+            p_bf = subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_deploy.py"),
+                    "rollback-floor",
+                    "--repo",
+                    str(repo),
+                    "--floor-commit",
+                    c2,
+                    "--versions-json",
+                    str(bf),
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_bf.returncode, 2, f_label)
+            self.assertEqual(p_bf.stderr, "", f_label)
+            rep_bf = json.loads(p_bf.stdout)
+            self.assertFalse(rep_bf["ok"], f_label)
+            self.assertNotIn("wrangler rollback", rep_bf["rollback"]["command"], f_label)
+
+        # Loopback Cloudflare versions API pagination: valid 2nd page, valid empty 2nd page, and malformed 2nd pages.
+        page1_items = [
+            {"id": f"n{i}", "annotations": {"workers/message": f"ci {200 - i}.1 {c2}"}}
+            for i in range(50)
+        ]
+
+        def _run_api_floor(page2_payload: object) -> subprocess.CompletedProcess[str]:
+            class CfApiH(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    page_num = qs.get("page", ["1"])[0]
+                    body = {"success": True, "result": {"items": page1_items}} if page_num == "1" else page2_payload
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            cf_srv = ThreadingHTTPServer(("127.0.0.1", 0), CfApiH)
+            threading.Thread(target=cf_srv.serve_forever, daemon=True).start()
+            self.addCleanup(cf_srv.server_close)
+            self.addCleanup(cf_srv.shutdown)
+            return subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_deploy.py"),
+                    "rollback-floor",
+                    "--repo",
+                    str(repo),
+                    "--floor-commit",
+                    c2,
+                    "--cf-api-base",
+                    f"http://127.0.0.1:{cf_srv.server_port}",
+                    "--cf-token-file",
+                    str(self.tok),
+                    "--account-id",
+                    "acct-test",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(self.tok),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Valid 2nd page with older safe v1 beats n49 from page 1.
+        p_v2 = _run_api_floor({"success": True, "result": {"items": [{"id": "v1", "annotations": {"workers/message": f"ci 10.1 {c2}"}}]}})
+        self.assertEqual(p_v2.returncode, 0)
+        self.assertEqual(p_v2.stderr, "")
+        rep_v2 = json.loads(p_v2.stdout)
+        self.assertTrue(rep_v2["ok"])
+        self.assertEqual(rep_v2["actions"][0]["data"]["id"], "v1")
+        self.assertIn("wrangler rollback v1", rep_v2["rollback"]["command"])
+
+        # Valid empty 2nd page stops cleanly and picks n49.
+        for empty_lbl, empty_p2 in (
+            ("empty_envelope", {"result": {"items": []}}),
+            ("empty_envelope_success", {"success": True, "result": {"items": []}}),
+        ):
+            p_emp = _run_api_floor(empty_p2)
+            self.assertEqual(p_emp.returncode, 0, empty_lbl)
+            self.assertEqual(p_emp.stderr, "", empty_lbl)
+            rep_emp = json.loads(p_emp.stdout)
+            self.assertTrue(rep_emp["ok"], empty_lbl)
+            self.assertEqual(rep_emp["actions"][0]["data"]["id"], "n49", empty_lbl)
+
+        # Malformed 2nd pages MUST fail nonzero with structured JSON and NO rollback recommendation (never silently return n49).
+        for bad_lbl, bad_p2 in (
+            ("p2_array", [1]),
+            ("p2_empty_obj", {}),
+            ("p2_missing_items", {"result": {}}),
+            ("p2_items_null", {"result": {"items": None}}),
+            ("p2_result_null", {"result": None}),
+            ("p2_result_list", {"result": []}),
+            ("p2_result_num", {"result": 123}),
+            ("p2_success_false", {"success": False, "result": {"items": []}}),
+            ("p2_item_int", {"result": {"items": [1]}}),
+            ("p2_item_missing_id", {"result": {"items": [{"annotations": {"workers/message": f"ci 10.1 {c2}"}}]}}),
+            ("p2_item_bad_annotations", {"result": {"items": [{"id": "v1", "annotations": [1]}]}}),
+            ("p2_item_bad_message", {"result": {"items": [{"id": "v1", "annotations": {"workers/message": 123}}]}}),
+        ):
+            p_bad2 = _run_api_floor(bad_p2)
+            self.assertEqual(p_bad2.returncode, 1, bad_lbl)
+            self.assertEqual(p_bad2.stderr, "", bad_lbl)
+            rep_bad2 = json.loads(p_bad2.stdout)
+            self.assertFalse(rep_bad2["ok"], bad_lbl)
+            self.assertNotIn("wrangler rollback", rep_bad2["rollback"]["command"], bad_lbl)
+
+        # probe-s3-hosts customer sandbox header checks (pass and fail) via patched AdminClient.request.
+        def _fake_probe_req(_self, _method, url, **_kw):
+            if url.endswith("/sandbox.html"):
+                return ops_lib.HttpResponse(
+                    200,
+                    {"x-content-type-options": "nosniff", "content-security-policy": "sandbox"},
+                    b"<h1>ok</h1>",
+                )
+            return ops_lib.HttpResponse(403, {}, b"<Error><Code>AccessDenied</Code></Error>")
+
+        buf_ok = io.StringIO()
+        with mock.patch.object(ops_lib.AdminClient, "request", _fake_probe_req):
+            with mock.patch.object(sys, "stdout", buf_ok):
+                rc_sb = ops_deploy.main(
+                    [
+                        "probe-s3-hosts",
+                        "--primary-host",
+                        "s3.example.test",
+                        "--s3-hosts",
+                        "dl.example.test=customer",
+                        "--sandbox-probe-path",
+                        "/sandbox.html",
+                    ]
+                )
+        rep_sb = json.loads(buf_ok.getvalue())
+        self.assertEqual(rc_sb, 0)
+        self.assertTrue(any(c["name"] == "customer_sandbox_headers_2" and c["ok"] for c in rep_sb["pre_checks"]))
+
+        def _fake_probe_bad(_self, _method, url, **_kw):
+            if url.endswith("/sandbox.html"):
+                return ops_lib.HttpResponse(200, {}, b"<h1>missing headers</h1>")
+            return ops_lib.HttpResponse(403, {}, b"<Error><Code>AccessDenied</Code></Error>")
+
+        buf_bad = io.StringIO()
+        with mock.patch.object(ops_lib.AdminClient, "request", _fake_probe_bad):
+            with mock.patch.object(sys, "stdout", buf_bad):
+                rc_sb_bad = ops_deploy.main(
+                    [
+                        "probe-s3-hosts",
+                        "--primary-host",
+                        "s3.example.test",
+                        "--s3-hosts",
+                        "dl.example.test=customer",
+                        "--sandbox-probe-path",
+                        "/sandbox.html",
+                    ]
+                )
+        self.assertEqual(rc_sb_bad, 2)
+
+        # probe-s3-hosts & probe-mgmt against stand-in HTTP server.
+        host_port = self.url.removeprefix("http://")
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "probe-s3-hosts",
+                "--primary-host",
+                host_port,
+                "--scheme",
+                "http",
+                "--sandbox-probe-url",
+                f"{self.url}/sandbox/test.html",
+            ],
+        )
+        self.assertEqual(rc, 0)
+
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "probe-mgmt",
+                "--mgmt-base-url",
+                self.url,
+                "--standard-token-file",
+                str(self.tok),
+                "--presign-url",
+                f"{self.url}/presign/test.txt",
+                "--retire-presign-key",
+                "AIVLinternal01",
+                "--admin-base-url",
+                self.url,
+                "--admin-token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("AIVLinternal01", self.state.keys)
+
+        # Standalone emergency presign AIVL retirement works without --mgmt-base-url (even when MGMT_ENTRY is off / 503).
+        self.state.keys["AIVLinternal02"] = {
+            "access_key_id": "AIVLinternal02",
+            "kind": "s3",
+            "status": "active",
+            "created_at": 1,
+            "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+        }
+        rc_cut, _ = _run_cli(
+            "ops_deploy.py",
+            [
+                "probe-mgmt",
+                "--retire-presign-key",
+                "AIVLinternal02",
+                "--admin-base-url",
+                self.url,
+                "--admin-token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_cut, 0)
+        self.assertNotIn("AIVLinternal02", self.state.keys)
+
+        # probe-mgmt rejects non-object JSON 200 on authenticated /v1/readiness without crashing.
+        class BadReadyH(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.headers.get("Authorization"):
+                    raw = b"[1]"
+                    self.send_response(200)
+                else:
+                    raw = b'{"error":"unauthenticated"}'
+                    self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        br_srv = ThreadingHTTPServer(("127.0.0.1", 0), BadReadyH)
+        threading.Thread(target=br_srv.serve_forever, daemon=True).start()
+        self.addCleanup(br_srv.server_close)
+        self.addCleanup(br_srv.shutdown)
+        p_br = subprocess.run(
+            [
+                PYTHON,
+                "-I",
+                str(OPS_DIR / "ops_deploy.py"),
+                "probe-mgmt",
+                "--mgmt-base-url",
+                f"http://127.0.0.1:{br_srv.server_port}",
+                "--standard-token-file",
+                str(self.tok),
+                "--confirmed-token-file",
+                str(self.tok),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_br.returncode, 2)
+        self.assertEqual(p_br.stderr, "")
+        rep_br = json.loads(p_br.stdout)
+        self.assertFalse(rep_br["ok"])
+        self.assertIn("readiness_standard_200", rep_br["error"])
+        self.assertIn("readiness_confirmed_200", rep_br["error"])
+
+    @unittest.skipUnless(
+        os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
+        "set VELMORA_TEST_PG_MIGRATE=1 and PG* for real PostgreSQL round-trip test",
+    )
+    def test_query_tsv_round_trips_unicode_line_separators_on_postgres(self) -> None:
+        pg_lines = [f"{k}={v}" for k, v in os.environ.items() if k.startswith("PG")]
+        pg_env = _write_0600(self.tmp / "real_pg.env", "\n".join(pg_lines) + "\n")
+        runner = ops_lib.PsqlRunner(pg_env)
+        rows = runner.query_tsv(
+            "SELECT 'bkt', U&'a\\0085b', 'f1' UNION ALL SELECT 'bkt', U&'c\\2028d', 'f2' UNION ALL SELECT 'bkt', U&'e\\000df', 'f3';"
+        )
+        self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"], ["bkt", "e\rf", "f3"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

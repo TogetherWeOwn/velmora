@@ -42,6 +42,10 @@ impl<'a> Pool<'a> {
             .is_some_and(|l| l.cooldown_until > self.now)
     }
 
+    pub(crate) fn healthy(&self, p: &ProviderConfig) -> bool {
+        self.state(&p.id).is_none_or(ProviderLoad::healthy)
+    }
+
     fn free(&self, p: &ProviderConfig, class: PermitClass) -> u32 {
         let (holders, jobs) = self
             .state(&p.id)
@@ -69,7 +73,7 @@ impl<'a> Pool<'a> {
 
     pub(crate) fn idle_and_healthy(&self, candidates: &[&ProviderConfig]) -> bool {
         let enabled = || candidates.iter().filter(|p| p.enabled);
-        enabled().all(|p| self.state(&p.id).is_none_or(ProviderLoad::healthy))
+        enabled().all(|p| self.healthy(p))
             && enabled().any(|p| self.free(p, PermitClass::Background) > 0)
     }
 
