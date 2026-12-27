@@ -1,13 +1,7 @@
-#[cfg(feature = "recovery-cli")]
 use sha2::{Digest, Sha256};
+use std::{fs, path::PathBuf, process::Command};
 #[cfg(feature = "recovery-cli")]
-use std::{
-    fs,
-    io::Cursor,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
-#[cfg(feature = "recovery-cli")]
+use std::{io::Cursor, path::Path, process::Output};
 use velmora::rng::{FillRandom, SystemRng};
 #[cfg(feature = "recovery-cli")]
 use velmora_bridge::{
@@ -17,7 +11,6 @@ use velmora_bridge::{
 };
 #[cfg(feature = "recovery-cli")]
 use velmora_kit as kit;
-#[cfg(feature = "recovery-cli")]
 use velmora_recover::catalogue::hex;
 
 #[cfg(feature = "recovery-cli")]
@@ -32,16 +25,13 @@ impl Kek for TestKey {
     }
 }
 
-#[cfg(feature = "recovery-cli")]
 struct Fixture(PathBuf);
-#[cfg(feature = "recovery-cli")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-#[cfg(feature = "recovery-cli")]
 impl Fixture {
     fn new() -> Self {
         let mut suffix = [0; 16];
@@ -51,6 +41,7 @@ impl Fixture {
         Self(root)
     }
 
+    #[cfg(feature = "recovery-cli")]
     fn fixture(&self) -> Vec<u8> {
         let bucket = BucketId::new("b_test");
         let extent = ExtentId::new("x_test");
@@ -111,6 +102,7 @@ impl Fixture {
         index
     }
 
+    #[cfg(feature = "recovery-cli")]
     fn write_index(&self, index: &[u8]) {
         fs::write(self.0.join("index.vki"), index).unwrap();
         let manifest = serde_json::json!({ "format_version": 1, "kit_id": "fixture", "built_at": "2026-01-01T00:00:00Z", "source_counts": {}, "tool_version": "test",
@@ -123,6 +115,7 @@ impl Fixture {
         .unwrap();
     }
 
+    #[cfg(feature = "recovery-cli")]
     fn run(&self, key: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_velmora-recover"))
             .current_dir(&self.0)
@@ -215,26 +208,44 @@ fn single_restore_does_not_require_packs_but_full_verification_does() {
     assert!(kit.run("key", DECRYPT).status.success());
 }
 
+#[cfg(not(feature = "recovery-cli"))]
+#[test]
+fn builder_checksum_runs_without_a_cargo_cache() {
+    let empty = Fixture::new();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .env("CARGO_HOME", &empty.0)
+        .args([
+            "--exact",
+            "verify_kit_accepts_the_builder_detached_checksum",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn verify_kit_accepts_the_builder_detached_checksum() {
+    let builder_line = |bytes: &[u8]| format!("{}  manifest.json\n", hex(&Sha256::digest(bytes)));
+
     #[cfg(not(feature = "recovery-cli"))]
     {
-        let run = std::process::Command::new(env!("CARGO"))
-            .args(["test", "--locked", "--offline", "--features=recovery-cli"])
-            .args([
-                "--test=cli",
-                "--",
-                "--exact",
-                "verify_kit_accepts_the_builder_detached_checksum",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        assert!(
-            run.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&run.stderr)
+        use velmora_recover::manifest::verify_checksum;
+
+        let mut bytes = br#"{"format_version":1}"#.to_vec();
+        let original = builder_line(&bytes);
+        verify_checksum(&bytes, original.as_bytes()).unwrap();
+
+        bytes.push(b'\n');
+        assert_eq!(
+            verify_checksum(&bytes, original.as_bytes()),
+            Err("kit manifest SHA-256 mismatch")
         );
+        verify_checksum(&bytes, builder_line(&bytes).as_bytes()).unwrap();
     }
 
     #[cfg(feature = "recovery-cli")]
@@ -244,8 +255,7 @@ fn verify_kit_accepts_the_builder_detached_checksum() {
         let manifest = kit.0.join("manifest.json");
         let checksum = kit.0.join("manifest.json.sha256");
         let verify_with_checksum = |bytes: &[u8]| {
-            let digest = hex(&Sha256::digest(bytes));
-            fs::write(&checksum, format!("{digest}  manifest.json\n")).unwrap();
+            fs::write(&checksum, builder_line(bytes)).unwrap();
             let verify = kit.run("key", &["verify-kit"]);
             assert!(
                 verify.status.success(),
