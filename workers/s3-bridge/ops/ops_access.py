@@ -90,9 +90,10 @@ def _inspect_keys_pg(psql: PsqlRunner, key_ids: list[str]) -> dict[str, dict]:
     rows = psql.query_json_rows(
         "SELECT k.access_key_id, "
         "k.principal, "
-        "get_byte(k.secret_wrapped, 0) AS wrap_version, "
+        "CASE WHEN octet_length(k.secret_wrapped) > 0 THEN get_byte(k.secret_wrapped, 0) ELSE NULL END AS wrap_version, "
         "CASE "
-        "WHEN get_byte(k.secret_wrapped, 0) = 2 "
+        "WHEN octet_length(k.secret_wrapped) > 0 "
+        "AND get_byte(k.secret_wrapped, 0) = 2 "
         "AND position(decode('00', 'hex') in k.secret_wrapped) > 2 "
         "THEN convert_from("
         "substr(k.secret_wrapped, 2, position(decode('00', 'hex') in k.secret_wrapped) - 2), "
@@ -146,6 +147,7 @@ def _inspect_keys_pg(psql: PsqlRunner, key_ids: list[str]) -> dict[str, dict]:
             "prefix_state": prefix_state,
             "prefixes_by_bucket_id": prefixes_by_id,
             "prefixes_by_bucket_name": prefixes_by_name,
+            "bucket_names_by_id": {bid: by_id[bid]["name"] for bid in prefixes_by_id if bid in by_id},
         }
     return out
 
@@ -153,17 +155,17 @@ def _inspect_keys_pg(psql: PsqlRunner, key_ids: list[str]) -> dict[str, dict]:
 def _resolve_key_info(
     args: argparse.Namespace,
     key_id: str,
-) -> tuple[str | None, str, dict[str, str], dict[str, str], bool | None, PsqlRunner | None]:
+) -> tuple[str | None, str, dict[str, str], dict[str, str], dict[str, str], bool | None, PsqlRunner | None]:
     """Resolve key principal and per-grant path limits from PostgreSQL when --pg-env is supplied."""
     flag_owner = str(args.owner) if getattr(args, "owner", None) else None
     default_state = "scoped" if key_id.startswith("ASVL") else "unknown"
     pg_env = getattr(args, "pg_env", None)
     if not pg_env:
-        return flag_owner, default_state, {}, {}, None, None
+        return flag_owner, default_state, {}, {}, {}, None, None
     psql = PsqlRunner(pg_env, psql_bin=getattr(args, "psql_bin", "psql"))
     info = _inspect_keys_pg(psql, [key_id]).get(key_id)
     if info is None:
-        return flag_owner, default_state, {}, {}, None, psql
+        return flag_owner, default_state, {}, {}, {}, None, psql
     pg_principal = info["principal"]
     owner_matches: bool | None = None
     if flag_owner is not None and pg_principal is not None:
@@ -173,6 +175,7 @@ def _resolve_key_info(
         info["prefix_state"],
         info["prefixes_by_bucket_name"],
         info["prefixes_by_bucket_id"],
+        info["bucket_names_by_id"],
         owner_matches,
         psql,
     )
@@ -182,22 +185,23 @@ def _format_prefix_summary(
     grants: list[dict],
     prefixes_by_bucket_name: dict[str, str],
     prefixes_by_bucket_id: dict[str, str],
+    bucket_names_by_id: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     parts: list[str] = []
-    seen_prefixes: set[str] = set()
     for g in grants:
         b = g["bucket"]
         p = prefixes_by_bucket_name.get(b)
         if p is not None:
             parts.append(f"{b}:{g.get('perm', 'ro')} (prefix={p})")
-            seen_prefixes.add(p)
         else:
             parts.append(f"{b}:{g.get('perm', 'ro')}")
     grant_desc = ", ".join(parts) or "none"
+    granted_buckets = {g["bucket"] for g in grants}
+    names_by_id = bucket_names_by_id or {}
     extra_parts = [
         f"{bid}={pref}"
         for bid, pref in sorted(prefixes_by_bucket_id.items())
-        if pref not in seen_prefixes or not grants
+        if not grants or names_by_id.get(bid) not in granted_buckets
     ]
     return grant_desc, ", ".join(extra_parts)
 
@@ -213,11 +217,12 @@ def _replacement_lines(
     prefix_state: str = "unknown",
     prefixes_by_bucket_name: dict[str, str] | None = None,
     prefixes_by_bucket_id: dict[str, str] | None = None,
+    bucket_names_by_id: dict[str, str] | None = None,
 ) -> tuple[list[str], str, bool]:
     """Return (guidance_or_command_lines, route_kind, is_exact_cli)."""
     p_by_name = prefixes_by_bucket_name or {}
     p_by_id = prefixes_by_bucket_id or {}
-    grant_desc, retained_desc = _format_prefix_summary(grants, p_by_name, p_by_id)
+    grant_desc, retained_desc = _format_prefix_summary(grants, p_by_name, p_by_id, bucket_names_by_id)
     retained_suffix = f"; retained path limit(s) [{retained_desc}]" if retained_desc else ""
     is_app_password = kind == "app_password" or key_id.startswith("APVL")
     is_scoped = key_id.startswith("ASVL")
@@ -592,11 +597,12 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         found = next((k for k in keys if k.get("access_key_id") == args.key_id), None)
         ctx["key_before"] = found
         if found:
-            principal, p_state, p_by_name, p_by_id, owner_matches, _ = _resolve_key_info(args, args.key_id)
+            principal, p_state, p_by_name, p_by_id, b_names_by_id, owner_matches, _ = _resolve_key_info(args, args.key_id)
             ctx["key_owner"] = principal
             ctx["prefix_state"] = p_state
             ctx["prefixes_by_bucket_name"] = p_by_name
             ctx["prefixes_by_bucket_id"] = p_by_id
+            ctx["bucket_names_by_id"] = b_names_by_id
             if owner_matches is False:
                 checks.append(
                     CheckResult(
@@ -610,6 +616,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
             ctx["prefix_state"] = "unknown"
             ctx["prefixes_by_bucket_name"] = {}
             ctx["prefixes_by_bucket_id"] = {}
+            ctx["bucket_names_by_id"] = {}
         checks.append(
             CheckResult(
                 "key_exists",
@@ -659,6 +666,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
         prefix_state = ctx.get("prefix_state", "unknown")
         p_by_name = ctx.get("prefixes_by_bucket_name") or {}
         p_by_id = ctx.get("prefixes_by_bucket_id") or {}
+        b_names_by_id = ctx.get("bucket_names_by_id") or {}
         lines, owner_kind, _ = _replacement_lines(
             args.base_url,
             args.token_file,
@@ -669,6 +677,7 @@ def cmd_revoke_key(args: argparse.Namespace) -> int:
             prefix_state=prefix_state,
             prefixes_by_bucket_name=p_by_name,
             prefixes_by_bucket_id=p_by_id,
+            bucket_names_by_id=b_names_by_id,
         )
         if owner_kind == "scoped_admin":
             note = (
@@ -757,11 +766,12 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         ctx["path_limit_status"] = "scoped" if args.key_id.startswith("ASVL") else "unknown"
         ctx["effective_prefix"] = None
         if found:
-            principal, p_state, p_by_name, p_by_id, owner_matches, psql = _resolve_key_info(args, args.key_id)
+            principal, p_state, p_by_name, p_by_id, b_names_by_id, owner_matches, psql = _resolve_key_info(args, args.key_id)
             ctx["key_owner"] = principal
             ctx["prefix_state"] = p_state
             ctx["prefixes_by_bucket_name"] = p_by_name
             ctx["prefixes_by_bucket_id"] = p_by_id
+            ctx["bucket_names_by_id"] = b_names_by_id
             if owner_matches is False:
                 checks.append(
                     CheckResult(
@@ -793,6 +803,7 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
             ctx["prefix_state"] = "unknown"
             ctx["prefixes_by_bucket_name"] = {}
             ctx["prefixes_by_bucket_id"] = {}
+            ctx["bucket_names_by_id"] = {}
         checks.append(CheckResult("key_exists", found is not None, f"key_id={args.key_id}"))
         if found:
             existing = next((g for g in found.get("grants", []) if g.get("bucket") == args.bucket), None)
@@ -887,6 +898,7 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
         prefix_state = ctx.get("prefix_state", "unknown")
         p_by_name = ctx.get("prefixes_by_bucket_name") or {}
         p_by_id = ctx.get("prefixes_by_bucket_id") or {}
+        b_names_by_id = ctx.get("bucket_names_by_id") or {}
         repl_lines, owner_kind, is_exact_cli = _replacement_lines(
             args.base_url,
             args.token_file,
@@ -897,6 +909,7 @@ def cmd_grant_key(args: argparse.Namespace) -> int:
             prefix_state=prefix_state,
             prefixes_by_bucket_name=p_by_name,
             prefixes_by_bucket_id=p_by_id,
+            bucket_names_by_id=b_names_by_id,
         )
         base_note = "Single-grant DELETE is 405 and rw->ro narrowing is 409; undoing a grant requires revoking and recreating with verified pre-change grants and limits."
         if is_exact_cli:
@@ -1035,9 +1048,9 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
 
         psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         if psql is not None:
-            needed_bucket_names = list(dict.fromkeys(buckets + [g["bucket"] for g in saved_grants]))
+            needed_bucket_names = list(dict.fromkeys(buckets + [g["bucket"] for g in (*saved_grants, *saved_internal_grants)]))
             b_by_name, _ = _inspect_buckets_pg(psql, bucket_names=needed_bucket_names)
-            needed_key_ids = list(dict.fromkeys(keys_arg + [g["key_id"] for g in saved_grants]))
+            needed_key_ids = list(dict.fromkeys(keys_arg + [g["key_id"] for g in (*saved_grants, *saved_internal_grants)]))
             k_by_id = _inspect_keys_pg(psql, needed_key_ids)
             missing_pg_b = [b for b in buckets if b not in b_by_name]
             missing_pg_k = [k for k in keys_arg if k not in k_by_id]
@@ -1076,6 +1089,15 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
                     ctx["verified_bucket_owners"] = verified_b
                     ctx["verified_key_owners"] = verified_k
                     ctx["previous_owner_source"] = "pg"
+            for rec in (*saved_grants, *saved_internal_grants):
+                if rec["key_id"] in key_set and rec["bucket"] in bucket_set:
+                    rec["dropped_by_move"] = False
+                elif rec["bucket"] in bucket_set:
+                    kinfo = k_by_id.get(rec["key_id"])
+                    rec["dropped_by_move"] = (kinfo["principal"] != args.tenant) if (kinfo and kinfo["principal"]) else True
+                else:
+                    binfo = b_by_name.get(rec["bucket"])
+                    rec["dropped_by_move"] = (binfo["owner"] != args.tenant) if binfo else True
             for rec in saved_grants:
                 kinfo = k_by_id.get(rec["key_id"])
                 if not kinfo:
@@ -1171,11 +1193,16 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
             )
             raise
         ctx["response"] = payload
+        scope_note = (
+            "ownership only; per-grant path limits verified via PostgreSQL"
+            if ctx.get("previous_owner_source") == "pg"
+            else "ownership only; retained per-grant path limits are unchanged and omitted by admin API"
+        )
         return [
             ActionRecord(
                 f"POST {path}",
                 True,
-                f"assigned to {args.tenant}",
+                f"assigned to {args.tenant} ({scope_note})",
                 data={"response": payload, **snapshot_data},
             )
         ]
