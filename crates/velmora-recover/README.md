@@ -39,4 +39,14 @@ An NZB exposes message-IDs and groups, not object keys or plaintext. Let the dow
 
 Restore into a directory you control, on one filesystem that supports hard links and file locks. A restore uses one writer lock and a private staging directory; do not edit recovered files, journal, or staging data while it runs. Re-run into the same output directory to resume. Previously written extents are re-hashed before reuse. Final files are published only after verifying the ordered extent hashes, total length, and any authenticated full-object checksum or single-PUT MD5. A composite or malformed stored checksum produces a warning for the selected object and does not replace its authenticated extent hashes. Without an authenticated MD5, the reported MD5 is `computed`, not `verified`. A mismatching external source MD5 annotation is reported as a warning; it does not override the authenticated generation.
 
+The last line of `get` and `decrypt` holds what the run measured, under `run`. Nothing in it is an estimate, and a run that stops early on a local file error, or is killed, prints no such line.
+
+| `run` field | Meaning |
+| --- | --- |
+| `covers_selection` | `true` only if this run restored every selected object and fetched every extent itself. Otherwise the other fields describe a part of the selection: do not scale them up to the whole. |
+| `elapsed_ms` | Time from opening the output directory to the last object, including checks and disk writes |
+| `attempts`, `retries` | Article requests, and how many of them repeated a request for an article that had just failed. |
+| `article_bytes` | Bytes of the articles that matched their digest, including parity and articles of objects that failed later |
+| `reused_extents` | Extents of the restored objects that were already verified in the output directory. For a measurement of the whole restore, use a new output directory. |
+
 Recovered files are normally placed at `<out>/<bucket>/<key>`. Keys that cannot be represented as safe paths (or conflict with a file already there) go under `<out>/_unmapped/<bucket>/` with every key byte percent-encoded. An overlong name uses a shortened encoded prefix followed by `~` and its SHA-256; `<out>/_unmapped/_report/INDEX.tsv` records the full original key and its path. The report escapes backslashes, tabs, NULs and newlines. No differing existing file is overwritten. If an unmapped destination already holds different data, use a fresh output directory.

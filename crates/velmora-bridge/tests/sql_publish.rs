@@ -365,6 +365,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         assert_eq!(stored, Guard::Applied(()));
@@ -385,6 +386,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self
             .cat
@@ -1773,10 +1775,17 @@ async fn pg_adopted_queries_use_primary_key_lookup_when_warm() {
         .fixture_script("CREATE TABLE IF NOT EXISTS _plan_check(line TEXT)")
         .unwrap();
     for (stmt, _) in &batch {
-        if stmt.contains("generation_extents ge CROSS JOIN LATERAL") {
+        let references = stmt.starts_with("INSERT INTO generation_extents")
+            && stmt.contains("CROSS JOIN LATERAL");
+        if references || stmt.contains("generation_extents ge CROSS JOIN LATERAL") {
+            let second = if references {
+                format!("'{}'", fresh.id.as_str())
+            } else {
+                "120".to_owned()
+            };
             let plan_sql = stmt
                 .replace("?1", &format!("'{}'", fresh.commit.generation.id))
-                .replace("?2", "120")
+                .replace("?2", &second)
                 .replace("?3", "12000");
             let script = format!(
                 "DELETE FROM _plan_check; DO $$ DECLARE r RECORD; BEGIN FOR r IN EXPLAIN (FORMAT TEXT) {plan_sql} LOOP INSERT INTO _plan_check(line) VALUES (r.\"QUERY PLAN\"); END LOOP; END $$;"
@@ -1809,8 +1818,12 @@ async fn pg_adopted_queries_use_primary_key_lookup_when_warm() {
     }
     assert_eq!(
         checked, 2,
-        "expected GUARD_ADOPTED_LAYOUT_PG and POST_ADOPTED_PG"
+        "expected GUARD_ADOPTED_LAYOUT_PG and ADOPTED_REFERENCES_PG"
     );
+    assert!(batch
+        .iter()
+        .any(|(stmt, _)| stmt.starts_with("INSERT INTO outbox")
+            && stmt.contains("FROM generation_extents WHERE generation_id = ?1")));
     let adopt = batch
         .iter()
         .find(|(stmt, _)| stmt.contains("owned(extent_id) AS"))

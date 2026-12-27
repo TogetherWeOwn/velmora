@@ -15,8 +15,8 @@ use crate::ports::{
 };
 use crate::recovery::{is_protected_key, tombstone_id, Recorded, Unpublished, ERR_RECORD_DELETE};
 use crate::types::{
-    BridgeError, BucketId, ByteSpan, CommitGeneration, CompleteUpload, CopyGeneration, ExtentId,
-    Job, KekBytes, Precondition, Result, UnixMs,
+    BridgeError, BucketId, ByteSpan, ByteStream, CommitGeneration, CompleteUpload, CopyGeneration,
+    ExtentId, Job, KekBytes, Precondition, Result, UnixMs,
 };
 
 #[cfg(feature = "testkit-pg")]
@@ -802,6 +802,13 @@ impl MemBlobStore {
     }
 }
 
+/// A stored blob as a store streams it, in items that are not whole
+/// media chunks.
+pub fn streamed_blob(bytes: Vec<u8>) -> ByteStream {
+    let items: Vec<_> = bytes.chunks(65_536).map(|c| Ok(c.to_vec())).collect();
+    Box::pin(futures_util::stream::iter(items))
+}
+
 impl BlobStore for MemBlobStore {
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         if self.blobs.borrow().contains_key(key) {
@@ -873,6 +880,11 @@ impl BlobStore for MemBlobStore {
                 ))
             }
         }
+    }
+
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let bytes = self.get(key, Some(span)).await?;
+        Ok(bytes.map(streamed_blob))
     }
 
     async fn get_for_read_ahead(
