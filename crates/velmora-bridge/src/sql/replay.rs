@@ -18,16 +18,20 @@
 //! published, which is what makes "already present" a safe reason to
 //! skip a manifest.
 
-use super::objects::{clear_floor, ms, opt, retire_live_in, text, uint};
-use super::uploads::int;
+use super::objects::{
+    clear_floor, extent_cols, extent_row, ms, opt, retire_live_in, text, uint, Cols,
+};
+use super::uploads::{guarded, int};
 use super::SqlCatalog;
-use crate::ports::{Sql, SqlLimits, SqlValue};
+use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    RecordRef, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::stamp::StampRow;
 use crate::types::{
-    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, GenerationId, GenerationRow,
-    GenerationState, Result, SafetyState, UnixMs,
+    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, ExtentRow, GenerationId,
+    GenerationRow, GenerationState, Result, SafetyState, UnixMs,
 };
 
 type Stmt = (&'static str, Vec<SqlValue>);
@@ -316,6 +320,7 @@ async fn unreadable_plans<S: Sql>(
 
 pub(super) async fn replay_extents<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     bucket: &Bucket,
     extents: &[ReplayExtent],
     now: UnixMs,
@@ -410,11 +415,11 @@ pub(super) async fn replay_extents<S: Sql>(
             ));
         }
         if stmts.len() >= BATCH_STATEMENTS {
-            c.sql.batch(core::mem::take(&mut stmts)).await?;
+            replay_batch(c, run, core::mem::take(&mut stmts)).await?;
         }
     }
     if !stmts.is_empty() {
-        c.sql.batch(stmts).await?;
+        replay_batch(c, run, stmts).await?;
     }
     Ok(unreadable
         .into_iter()
@@ -427,11 +432,7 @@ pub(super) async fn replay_damaged<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
 ) -> Result<(u64, Vec<GenerationId>)> {
-    let count = c.sql.query(COUNT_DAMAGED, &[]).await?;
-    let count = match count.first().map(Vec::as_slice) {
-        Some([SqlValue::Int(n)]) => u64::try_from(*n).unwrap_or(0),
-        _ => return Err(BridgeError::Sql("row decode: damaged count".into())),
-    };
+    let count = count(c, COUNT_DAMAGED).await?;
     let rows = c
         .sql
         .query(LIST_DAMAGED, &[SqlValue::Int(i64::from(limit))])
@@ -444,6 +445,68 @@ pub(super) async fn replay_damaged<S: Sql>(
         }
     }
     Ok((count, ids))
+}
+
+pub(super) async fn replay_unchecked<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
+    count(c, COUNT_UNCHECKED).await
+}
+
+pub(super) async fn replay_unchecked_page<S: Sql>(
+    c: &SqlCatalog<S>,
+    after: &str,
+    limit: u32,
+) -> Result<Vec<ExtentRow>> {
+    let page = [text(after), SqlValue::Int(i64::from(limit))];
+    let rows = c.sql.query(LIST_UNCHECKED, &page).await?;
+    rows.into_iter().map(extent_row).collect()
+}
+
+pub(super) async fn replay_unchecked_among<S: Sql>(
+    c: &SqlCatalog<S>,
+    extents: &[String],
+) -> Result<Vec<ExtentRow>> {
+    let asked =
+        serde_json::to_string(extents).map_err(|e| BridgeError::Sql(format!("extent ids: {e}")))?;
+    let sql = c.sql.dialect().pick(UNCHECKED_AMONG, UNCHECKED_AMONG_PG);
+    let rows = c.sql.query(sql, &[SqlValue::Text(asked)]).await?;
+    rows.into_iter().map(extent_row).collect()
+}
+
+pub(super) async fn extent_files<S: Sql>(
+    c: &SqlCatalog<S>,
+    extent: &ExtentId,
+    limit: u32,
+) -> Result<(u64, Vec<RecordRef>)> {
+    let asked = [text(extent.as_str()), SqlValue::Int(i64::from(limit))];
+    let mut total = 0;
+    let mut files = Vec::new();
+    for row in c.sql.query(EXTENT_FILES, &asked).await? {
+        let mut cols = Cols::new(row);
+        files.push(RecordRef {
+            id: cols.text()?,
+            bucket: cols.text()?,
+            key: cols.text()?,
+        });
+        total = cols.num()?;
+    }
+    Ok((total, files))
+}
+
+pub(super) async fn replay_ended<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UnixMs>> {
+    let rows = c.sql.query(REPLAY_STATE, &[]).await?;
+    match rows.first().map(Vec::as_slice) {
+        None | Some([_, SqlValue::Int(0), _]) => Ok(None),
+        Some([SqlValue::Int(mark), SqlValue::Int(1), _]) => Ok(Some(UnixMs(*mark))),
+        _ => Err(BridgeError::Sql("row decode: restore mark".into())),
+    }
+}
+
+async fn count<S: Sql>(c: &SqlCatalog<S>, sql: &str) -> Result<u64> {
+    let bad = || BridgeError::Sql("row decode: replay count".into());
+    match c.sql.query(sql, &[]).await?.first().map(Vec::as_slice) {
+        Some([SqlValue::Int(n)]) => u64::try_from(*n).map_err(|_| bad()),
+        _ => Err(bad()),
+    }
 }
 
 pub(super) async fn held_extents<S: Sql>(
@@ -632,6 +695,62 @@ pub(super) async fn restore_pending<S: Sql>(c: &SqlCatalog<S>) -> Result<bool> {
     }
 }
 
+pub(super) async fn write_fence<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UnixMs>> {
+    let rows = c.sql.query(READ_WRITE_FENCE, &[]).await?;
+    fence_mark(&rows)
+}
+
+fn fence_mark(rows: &[crate::ports::Row]) -> Result<Option<UnixMs>> {
+    match rows.first().map(Vec::as_slice) {
+        None => Ok(None),
+        Some([SqlValue::Int(mark)]) => Ok(Some(UnixMs(*mark))),
+        Some(_) => Err(BridgeError::Sql("row decode: write fence".into())),
+    }
+}
+
+pub(super) async fn raise_write_fence<S: Sql>(
+    c: &SqlCatalog<S>,
+    now: UnixMs,
+    catalogue: &str,
+) -> Result<Guard<UnixMs>> {
+    let last = fence_mark(&c.sql.query(LAST_WRITE_FENCE, &[]).await?)?;
+    let mark = last.map_or(now.0, |last| now.0.max(last.0.abs().saturating_add(1)));
+    let raised = guarded(
+        c,
+        vec![
+            guard_no_replay(),
+            (GUARD_NEW_WRITE_FENCE, vec![SqlValue::Int(mark)]),
+            (MARK_WRITE_FENCE, vec![SqlValue::Int(mark), text(catalogue)]),
+            (RECORD_WRITE_FENCE, vec![SqlValue::Int(mark)]),
+        ],
+    )
+    .await?;
+    Ok(match raised {
+        Guard::Applied(()) => Guard::Applied(UnixMs(mark)),
+        Guard::Lost => Guard::Lost,
+    })
+}
+
+/// `Applied` only for the call whose own batch takes the fence down. The
+/// catalogue does not say who lifted a fence that is down, or when, and
+/// a write can have committed since. So a call that comes second is
+/// `Lost`, also when it is the first one sent again.
+pub(super) async fn lift_write_fence<S: Sql>(c: &SqlCatalog<S>, mark: UnixMs) -> Result<Guard<()>> {
+    // No fence has such a mark, and not all of them can be bound.
+    if !(1..=MAX_SQL_INT).contains(&mark.0) {
+        return Ok(Guard::Lost);
+    }
+    guarded(
+        c,
+        vec![
+            (GUARD_WRITE_FENCE, vec![ms(mark)]),
+            (CLEAR_WRITE_FENCE, Vec::new()),
+            (RETIRE_WRITE_FENCE, Vec::new()),
+        ],
+    )
+    .await
+}
+
 pub(super) async fn capture_quota_replay_fence<S: Sql>(
     c: &SqlCatalog<S>,
 ) -> Result<crate::recovery::QuotaReplayFence> {
@@ -666,6 +785,29 @@ pub(super) async fn check_quota_replay_fence<S: Sql>(
 /// started in between must not find a write committed under it.
 pub(super) fn guard_no_replay() -> Stmt {
     (GUARD_NO_REPLAY, Vec::new())
+}
+
+/// What a replay writes to objects, extents and owners goes through here:
+/// a call can outlive its replay and the records it has read. The check,
+/// the begin and end of a replay and the write fence share the writer
+/// lock. `Lost` = another guard of `stmts` refused the batch.
+pub(super) async fn replay_batch<S: Sql>(
+    c: &SqlCatalog<S>,
+    run: UnixMs,
+    mut stmts: Vec<Stmt>,
+) -> Result<Guard<()>> {
+    stmts.insert(0, (GUARD_REPLAY_UNDER_WAY, vec![ms(run)]));
+    let done = guarded(c, stmts).await?;
+    if done == Guard::Lost {
+        let under_way = c
+            .sql
+            .query_after_refusal(REPLAY_UNDER_WAY, &[ms(run)])
+            .await?;
+        if under_way.is_empty() {
+            return Err(BridgeError::ReplayOver);
+        }
+    }
+    Ok(done)
 }
 
 pub(super) async fn restore_progress<S: Sql>(
@@ -911,6 +1053,7 @@ async fn has_older<S: Sql>(
 /// live when this generation was refused may be deleted by then.
 pub(super) async fn replay_publish<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     g: &GenerationRow,
     placements: &[ExtentPlacement],
     now: UnixMs,
@@ -1013,9 +1156,9 @@ pub(super) async fn replay_publish<S: Sql>(
     if versions {
         stmts.extend(super::versioning::stamp_stmts(&g.bucket_id, &g.id));
     }
-    match c.sql.batch(stmts).await {
-        Ok(_) => Ok(ReplayPublish::Published),
-        Err(BridgeError::GuardFailed) => {
+    match replay_batch(c, run, stmts).await? {
+        Guard::Applied(()) => Ok(ReplayPublish::Published),
+        Guard::Lost => {
             // Which guard refused it. Nothing else writes during a
             // replay, so the catalogue is as the batch found it.
             if has_older(c, g, true).await? && has_lost_extent(c, &values).await? {
@@ -1024,7 +1167,6 @@ pub(super) async fn replay_publish<S: Sql>(
                 Ok(ReplayPublish::Refused)
             }
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -1147,6 +1289,18 @@ const GUARD_REPLAY_RUN: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
 const GUARD_REPLAY_RUN_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                    (SELECT started_at FROM restore_state WHERE id = 1) IS DISTINCT FROM ?1";
 
+macro_rules! replay_under_way {
+    () => {
+        "SELECT 1 FROM restore_state WHERE id = 1 AND started_at = ?1 AND state = 'replaying'"
+    };
+}
+const REPLAY_UNDER_WAY: &str = replay_under_way!();
+const GUARD_REPLAY_UNDER_WAY: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (",
+    replay_under_way!(),
+    ")"
+);
+
 const LEVEL_STAMP: &str = "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
                  SELECT 1, ?1, ?3, NULL WHERE EXISTS (SELECT 1 FROM restore_state \
                    WHERE id = 1 AND started_at = ?2 AND state = 'replaying') \
@@ -1177,6 +1331,43 @@ const LIST_DAMAGED: &str = concat!(
     damaged!(),
     " ORDER BY o.generation_id LIMIT ?1"
 );
+
+/// Whether an extent has a plan makes no difference: without one it is
+/// damage, which `damaged!` finds for current objects only.
+macro_rules! unchecked {
+    () => {
+        " FROM extents e WHERE e.safety_state = 'deleted' \
+           AND EXISTS (SELECT 1 FROM generation_extents ge \
+             JOIN generations g ON g.id = ge.generation_id \
+             WHERE ge.extent_id = e.id AND g.state = 'live')"
+    };
+}
+const COUNT_UNCHECKED: &str = concat!("SELECT COUNT(*)", unchecked!());
+const LIST_UNCHECKED: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id > ?1 ORDER BY e.id LIMIT ?2"
+);
+const UNCHECKED_AMONG: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id IN (SELECT value FROM json_each(?1)) ORDER BY e.id"
+);
+const UNCHECKED_AMONG_PG: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id IN (SELECT value FROM jsonb_array_elements_text(?1::jsonb) AS j(value)) \
+       ORDER BY e.id"
+);
+
+const EXTENT_FILES: &str = "SELECT g.id, b.name, g.key, COUNT(*) OVER () \
+     FROM generation_extents ge JOIN generations g ON g.id = ge.generation_id \
+       JOIN buckets b ON b.id = g.bucket_id \
+     WHERE ge.extent_id = ?1 AND g.state = 'live' \
+     GROUP BY g.id, b.name, g.key ORDER BY b.name, g.key, g.id LIMIT ?2";
 
 const UNREAD_PLAN_SIZES: &str = "SELECT e.id, length(e.plan) FROM json_each(?1) j \
                    CROSS JOIN extents e ON e.id = json_extract(j.value,'$[0]') \
@@ -1332,6 +1523,48 @@ const GUARD_NO_REPLAY: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
            (SELECT 1 FROM restore_state WHERE id = 1 AND state <> 'complete') \
            OR EXISTS (SELECT 1 FROM rollback_stamp WHERE id = 1 AND rolled_back_at IS NOT NULL)";
 
+/// The write fence ([`crate::stamp`]) is the mark of a rollback, so that
+/// [`GUARD_NO_REPLAY`] refuses under it, also in a Worker that knows no
+/// fence. The same value in `meta` says that a fence and not a rollback
+/// set it.
+macro_rules! write_fence {
+    ($and:literal) => {
+        concat!(
+            "SELECT s.rolled_back_at FROM rollback_stamp s \
+               JOIN meta m ON m.k = 'write_fence' AND m.v = s.rolled_back_at \
+              WHERE s.id = 1 AND NOT EXISTS \
+                (SELECT 1 FROM restore_state WHERE state <> 'complete')",
+            $and
+        )
+    };
+}
+const READ_WRITE_FENCE: &str = write_fence!("");
+
+const GUARD_WRITE_FENCE: &str = concat!(
+    "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS (",
+    write_fence!(" AND s.rolled_back_at = ?1"),
+    ")"
+);
+
+const LAST_WRITE_FENCE: &str = "SELECT v FROM meta WHERE k = 'write_fence'";
+
+const GUARD_NEW_WRITE_FENCE: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE EXISTS \
+           (SELECT 1 FROM meta WHERE k = 'write_fence' AND abs(v) >= ?1)";
+
+const MARK_WRITE_FENCE: &str =
+    "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
+                     VALUES (1, 0, ?2, ?1) \
+                     ON CONFLICT(id) DO UPDATE SET rolled_back_at = excluded.rolled_back_at";
+
+const RECORD_WRITE_FENCE: &str = "INSERT INTO meta(k, v) VALUES ('write_fence', ?1) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+
+const CLEAR_WRITE_FENCE: &str = "UPDATE rollback_stamp SET rolled_back_at = NULL WHERE id = 1";
+
+/// The mark of a lifted fence stays, below zero: the next one is above
+/// it, and no rollback recorded later is taken for this fence.
+const RETIRE_WRITE_FENCE: &str = "UPDATE meta SET v = -v WHERE k = 'write_fence'";
+
 const REPLAY_PROGRESS: &str =
     "SELECT since_ms, reached_phase, reached_after, reached_extent, state = 'complete' \
              FROM restore_state WHERE id = 1 AND started_at = ?1";
@@ -1420,9 +1653,15 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (DROP_PASSES_FOR_ADDENDUM_PG.to_owned(), vec![T, B, B, I]),
         (REPLACE_ADDENDUM_PG.to_owned(), vec![T, B, B, I, B, I]),
         (GUARD_REPLAY_RUN_PG.to_owned(), vec![I]),
+        (REPLAY_UNDER_WAY.to_owned(), vec![I]),
+        (GUARD_REPLAY_UNDER_WAY.to_owned(), vec![I]),
         (LEVEL_STAMP_PG.to_owned(), vec![I, I, T, I]),
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),
+        (COUNT_UNCHECKED.to_owned(), vec![]),
+        (LIST_UNCHECKED.to_owned(), vec![T, I]),
+        (UNCHECKED_AMONG_PG.to_owned(), vec![T]),
+        (EXTENT_FILES.to_owned(), vec![T, I]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
         (COUNT_MATCHED_PLACEMENTS_PG.to_owned(), vec![T, T]),
@@ -1452,6 +1691,14 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (MARK_ROLLBACK.to_owned(), vec![I, I]),
         (REPLAY_ACTIVE.to_owned(), vec![]),
         (GUARD_NO_REPLAY.to_owned(), vec![]),
+        (READ_WRITE_FENCE.to_owned(), vec![]),
+        (GUARD_WRITE_FENCE.to_owned(), vec![I]),
+        (LAST_WRITE_FENCE.to_owned(), vec![]),
+        (GUARD_NEW_WRITE_FENCE.to_owned(), vec![I]),
+        (MARK_WRITE_FENCE.to_owned(), vec![I, T]),
+        (RECORD_WRITE_FENCE.to_owned(), vec![I]),
+        (CLEAR_WRITE_FENCE.to_owned(), vec![]),
+        (RETIRE_WRITE_FENCE.to_owned(), vec![]),
         (REPLAY_PROGRESS.to_owned(), vec![I]),
         (ADVANCE_REPLAY_PROGRESS.to_owned(), vec![I, I, T, I]),
         (COUNT_REPLAY_EXTENTS.to_owned(), vec![T]),
