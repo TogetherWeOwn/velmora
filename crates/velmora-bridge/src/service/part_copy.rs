@@ -14,7 +14,7 @@ use super::get::{stamp_read, stores, Piece};
 use super::slices::SliceError;
 use super::streamed_parts::{store_slice, PlainInput, StoredPartSlice};
 use crate::crypto::{cipher_span, open_range, DataKey, ExtentSealer};
-use crate::ingress::{part_stream_charge, Charge, PART_R2_STREAM_CHUNKS, PART_STREAM_CHARGE_BYTES};
+use crate::ingress::{stream_charge, Charge, STREAM_CHARGE_BYTES};
 use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector, StreamMeta};
 use crate::types::{Bucket, ByteStream, ExtentId};
 
@@ -23,17 +23,18 @@ use crate::types::{Bucket, ByteStream, ExtentId};
 /// opened and gathered. A range of one byte still opens a whole chunk.
 const SOURCE_WINDOW: u64 = 4 * CIPHER_CHUNK_SIZE + 2 * PLAIN_CHUNK_SIZE;
 
-// Beside it, the batches of the new extent as in a sliced UploadPart.
+// Send one chunk per item, like an ordinary UploadPart. The item, its
+// copy and two queued items must fit beside the source.
+const COPY_R2_STREAM_CHUNKS: u64 = 1;
 const _: () = assert!(
-    4 * (PART_R2_STREAM_CHUNKS * CIPHER_CHUNK_SIZE + HEADER_SIZE) + SOURCE_WINDOW
-        <= PART_STREAM_CHARGE_BYTES / 2 * 3
+    4 * (COPY_R2_STREAM_CHUNKS * CIPHER_CHUNK_SIZE + HEADER_SIZE) + SOURCE_WINDOW
+        <= STREAM_CHARGE_BYTES / 2 * 3
 );
 
-/// What a copy of `len` bytes charges: as an uploaded part of that length,
-/// and two thirds of [`SOURCE_WINDOW`], since a request holds up to 1.5
-/// bytes for each byte it charges. Never more than a long upload.
+/// A short copy needs up to four more charged chunks for the six chunks
+/// of source buffers. A long upload's window already covers both sides.
 pub(super) fn copy_charge(len: u64) -> u64 {
-    part_stream_charge(len.saturating_add(SOURCE_WINDOW.div_ceil(3)))
+    (stream_charge(len) + 4 * PLAIN_CHUNK_SIZE).min(STREAM_CHARGE_BYTES)
 }
 
 /// One piece of the source while its ciphertext arrives.
@@ -208,6 +209,8 @@ where
     K: Kek + 'static,
     T: Clock + 'static,
 {
+    const BATCH_CHUNKS: u64 = COPY_R2_STREAM_CHUNKS;
+
     async fn read(&mut self, wanted: usize) -> Result<(), SliceError> {
         self.plain.clear();
         while self.plain.len() < wanted {

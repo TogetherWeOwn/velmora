@@ -1145,6 +1145,7 @@ async fn dispatch_does_no_blob_or_nntp_io() {
             redrive_failed: false,
             evict_failed: false,
             rolled_back: false,
+            write_fence: false,
             stamp_failed: false,
             sweeps_enqueued: 0,
             sweep_failed: false,
