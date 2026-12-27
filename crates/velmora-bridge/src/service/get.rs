@@ -2277,10 +2277,8 @@ where
                 }
                 let pause = sleep(delay);
                 if wait_stage == Stage::Budget {
-                    let charge = core::pin::pin!(room.charge_in_turn(need.saturating_add(rebuild)));
-                    if let Either::Left((charge, _)) = select(charge, pause).await {
-                        reserved = charge.ok();
-                    }
+                    let all = need.saturating_add(rebuild);
+                    reserved = room.charge_in_turn_until(all, pause).await.ok();
                 } else {
                     pause.await;
                 }
