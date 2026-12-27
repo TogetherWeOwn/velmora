@@ -218,6 +218,7 @@ impl Harness {
             catalog: &self.bridge.catalog,
             safety: &self.bridge.safety,
             maintenance: Maintenance::Off,
+            grant_prefix_writes: false,
             presign: None,
             meter: call.meter,
         };
