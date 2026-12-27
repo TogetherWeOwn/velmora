@@ -1,16 +1,17 @@
 use super::objects::{
     extent_cols, extent_row, guard_precondition, retire_deleted_in, text, Cols, Stmt,
 };
-use super::replay::guard_no_replay;
+use super::replay::{guard_no_replay, replay_batch};
+use super::uploads::guarded;
 use super::SqlCatalog;
-use crate::ports::{Dialect, Sql, SqlValue, UploadTarget};
+use crate::ports::{Dialect, Guard, Sql, SqlValue, UploadTarget};
 use crate::types::{BridgeError, BucketId, GenerationId, PartExtent, Precondition, Result, UnixMs};
 
 /// Retires the live generation of `(bucket, key)` if its id sorts before
 /// `before`. One batch: the guard and the delete see the same pointer.
-/// `client` = the delete of a client, which changes nothing while a
-/// replay is under way; the replay itself applies its tombstones without
-/// that guard.
+/// `replay` = `None` for the delete of a client, which changes nothing
+/// while a replay is under way. A replay applies its tombstones under its
+/// own mark, and only as long as it is the one under way.
 pub(super) async fn delete_object_before<S: Sql>(
     c: &SqlCatalog<S>,
     bucket: &BucketId,
@@ -18,8 +19,9 @@ pub(super) async fn delete_object_before<S: Sql>(
     before: &GenerationId,
     condition: Option<&Precondition>,
     now: UnixMs,
-    client: bool,
+    replay: Option<UnixMs>,
 ) -> Result<bool> {
+    let client = replay.is_none();
     let mut stmts = Vec::new();
     if client {
         stmts.push(guard_no_replay());
@@ -34,11 +36,11 @@ pub(super) async fn delete_object_before<S: Sql>(
         now,
         client,
     );
-    match c.sql.batch(stmts).await {
-        Ok(_) => Ok(true),
-        Err(BridgeError::GuardFailed) => Ok(false),
-        Err(e) => Err(e),
-    }
+    let applied = match replay {
+        None => guarded(c, stmts).await?,
+        Some(run) => replay_batch(c, run, stmts).await?,
+    };
+    Ok(matches!(applied, Guard::Applied(())))
 }
 
 /// [`delete_object_before`] of a client for every `(key, before, now)`,
