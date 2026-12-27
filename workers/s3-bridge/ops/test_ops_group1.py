@@ -2457,6 +2457,44 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_sw, 2)
             self.assertNotIn("=<unset>", rep_sw["rollback"]["command"])
 
+        with self.subTest("D8: revoke-key retains another bucket's prefix even when prefix string matches"):
+            _reset_world()
+            _seed_pg(
+                [
+                    {"id": "b_id_a", "name": "bkt-a", "owner": "admin"},
+                    {"id": "b_id_other", "name": "bkt-other", "owner": "admin"},
+                ],
+                [
+                    {
+                        "access_key_id": "AKVLexisting",
+                        "principal": "admin",
+                        "wrap_version": 2,
+                        "prefix_map_json": json.dumps({"b_id_a": "shared/", "b_id_other": "shared/"}),
+                    }
+                ],
+            )
+            rc_d8, rep_d8 = _run_cli("ops_access.py", ["revoke-key", *base, *pg_flags, "--key-id", "AKVLexisting"])
+            self.assertEqual(rc_d8, 0, rep_d8)
+            self.assertIn("bkt-a:rw (prefix=shared/)", rep_d8["rollback"]["command"])
+            self.assertIn("b_id_other=shared/", rep_d8["rollback"]["command"])
+
+        with self.subTest("D9: assign-tenant with pg-env distinguishes already-owned grants from dropped grants"):
+            _reset_world()
+            rc_d9, rep_d9 = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, *pg_flags, "--tenant", t1, "--bucket", "bkt-ten", "--bucket", "bkt-adm"],
+            )
+            self.assertEqual(rc_d9, 0, rep_d9)
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [{"bucket": "bkt-ten", "perm": "ro"}])
+            self.assertEqual(self.state.keys["AKVLadmstay"]["grants"], [])
+            saved_by_key = {g["key_id"]: g for g in rep_d9["actions"][0]["data"]["saved_grants"]}
+            self.assertFalse(saved_by_key["AKVLtenstay"]["dropped_by_move"])
+            self.assertTrue(saved_by_key["AKVLadmstay"]["dropped_by_move"])
+            cmd_d9 = rep_d9["rollback"]["command"]
+            self.assertNotIn("--key-id AKVLtenstay", cmd_d9)
+            self.assertIn("--key-id AKVLadmstay --bucket bkt-adm --perm rw", cmd_d9)
+            self.assertIn("ownership only; per-grant path limits verified via PostgreSQL", rep_d9["actions"][0]["detail"])
+
     @unittest.skipUnless(
         os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
         "set VELMORA_TEST_PG_MIGRATE=1 and PG* for real PostgreSQL round-trip test",
@@ -2475,13 +2513,26 @@ class Group1OpsTest(unittest.TestCase):
         "set VELMORA_TEST_PG_MIGRATE=1 and PG* for real PostgreSQL wrap inspection test",
     )
     def test_inspect_keys_and_buckets_pg_reads_0x01_and_0x02_wraps(self) -> None:
-        pg_lines = [f"{k}={v}" for k, v in os.environ.items() if k.startswith("PG")]
-        pg_env = _write_0600(self.tmp / "real_pg_wrap.env", "\n".join(pg_lines) + "\n")
-        psql = ops_lib.PsqlRunner(pg_env)
+        host = os.environ.get("PGHOST", "")
+        self.assertTrue(host in ("localhost", "127.0.0.1", "::1") or host.startswith("/"), "use a local database")
+        base_pg_lines = [f"{k}={v}" for k, v in os.environ.items() if k.startswith("PG") and k != "PGOPTIONS"]
+        base_pg_env = _write_0600(self.tmp / "real_pg_base.env", "\n".join(base_pg_lines) + "\n")
+        admin_psql = ops_lib.PsqlRunner(base_pg_env)
+        schema = "wrap_" + secrets.token_hex(6)
+        admin_psql.execute(f"CREATE SCHEMA {schema};")
+        self.addCleanup(admin_psql.execute, f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
+        ddl = (OPS_DIR.parent / "pg" / "0001_baseline_pre.sql").read_text(encoding="utf-8")
+        admin_psql.execute(f"SET search_path TO {schema};\n{ddl}")
+        scoped_pg_env = _write_0600(
+            self.tmp / "real_pg_wrap.env",
+            "\n".join([*base_pg_lines, f"PGOPTIONS=-c search_path={schema}"]) + "\n",
+        )
+        psql = ops_lib.PsqlRunner(scoped_pg_env)
         b_id = "b_" + secrets.token_hex(6)
         b_name = "bkt-wrap-" + secrets.token_hex(4)
         k1 = "AKVLwrap1" + secrets.token_hex(4)
         k2 = "AKVLwrap2" + secrets.token_hex(4)
+        k3 = "AKVLwrap0" + secrets.token_hex(4)
         prefix_json = json.dumps({b_id: "team/reports/"}, separators=(",", ":"))
         wrap2_hex = (b"\x02" + prefix_json.encode("utf-8") + b"\x00" + b"\x01" + b"\xaa" * 64).hex()
         wrap1_hex = (b"\x01" + b"\xbb" * 64).hex()
@@ -2492,25 +2543,25 @@ class Group1OpsTest(unittest.TestCase):
             f"VALUES ({ops_lib.sql_literal(b_id)}, {ops_lib.sql_literal(b_name)}, {ops_lib.sql_literal(t_owner)}, decode('01','hex'), 1, 0, 1); "
             f"INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, created_at) "
             f"VALUES ({ops_lib.sql_literal(k1)}, 'admin', decode('{wrap1_hex}','hex'), 1, 'active', 1), "
-            f"({ops_lib.sql_literal(k2)}, {ops_lib.sql_literal(t_owner)}, decode('{wrap2_hex}','hex'), 1, 'active', 1); "
+            f"({ops_lib.sql_literal(k2)}, {ops_lib.sql_literal(t_owner)}, decode('{wrap2_hex}','hex'), 1, 'active', 1), "
+            f"({ops_lib.sql_literal(k3)}, 'admin', decode('','hex'), 1, 'active', 1); "
             "COMMIT;"
         )
-        try:
-            by_name, by_id = ops_access._inspect_buckets_pg(psql, bucket_names=[b_name])
-            self.assertEqual(by_name[b_name]["owner"], t_owner)
-            self.assertEqual(by_id[b_id]["name"], b_name)
-            keys = ops_access._inspect_keys_pg(psql, [k1, k2])
-            self.assertEqual(keys[k1]["prefix_state"], "none")
-            self.assertEqual(keys[k1]["principal"], "admin")
-            self.assertEqual(keys[k2]["prefix_state"], "restricted")
-            self.assertEqual(keys[k2]["principal"], t_owner)
-            self.assertEqual(keys[k2]["prefixes_by_bucket_id"], {b_id: "team/reports/"})
-            self.assertEqual(keys[k2]["prefixes_by_bucket_name"], {b_name: "team/reports/"})
-        finally:
-            psql.execute(
-                f"BEGIN; DELETE FROM access_keys WHERE access_key_id IN ({ops_lib.sql_literal(k1)}, {ops_lib.sql_literal(k2)}); "
-                f"DELETE FROM buckets WHERE id = {ops_lib.sql_literal(b_id)}; COMMIT;"
-            )
+        by_name, by_id = ops_access._inspect_buckets_pg(psql, bucket_names=[b_name])
+        self.assertEqual(by_name[b_name]["owner"], t_owner)
+        self.assertEqual(by_id[b_id]["name"], b_name)
+        keys = ops_access._inspect_keys_pg(psql, [k1, k2, k3])
+        self.assertEqual(keys[k1]["prefix_state"], "none")
+        self.assertEqual(keys[k1]["principal"], "admin")
+        self.assertEqual(keys[k1]["bucket_names_by_id"], {})
+        self.assertEqual(keys[k2]["prefix_state"], "restricted")
+        self.assertEqual(keys[k2]["principal"], t_owner)
+        self.assertEqual(keys[k2]["prefixes_by_bucket_id"], {b_id: "team/reports/"})
+        self.assertEqual(keys[k2]["prefixes_by_bucket_name"], {b_name: "team/reports/"})
+        self.assertEqual(keys[k2]["bucket_names_by_id"], {b_id: b_name})
+        self.assertEqual(keys[k3]["prefix_state"], "unknown")
+        self.assertEqual(keys[k3]["principal"], "admin")
+        self.assertIsNone(keys[k3]["wrap_version"])
 
 
 if __name__ == "__main__":
