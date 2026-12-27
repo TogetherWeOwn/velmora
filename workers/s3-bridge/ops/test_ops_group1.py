@@ -83,7 +83,10 @@ class StandInState:
         self.key_owners: dict[str, str] = {"AKVLexisting": "admin", "APVLwebdav": "admin", "AIVLinternal01": "admin"}
         self.minted_secret = secrets.token_hex(20)
         self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
-        self.buckets: dict[str, dict] = {"bkt-a": {"empty": False}, "bkt-stale": {"empty": True}}
+        self.buckets: dict[str, dict] = {
+            "bkt-a": {"empty": False, "owner": "admin"},
+            "bkt-stale": {"empty": True, "owner": "admin"},
+        }
         self.revoke_fail_once = False
         self.revoke_always_fail = False
         self.assign_fail_once = False
@@ -199,6 +202,14 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
             state.requests.append(("POST", parsed.path))
             body = self._read_json()
             if parsed.path == "/_admin/keys":
+                for b in body["buckets"]:
+                    binfo = state.buckets.get(b)
+                    if binfo is None:
+                        self._send(404, {"error": "NoSuchBucket", "bucket": b})
+                        return
+                    if binfo.setdefault("owner", "admin") != "admin":
+                        self._send(409, {"error": "CrossOwnerGrantRefused", "bucket": b})
+                        return
                 akid = "AKVLminted001"
                 grants = [{"bucket": b, "perm": body["perm"]} for b in body["buckets"]]
                 state.keys[akid] = {
@@ -207,12 +218,20 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                     "status": "active",
                     "grants": grants,
                 }
+                state.key_owners[akid] = "admin"
                 self._send(201, {"access_key_id": akid, "secret": state.minted_secret, "perm": body["perm"], "kind": body.get("kind", "s3")})
             elif parsed.path.startswith("/_admin/keys/") and parsed.path.endswith("/grants"):
                 akid = parsed.path.split("/")[3]
                 k = state.keys.get(akid)
                 if not k:
                     self._send(404, {"error": "NoSuchAccessKey"})
+                    return
+                binfo = state.buckets.get(body["bucket"])
+                if binfo is None:
+                    self._send(404, {"error": "NoSuchBucket", "bucket": body["bucket"]})
+                    return
+                if binfo.setdefault("owner", "admin") != state.key_owners.setdefault(akid, "admin"):
+                    self._send(409, {"error": "CrossOwnerGrantRefused", "bucket": body["bucket"]})
                     return
                 for g in k["grants"]:
                     if g["bucket"] == body["bucket"]:
@@ -227,17 +246,50 @@ def _start_server(state: StandInState) -> tuple[ThreadingHTTPServer, str]:
                     self._send(503, {"error": "SlowDown"})
                     return
                 tenant = parsed.path.split("/")[3]
-                missing_b = [b for b in body.get("buckets", []) if b not in state.buckets]
+                move_buckets = list(dict.fromkeys(body.get("buckets", [])))
+                move_keys = list(dict.fromkeys(body.get("keys", [])))
+                missing_b = [b for b in move_buckets if b not in state.buckets]
                 if missing_b:
                     self._send(404, {"error": "NoSuchBucket", "bucket": missing_b[0]})
                     return
-                missing_k = [k for k in body.get("keys", []) if k not in state.keys]
+                missing_k = [k for k in move_keys if k not in state.keys]
                 if missing_k:
                     self._send(404, {"error": "NoSuchAccessKey", "key": missing_k[0]})
                     return
-                for b in body.get("buckets", []):
+                move_bset = set(move_buckets)
+                move_kset = set(move_keys)
+                post_bkt_owner = {
+                    b: (tenant if b in move_bset else info.setdefault("owner", "admin"))
+                    for b, info in state.buckets.items()
+                }
+                cross_grants = []
+                for k in move_keys:
+                    for g in state.keys[k].get("grants", []):
+                        if post_bkt_owner.get(g["bucket"], "admin") != tenant:
+                            cross_grants.append({"key": k, "bucket": g["bucket"]})
+                if cross_grants and not body.get("drop_other_grants", False):
+                    self._send(409, {"error": "CrossOwnerGrantRefused", "grants": cross_grants})
+                    return
+                # Match DROP_CROSS_GRANTS and DROP_OLD_OWNER_GRANTS in sql/reassign.rs.
+                if cross_grants:
+                    for k in move_keys:
+                        state.keys[k]["grants"] = [
+                            g for g in state.keys[k].get("grants", []) if post_bkt_owner.get(g["bucket"], "admin") == tenant
+                        ]
+                for kid, k in state.keys.items():
+                    if kid in move_kset:
+                        continue
+                    k_owner = state.key_owners.setdefault(kid, "admin")
+                    if k_owner == tenant:
+                        continue
+                    k["grants"] = [
+                        g
+                        for g in k.get("grants", [])
+                        if not (g["bucket"] in move_bset and state.buckets[g["bucket"]].setdefault("owner", "admin") == k_owner)
+                    ]
+                for b in move_buckets:
                     state.buckets[b]["owner"] = tenant
-                for k in body.get("keys", []):
+                for k in move_keys:
                     state.key_owners[k] = tenant
                 state.assign_committed.set()
                 if state.assign_hold is not None:
@@ -335,7 +387,7 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(rep["ok"])
 
-        # Assign retries transient 503 and emits inverse rollback command.
+        # Assign retries transient 503 and emits inverse rollback command when prior owner is given.
         self.state.assign_fail_once = True
         rc, rep = _run_cli(
             "ops_access.py",
@@ -347,6 +399,8 @@ class Group1OpsTest(unittest.TestCase):
                 str(self.tok),
                 "--tenant",
                 "t_0123456789abcdef",
+                "--previous-owner",
+                "admin",
                 "--bucket",
                 "bkt-a",
                 "--key",
@@ -358,7 +412,10 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.state.buckets["bkt-a"].get("owner"), "t_0123456789abcdef")
         self.assertEqual(self.state.key_owners.get("AKVLminted001"), "t_0123456789abcdef")
-        self.assertIn("--tenant admin --bucket bkt-a --key AKVLminted001", rep["rollback"]["command"])
+        self.assertIn(
+            "--tenant admin --previous-owner t_0123456789abcdef --bucket bkt-a --key AKVLminted001",
+            rep["rollback"]["command"],
+        )
         self.assertNotIn("grant-key --base-url", "\n".join(l for l in rep["rollback"]["command"].splitlines() if "AIVLinternal01" in l))
         self.assertIn("AIVLinternal01", rep["rollback"]["notes"])
 
@@ -381,9 +438,36 @@ class Group1OpsTest(unittest.TestCase):
 
     def test_assign_tenant_killed_before_the_answer_leaves_the_way_back(self) -> None:
         # Nothing in the process runs after SIGKILL, so what is read here was written before the answer.
+        pg_env = _write_0600(self.tmp / "pg_kill.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+        fake_psql = self.tmp / "fake_kill_psql.py"
+        fake_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sql = sys.argv[-1]\n"
+            "if 'FROM buckets' in sql:\n"
+            "    print(json.dumps([{'id': 'b_a', 'name': 'bkt-a', 'owner': 'admin'}]))\n"
+            "elif 'FROM access_keys' in sql:\n"
+            "    print(json.dumps([\n"
+            "        {'access_key_id': 'AKVLexisting', 'principal': 'admin', 'wrap_version': 1, 'prefix_map_json': None},\n"
+            "        {'access_key_id': 'APVLwebdav', 'principal': 'admin', 'wrap_version': 1, 'prefix_map_json': None},\n"
+            "    ]))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_psql, 0o755)
         self.state.assign_hold = threading.Event()
         self.addCleanup(self.state.assign_hold.set)
-        args = ["--base-url", self.url, "--token-file", str(self.tok), "--tenant", "t_0123456789abcdef"]
+        args = [
+            "--base-url",
+            self.url,
+            "--token-file",
+            str(self.tok),
+            "--tenant",
+            "t_0123456789abcdef",
+            "--pg-env",
+            str(pg_env),
+            "--psql-bin",
+            str(fake_psql),
+        ]
         with subprocess.Popen(
             [PYTHON, "-I", str(OPS_DIR / "ops_access.py"), "assign-tenant", *args, "--bucket", "bkt-a", "--key", "AKVLexisting"],
             stdout=subprocess.PIPE,
@@ -395,9 +479,9 @@ class Group1OpsTest(unittest.TestCase):
             out, err = proc.communicate(timeout=30)
         self.assertTrue(committed, err)
         self.assertEqual(out, "")
-        self.assertIn("--tenant admin --bucket bkt-a --key AKVLexisting\n", err)
-        self.assertIn("--key-id AKVLexisting --bucket bkt-a --perm rw\n", err)
+        self.assertIn(f"--tenant admin --previous-owner t_0123456789abcdef --pg-env {pg_env} --psql-bin {fake_psql} --bucket bkt-a --key AKVLexisting\n", err)
         self.assertIn("--key-id APVLwebdav --bucket bkt-a --perm ro\n", err)
+        self.assertIn("AKVLexisting:bkt-a=rw", err)
         self.assertIn("AIVLinternal01:bkt-a=ro", err)
 
     def test_verify_restore_post_reads_the_object_as_an_s3_client(self) -> None:
@@ -427,27 +511,61 @@ class Group1OpsTest(unittest.TestCase):
 
     def test_printed_way_back_restores_what_was_there(self) -> None:
         base = ["--base-url", self.url, "--token-file", str(self.tok)]
-        self.state.buckets["billing"] = {"empty": False}
-        self.state.buckets["app"] = {"empty": False}
+        self.state.buckets["billing"] = {"empty": False, "owner": "admin"}
+        self.state.buckets["app"] = {"empty": False, "owner": "admin"}
         self.state.keys["AKVLmix"] = {
             "access_key_id": "AKVLmix",
             "kind": "s3",
             "grants": [{"bucket": "app", "perm": "rw"}, {"bucket": "billing", "perm": "ro"}],
         }
+        self.state.key_owners["AKVLmix"] = "admin"
+        pg_admin_env = _write_0600(self.tmp / "pg_admin.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+        fake_admin_psql = self.tmp / "fake_admin_psql.py"
+        fake_admin_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, re, sys\n"
+            "sql = sys.argv[-1]\n"
+            "if 'FROM buckets' in sql:\n"
+            "    print(json.dumps([\n"
+            "        {'id': 'b_a', 'name': 'bkt-a', 'owner': 'admin'},\n"
+            "        {'id': 'b_app', 'name': 'app', 'owner': 'admin'},\n"
+            "        {'id': 'b_bill', 'name': 'billing', 'owner': 'admin'},\n"
+            "    ]))\n"
+            "elif 'FROM access_keys' in sql:\n"
+            "    m = re.search(r'WHERE\\s+\\S+\\s+IN\\s*\\(([^)]*)\\)', sql)\n"
+            "    ids = re.findall(r\"'([^']*)'\", m.group(1)) if m else []\n"
+            "    print(json.dumps([{'access_key_id': i, 'principal': 'admin', 'wrap_version': 1, 'prefix_map_json': None} for i in ids]))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_admin_psql, 0o755)
         with self.subTest("assign-tenant fails on unknown bucket and names saved grants on valid bucket"):
-            rc_404, rep_404 = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "no-such-bucket"])
+            rc_404, rep_404 = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--previous-owner", "admin", "--bucket", "no-such-bucket"])
             self.assertEqual(rc_404, 1)
             self.assertIn("404", rep_404["error"])
-            rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--bucket", "billing"])
+            rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "t_0123456789abcdef", "--previous-owner", "admin", "--bucket", "billing"])
             self.assertEqual(rc, 0)
-            self.assertIn("restore 1 recorded grant", rep["rollback"]["notes"])
+            self.assertIn("1 dropped grant", rep["rollback"]["notes"])
             self.assertIn("AKVLmix", json.dumps(rep))
             self.assertEqual(
                 rep["actions"][0]["data"]["saved_grants"],
-                [{"key_id": "AKVLmix", "bucket": "billing", "perm": "ro"}],
+                [
+                    {
+                        "key_id": "AKVLmix",
+                        "bucket": "billing",
+                        "perm": "ro",
+                        "dropped_by_move": True,
+                        "path_limit_status": "unknown",
+                        "prefix": None,
+                    }
+                ],
             )
         with self.subTest("revoke-key does not widen billing"):
-            rc, rep = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLmix"])
+            self.state.buckets["billing"]["owner"] = "admin"
+            self.state.keys["AKVLmix"]["grants"] = [{"bucket": "app", "perm": "rw"}, {"bucket": "billing", "perm": "ro"}]
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "AKVLmix", "--pg-env", str(pg_admin_env), "--psql-bin", str(fake_admin_psql)],
+            )
             self.assertEqual(rc, 0)
             cmd = rep["rollback"]["command"]
             self.assertNotRegex(cmd, r"--bucket billing.*--perm rw")
@@ -532,14 +650,26 @@ class Group1OpsTest(unittest.TestCase):
         with self.subTest("grant-key rollback preserves pre-change grants and app_password confirm, real key shape names tenant route"):
             rc_gw, rep_gw = _run_cli(
                 "ops_access.py",
-                ["grant-key", *base, "--key-id", "APVLwebdav", "--bucket", "bkt-a", "--perm", "rw"],
+                [
+                    "grant-key",
+                    *base,
+                    "--key-id",
+                    "APVLwebdav",
+                    "--bucket",
+                    "bkt-a",
+                    "--perm",
+                    "rw",
+                    "--pg-env",
+                    str(pg_admin_env),
+                    "--psql-bin",
+                    str(fake_admin_psql),
+                ],
             )
             self.assertEqual(rc_gw, 0)
             self.assertIn("--confirm-permanent", rep_gw["rollback"]["command"])
             self.assertIn("--perm ro", rep_gw["rollback"]["command"])
-            self.assertIn("assign-tenant", rep_gw["rollback"]["notes"])
-            self.assertNotIn("POST /v1/tenants/", rep_gw["rollback"]["notes"])
             self.assertEqual(rep_gw["actions"][0]["data"]["pre_change_grants"], [{"bucket": "bkt-a", "perm": "ro"}])
+            self.assertEqual(rep_gw["actions"][0]["data"]["path_limit_status"], "verified_none")
             # Real GET /_admin/keys response shape (5 fields only, no principal/tenant).
             self.state.keys["AKVLten"] = {
                 "access_key_id": "AKVLten",
@@ -550,13 +680,37 @@ class Group1OpsTest(unittest.TestCase):
             }
             rc_tr, rep_tr = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "AKVLten"])
             self.assertEqual(rc_tr, 0)
-            self.assertIn("/v1/tenants/", json.dumps(rep_tr["rollback"]))
-            self.assertIn("unknown", rep_tr["rollback"]["notes"].lower())
+            self.assertIn("path limit", rep_tr["rollback"]["command"].lower())
+            self.assertNotIn("ops_access.py mint-key", rep_tr["rollback"]["command"])
+            self.assertIn("path limit", rep_tr["rollback"]["notes"].lower())
             # With authoritative --pg-env lookup, tenant S3, APVL, and scoped ASVL keys get exact kind/scope guidance.
             pg_owner_env = _write_0600(self.tmp / "pg_owner.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
             fake_owner_psql = self.tmp / "fake_owner_psql.py"
-            fake_owner_psql.write_text("#!/usr/bin/env python3\nprint('t_0123456789abcdef')\n", encoding="utf-8")
+            fake_owner_psql.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, re, sys\n"
+                "sql = sys.argv[-1]\n"
+                "m = re.search(r'WHERE\\s+\\S+\\s+IN\\s*\\(([^)]*)\\)', sql)\n"
+                "ids = re.findall(r\"'([^']*)'\", m.group(1)) if m else []\n"
+                "if 'FROM access_keys' in sql:\n"
+                "    print(json.dumps([{'access_key_id': i, 'principal': 't_0123456789abcdef', 'wrap_version': 1, 'prefix_map_json': None} for i in ids]))\n"
+                "else:\n"
+                "    print('[]')\n",
+                encoding="utf-8",
+            )
             os.chmod(fake_owner_psql, 0o755)
+            # Unknown-owner APVL key without --pg-env still mentions assign-tenant fallback and refuses mint-key.
+            self.state.keys["APVLunk"] = {
+                "access_key_id": "APVLunk",
+                "kind": "app_password",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "bkt-a", "perm": "ro"}],
+            }
+            rc_apu, rep_apu = _run_cli("ops_access.py", ["revoke-key", *base, "--key-id", "APVLunk", "--confirm-permanent"])
+            self.assertEqual(rc_apu, 0)
+            self.assertNotIn("ops_access.py mint-key", rep_apu["rollback"]["command"])
+            self.assertIn("path limit", rep_apu["rollback"]["notes"].lower())
             self.state.keys["AKVLten2"] = {
                 "access_key_id": "AKVLten2",
                 "kind": "s3",
@@ -571,6 +725,36 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_tr2, 0)
             self.assertIn("/v1/tenants/t_0123456789abcdef/keys", rep_tr2["rollback"]["command"])
             self.assertNotIn("ops_access.py mint-key", rep_tr2["rollback"]["command"])
+            # When PG verifies wrap_version=1 and key owner is unknown (not in PG), unknown_owner note mentions /v1/tenants/.
+            fake_miss_psql = self.tmp / "fake_miss_psql.py"
+            fake_miss_psql.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, re, sys\n"
+                "sql = sys.argv[-1]\n"
+                "m = re.search(r'WHERE\\s+\\S+\\s+IN\\s*\\(([^)]*)\\)', sql)\n"
+                "ids = re.findall(r\"'([^']*)'\", m.group(1)) if m else []\n"
+                "if 'FROM access_keys' in sql:\n"
+                "    print(json.dumps([{'access_key_id': i, 'principal': None, 'wrap_version': 1, 'prefix_map_json': None} for i in ids]))\n"
+                "else:\n"
+                "    print('[]')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_miss_psql, 0o755)
+            self.state.keys["AKVLten3"] = {
+                "access_key_id": "AKVLten3",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 1,
+                "grants": [{"bucket": "tenant-bucket", "perm": "ro"}],
+            }
+            rc_tr3, rep_tr3 = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "AKVLten3", "--pg-env", str(pg_owner_env), "--psql-bin", str(fake_miss_psql)],
+            )
+            self.assertEqual(rc_tr3, 0)
+            self.assertIn("/v1/tenants/", json.dumps(rep_tr3["rollback"]))
+            self.assertIn("unknown", rep_tr3["rollback"]["notes"].lower())
+            self.assertNotIn("ops_access.py mint-key", rep_tr3["rollback"]["command"])
             self.state.keys["APVLten01"] = {
                 "access_key_id": "APVLten01",
                 "kind": "app_password",
@@ -585,6 +769,7 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(rc_ap, 0)
             self.assertNotIn("POST /v1/tenants/", rep_ap["rollback"]["command"])
             self.assertIn("--kind app_password", rep_ap["rollback"]["command"])
+            self.assertIn("--previous-owner admin", rep_ap["rollback"]["command"])
             self.assertIn("--drop-other-grants", rep_ap["rollback"]["command"])
             self.state.keys["ASVLscoped01"] = {
                 "access_key_id": "ASVLscoped01",
@@ -803,7 +988,8 @@ class Group1OpsTest(unittest.TestCase):
                 rep_bad = json.loads(p_bad.stdout)
                 self.assertFalse(rep_bad["ok"], bad_label)
                 self.assertIn("AKVLstay2", json.dumps(rep_bad["actions"]), bad_label)
-                self.assertIn("AKVLstay2", rep_bad["rollback"]["command"], bad_label)
+                self.assertIn("AKVLstay2", rep_bad["rollback"]["notes"], bad_label)
+                self.assertNotIn("grant-key", rep_bad["rollback"]["command"], bad_label)
 
             # Ambiguous mint (lost connection or HTTP 500) + concurrent key creation (different or identical grants):
             # report unconfirmed candidate(s) without recommending revocation.
@@ -1563,6 +1749,27 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc_unfin, 2)
         self.assertNotIn("wrangler rollback", rep_unfin["rollback"]["command"])
         self.state.status["replay_unfinished"] = False
+        # A Worker from before the write fence cannot lift one that stands.
+        self.state.status["write_fence"] = 7
+        rc_fence, rep_fence = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_fence, 2)
+        self.assertNotIn("wrangler rollback", rep_fence["rollback"]["command"])
+        self.state.status["write_fence"] = None
         rc, rep = _run_cli(
             "ops_deploy.py",
             [
@@ -1898,6 +2105,358 @@ class Group1OpsTest(unittest.TestCase):
         self.assertIn("readiness_standard_200", rep_br["error"])
         self.assertIn("readiness_confirmed_200", rep_br["error"])
 
+    def _run_printed_commands(self, cmd_text: str) -> list[tuple[int, dict]]:
+        results: list[tuple[int, dict]] = []
+        for raw in cmd_text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            argv = shlex.split(line)
+            self.assertEqual(argv[:2], ["python3", "ops/ops_access.py"], f"unexpected command line: {line}")
+            results.append(_run_cli("ops_access.py", argv[2:]))
+        return results
+
+    def test_assign_tenant_and_grant_path_limits_never_guess_inverse(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        t1 = "t_0123456789abcdef"
+        t2 = "t_fedcba9876543210"
+        pg_env = _write_0600(self.tmp / "pg_inv.env", "PGHOST=127.0.0.1\nPGDATABASE=test\n")
+        pg_db_file = self.tmp / "pg_inv_db.json"
+        fake_psql = self.tmp / "fake_inv_psql.py"
+        fake_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, re, sys\n"
+            f"db = json.loads(pathlib.Path({str(pg_db_file)!r}).read_text(encoding='utf-8'))\n"
+            "sql = sys.argv[-1]\n"
+            "m_in = re.search(r'WHERE\\s+\\S+\\s+IN\\s*\\(([^)]*)\\)', sql)\n"
+            "vals = re.findall(r\"'((?:[^']|'')*)'\", m_in.group(1)) if m_in else []\n"
+            "vals = [v.replace(\"''\", \"'\") for v in vals]\n"
+            "if 'json_agg' in sql:\n"
+            "    if 'FROM access_keys' in sql:\n"
+            "        rows = [r for r in db['keys'] if not vals or r['access_key_id'] in vals]\n"
+            "    elif 'FROM buckets' in sql:\n"
+            "        col = 'id' if re.search(r'WHERE\\s+id\\s+IN', sql) else 'name'\n"
+            "        rows = [r for r in db['buckets'] if not vals or r[col] in vals]\n"
+            "    else:\n"
+            "        rows = []\n"
+            "    print(json.dumps(rows))\n"
+            "elif 'SELECT principal FROM access_keys' in sql:\n"
+            "    m_eq = re.search(r\"access_key_id\\s*=\\s*'([^']*)'\", sql)\n"
+            "    kid = m_eq.group(1) if m_eq else ''\n"
+            "    for r in db['keys']:\n"
+            "        if r['access_key_id'] == kid:\n"
+            "            print(r['principal'])\n"
+            "            break\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_psql, 0o755)
+        pg_flags = ["--pg-env", str(pg_env), "--psql-bin", str(fake_psql)]
+
+        def _seed_pg(buckets: list[dict], keys: list[dict]) -> None:
+            pg_db_file.write_text(json.dumps({"buckets": buckets, "keys": keys}), encoding="utf-8")
+
+        def _sync_pg_owners() -> None:
+            db = json.loads(pg_db_file.read_text(encoding="utf-8"))
+            for row in db["buckets"]:
+                if row["name"] in self.state.buckets:
+                    row["owner"] = self.state.buckets[row["name"]]["owner"]
+            for row in db["keys"]:
+                if row["access_key_id"] in self.state.key_owners:
+                    row["principal"] = self.state.key_owners[row["access_key_id"]]
+            pg_db_file.write_text(json.dumps(db), encoding="utf-8")
+
+        def _reset_world() -> None:
+            self.state.buckets = {
+                "bkt-a": {"empty": False, "owner": "admin"},
+                "bkt-ten": {"empty": False, "owner": t1},
+                "bkt-ten-only": {"empty": False, "owner": t1},
+                "bkt-adm": {"empty": False, "owner": "admin"},
+                "bkt-adm-only": {"empty": False, "owner": "admin"},
+            }
+            self.state.keys = {
+                "AKVLexisting": {
+                    "access_key_id": "AKVLexisting",
+                    "kind": "s3",
+                    "status": "active",
+                    "created_at": 1,
+                    "grants": [{"bucket": "bkt-a", "perm": "rw"}],
+                },
+                "AKVLtenstay": {
+                    "access_key_id": "AKVLtenstay",
+                    "kind": "s3",
+                    "status": "active",
+                    "created_at": 2,
+                    "grants": [{"bucket": "bkt-ten", "perm": "ro"}],
+                },
+                "AKVLadmstay": {
+                    "access_key_id": "AKVLadmstay",
+                    "kind": "s3",
+                    "status": "active",
+                    "created_at": 3,
+                    "grants": [{"bucket": "bkt-adm", "perm": "rw"}],
+                },
+                "AKVLempty": {
+                    "access_key_id": "AKVLempty",
+                    "kind": "s3",
+                    "status": "active",
+                    "created_at": 4,
+                    "grants": [],
+                },
+            }
+            self.state.key_owners = {
+                "AKVLexisting": "admin",
+                "AKVLtenstay": t1,
+                "AKVLadmstay": "admin",
+                "AKVLempty": "admin",
+            }
+            _seed_pg(
+                [
+                    {"id": "b_id_a", "name": "bkt-a", "owner": "admin"},
+                    {"id": "b_id_ten", "name": "bkt-ten", "owner": t1},
+                    {"id": "b_id_ten_only", "name": "bkt-ten-only", "owner": t1},
+                    {"id": "b_id_adm", "name": "bkt-adm", "owner": "admin"},
+                    {"id": "b_id_adm_only", "name": "bkt-adm-only", "owner": "admin"},
+                ],
+                [
+                    {"access_key_id": "AKVLexisting", "principal": "admin", "wrap_version": 1, "prefix_map_json": None},
+                    {"access_key_id": "AKVLtenstay", "principal": t1, "wrap_version": 1, "prefix_map_json": None},
+                    {"access_key_id": "AKVLadmstay", "principal": "admin", "wrap_version": 1, "prefix_map_json": None},
+                    {"access_key_id": "AKVLempty", "principal": "admin", "wrap_version": 1, "prefix_map_json": None},
+                ],
+            )
+
+        with self.subTest("A: tenant to admin without previous-owner or pg-env refuses exact inverse"):
+            _reset_world()
+            rc, rep = _run_cli("ops_access.py", ["assign-tenant", *base, "--tenant", "admin", "--bucket", "bkt-ten"])
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-ten"]["owner"], "admin")
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [])
+            cmd = rep["rollback"]["command"]
+            self.assertNotIn("assign-tenant", cmd)
+            self.assertNotIn("--tenant admin", cmd)
+            self.assertNotIn("grant-key", cmd)
+            self.assertIn("unknown", cmd.lower())
+            self.assertEqual(rep["actions"][0]["data"]["saved_grants"][0]["key_id"], "AKVLtenstay")
+            self.assertIn("AKVLtenstay", rep["rollback"]["notes"])
+
+        with self.subTest("B1: control tenant to admin with explicit previous-owner restores owner"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, "--tenant", "admin", "--previous-owner", t1, "--bucket", "bkt-ten-only"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-ten-only"]["owner"], "admin")
+            inv = self._run_printed_commands(rep["rollback"]["command"])
+            self.assertTrue(inv and all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-ten-only"]["owner"], t1)
+
+        with self.subTest("B2: tenant to admin with pg-env restores owner and verified grants"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, *pg_flags, "--tenant", "admin", "--bucket", "bkt-ten"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-ten"]["owner"], "admin")
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [])
+            _sync_pg_owners()
+            inv = self._run_printed_commands(rep["rollback"]["command"])
+            self.assertEqual(len(inv), 2, rep["rollback"]["command"])
+            self.assertTrue(all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-ten"]["owner"], t1)
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [{"bucket": "bkt-ten", "perm": "ro"}])
+
+        with self.subTest("C1: control admin to tenant with explicit previous-owner restores owner"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, "--tenant", t1, "--previous-owner", "admin", "--bucket", "bkt-adm-only"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-adm-only"]["owner"], t1)
+            inv = self._run_printed_commands(rep["rollback"]["command"])
+            self.assertTrue(inv and all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-adm-only"]["owner"], "admin")
+
+        with self.subTest("C2: admin to tenant with pg-env restores owner and verified grants"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, *pg_flags, "--tenant", t1, "--bucket", "bkt-adm"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-adm"]["owner"], t1)
+            self.assertEqual(self.state.keys["AKVLadmstay"]["grants"], [])
+            _sync_pg_owners()
+            inv = self._run_printed_commands(rep["rollback"]["command"])
+            self.assertEqual(len(inv), 2, rep["rollback"]["command"])
+            self.assertTrue(all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-adm"]["owner"], "admin")
+            self.assertEqual(self.state.keys["AKVLadmstay"]["grants"], [{"bucket": "bkt-adm", "perm": "rw"}])
+
+        with self.subTest("C3: multi-owner move with pg-env restores each target to its own owner"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, *pg_flags, "--tenant", t2, "--bucket", "bkt-adm-only", "--bucket", "bkt-ten-only"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-adm-only"]["owner"], t2)
+            self.assertEqual(self.state.buckets["bkt-ten-only"]["owner"], t2)
+            _sync_pg_owners()
+            inv = self._run_printed_commands(rep["rollback"]["command"])
+            self.assertEqual(len(inv), 2, rep["rollback"]["command"])
+            self.assertTrue(all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-adm-only"]["owner"], "admin")
+            self.assertEqual(self.state.buckets["bkt-ten-only"]["owner"], t1)
+
+        with self.subTest("D1: assign-tenant with previous-owner but unknown path limits skips grant-key"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, "--tenant", "admin", "--previous-owner", t1, "--bucket", "bkt-ten"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(self.state.buckets["bkt-ten"]["owner"], "admin")
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [])
+            cmd = rep["rollback"]["command"]
+            self.assertIn(f"assign-tenant --base-url {self.url}", cmd)
+            self.assertIn(f"--tenant {t1}", cmd)
+            self.assertNotIn("grant-key", cmd)
+            self.assertIn("path limit", rep["rollback"]["notes"].lower())
+            self.assertIn("AKVLtenstay:bkt-ten=ro", rep["rollback"]["notes"])
+            inv = self._run_printed_commands(cmd)
+            self.assertTrue(inv and all(r[0] == 0 for r in inv), inv)
+            self.assertEqual(self.state.buckets["bkt-ten"]["owner"], t1)
+            self.assertEqual(self.state.keys["AKVLtenstay"]["grants"], [])
+
+        with self.subTest("D2: grant-key without pg-env qualifies permission-only and omits mint-key/revoke-key"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["grant-key", *base, "--key-id", "AKVLempty", "--bucket", "bkt-a", "--perm", "ro"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertIn("path limit", rep["actions"][0]["detail"].lower())
+            gv = next(c for c in rep["post_checks"] if c["name"] == "grant_verified")
+            self.assertIn("path limit", gv["detail"].lower())
+            self.assertNotIn("ops_access.py revoke-key", rep["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep["rollback"]["command"])
+
+        with self.subTest("D3: grant-key with restricted 0x02 wrap names retained prefix and refuses mint-key"):
+            _reset_world()
+            _seed_pg(
+                [{"id": "b_id_a", "name": "bkt-a", "owner": "admin"}],
+                [
+                    {
+                        "access_key_id": "AKVLempty",
+                        "principal": "admin",
+                        "wrap_version": 2,
+                        "prefix_map_json": json.dumps({"b_id_a": "team/reports/"}),
+                    }
+                ],
+            )
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["grant-key", *base, *pg_flags, "--key-id", "AKVLempty", "--bucket", "bkt-a", "--perm", "ro"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertIn("team/reports/", rep["actions"][0]["detail"])
+            gv = next(c for c in rep["post_checks"] if c["name"] == "grant_verified")
+            self.assertIn("team/reports/", gv["detail"])
+            self.assertIn("team/reports/", rep["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep["rollback"]["command"])
+
+        with self.subTest("D4: revoke-key without pg-env refuses mint-key even when --owner admin"):
+            _reset_world()
+            rc, rep = _run_cli(
+                "ops_access.py",
+                ["revoke-key", *base, "--key-id", "AKVLexisting", "--owner", "admin"],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertNotIn("ops_access.py mint-key", rep["rollback"]["command"])
+            self.assertIn("path limit", rep["rollback"]["command"].lower())
+
+        with self.subTest("D5: revoke-key on 0-grant key never prints <bucket>:ro or mint-key"):
+            _reset_world()
+            rc, rep = _run_cli("ops_access.py", ["revoke-key", *base, *pg_flags, "--key-id", "AKVLempty"])
+            self.assertEqual(rc, 0, rep)
+            self.assertNotIn("<bucket>:ro", json.dumps(rep["rollback"]))
+            self.assertNotIn("ops_access.py mint-key", rep["rollback"]["command"])
+
+        with self.subTest("D6: revoke-key with restricted 0x02 wrap names prefix and refuses mint-key for admin and tenant"):
+            _reset_world()
+            self.state.keys["AKVLtenpref"] = {
+                "access_key_id": "AKVLtenpref",
+                "kind": "s3",
+                "status": "active",
+                "created_at": 5,
+                "grants": [{"bucket": "bkt-ten", "perm": "rw"}],
+            }
+            self.state.key_owners["AKVLtenpref"] = t1
+            _seed_pg(
+                [
+                    {"id": "b_id_a", "name": "bkt-a", "owner": "admin"},
+                    {"id": "b_id_ten", "name": "bkt-ten", "owner": t1},
+                ],
+                [
+                    {
+                        "access_key_id": "AKVLexisting",
+                        "principal": "admin",
+                        "wrap_version": 2,
+                        "prefix_map_json": json.dumps({"b_id_a": "team/reports/"}),
+                    },
+                    {
+                        "access_key_id": "AKVLtenpref",
+                        "principal": t1,
+                        "wrap_version": 2,
+                        "prefix_map_json": json.dumps({"b_id_ten": "tenant/data/"}),
+                    },
+                ],
+            )
+            rc_adm, rep_adm = _run_cli("ops_access.py", ["revoke-key", *base, *pg_flags, "--key-id", "AKVLexisting"])
+            self.assertEqual(rc_adm, 0, rep_adm)
+            self.assertIn("team/reports/", rep_adm["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep_adm["rollback"]["command"])
+            rc_ten, rep_ten = _run_cli("ops_access.py", ["revoke-key", *base, *pg_flags, "--key-id", "AKVLtenpref"])
+            self.assertEqual(rc_ten, 0, rep_ten)
+            self.assertIn("tenant/data/", rep_ten["rollback"]["command"])
+            self.assertNotIn("ops_access.py mint-key", rep_ten["rollback"]["command"])
+
+        with self.subTest("D7: assign-tenant rejects same previous-owner or mismatch with pg"):
+            _reset_world()
+            rc_same, _ = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, "--tenant", "admin", "--previous-owner", "admin", "--bucket", "bkt-ten"],
+            )
+            self.assertEqual(rc_same, 2)
+            rc_mis, _ = _run_cli(
+                "ops_access.py",
+                ["assign-tenant", *base, *pg_flags, "--tenant", "admin", "--previous-owner", "admin", "--bucket", "bkt-ten"],
+            )
+            self.assertEqual(rc_mis, 2)
+
+        with self.subTest("E: switch-check rollback does not emit =<unset> when serving version is unreadable"):
+            desired = self.tmp / "desired_vars.json"
+            desired.write_text(json.dumps({"MAINTENANCE": "off"}), encoding="utf-8")
+            rc_sw, rep_sw = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "MAINTENANCE",
+                    "--target-value",
+                    "restore",
+                    "--desired-vars-json",
+                    str(desired),
+                    "--serving-version-json",
+                    str(self.tmp / "missing_serving.json"),
+                ],
+            )
+            self.assertEqual(rc_sw, 2)
+            self.assertNotIn("=<unset>", rep_sw["rollback"]["command"])
+
     @unittest.skipUnless(
         os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
         "set VELMORA_TEST_PG_MIGRATE=1 and PG* for real PostgreSQL round-trip test",
@@ -1910,6 +2469,48 @@ class Group1OpsTest(unittest.TestCase):
             "SELECT 'bkt', U&'a\\0085b', 'f1' UNION ALL SELECT 'bkt', U&'c\\2028d', 'f2' UNION ALL SELECT 'bkt', U&'e\\000df', 'f3';"
         )
         self.assertEqual(rows, [["bkt", "a\u0085b", "f1"], ["bkt", "c\u2028d", "f2"], ["bkt", "e\rf", "f3"]])
+
+    @unittest.skipUnless(
+        os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1",
+        "set VELMORA_TEST_PG_MIGRATE=1 and PG* for real PostgreSQL wrap inspection test",
+    )
+    def test_inspect_keys_and_buckets_pg_reads_0x01_and_0x02_wraps(self) -> None:
+        pg_lines = [f"{k}={v}" for k, v in os.environ.items() if k.startswith("PG")]
+        pg_env = _write_0600(self.tmp / "real_pg_wrap.env", "\n".join(pg_lines) + "\n")
+        psql = ops_lib.PsqlRunner(pg_env)
+        b_id = "b_" + secrets.token_hex(6)
+        b_name = "bkt-wrap-" + secrets.token_hex(4)
+        k1 = "AKVLwrap1" + secrets.token_hex(4)
+        k2 = "AKVLwrap2" + secrets.token_hex(4)
+        prefix_json = json.dumps({b_id: "team/reports/"}, separators=(",", ":"))
+        wrap2_hex = (b"\x02" + prefix_json.encode("utf-8") + b"\x00" + b"\x01" + b"\xaa" * 64).hex()
+        wrap1_hex = (b"\x01" + b"\xbb" * 64).hex()
+        t_owner = "t_0123456789abcdef"
+        psql.execute(
+            "BEGIN; "
+            f"INSERT INTO buckets(id, name, owner, bdk_wrapped, kek_version, disposable, created_at) "
+            f"VALUES ({ops_lib.sql_literal(b_id)}, {ops_lib.sql_literal(b_name)}, {ops_lib.sql_literal(t_owner)}, decode('01','hex'), 1, 0, 1); "
+            f"INSERT INTO access_keys(access_key_id, principal, secret_wrapped, kek_version, status, created_at) "
+            f"VALUES ({ops_lib.sql_literal(k1)}, 'admin', decode('{wrap1_hex}','hex'), 1, 'active', 1), "
+            f"({ops_lib.sql_literal(k2)}, {ops_lib.sql_literal(t_owner)}, decode('{wrap2_hex}','hex'), 1, 'active', 1); "
+            "COMMIT;"
+        )
+        try:
+            by_name, by_id = ops_access._inspect_buckets_pg(psql, bucket_names=[b_name])
+            self.assertEqual(by_name[b_name]["owner"], t_owner)
+            self.assertEqual(by_id[b_id]["name"], b_name)
+            keys = ops_access._inspect_keys_pg(psql, [k1, k2])
+            self.assertEqual(keys[k1]["prefix_state"], "none")
+            self.assertEqual(keys[k1]["principal"], "admin")
+            self.assertEqual(keys[k2]["prefix_state"], "restricted")
+            self.assertEqual(keys[k2]["principal"], t_owner)
+            self.assertEqual(keys[k2]["prefixes_by_bucket_id"], {b_id: "team/reports/"})
+            self.assertEqual(keys[k2]["prefixes_by_bucket_name"], {b_name: "team/reports/"})
+        finally:
+            psql.execute(
+                f"BEGIN; DELETE FROM access_keys WHERE access_key_id IN ({ops_lib.sql_literal(k1)}, {ops_lib.sql_literal(k2)}); "
+                f"DELETE FROM buckets WHERE id = {ops_lib.sql_literal(b_id)}; COMMIT;"
+            )
 
 
 if __name__ == "__main__":

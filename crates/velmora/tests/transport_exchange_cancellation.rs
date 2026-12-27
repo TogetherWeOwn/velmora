@@ -135,10 +135,15 @@ async fn unpolled_and_completed_exchanges_preserve_reuse() {
 #[tokio::test]
 async fn caller_owned_cleanup_poisons_before_success_failure_or_pending() {
     for cleanup in 0..3 {
-        let (inner, trace) = script(b"200 ready\r\n200 reader\r\n", false, cleanup);
+        let (inner, trace) = script(
+            b"200 ready\r\n200 reader\r\n223 42 <generated@test>\r\n",
+            false,
+            cleanup,
+        );
         let mut client = NntpClient::connect(inner, &NntpConfig::default())
             .await
             .unwrap();
+        assert_eq!(client.stat("generated@test").await.unwrap(), 42);
         {
             let mut future = pin!(client.shutdown_unusable());
             match (cleanup, poll_once(future.as_mut())) {
@@ -150,12 +155,16 @@ async fn caller_owned_cleanup_poisons_before_success_failure_or_pending() {
         let before = trace.lock().unwrap().clone();
         assert_eq!(before.shutdowns, 1);
         assert_eq!(before.drops, 0, "cleanup still borrows a live transport");
-        assert!(ready(client.stat("generated@test")).is_err());
+        let err = ready(client.stat("generated@test")).unwrap_err();
+        let velmora::error::Error::Io(e) = err else {
+            panic!("expected an I/O error after cleanup, got {err:?}");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(*trace.lock().unwrap(), before);
         drop(client);
         let after = trace.lock().unwrap().clone();
         assert_eq!(after.drops, 1);
-        assert_eq!(after.writes, b"MODE READER\r\n");
+        assert_eq!(after.writes, b"MODE READER\r\nSTAT <generated@test>\r\n");
     }
 }
 

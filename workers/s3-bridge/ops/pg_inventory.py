@@ -180,13 +180,16 @@ FROM buckets b LEFT JOIN bucket_versioning v ON v.bucket_id = b.id;
 SELECT json_build_object('kind', 'key', 'id', json_build_array(access_key_id, principal), 'attrs', json_build_object(
     -- crypto.rs wrap_secret: 0x01, a 24-byte nonce, the secret, a 16-byte tag. A minted key's secret is
     -- 40 bytes (admin.rs mint_key); a scoped key's also holds its limits; any other is 1 to 1024 bytes.
-    'status', status, 'wrapped_secret', coalesce(substring(secret_wrapped FOR 1) = '\\x01' AND CASE
-        WHEN access_key_id LIKE 'ASVL%' THEN octet_length(secret_wrapped) BETWEEN 82 AND 1065
+    'status', status, 'wrapped_secret', coalesce(substring(wrap FOR 1) = '\\x01' AND CASE
+        WHEN access_key_id LIKE 'ASVL%' THEN octet_length(wrap) BETWEEN 82 AND 1065
         WHEN access_key_id LIKE 'AKVL%' OR access_key_id LIKE 'AIVL%' OR access_key_id LIKE 'APVL%'
-            THEN octet_length(secret_wrapped) = 81
-        ELSE octet_length(secret_wrapped) BETWEEN 42 AND 1065 END, false),
+            THEN octet_length(wrap) = 81
+        ELSE octet_length(wrap) BETWEEN 42 AND 1065 END, false),
     'kek_version', kek_version, 'at', created_at))
-FROM access_keys;
+-- crypto.rs bind_prefixes: a key with path limits holds 0x02, their JSON map and 0x00 before that wrap.
+FROM access_keys, LATERAL (SELECT CASE WHEN substring(secret_wrapped FOR 3) = '\\x027b22'
+    THEN substring(secret_wrapped FROM position('\\x00'::bytea IN secret_wrapped) + 1)
+    ELSE secret_wrapped END AS wrap) w;
 SELECT json_build_object('kind', 'grant', 'id', json_build_array(g.access_key_id, b.owner, b.name),
     'attrs', json_build_object('perm', g.perm, 'key_status', a.status))
 FROM grants g JOIN access_keys a ON a.access_key_id = g.access_key_id JOIN buckets b ON b.id = g.bucket_id;
