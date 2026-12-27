@@ -998,7 +998,9 @@ Use it when a look at the catalogue has to stay true for a time. The case it was
 
 The fence is a mark in the catalogue. Every write of a client that adds a reference to an extent, or changes which version of a key is seen, checks for the mark in the transaction that commits it. It does so under the writer lock, which raising the fence takes too. So each such write has either committed before the fence, and a look after the fence finds it, or it is refused with `503`. The mark is that of the rollback stamp (`rolled_back_at`), so a request of an older Worker that is still under way obeys it as well. The row `write_fence` in `meta` tells the fence from a rollback.
 
-While the fence stands every write answers `503`, and a job that starts then posts, releases and deletes nothing, also when `MAINTENANCE` is lost. A job that was under way before is not stopped (below). Reads are served.
+While the fence stands every write that starts answers `503`, and a job that starts then posts, releases and deletes nothing, also when `MAINTENANCE` is lost. A job that was under way before is not stopped (below). Reads are served.
+
+Three requests that were let in before the fence can still answer `200` under it: one that begins a multipart upload, one that aborts it, and a part that is stored as one extent. None of them adds a use or changes which version of a key is seen, so the look stays true. The upload can only be completed after the fence is lifted: until then CompleteMultipartUpload answers `503`.
 
 One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
 
@@ -1077,6 +1079,14 @@ What the fence does not cover:
   No time proves that these jobs have ended. A queue job is given up 13 minutes after it began (`JOB_WAIT_MS`), by a timer in its own invocation, and what it has sent by then is not called back. The code relies on the platform to end such an invocation after 15 minutes, and does not check it. After 16 minutes (`JOB_MAX_AGE_MS`) a later invocation in the same isolate drops what a dead one left in memory. That stops nothing that still runs. GC deletes a copy at any age of its job: the catalogue sets no limit there. For a run of the cron and a call to `/_admin` the code has none at all.
 
 Do not deploy a Worker from before the fence while one stands. It keeps to the mark, but shows it as `"catalogue_rolled_back": true` and has no call to lift it. Deploy the newer version again and lift it there. A fence that is forgotten stops every write: once `MAINTENANCE` is `off`, the cron logs `dispatch: the write fence stands` on every run.
+
+*When the newer version does not answer.* The older one can end the fence with a replay and take writes again. This is for a database that was not brought back. If it was, follow all of "Restore" from its restore point instead.
+
+1. Deploy the older version with `MAINTENANCE = "restore"`. When the look was for a hold, the hold must be on in this version too: put it back if step 4 had ended it.
+2. Run `ops/catalog-replay.sh <base-url> <number of the fence>` to its end. The number is the time at which the fence was raised, in milliseconds, so it is the restore point here: the catalogue has every use and version from before it, and refused all later ones. Without the number use `0`. That reads every record and takes longer. What the exit status means is in step 4 of "Restore".
+3. `GET /_admin/status` must show `"catalogue_rolled_back": false` and `"replay_unfinished": false`. Only then set `MAINTENANCE` to `off`, in a deploy of its own.
+
+The replay ends the fence without a `lift`, so what was read under it proves nothing. When the newer version answers again, go on with "When a check fails".
 
 ## Rollback floor
 
