@@ -148,26 +148,32 @@ test("a release stops unless its commit is the head of main with a passed Check"
   t.after(() => rmSync(bin, { recursive: true }));
   writeFileSync(
     join(bin, "gh"),
-    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) echo "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS" ;;\n  *) exit 1 ;;\nesac\n',
+    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) cat "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS"; [[ -z $NEXT ]] || echo "$NEXT" > "$MAIN" ;;\n  *) exit 1 ;;\nesac\n',
     { mode: 0o755 },
   );
   const sha = "a".repeat(40);
-  const gate = (main, ...check_runs) =>
-    spawnSync("bash", [join(__dirname, "release-gate.sh")], {
+  // `next` is where main moves to while the gate reads the Check.
+  const gateWhile = (next, main, ...check_runs) => {
+    writeFileSync(join(bin, "main"), main && JSON.stringify({ sha: main }));
+    return spawnSync("bash", [join(__dirname, "release-gate.sh")], {
       encoding: "utf8",
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         GITHUB_SHA: sha,
-        MAIN: main && JSON.stringify({ sha: main }),
+        MAIN: join(bin, "main"),
+        NEXT: next && JSON.stringify({ sha: next }),
         CHECKS: JSON.stringify({ check_runs }),
       },
     });
+  };
+  const gate = (...answers) => gateWhile("", ...answers);
   const passed = { status: "completed", conclusion: "success" };
   assert.equal(gate(sha, passed).status, 0);
   const moved = gate("b".repeat(40), passed);
   assert.equal(moved.status, 1);
   assert.match(moved.stdout, /main is at b{40}/);
+  assert.equal(gateWhile("b".repeat(40), sha, passed).status, 1, "main moved while the gate read the Check");
   for (const [name, stopped] of Object.entries({
     failed: gate(sha, { status: "completed", conclusion: "failure" }),
     "still running": gate(sha, { status: "in_progress", conclusion: null }),
@@ -189,7 +195,7 @@ function ungatedJobs(text) {
     .filter(([name, block]) => {
       if (name === "deploy-alert") return false;
       const gateStep = (step) => {
-        const always = finishing.includes(name) ? step.replace("        if: github.run_attempt != '1'\n", "") : step;
+        const always = finishing.includes(name) ? step.replace("        if: needs.deploy.outputs.attempt != github.run_attempt\n", "") : step;
         return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !/^(?: {8})?(?:if|continue-on-error):/m.test(always);
       };
       const all = steps(block);
@@ -199,6 +205,35 @@ function ungatedJobs(text) {
     })
     .map(([name]) => name);
 }
+
+test("a later job checks the commit again only when S3 deployed in an earlier attempt", (t) => {
+  const all = jobs(workflow("deploy-production.yml"));
+  const output = join(mkdtempSync(join(tmpdir(), "attempt-")), "output");
+  t.after(() => rmSync(join(output, ".."), { recursive: true }));
+  // A rerun of failed jobs keeps the outputs of `deploy`; a full rerun deploys S3 again and records its own attempt.
+  const recorded = (attempt) => {
+    const step = steps(all["deploy"]).find((text) => /^(?: {8})?id: deployed$/m.test(text));
+    const script = /^ {8}run: (.*\n(?: {10}.*\n)*)/m.exec(step)[1].split("\n").find((line) => line.includes("attempt="));
+    if (!script) return "";
+    writeFileSync(output, "");
+    assert.equal(spawnSync("bash", ["-c", script], { env: { ...process.env, GITHUB_RUN_ATTEMPT: attempt, GITHUB_OUTPUT: output } }).status, 0);
+    return readFileSync(output, "utf8").trim().replace("attempt=", "");
+  };
+  assert.match(header(all["deploy"]), /^ {6}attempt: \$\{\{ steps\.deployed\.outputs\.attempt \}\}$/m);
+  for (const name of finishing) {
+    const step = steps(all[name]).find((text) => text.includes("release-gate.sh"));
+    const condition = /^ {8}if: (\S+) != (\S+)$/m.exec(step).slice(1);
+    const checks = (earlier, now) => {
+      const values = { "needs.deploy.outputs.attempt": earlier, "github.run_attempt": now };
+      const [left, right] = condition.map((side) => values[side] ?? side.replaceAll("'", ""));
+      return left !== right;
+    };
+    assert.equal(checks(recorded("1"), "1"), false, `${name} stops halfway through a first run`);
+    assert.equal(checks(recorded("2"), "2"), false, `${name} stops halfway through a full rerun`);
+    assert.equal(checks(recorded("1"), "2"), true, `${name} reruns alone without a check`);
+    assert.equal(checks("", "1"), true, `${name} runs without a check when no attempt was recorded`);
+  }
+});
 
 test("each production job checks its commit before it reads a secret", () => {
   const text = workflow("deploy-production.yml");

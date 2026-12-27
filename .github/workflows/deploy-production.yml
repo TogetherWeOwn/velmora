@@ -1,8 +1,8 @@
 name: Deploy production
 
-# Every merge to main deploys production: the S3 Worker, the alerts Worker and
-# the console, unless it changes only tests (paths-ignore below).
-# There is no staging stage and no manual gate. A pull request
+# A maintainer starts this for the head of main; a merge does not. It deploys the
+# S3 Worker, the alerts Worker and the console.
+# There is no staging stage. A pull request
 # gets a preview with the `preview` label (preview.yml). Rollback-safe
 # (expand/contract) database migrations are enforced on the pull request by the
 # `migration safety` job of CI, so a deploy never needs the previous commit's
@@ -128,6 +128,8 @@ jobs:
     outputs:
       # true only when the deploy steps ran and all succeeded.
       deployed: ${{ steps.deployed.outputs.deployed }}
+      # The run attempt that deployed S3. A rerun of only the later jobs keeps it.
+      attempt: ${{ steps.deployed.outputs.attempt }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
@@ -789,7 +791,9 @@ jobs:
       # Reached only when every step above succeeded.
       - id: deployed
         name: Mark the deploy as done
-        run: echo "deployed=true" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   # Apply the alerts rollout only after the S3 Worker smoke check has passed.
   # A separate job keeps alerts failures from rolling back the S3 Worker.
@@ -813,9 +817,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # `deploy` checked this commit. A rerun can come much later, so it checks again.
+      # `deploy` checked this commit, and a merge since then must not leave this Worker behind S3. When S3 deployed in an
+      # earlier attempt, this rerun can come much later, so it checks again.
       - name: Check the release commit
-        if: github.run_attempt != '1'
+        if: needs.deploy.outputs.attempt != github.run_attempt
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
@@ -861,9 +866,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # `deploy` checked this commit. A rerun can come much later, so it checks again.
+      # `deploy` checked this commit, and a merge since then must not leave this Worker behind S3. When S3 deployed in an
+      # earlier attempt, this rerun can come much later, so it checks again.
       - name: Check the release commit
-        if: github.run_attempt != '1'
+        if: needs.deploy.outputs.attempt != github.run_attempt
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
