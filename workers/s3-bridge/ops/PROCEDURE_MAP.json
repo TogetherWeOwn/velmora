@@ -34,6 +34,14 @@
       "reason": "Replaced by self-checking grant-key; pre-tenancy compatibility note is history."
     },
     {
+      "heading": "### Restricting a managed S3 grant to a path",
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_access.py revoke-key",
+      "group": "group1",
+      "reason": "Path limits are set only through the management API, which ops_access.py does not call. revoke-key covers the keys to revoke before a restore; the MGMT_GRANT_PREFIXES switch and the rollback floor stay as decisions."
+    },
+    {
       "heading": "## Moving buckets and keys to a tenant",
       "classes": ["procedure", "fact"],
       "disposition": "command",
