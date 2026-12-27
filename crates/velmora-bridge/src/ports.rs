@@ -11,7 +11,9 @@ use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
@@ -1909,7 +1911,7 @@ pub trait Catalog {
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>>;
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>>;
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>>;
     /// A replay starts: writes are refused until [`Self::restore_finish`].
     /// `Ok` = the mark of this replay: later than that of every replay
     /// before it. `Err` = refused: a replay from the restore point in
@@ -2030,6 +2032,9 @@ pub trait Catalog {
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
+    /// The number of extents of live generations, kept versions too, whose
+    /// pinned copy is gone without evidence that their articles were read.
+    async fn replay_unchecked(&self) -> Result<u64>;
     /// Publishes the generation over the extents `replay_extents` left.
     /// A generation with an extent that has no copy anywhere is not
     /// published on a key that has an older generation.

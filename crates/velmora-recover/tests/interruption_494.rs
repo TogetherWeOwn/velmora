@@ -462,13 +462,20 @@ impl World {
         self.bridge().kek = TestKek::with_versions(active, versions);
     }
 
-    /// Says what `ops/catalog-replay.sh` would call damage.
     async fn replay_and_reopen(&mut self) -> String {
+        let (damage, _) = self.replay(0).await;
+        self.bridge().cfg.maintenance = Maintenance::Off;
+        damage
+    }
+
+    /// Says what `ops/catalog-replay.sh` would call damage, and how many
+    /// extents it would call unchecked.
+    async fn replay(&mut self, since_ms: i64) -> (String, Option<u64>) {
         self.bridge().cfg.maintenance = Maintenance::Restore;
-        let mut request = json!({ "since_ms": 0 });
+        let mut request = json!({ "since_ms": since_ms, "margin_ms": 0 });
         let mut found = Vec::new();
         let mut unreadable = 0;
-        loop {
+        let unchecked = loop {
             let resp = self.admin(Method::Post, "/restore", request).await;
             resp.expect(200);
             let step: Value = serde_json::from_slice(&resp.body).unwrap();
@@ -488,19 +495,18 @@ impl World {
                          JOIN buckets b ON b.id = g.bucket_id WHERE g.id = '{id}'"
                     )));
                 }
-                break;
+                break step["unchecked_total"].as_u64();
             }
+            assert_eq!(step.get("unchecked_total"), None, "only the end knows");
             request = json!({ "cursor": step["next"] });
-        }
+        };
         if unreadable > 0 {
             found.push(format!("{unreadable} unreadable records"));
         }
-        self.bridge().cfg.maintenance = Maintenance::Off;
         if found.is_empty() {
-            "no damage".to_owned()
-        } else {
-            found.join("; ")
+            found.push("no damage".to_owned());
         }
+        (found.join("; "), unchecked)
     }
 }
 
@@ -757,6 +763,52 @@ async fn a_file_lost_partway_through_posting_never_reads_as_whole() {
         format!("/vault/album.bin: {MISSING}\nexit 1 {SOME_FAILED}")
     );
     assert_eq!(tool.files(), "600 unfinished, 1048576 bytes\n");
+}
+
+/// Case 1.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_never_ends_clean_with_an_extent_unchecked() {
+    let unchecked = |n| ("no damage".to_owned(), Some(n));
+    let mut w = album_lost_partway_through_posting().await;
+    w.lose_catalogue().await;
+    assert_eq!(w.replay(0).await, unchecked(3));
+
+    // From here on no record of the album is read again.
+    let later = w.rig.bridge.clock.now().0;
+    assert_eq!(w.replay(later).await, unchecked(3));
+
+    let mut w = World::unarchived().await;
+    w.lose_catalogue().await;
+    assert_eq!(w.replay(0).await, unchecked(0));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_counts_missing_held_copies_of_live_extents_as_unchecked() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.posts_left(2);
+    w.post().await;
+    let point = w.rig.bridge.clock.now().0 + 1_000;
+    w.lose_protected_copies();
+    w.bridge().cfg.maintenance = Maintenance::Restore;
+
+    let mut req = json!({ "since_ms": point, "margin_ms": 0 });
+    let mut held_missing = 0u64;
+    let unchecked = loop {
+        let resp = w.admin(Method::Post, "/restore", req).await;
+        let step: Value = serde_json::from_slice(&resp.expect(200).body).unwrap();
+        held_missing += step["held_missing_total"].as_u64().unwrap();
+        if step["next"].is_null() {
+            break step["unchecked_total"].as_u64();
+        }
+        req = json!({ "cursor": step["next"] });
+    };
+    assert_eq!((held_missing, unchecked), (3, Some(3)));
+    assert_eq!(
+        w.get("/vault/album.bin").await,
+        "cut off after 1048576 bytes"
+    );
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(3)));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1151,7 +1203,9 @@ revoked: vault refused, shelf refused, empty refused
     );
 
     w.hold(&[KEK_1]);
-    assert_eq!(w.replay_and_reopen().await, "no damage");
+    // Three of the album, one of each other listed version, kept ones too.
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(7)));
+    w.bridge().cfg.maintenance = Maintenance::Off;
     assert_eq!(w.view().await, EVERYTHING);
 }
 
