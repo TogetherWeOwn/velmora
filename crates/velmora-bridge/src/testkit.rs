@@ -167,6 +167,21 @@ impl TestSql {
         }
     }
 
+    /// See [`RusqliteSql::in_replay`]. A replay with the mark 0 that the
+    /// test has put on record itself stays there.
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        let armed = "SELECT 1 FROM restore_state WHERE state = 'replaying' AND started_at = 0";
+        if !self.fixture_query_now(armed, &[]).unwrap().is_empty() {
+            return step.await;
+        }
+        self.fixture_script(REPLAY_BEGINS)
+            .expect("no replay before");
+        let answer = step.await;
+        self.fixture_script(REPLAY_IS_GONE)
+            .expect("the replay ends");
+        answer
+    }
+
     pub fn sqlite(&self) -> &RusqliteSql {
         match self {
             Self::Sqlite(db) => db,
@@ -369,6 +384,10 @@ pub const MIGRATION_BUCKET_CORS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0004_bucket_cors.sql");
 
 pub const ARM_USAGE: &str = "UPDATE usage_global SET all_x = 1, all_o = 1, all_g = 1 WHERE id = 1";
+
+const REPLAY_BEGINS: &str =
+    "INSERT INTO restore_state(id, state, since_ms, started_at) VALUES (1, 'replaying', 0, 0)";
+const REPLAY_IS_GONE: &str = "DELETE FROM restore_state WHERE id = 1 AND started_at = 0";
 
 /// `Sql` over SQLite. Foreign keys are enforced, as on D1.
 pub struct RusqliteSql {
@@ -590,6 +609,16 @@ impl RusqliteSql {
 
     pub fn apply(&self, script: &str) -> Result<()> {
         self.conn.borrow().execute_batch(script).map_err(map_err)
+    }
+
+    /// Runs `step` with the replay of the mark 0 on record as under way,
+    /// and leaves none on record. A write of a replay is refused without
+    /// one. The mark is that of [`crate::replay::ReplayCursor::start`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.apply(REPLAY_BEGINS).expect("no replay before");
+        let answer = step.await;
+        self.apply(REPLAY_IS_GONE).expect("the replay ends");
+        answer
     }
 
     pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
