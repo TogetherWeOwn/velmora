@@ -75,6 +75,7 @@ async fn mgmt_as(
             catalog: &bridge.catalog,
             safety: &bridge.safety,
             maintenance: bridge.cfg.maintenance,
+            grant_prefix_writes: false,
             presign: gate::presign_enabled(switch).then_some(&bridge.cfg),
             meter: None,
         },

@@ -1053,7 +1053,18 @@ impl ByteBudget {
     }
 
     pub async fn charge_in_turn(&self, bytes: u64) -> Result<Charge, IngressError> {
-        self.charge_as(bytes, false, true).await
+        self.charge_as(bytes, false, true, None).await
+    }
+
+    /// [`ByteBudget::charge_in_turn`] that gives up when `until` ends. It
+    /// looks once more then, before it leaves its place: a look taken
+    /// after leaving stands behind everyone who came later.
+    pub(crate) async fn charge_in_turn_until(
+        &self,
+        bytes: u64,
+        until: LocalBoxFuture<'static, ()>,
+    ) -> Result<Charge, IngressError> {
+        self.charge_as(bytes, false, true, Some(until)).await
     }
 
     /// Charges `bytes` for a request, waiting up to [`CHARGE_WAIT_MS`] for
@@ -1061,11 +1072,11 @@ impl ByteBudget {
     /// the whole capacity can never fit and fails at once. The caller has
     /// not read the body.
     pub async fn charge(&self, bytes: u64) -> Result<Charge, IngressError> {
-        self.charge_as(bytes, false, false).await
+        self.charge_as(bytes, false, false, None).await
     }
 
     pub async fn charge_job(&self, bytes: u64) -> Result<Charge, IngressError> {
-        self.charge_as(bytes, true, false).await
+        self.charge_as(bytes, true, false, None).await
     }
 
     async fn charge_as(
@@ -1073,6 +1084,7 @@ impl ByteBudget {
         bytes: u64,
         job: bool,
         in_turn: bool,
+        mut until: Option<LocalBoxFuture<'static, ()>>,
     ) -> Result<Charge, IngressError> {
         let limit = if job {
             self.state.job_capacity
@@ -1086,6 +1098,7 @@ impl ByteBudget {
         }
         let mut waited = 0u32;
         let mut waiting: Option<Waiting> = None;
+        let mut over = false;
         loop {
             let behind = in_turn && waited < TURN_WAIT_MS && {
                 let mine = waiting.as_ref().map(|w| w.number);
@@ -1097,7 +1110,7 @@ impl ByteBudget {
                     return Ok(c);
                 }
             }
-            let Some(sleep) = &self.sleeper else {
+            let Some(sleep) = self.sleeper.as_ref().filter(|_| !over) else {
                 return Err(IngressError::SlowDown);
             };
             if waited >= CHARGE_WAIT_MS {
@@ -1135,7 +1148,14 @@ impl ByteBudget {
                     number,
                 });
             }
-            sleep(CHARGE_POLL_MS).await;
+            let nap = sleep(CHARGE_POLL_MS);
+            match &mut until {
+                Some(until) => over = matches!(select(nap, until).await, Either::Right(_)),
+                None => nap.await,
+            }
+            if over {
+                continue;
+            }
             waited = waited.saturating_add(CHARGE_POLL_MS);
             self.state.press(|p| {
                 let ms = if job {
@@ -1651,16 +1671,15 @@ pub fn request_operation(method: &str, raw_target: &str, copy: bool) -> &'static
     if !raw_target.starts_with('/') {
         return "unrouted";
     }
+    if crate::fanout::is_internal_target(raw_target) {
+        return "FanoutSubrange";
+    }
     if method == "OPTIONS" {
         return "PreflightRequest";
     }
     match classify(&Method::parse(method), raw_target) {
         Route::PutObject { .. } if copy => "CopyObject",
         Route::UploadPart { .. } if copy => "UploadPartCopy",
-        Route::ListObjects { bucket: "_fanout" }
-        | Route::GetObject {
-            bucket: "_fanout", ..
-        } => "FanoutSubrange",
         Route::ListObjects { .. } if crate::service::lists_v2(raw_target) => "ListObjectsV2",
         route => route.name(),
     }
