@@ -40,6 +40,7 @@ def _serve(run_dir: Path) -> int:
         "status": {
             "maintenance": "off",
             "replay_unfinished": False,
+            "write_fence": None,
             "catalogue_rolled_back": False,
             "catalogue_id_mismatch": False,
             "gc_mode": "off",
