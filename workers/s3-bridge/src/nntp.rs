@@ -1228,7 +1228,7 @@ mod tests {
         let (p, cfg) = proxied(&[a, b]);
         let mut net = FakeNet::new(&[(a, Via::Down), (b, Via::Hangs)]);
         let cut_after = |net: &FakeNet, ms: i64| {
-            let mut connect = Box::pin(open_routed(net, &net.memory, &p.proxies, &cfg));
+            let mut connect = std::pin::pin!(open_routed(net, &net.memory, &p.proxies, &cfg));
             assert!(connect.as_mut().now_or_never().is_none());
             net.now_ms.set(net.now_ms() + ms);
         };
