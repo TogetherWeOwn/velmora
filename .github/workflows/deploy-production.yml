@@ -1,7 +1,8 @@
 name: Deploy production
 
 # Every merge to main deploys production: the S3 Worker, the alerts Worker and
-# the console. There is no staging stage and no manual gate. A pull request
+# the console, unless it changes only tests (paths-ignore below).
+# There is no staging stage and no manual gate. A pull request
 # gets a preview with the `preview` label (preview.yml). Rollback-safe
 # (expand/contract) database migrations are enforced on the pull request by the
 # `migration safety` job of CI, so a deploy never needs the previous commit's
@@ -15,6 +16,16 @@ on:
   push:
     branches:
       - main
+    # A push that changes only these files deploys nothing: no build reads them. deploy-current.sh reads this list too.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
+    paths-ignore:
+      - crates/*/tests/**
+      - workers/*/tests/**
+      - .github/workflows/deploy-production.yml
+      - .github/scripts/deploy-current.sh
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/internals/01_architecture.md
   # Redeploys main after a variable or secret change in the `production`
   # environment, or reruns a deploy that failed for an outside reason.
   workflow_dispatch:
@@ -58,25 +69,16 @@ jobs:
       release-id: ${{ steps.release.outputs.artifact-id }}
       release-digest: ${{ steps.package.outputs.digest }}
     steps:
-      # Stale-run guard: build and deploy only while this commit is still
-      # the tip of main, so an older run never replaces a newer release.
-      - id: fresh
-        name: Check that this commit is still the tip of main
-        run: |
-          set -euo pipefail
-          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            echo "deploy: ${GITHUB_SHA} is the tip of main"
-            echo "fresh=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skipped: main moved from ${GITHUB_SHA} to ${tip}; the newer run deploys"
-            echo "fresh=false" >> "$GITHUB_OUTPUT"
-            echo "Deploy skipped: main moved to \`${tip}\`; the newer run deploys." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.fresh.outputs.fresh == 'true'
         with:
           persist-credentials: false
+      # Stale-run guard: build and deploy only while no newer commit is due
+      # for production, so an older run never replaces a newer release.
+      - id: fresh
+        name: Check that no newer run deploys
+        run: |
+          fresh=$(.github/scripts/deploy-current.sh)
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
       # No build cache: a deploy never restores a cache another run wrote.
       - name: Install Rust stable
         if: steps.fresh.outputs.fresh == 'true'
@@ -152,24 +154,15 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      # Re-check after the build and the concurrency wait.
-      - id: fresh
-        name: Check that this commit is still the tip of main
-        run: |
-          set -euo pipefail
-          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            echo "deploy: ${GITHUB_SHA} is the tip of main"
-            echo "fresh=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skipped: main moved from ${GITHUB_SHA} to ${tip}; the newer run deploys"
-            echo "fresh=false" >> "$GITHUB_OUTPUT"
-            echo "Deploy skipped: main moved to \`${tip}\`; the newer run deploys." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.fresh.outputs.fresh == 'true'
         with:
           persist-credentials: false
+      # Re-check after the build and the concurrency wait.
+      - id: fresh
+        name: Check that no newer run deploys
+        run: |
+          fresh=$(.github/scripts/deploy-current.sh)
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.fresh.outputs.fresh == 'true'
         with:
@@ -261,7 +254,7 @@ jobs:
       # selected in the committed production [vars] for cutover and rollback.
       #
       # The scrub and its durability fence (workers/s3-bridge/ops/README.md,
-      # Scrub) are switched with seven variables. Unset or empty, each adds
+      # Scrub) are switched with nine variables. Unset or empty, each adds
       # nothing and the Worker's default holds: the scrub off, eviction on,
       # and the file is the one this step wrote before them, byte for byte.
       # VELMORA_SCRUB: off (adds nothing) | on -> SCRUB = "on".
@@ -273,6 +266,8 @@ jobs:
       # VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: 0 to 1000 (needs a Worker that
       # knows it) -> SCRUB_AGE_SAMPLE_PER_WEEK.
       # VELMORA_SCRUB_REPAIRS_PER_RUN: 0 to 10000 -> SCRUB_REPAIRS_PER_RUN.
+      # VELMORA_SCRUB_REPLAN: off (adds nothing) | on -> SCRUB_REPLAN = "on".
+      # VELMORA_SCRUB_REPLAN_RECOVERY: 0 to 8 -> SCRUB_REPLAN_RECOVERY.
       # VELMORA_D1_ROLLBACK_RETIRED: 1 -> D1_ROLLBACK_RETIRED = "1"; set it
       # only once the frozen D1 is no longer a rollback target.
       # Each one that is set adds one line to the prod [vars] table, after
@@ -309,6 +304,8 @@ jobs:
           VELMORA_SCRUB_FULL_INTERVAL_DAYS: ${{ vars.VELMORA_SCRUB_FULL_INTERVAL_DAYS }}
           VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK: ${{ vars.VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK }}
           VELMORA_SCRUB_REPAIRS_PER_RUN: ${{ vars.VELMORA_SCRUB_REPAIRS_PER_RUN }}
+          VELMORA_SCRUB_REPLAN: ${{ vars.VELMORA_SCRUB_REPLAN }}
+          VELMORA_SCRUB_REPLAN_RECOVERY: ${{ vars.VELMORA_SCRUB_REPLAN_RECOVERY }}
           VELMORA_D1_ROLLBACK_RETIRED: ${{ vars.VELMORA_D1_ROLLBACK_RETIRED }}
           VELMORA_MGMT_ENTRY: ${{ vars.VELMORA_MGMT_ENTRY }}
           VELMORA_TENANT_QUOTAS: ${{ vars.VELMORA_TENANT_QUOTAS }}
@@ -387,11 +384,17 @@ jobs:
               sys.exit("VELMORA_EVICTION must be unset, on or paused")
           if eviction == "paused":
               scrub_vars.append(("EVICTION", "paused"))
+          replan = os.environ.get("VELMORA_SCRUB_REPLAN", "") or "off"
+          if replan not in ("off", "on"):
+              sys.exit("VELMORA_SCRUB_REPLAN must be unset, off or on")
+          if replan == "on":
+              scrub_vars.append(("SCRUB_REPLAN", "on"))
           for name, raw, low, high, word in (
               ("SCRUB_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_INTERVAL_DAYS", ""), 1, 3650, None),
               ("SCRUB_FULL_INTERVAL_DAYS", os.environ.get("VELMORA_SCRUB_FULL_INTERVAL_DAYS", ""), 1, 3650, "off"),
               ("SCRUB_AGE_SAMPLE_PER_WEEK", os.environ.get("VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK", ""), 0, 1000, None),
               ("SCRUB_REPAIRS_PER_RUN", os.environ.get("VELMORA_SCRUB_REPAIRS_PER_RUN", ""), 0, 10000, None),
+              ("SCRUB_REPLAN_RECOVERY", os.environ.get("VELMORA_SCRUB_REPLAN_RECOVERY", ""), 0, 8, None),
           ):
               if not raw:
                   continue
@@ -512,7 +515,8 @@ jobs:
               profile_toml = "\n".join(f'{name} = "{value}"' for name, value in profile_vars.items())
               subs.append((f'MAX_PUT_BYTES = "{shipped_put}"', profile_toml))
           scrub_names = ("SCRUB", "EVICTION", "SCRUB_INTERVAL_DAYS", "SCRUB_FULL_INTERVAL_DAYS",
-                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "D1_ROLLBACK_RETIRED")
+                         "SCRUB_AGE_SAMPLE_PER_WEEK", "SCRUB_REPAIRS_PER_RUN", "SCRUB_REPLAN",
+                         "SCRUB_REPLAN_RECOVERY", "D1_ROLLBACK_RETIRED")
           scrub_key = re.compile(r"""\s*["']?(%s)["']?\s*[.=]""" % "|".join(scrub_names))
           if any(scrub_key.match(lines[i]) for i in range(end)):
               sys.exit("the prod section of the shipped file sets a scrub or fence setting")
@@ -838,18 +842,14 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
-      - id: fresh
-        name: Check that this commit is still the tip of main
-        run: |
-          set -euo pipefail
-          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
-          if [ "$tip" = "$GITHUB_SHA" ]; then
-            echo "fresh=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.fresh.outputs.fresh == 'true'
         with:
           persist-credentials: false
+      - id: fresh
+        name: Check that no newer run deploys
+        run: |
+          fresh=$(.github/scripts/deploy-current.sh)
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
       - name: Install pinned Wrangler
         if: steps.fresh.outputs.fresh == 'true'
         working-directory: workers/s3-bridge
@@ -891,20 +891,22 @@ jobs:
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Decides whether to promote. A superseded run skips before the settings are
       # checked, so only the run that should promote fails for a missing one. This
       # step gets whether each setting is set, never its value.
       - id: gate
-        name: Check that this commit is still the tip of main and the console settings are set
+        name: Check that no newer run deploys and the console settings are set
         env:
           HAVE_CLIENT_ID: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_ID != '' }}
           HAVE_CLIENT_SECRET: ${{ secrets.CONSOLE_SMOKE_ACCESS_CLIENT_SECRET != '' }}
           HAVE_ANALYTICS_TOKEN: ${{ secrets.VELMORA_WEB_ANALYTICS_TOKEN != '' }}
         run: |
           set -euo pipefail
-          tip=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" refs/heads/main | cut -f1)
-          if [[ "$tip" != "$GITHUB_SHA" ]]; then
-            echo "Console deploy skipped: main moved to ${tip}; the newer run deploys." | tee -a "$GITHUB_STEP_SUMMARY"
+          fresh=$(.github/scripts/deploy-current.sh)
+          if [[ "$fresh" != true ]]; then
             echo "skipped=stale" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -918,10 +920,6 @@ jobs:
             exit 1
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.gate.outputs.run == 'true'
-        with:
-          persist-credentials: false
       - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
         if: steps.gate.outputs.run == 'true'
       - name: Promote the console
@@ -980,17 +978,19 @@ jobs:
               description = "S3 and alerts deployed; console not promoted (required setting missing).";
             } else if (!failed) {
               // Nothing failed, so a part was skipped because main moved on.
-              // That is only a success when a newer run is deploying main.
+              // That is only a success when a newer run is deploying main. The tip
+              // has no run when it changed only tests, so any newer commit counts.
               const { owner, repo } = context.repo;
-              const tip = (await github.rest.repos.getBranch({ owner, repo, branch: "main" })).data.commit.sha;
-              if (tip !== context.sha) {
-                const runs = await github.rest.actions.listWorkflowRuns({
-                  owner, repo, workflow_id: "deploy-production.yml", head_sha: tip, per_page: 1,
-                });
-                if (runs.data.total_count > 0) {
-                  state = "success";
-                  description = "Superseded by a newer main deploy.";
-                }
+              const { commits } = (await github.rest.repos.compareCommitsWithBasehead({
+                owner, repo, basehead: `${context.sha}...main`,
+              })).data;
+              const newer = new Set(commits.map(({ sha }) => sha));
+              const runs = await github.rest.actions.listWorkflowRuns({
+                owner, repo, workflow_id: "deploy-production.yml", branch: "main", per_page: 100,
+              });
+              if (runs.data.workflow_runs.some((run) => newer.has(run.head_sha))) {
+                state = "success";
+                description = "Superseded by a newer main deploy.";
               }
             }
             await github.rest.repos.createCommitStatus({

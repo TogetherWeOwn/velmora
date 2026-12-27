@@ -619,14 +619,11 @@ mod tests {
             packed: None,
             parity: None,
         };
-        let new_plan = "m/x/t_1/art/x_test";
+        let (new_plan, old_plan) = ("m/art/x_test", "m/x/t_1/art/x_test");
         let mut records = BTreeMap::new();
         for (name, body) in [
             (format!("m/{gid}"), serde_json::to_vec(&gen).unwrap()),
-            (
-                "m/art/x_test".into(),
-                serde_json::to_vec(&article(1)).unwrap(),
-            ),
+            (old_plan.into(), serde_json::to_vec(&article(1)).unwrap()),
             (
                 new_plan.into(),
                 serde_json::to_vec(&article(plan_rev)).unwrap(),
@@ -653,7 +650,7 @@ mod tests {
                 source: EvidenceSource::Run48Released,
                 evidence_at: 100,
             }],
-            article_recorded_at: BTreeMap::from([("m/art/x_test".into(), 80)]),
+            article_recorded_at: BTreeMap::from([(old_plan.into(), 80)]),
         };
         if let Some(at) = recorded {
             evidence.article_recorded_at.insert(new_plan.into(), at);

@@ -1,4 +1,6 @@
-//! Stage the extents of an UploadPart with a single bounded body window.
+//! Stage the extents of an UploadPart with a single bounded body window,
+//! and that of an UploadPartCopy with a window of its source
+//! (`part_copy.rs`).
 //! The caller opens all intents first and commits only after every R2
 //! receipt and the whole part's signature and checksums have passed.
 
@@ -8,7 +10,7 @@ use std::rc::Rc;
 use futures_util::{stream, StreamExt};
 use velmora::media::{CIPHER_CHUNK_SIZE, HEADER_SIZE, PLAIN_CHUNK_SIZE};
 use velmora::rng::FillRandom;
-use velmora_s3_proto::{PartUploadValidator, UploadSha256};
+use velmora_s3_proto::{ChecksumAlgorithm, PartUploadValidator, UploadSha256};
 
 use super::slices::{SliceError, SliceSink};
 use crate::crypto::{ExtentSealer, SealedStream};
@@ -30,7 +32,17 @@ pub(super) struct StoredPartSlice {
 pub(super) struct StoredPartSlices {
     pub(super) slices: Vec<StoredPartSlice>,
     pub(super) md5: [u8; 16],
-    pub(super) checksum_sha256: Option<String>,
+    pub(super) checksum: Option<(ChecksumAlgorithm, String)>,
+}
+
+/// The plaintext of slices, in order.
+pub(super) trait PlainInput {
+    const BATCH_CHUNKS: u64;
+
+    /// Fills [`Self::plain`] with the next `wanted` bytes, fewer only at
+    /// the end of the input.
+    async fn read(&mut self, wanted: usize) -> Result<(), SliceError>;
+    fn plain(&self) -> &[u8];
 }
 
 struct PartBody {
@@ -47,7 +59,13 @@ struct PartBody {
     _charge: Charge,
 }
 
-impl PartBody {
+impl PlainInput for PartBody {
+    const BATCH_CHUNKS: u64 = PART_R2_STREAM_CHUNKS;
+
+    fn plain(&self) -> &[u8] {
+        &self.plain
+    }
+
     async fn read(&mut self, wanted: usize) -> Result<(), SliceError> {
         self.plain.clear();
         while self.plain.len() < wanted {
@@ -90,21 +108,21 @@ impl PartBody {
     }
 }
 
-struct SliceStream {
-    input: PartBody,
+struct SliceStream<I> {
+    input: I,
     sealer: ExtentSealer,
     plain_size: u64,
     plain_md5: md5::Context,
     plain_sha256: UploadSha256,
 }
 
-impl SliceStream {
+impl<I: PlainInput> SliceStream<I> {
     async fn next_batch(&mut self) -> Result<Vec<u8>, SliceError> {
         let chunks = self
             .sealer
             .remaining()
             .div_ceil(PLAIN_CHUNK_SIZE)
-            .min(PART_R2_STREAM_CHUNKS);
+            .min(I::BATCH_CHUNKS);
         if chunks == 1 {
             return self.next_piece().await;
         }
@@ -118,7 +136,7 @@ impl SliceStream {
     async fn next_piece(&mut self) -> Result<Vec<u8>, SliceError> {
         let wanted = self.sealer.remaining().min(PLAIN_CHUNK_SIZE) as usize;
         self.input.read(wanted).await?;
-        let plain = &self.input.plain;
+        let plain = self.input.plain();
         if plain.len() != wanted {
             return Err(IngressError::IncompleteBody.into());
         }
@@ -131,7 +149,7 @@ impl SliceStream {
             .map_err(|_| SliceError::Internal)
     }
 
-    fn finish(self) -> Result<(PartBody, StoredPartSlice), SliceError> {
+    fn finish(self) -> Result<(I, StoredPartSlice), SliceError> {
         let sealed = self.sealer.finish().map_err(|_| SliceError::Internal)?;
         Ok((
             self.input,
@@ -146,6 +164,71 @@ impl SliceStream {
             },
         ))
     }
+}
+
+/// Seals the next bytes of `input`, as many as `sealer` was begun for,
+/// and stores them as the extent `blob` names while they are read. No
+/// catalogue row may name the extent before this returns: only then has
+/// the store acknowledged all of it.
+pub(super) async fn store_slice<B: BlobStore, I: PlainInput + 'static>(
+    safety: &B,
+    blob: StreamMeta<'_>,
+    sealer: ExtentSealer,
+    input: I,
+) -> Result<(I, StoredPartSlice), SliceError> {
+    let cipher_size = sealer.cipher_size();
+    let slice = SliceStream {
+        input,
+        plain_size: sealer.remaining(),
+        sealer,
+        plain_md5: md5::Context::new(),
+        plain_sha256: UploadSha256::new().map_err(|_| SliceError::Internal)?,
+    };
+
+    // The input comes back once the final piece is sealed.
+    let outcome = Rc::new(RefCell::new(None));
+    let finished = Rc::clone(&outcome);
+    let stream = stream::unfold(Some(slice), move |slice| {
+        let finished = Rc::clone(&finished);
+        async move {
+            let mut slice = slice?;
+            match slice.next_batch().await {
+                Ok(piece) if !slice.sealer.is_complete() => Some((Ok(piece), Some(slice))),
+                Ok(piece) => {
+                    let done = slice.finish();
+                    let item = if done.is_ok() {
+                        Ok(piece)
+                    } else {
+                        Err(stream_refused())
+                    };
+                    finished.replace(Some(done));
+                    Some((item, None))
+                }
+                Err(error) => {
+                    finished.replace(Some(Err(error)));
+                    Some((Err(stream_refused()), None))
+                }
+            }
+        }
+    });
+    let receipt = safety
+        .put_stream(
+            &blob.extent.safety_key(),
+            cipher_size,
+            stream.boxed_local(),
+            &blob,
+        )
+        .await;
+    let end = outcome.take().transpose()?;
+    let receipt = receipt.map_err(|error| SliceError::Store(Fault::of(&error)))?;
+    let (input, slice) = end.ok_or(SliceError::Store(Fault::named("StoreStoppedReading")))?;
+    if receipt.size != slice.sealed.cipher_size {
+        return Err(SliceError::Store(Fault::named("StoredSizeMismatch")));
+    }
+    if receipt.md5 != slice.sealed.cipher_md5 {
+        return Err(SliceError::Store(Fault::named("StoredMd5Mismatch")));
+    }
+    Ok((input, slice))
 }
 
 pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
@@ -182,64 +265,11 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
         let plain_size = remaining.min(sink.slice_bytes);
         let sealer = ExtentSealer::begin(sink.bdk, sink.bucket, id, plain_size, sink.rng)
             .map_err(|_| SliceError::Internal)?;
-        let cipher_size = sealer.cipher_size();
-        let slice = SliceStream {
-            input,
-            sealer,
-            plain_size,
-            plain_md5: md5::Context::new(),
-            plain_sha256: UploadSha256::new().map_err(|_| SliceError::Internal)?,
+        let blob = StreamMeta {
+            bucket: sink.bucket,
+            extent: id,
         };
-
-        // Move the input back to the handler once the final piece is
-        // sealed. R2 must still acknowledge that piece before we read
-        // any further input or let a catalogue row refer to this blob.
-        let outcome = Rc::new(RefCell::new(None));
-        let finished = Rc::clone(&outcome);
-        let stream = stream::unfold(Some(slice), move |slice| {
-            let finished = Rc::clone(&finished);
-            async move {
-                let mut slice = slice?;
-                match slice.next_batch().await {
-                    Ok(piece) if !slice.sealer.is_complete() => Some((Ok(piece), Some(slice))),
-                    Ok(piece) => {
-                        let done = slice.finish();
-                        let item = if done.is_ok() {
-                            Ok(piece)
-                        } else {
-                            Err(stream_refused())
-                        };
-                        finished.replace(Some(done));
-                        Some((item, None))
-                    }
-                    Err(error) => {
-                        finished.replace(Some(Err(error)));
-                        Some((Err(stream_refused()), None))
-                    }
-                }
-            }
-        });
-        let receipt = sink
-            .safety
-            .put_stream(
-                &id.safety_key(),
-                cipher_size,
-                stream.boxed_local(),
-                &StreamMeta {
-                    bucket: sink.bucket,
-                    extent: id,
-                },
-            )
-            .await;
-        let end = outcome.take().transpose()?;
-        let receipt = receipt.map_err(|error| SliceError::Store(Fault::of(&error)))?;
-        let (next, slice) = end.ok_or(SliceError::Store(Fault::named("StoreStoppedReading")))?;
-        if receipt.size != slice.sealed.cipher_size {
-            return Err(SliceError::Store(Fault::named("StoredSizeMismatch")));
-        }
-        if receipt.md5 != slice.sealed.cipher_md5 {
-            return Err(SliceError::Store(Fault::named("StoredMd5Mismatch")));
-        }
+        let (next, slice) = store_slice(sink.safety, blob, sealer, input).await?;
         input = next;
         stored.push(slice);
         remaining -= plain_size;
@@ -252,11 +282,11 @@ pub(super) async fn store_part_slices<B: BlobStore, R: FillRandom>(
     if !input.plain.is_empty() {
         return Err(SliceError::Internal);
     }
-    let (md5, checksum_sha256) = input.validator.finish_with_sha256()?;
+    let (md5, checksum) = input.validator.finish_with_checksum()?;
     Ok(StoredPartSlices {
         slices: stored,
         md5,
-        checksum_sha256,
+        checksum,
     })
 }
 

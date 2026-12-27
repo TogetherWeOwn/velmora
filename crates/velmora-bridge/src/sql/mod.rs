@@ -15,6 +15,7 @@
 //! | `health` | provider load, failures and cooldown |
 //! | `intents` | slices of a multi-extent write: record, publish guard, fence, sweep |
 //! | `recovery` | tombstone-ordered delete, upload extent rows |
+//! | `replan` | the replacement plan of a scrub repair |
 //! | `replay` | recovery replay: extents, article plans, publication |
 //!
 //! An extent is in service while a live generation references it through
@@ -88,6 +89,7 @@ mod publish;
 mod read;
 mod reassign;
 mod recovery;
+mod replan;
 mod replay;
 mod scrub;
 #[cfg(feature = "tenancy-catalogue")]
@@ -130,6 +132,7 @@ use crate::ports::{
     UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
@@ -159,7 +162,7 @@ const GUARD_SELFTEST_KEY: &str = "guard_selftest_marker";
 pub(crate) struct GuardRefused(());
 
 #[doc(hidden)]
-pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 6] {
+pub fn scrub_range_queries(dialect: crate::ports::Dialect) -> [&'static str; 7] {
     scrub::range_queries(dialect)
 }
 
@@ -531,20 +534,13 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn authority(&self, akid: &str, bucket: &str) -> Result<crate::ports::Authority> {
         auth::authority(self, akid, bucket).await
     }
-    async fn write_authority(
-        &self,
-        akid: &str,
-        bucket: &str,
-    ) -> Result<(crate::ports::Authority, bool)> {
-        auth::write_authority(self, akid, bucket).await
-    }
     async fn part_authority(
         &self,
         akid: &str,
         bucket: &str,
         key: &str,
         id: &crate::types::UploadId,
-    ) -> Result<(crate::ports::Authority, bool, crate::ports::StatusRead)> {
+    ) -> Result<(crate::ports::Authority, crate::ports::StatusRead)> {
         auth::part_authority(self, akid, bucket, key, id).await
     }
     async fn read_lookup(
@@ -619,9 +615,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_owner_change(
         &self,
+        run: UnixMs,
         change: &crate::reassign::OwnerChangeRecorded,
     ) -> Result<bool> {
-        reassign::replay_owner_change(self, change).await
+        reassign::replay_owner_change(self, run, change).await
     }
 
     async fn live_object(
@@ -796,7 +793,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         before: &GenerationId,
         now: UnixMs,
     ) -> Result<bool> {
-        recovery::delete_object_before(self, bucket, key, before, None, now, true).await
+        recovery::delete_object_before(self, bucket, key, before, None, now, None).await
     }
     async fn delete_object_if(
         &self,
@@ -806,7 +803,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool> {
-        recovery::delete_object_before(self, bucket, key, before, Some(condition), now, true).await
+        recovery::delete_object_before(self, bucket, key, before, Some(condition), now, None).await
     }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>> {
         objects::key_heads(self, bucket, keys).await
@@ -830,19 +827,23 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_tombstone(
         &self,
+        run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
         now: UnixMs,
     ) -> Result<bool> {
-        objects::raise_floor(self, bucket, key, id, false).await?;
-        objects::settle_floor(self, bucket, key, id).await?;
+        let floor = vec![
+            objects::raise_floor_stmt(self.sql.dialect(), bucket, key, id, false),
+            objects::settle_floor_stmt(bucket, key, id),
+        ];
+        replay::replay_batch(self, run, floor).await?;
         // On a bucket with versioning configured (a restored branch) the
         // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
-            return versioning::replay_marker(self, bucket, key, id, now).await;
+            return versioning::replay_marker(self, run, bucket, key, id, now).await;
         }
-        recovery::delete_object_before(self, bucket, key, id, None, now, false).await
+        recovery::delete_object_before(self, bucket, key, id, None, now, Some(run)).await
     }
     async fn list(&self, bucket: &BucketId, q: &ListQuery) -> Result<ListPage> {
         objects::list(self, bucket, q).await
@@ -1266,11 +1267,12 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_extents(
         &self,
+        run: UnixMs,
         bucket: &Bucket,
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>> {
-        replay::replay_extents(self, bucket, extents, now).await
+        replay::replay_extents(self, run, bucket, extents, now).await
     }
     async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>> {
         replay::held_extents(self, after, limit).await
@@ -1309,6 +1311,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
     }
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        replay::write_fence(self).await
+    }
+    async fn raise_write_fence(&self, now: UnixMs, catalogue: &str) -> Result<Guard<UnixMs>> {
+        replay::raise_write_fence(self, now, catalogue).await
+    }
+    async fn lift_write_fence(&self, mark: UnixMs) -> Result<Guard<()>> {
+        replay::lift_write_fence(self, mark).await
+    }
 
     async fn capture_quota_replay_fence(
         &self,
@@ -1343,16 +1354,29 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()> {
         replay::restore_advance(self, run, next).await
     }
+    async fn replay_floor(
+        &self,
+        run: UnixMs,
+        bucket: &BucketId,
+        key: &str,
+        id: &GenerationId,
+    ) -> Result<()> {
+        let floor = objects::raise_floor_stmt(self.sql.dialect(), bucket, key, id, true);
+        replay::replay_batch(self, run, vec![floor])
+            .await
+            .map(|_| ())
+    }
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)> {
         replay::replay_damaged(self, limit).await
     }
     async fn replay_publish(
         &self,
+        run: UnixMs,
         g: &GenerationRow,
         placements: &[ExtentPlacement],
         now: UnixMs,
     ) -> Result<ReplayPublish> {
-        replay::replay_publish(self, g, placements, now).await
+        replay::replay_publish(self, run, g, placements, now).await
     }
     async fn replay_twin(
         &self,
@@ -1514,6 +1538,24 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<crate::types::ScrubCandidate>> {
         scrub::due(self, backbones, now, limit).await
     }
+    async fn scrub_losses_due(
+        &self,
+        backbone: &str,
+        counted: &[String],
+        now: UnixMs,
+        limit: u32,
+    ) -> Result<Vec<crate::types::ScrubCandidate>> {
+        scrub::losses_due(self, backbone, counted, now, limit).await
+    }
+    async fn scrub_requeue(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        checks: &[crate::types::ScrubCheck],
+        next: UnixMs,
+    ) -> Result<bool> {
+        scrub::requeue(self, token, extent, checks, next).await
+    }
     async fn scrub_sample_page(
         &self,
         backbone: &str,
@@ -1547,6 +1589,16 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
         scrub::advance(self, token, extent, updates, verified).await
+    }
+    async fn scrub_advance_ok(
+        &self,
+        token: u64,
+        extent: &ExtentId,
+        updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        verified: Option<(UnixMs, u32)>,
+        counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
+        scrub::advance_ok(self, token, extent, updates, verified, counted).await
     }
     async fn scrub_has_loss(&self, extent: &ExtentId, backbones: &[String]) -> Result<Vec<String>> {
         scrub::has_loss(self, extent, backbones).await
@@ -1582,6 +1634,37 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn scrub_drop_put_intent(&self, key: &str) -> Result<()> {
         scrub::drop_put_intent(self, key).await
+    }
+    async fn replan_facts(&self, extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        replan::facts(self, extent).await
+    }
+    async fn replan_save(
+        &self,
+        l: &Lease,
+        rev: u32,
+        texts: (&str, &str),
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::save(self, l, rev, texts, now).await
+    }
+    async fn replan_passes(
+        &self,
+        extent: &ExtentId,
+        plan: &PlanForm,
+        counting: &[String],
+    ) -> Result<u32> {
+        replan::passes(self, extent, plan, counting).await
+    }
+    async fn replan_cut_over(&self, l: &Lease, cut: &ReplanCut<'_>, now: UnixMs) -> Result<bool> {
+        replan::cut_over(self, l, cut, now).await
+    }
+    async fn replan_move(
+        &self,
+        extent: &ExtentId,
+        row: &ReplanMove<'_>,
+        now: UnixMs,
+    ) -> Result<bool> {
+        replan::move_row(self, extent, row, now).await
     }
     async fn scrub_repin_landed(&self, extent: &ExtentId, at: UnixMs) -> Result<bool> {
         scrub::repin_landed(self, extent, at).await
@@ -1848,7 +1931,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 412, "background inventory entry count");
+        assert_eq!(statements.len(), 437, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
@@ -1860,6 +1943,7 @@ mod pg_manifest_tests {
 pub fn pg_background_statements() -> Vec<(String, Vec<SqlValue>)> {
     [
         outbox::pg_statements(),
+        replan::pg_statements(),
         replay::pg_statements(),
         gc::pg_statements(),
         gc_full::pg_statements(),

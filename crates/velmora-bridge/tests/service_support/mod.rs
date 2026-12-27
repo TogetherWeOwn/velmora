@@ -236,6 +236,8 @@ pub struct Blobs {
     pub fail_gets: RefCell<Option<(String, u32)>>,
     pub fail_head: RefCell<Option<String>>,
     pub lose_after_get: RefCell<Option<String>>,
+    /// The next streamed read of this key ends halfway.
+    pub cut_stream: RefCell<Option<String>>,
 }
 
 pub type PieceHook = Box<dyn FnMut(usize)>;
@@ -335,6 +337,37 @@ impl Blobs {
         }
         Ok(())
     }
+
+    /// All a put waits for and may fail on before the store looks at it.
+    async fn put_arrives(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.puts
+            .borrow_mut()
+            .push((key.to_string(), Sha256::digest(bytes).into()));
+        fire(&self.before_put, key);
+        fire_async(&self.before_put_async, key).await;
+        let holds = |key: &str| {
+            let prefix = self.hold_put_prefix.borrow();
+            prefix.as_deref().is_some_and(|p| key.starts_with(p))
+        };
+        let deadline = Instant::now() + HOLD_TIMEOUT;
+        while holds(key) {
+            assert!(
+                Instant::now() < deadline,
+                "the held put call was never let go: {key}"
+            );
+            self.held.set(true);
+            tokio::task::yield_now().await;
+        }
+        let refused = self
+            .fail_put_prefix
+            .borrow()
+            .as_deref()
+            .is_some_and(|p| key.starts_with(p));
+        if self.fail_put.get() || refused {
+            return Err(BridgeError::Blob("store down".into()));
+        }
+        Ok(())
+    }
 }
 
 impl BlobStore for Blobs {
@@ -345,66 +378,32 @@ impl BlobStore for Blobs {
         if wait_us > 0 {
             tokio::time::sleep(std::time::Duration::from_micros(wait_us)).await;
         }
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put(key, bytes, meta))
             .await
     }
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         self.allow_write()?;
-        self.puts
-            .borrow_mut()
-            .push((key.to_string(), Sha256::digest(&bytes).into()));
-        fire(&self.before_put, key);
-        fire_async(&self.before_put_async, key).await;
-        let holds = |key: &str| {
-            let prefix = self.hold_put_prefix.borrow();
-            prefix.as_deref().is_some_and(|p| key.starts_with(p))
-        };
-        let deadline = Instant::now() + HOLD_TIMEOUT;
-        while holds(key) {
-            assert!(
-                Instant::now() < deadline,
-                "the held put call was never let go: {key}"
-            );
-            self.held.set(true);
-            tokio::task::yield_now().await;
-        }
-        let refused = self
-            .fail_put_prefix
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p));
-        if self.fail_put.get() || refused {
-            return Err(BridgeError::Blob("store down".into()));
-        }
+        self.put_arrives(key, &bytes).await?;
         self.trip
             .guard(blob_down, self.inner.put_new(key, bytes, meta))
+            .await
+    }
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        self.trip.guard(blob_down, self.inner.tag(key)).await
+    }
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        self.allow_write()?;
+        self.put_arrives(key, &bytes).await?;
+        self.trip
+            .guard(blob_down, self.inner.put_over(key, bytes, meta, seen))
             .await
     }
     async fn put_stream(
@@ -484,6 +483,19 @@ impl BlobStore for Blobs {
             self.inner.lose(key);
         }
         answer
+    }
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let Some(mut bytes) = self.get(key, Some(span)).await? else {
+            return Ok(None);
+        };
+        let cut = self
+            .cut_stream
+            .borrow_mut()
+            .take_if(|cut| cut.as_str() == key);
+        if cut.is_some() {
+            bytes.truncate(bytes.len() / 2);
+        }
+        Ok(Some(testkit::streamed_blob(bytes)))
     }
     async fn get_for_read_ahead(
         &self,
@@ -622,6 +634,7 @@ pub struct FailSql {
     pub trip: Tripwire,
     pub round_trips: Cell<u32>,
     pub no_versioning: Cell<bool>,
+    pub delays: RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -675,6 +688,14 @@ impl FailSql {
         }
     }
 
+    async fn delayed<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let delays = self.delays.borrow().clone();
+        match delays {
+            Some(delays) => Box::pin(delays.spend(delays.catalogue_ms, call)).await,
+            None => Box::pin(call).await,
+        }
+    }
+
     fn over_budget(&self) -> Result<()> {
         match self.overloaded.get() {
             0 => Ok(()),
@@ -707,7 +728,7 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query(sql, params), params)
+        self.delayed(self.faulted_query(sql, self.inner.query(sql, params), params))
             .await
     }
     async fn query_locking(
@@ -718,10 +739,11 @@ impl Sql for FailSql {
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
         let sent = self.inner.query_locking(table, names, sql, params);
-        self.faulted_query(sql, sent, params).await
+        self.delayed(self.faulted_query(sql, sent, params)).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec(sql, params)).await
+        self.delayed(self.faulted_exec(sql, self.inner.exec(sql, params)))
+            .await
     }
     async fn exec_locking(
         &self,
@@ -731,20 +753,20 @@ impl Sql for FailSql {
         params: &[SqlValue],
     ) -> Result<u64> {
         let sent = self.inner.exec_locking(table, names, sql, params);
-        self.faulted_exec(sql, sent).await
+        self.delayed(self.faulted_exec(sql, sent)).await
     }
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_unserialized(sql, params))
+        self.delayed(self.faulted_exec(sql, self.inner.exec_unserialized(sql, params)))
             .await
     }
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, true).await
+        self.delayed(self.faulted_batch(stmts, true)).await
     }
     async fn batch_unserialized(
         &self,
         stmts: Vec<(&'static str, Vec<SqlValue>)>,
     ) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, false).await
+        self.delayed(self.faulted_batch(stmts, false)).await
     }
 }
 
@@ -891,6 +913,9 @@ impl FailSql {
         }
         if self.fail_next_batch.take() {
             return Err(BridgeError::Sql("no answer".into()));
+        }
+        for (sql, _) in &stmts {
+            self.interleave(sql);
         }
         let publishes = stmts
             .iter()
@@ -1093,6 +1118,7 @@ fn rig_on<N: NntpConnector + 'static>(
         overloaded: Cell::new(0),
         round_trips: Cell::new(0),
         no_versioning: Cell::new(false),
+        delays: RefCell::new(None),
     });
     if versioning_puts {
         catalog.enable_bucket_versioning().unwrap();
@@ -1116,6 +1142,11 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
+    /// See [`velmora_bridge::testkit::RusqliteSql::in_replay`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.bridge.catalog.sql.inner.in_replay(step).await
+    }
+
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
         self.bucket_owned(name, disposable, LEGACY_OWNER).await
     }

@@ -219,6 +219,7 @@ impl Fx {
             etag: "\"p\"".into(),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         assert_eq!(
             self.cat
@@ -3417,7 +3418,12 @@ async fn a_replay_replaces_only_a_packed_plan_that_cannot_be_read() {
     }
     let stranded = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(9))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(9)),
+        )
         .await
         .unwrap();
     assert_eq!(stranded, vec![extents[3].0.extent.clone()]);
@@ -3435,7 +3441,12 @@ async fn a_replay_replaces_only_a_packed_plan_that_cannot_be_read() {
     let before = fx.dump().await;
     let again = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(10))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(10)),
+        )
         .await
         .unwrap();
     assert_eq!(again, stranded);
@@ -4423,7 +4434,12 @@ async fn a_replay_keeps_no_addendum_of_another_plan() {
     }
     let stranded = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(9))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(9)),
+        )
         .await
         .unwrap();
     assert!(stranded.is_empty(), "{stranded:?}");
@@ -4562,7 +4578,12 @@ async fn a_replay_restores_an_addendum_only_beside_its_packed_plan() {
     }
     let stranded = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(9))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(9)),
+        )
         .await
         .unwrap();
     assert!(stranded.is_empty(), "{stranded:?}");
@@ -4590,7 +4611,12 @@ async fn a_replay_restores_an_addendum_only_beside_its_packed_plan() {
     }
     let before = fx.dump().await;
     fx.cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(10))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(10)),
+        )
         .await
         .unwrap();
     assert_eq!(fx.dump().await, before);
@@ -4933,7 +4959,12 @@ async fn a_replay_restores_an_addendum_that_cannot_be_read() {
 
     let stranded = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(9))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(9)),
+        )
         .await
         .unwrap();
     assert!(stranded.is_empty(), "{stranded:?}");
@@ -4968,7 +4999,12 @@ async fn a_replay_restores_an_addendum_that_cannot_be_read() {
     }
     let before = fx.dump().await;
     fx.cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(10))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(10)),
+        )
         .await
         .unwrap();
     assert_eq!(fx.dump().await, before);
@@ -5137,7 +5173,12 @@ async fn a_replay_survives_a_parity_count_that_is_no_number() {
 
     let stranded = fx
         .cat
-        .replay_extents(&bucket, &replay, T0.plus_secs(9))
+        .sql
+        .0
+        .in_replay(
+            fx.cat
+                .replay_extents(UnixMs(0), &bucket, &replay, T0.plus_secs(9)),
+        )
         .await
         .unwrap();
     assert!(stranded.is_empty(), "{stranded:?}");
@@ -5183,7 +5224,13 @@ async fn a_replay_that_replaces_an_addendum_ends_the_claims_in_flight() {
             parity: Some(addendum.clone()),
             safety_present: true,
         }];
-        let stranded = fx.cat.replay_extents(&bucket, &replay, at).await.unwrap();
+        let stranded = fx
+            .cat
+            .sql
+            .0
+            .in_replay(fx.cat.replay_extents(UnixMs(0), &bucket, &replay, at))
+            .await
+            .unwrap();
         assert!(stranded.is_empty());
         let stored = fx.cat.stored_plan(&o.extent).await.unwrap();
         assert_eq!(stored.parity, Some(addendum));
@@ -5228,7 +5275,12 @@ async fn a_replay_that_replaces_an_addendum_ends_the_claims_in_flight() {
     assert_ne!(again.token, l.token);
     assert_eq!(again.cursor, 0);
     let at = T0.plus_secs(3);
-    fx.cat.replay_extents(&bucket, &replay, at).await.unwrap();
+    fx.cat
+        .sql
+        .0
+        .in_replay(fx.cat.replay_extents(UnixMs(0), &bucket, &replay, at))
+        .await
+        .unwrap();
     let read = pass(&again, "bb-a", at, VerifyKind::Body);
     assert!(fx
         .cat

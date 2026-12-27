@@ -15,8 +15,8 @@ use crate::ports::{
 };
 use crate::recovery::{is_protected_key, tombstone_id, Recorded, Unpublished, ERR_RECORD_DELETE};
 use crate::types::{
-    BridgeError, BucketId, ByteSpan, CommitGeneration, CompleteUpload, CopyGeneration, ExtentId,
-    Job, KekBytes, Precondition, Result, UnixMs,
+    BridgeError, BucketId, ByteSpan, ByteStream, CommitGeneration, CompleteUpload, CopyGeneration,
+    ExtentId, Job, KekBytes, Precondition, Result, UnixMs,
 };
 
 #[cfg(feature = "testkit-pg")]
@@ -165,6 +165,21 @@ impl TestSql {
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => db.fixture_script(script),
         }
+    }
+
+    /// See [`RusqliteSql::in_replay`]. A replay with the mark 0 that the
+    /// test has put on record itself stays there.
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        let armed = "SELECT 1 FROM restore_state WHERE state = 'replaying' AND started_at = 0";
+        if !self.fixture_query_now(armed, &[]).unwrap().is_empty() {
+            return step.await;
+        }
+        self.fixture_script(REPLAY_BEGINS)
+            .expect("no replay before");
+        let answer = step.await;
+        self.fixture_script(REPLAY_IS_GONE)
+            .expect("the replay ends");
+        answer
     }
 
     pub fn sqlite(&self) -> &RusqliteSql {
@@ -361,6 +376,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
 pub const MIGRATION_CUSTOMER_QUOTAS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
@@ -369,6 +386,10 @@ pub const MIGRATION_BUCKET_CORS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0004_bucket_cors.sql");
 
 pub const ARM_USAGE: &str = "UPDATE usage_global SET all_x = 1, all_o = 1, all_g = 1 WHERE id = 1";
+
+const REPLAY_BEGINS: &str =
+    "INSERT INTO restore_state(id, state, since_ms, started_at) VALUES (1, 'replaying', 0, 0)";
+const REPLAY_IS_GONE: &str = "DELETE FROM restore_state WHERE id = 1 AND started_at = 0";
 
 /// `Sql` over SQLite. Foreign keys are enforced, as on D1.
 pub struct RusqliteSql {
@@ -578,7 +599,8 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_CUSTOMER_QUOTAS)
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
+        self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {
@@ -589,6 +611,16 @@ impl RusqliteSql {
 
     pub fn apply(&self, script: &str) -> Result<()> {
         self.conn.borrow().execute_batch(script).map_err(map_err)
+    }
+
+    /// Runs `step` with the replay of the mark 0 on record as under way,
+    /// and leaves none on record. A write of a replay is refused without
+    /// one. The mark is that of [`crate::replay::ReplayCursor::start`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.apply(REPLAY_BEGINS).expect("no replay before");
+        let answer = step.await;
+        self.apply(REPLAY_IS_GONE).expect("the replay ends");
+        answer
     }
 
     pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
@@ -772,9 +804,35 @@ impl MemBlobStore {
     }
 }
 
+/// A stored blob as a store streams it, in items that are not whole
+/// media chunks.
+pub fn streamed_blob(bytes: Vec<u8>) -> ByteStream {
+    let items: Vec<_> = bytes.chunks(65_536).map(|c| Ok(c.to_vec())).collect();
+    Box::pin(futures_util::stream::iter(items))
+}
+
 impl BlobStore for MemBlobStore {
     async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
         if self.blobs.borrow().contains_key(key) {
+            return Ok(false);
+        }
+        self.put(key, bytes, meta).await?;
+        Ok(true)
+    }
+
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        let md5 = |b: &StoredBlob| format!("{:x}", md5::compute(&b.bytes));
+        Ok(self.blobs.borrow().get(key).map(md5))
+    }
+
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        if self.tag(key).await?.as_deref() != Some(seen) {
             return Ok(false);
         }
         self.put(key, bytes, meta).await?;
@@ -824,6 +882,11 @@ impl BlobStore for MemBlobStore {
                 ))
             }
         }
+    }
+
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let bytes = self.get(key, Some(span)).await?;
+        Ok(bytes.map(streamed_blob))
     }
 
     async fn get_for_read_ahead(
@@ -917,6 +980,58 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> UnixMs {
         self.now.get()
+    }
+}
+
+/// Virtual waiting time of outside calls, on a [`FixedClock`]. Calls that
+/// overlap wait together: the clock moves only once every open call waits.
+pub struct Delays {
+    clock: FixedClock,
+    pub catalogue_ms: i64,
+    pub network_ms: i64,
+    open: Cell<usize>,
+    waiting: RefCell<Vec<UnixMs>>,
+}
+
+impl Delays {
+    pub fn new(clock: &FixedClock, catalogue_ms: i64, network_ms: i64) -> Rc<Self> {
+        Rc::new(Delays {
+            clock: clock.clone(),
+            catalogue_ms,
+            network_ms,
+            open: Cell::new(0),
+            waiting: RefCell::default(),
+        })
+    }
+
+    pub async fn spend<T>(&self, ms: i64, call: impl core::future::Future<Output = T>) -> T {
+        let wake = self.clock.now().plus_ms(ms);
+        self.open.set(self.open.get() + 1);
+        let out = call.await;
+        self.waiting.borrow_mut().push(wake);
+        loop {
+            let mut yielded = false;
+            core::future::poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return core::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            })
+            .await;
+            if self.clock.now() >= wake {
+                break;
+            }
+            let waiting = self.waiting.borrow();
+            if waiting.len() == self.open.get() && waiting.iter().min() == Some(&wake) {
+                self.clock.set(wake);
+            }
+        }
+        let mut waiting = self.waiting.borrow_mut();
+        let at = waiting.iter().position(|at| *at == wake);
+        waiting.swap_remove(at.expect("this call waits"));
+        self.open.set(self.open.get() - 1);
+        out
     }
 }
 

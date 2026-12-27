@@ -833,7 +833,7 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
             let due = i
                 .seize_tried
                 .get(&p.part_name())
-                .is_none_or(|at| now.0 - *at >= SEIZE_EVERY_MS || now.0 < *at);
+                .is_none_or(|at| !now.within(UnixMs(*at), SEIZE_EVERY_MS));
             if due {
                 i.seize_tried.insert(p.part_name(), now.0);
             }

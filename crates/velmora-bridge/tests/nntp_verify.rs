@@ -1539,9 +1539,19 @@ impl Rig {
     ) -> JobOutcome {
         let job = self.job(s).await;
         let lease = self.claim(s, OutboxStage::Verify).await;
+        self.verify_on(&lease, &job, after, then).await
+    }
+
+    async fn verify_on(
+        &self,
+        lease: &Lease,
+        job: &JobExtent,
+        after: usize,
+        then: impl FnOnce(),
+    ) -> JobOutcome {
         let done = std::cell::Cell::new(false);
         let stage = async {
-            let outcome = self.bridge.verify_stage(&lease, &job).await;
+            let outcome = self.bridge.verify_stage(lease, job).await;
             done.set(true);
             outcome
         };
@@ -1587,6 +1597,28 @@ async fn verify_stops_at_the_renewal_that_finds_its_lease_gone() {
     assert!(rig.rows(&s).is_empty());
     assert_eq!(rig.outbox(&s).stage, OutboxStage::Verify);
     assert_eq!(rig.bridge.nntp.live(), 0);
+}
+
+#[tokio::test]
+async fn verify_renews_before_the_next_read_when_the_clock_goes_back() {
+    let rig = simple_rig().await;
+    let (s, plan) = rig.posted(46).await;
+    assert_eq!(plan.len(), 3);
+    let clock = rig.bridge.clock.clone();
+    rig.bridge.nntp.slow(&clock, 0);
+    let job = rig.job(&s).await;
+    let lease = rig.claim(&s, OutboxStage::Verify).await;
+    clock.advance_secs(20);
+
+    rig.verify_on(&lease, &job, 2, || {
+        rig.bridge.catalog.take_over(&s.extent);
+        clock.advance_ms(-5_000);
+    })
+    .await;
+
+    let calls: Vec<&str> = rig.bridge.nntp.calls().iter().map(|c| c.0).collect();
+    assert_eq!(calls, ["connect", "body"]);
+    assert!(rig.rows(&s).is_empty());
 }
 
 #[tokio::test]
@@ -1709,7 +1741,10 @@ async fn a_job_waits_under_its_claim_for_a_slot_that_comes_free() {
     assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
 
     let waited = rig.bridge.clock.now().0 - now.0;
-    assert!((half..jobs::SLOT_WAIT_MS).contains(&waited), "{waited}");
+    assert!(
+        (half..=jobs::SLOT_WAIT_MS - 1).contains(&waited),
+        "{waited}"
+    );
     assert_eq!(
         checks(&rig, &s),
         [ok("bb0", VerifyKind::Body), ok("bb1", VerifyKind::Stat)]
@@ -1736,7 +1771,7 @@ async fn a_job_that_waited_in_vain_is_put_off_without_an_attempt() {
     let poll = i64::from(jobs::SLOT_POLL_MS);
     let waited = ended.0 - now.0;
     assert!(
-        (jobs::SLOT_WAIT_MS..jobs::SLOT_WAIT_MS + poll).contains(&waited),
+        (jobs::SLOT_WAIT_MS..=jobs::SLOT_WAIT_MS + poll - 1).contains(&waited),
         "{waited}"
     );
     assert_eq!(checks(&rig, &s), [ok("bb0", VerifyKind::Body)]);

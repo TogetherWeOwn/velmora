@@ -142,7 +142,7 @@ fn built_path(ex: &Example) -> String {
         "usage_days" => paths::with_query(
             paths::usage_days(TENANT).unwrap(),
             &UsageDaysQuery {
-                after_day: velmora_mgmt_types::position::Day::new(2026, 11, 1),
+                after_day: velmora_mgmt_types::position::Day::new(2026, 11, 20),
                 list: list(1),
             }
             .to_query(),
@@ -298,6 +298,27 @@ fn an_answer_takes_a_field_it_does_not_know() {
     let json = r#"{"id":"b_00aa11bb22cc33dd","name":"photos","created_at_ms":1,"stored_bytes":0,"object_count":0,"region":"x"}"#;
     let b: Bucket = serde_json::from_str(json).unwrap();
     assert_eq!(b.name, "photos");
+}
+
+#[test]
+fn a_usage_day_tells_measured_zero_placeholder_and_unknown_apart() {
+    let old = r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#;
+    let unknown = round_trip::<UsageDay>(old);
+    assert_eq!(unknown.peak_stored_bytes_measured, None);
+    assert_eq!(unknown.uploaded_bytes_measured, None);
+    for (peak, uploaded) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut json: Value = serde_json::from_str(old).unwrap();
+        json["peak_stored_bytes_measured"] = peak.into();
+        json["uploaded_bytes_measured"] = uploaded.into();
+        assert_eq!(
+            round_trip::<UsageDay>(&json.to_string()),
+            UsageDay {
+                peak_stored_bytes_measured: Some(peak),
+                uploaded_bytes_measured: Some(uploaded),
+                ..unknown.clone()
+            }
+        );
+    }
 }
 
 #[test]

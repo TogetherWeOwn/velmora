@@ -217,7 +217,7 @@ fn tenant_quota_cutoff(mode: &str) -> Result<UnixMs, &'static str> {
     mode.strip_prefix("from:")
         .filter(|cutoff| matches!(cutoff.as_bytes().first(), Some(b'1'..=b'9')))
         .and_then(|cutoff| cutoff.parse::<i64>().ok())
-        .filter(|value| (1_000_000_000_000..(1_i64 << 53)).contains(value))
+        .filter(|value| matches!(value, 1_000_000_000_000..=9_007_199_254_740_991))
         .map(UnixMs)
         .ok_or("invalid TENANT_QUOTAS cutoff")
 }

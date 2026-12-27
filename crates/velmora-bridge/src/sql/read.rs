@@ -17,6 +17,7 @@ use super::auth::{authority_cols, authority_from, authority_row, AUTHORITY_WIDTH
 use super::objects::{
     bisect, generation_cols, generation_row, placed_extent, placed_extent_cols, text, Cols,
 };
+use super::replay::replay_active;
 use super::SqlCatalog;
 use crate::ports::{LiveRead, ReadExtent, ReadLookup, ReadQuery, ReadWindow, Row, Sql, SqlValue};
 use crate::types::{

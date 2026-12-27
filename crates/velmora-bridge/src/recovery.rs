@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
 //! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch |
-//! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST |
+//! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST; a plan that replaces another, before its release |
 //! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
 //!
 //! Those are the names of the **flat layout**, which every record
@@ -465,7 +465,7 @@ pub async fn discard_generation<B: BlobStore>(safety: &B, refused: &Unpublished)
     safety.delete_record(refused).await
 }
 
-mod b64 {
+pub(crate) mod b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -480,7 +480,7 @@ mod b64 {
     }
 }
 
-mod opt_b64 {
+pub(crate) mod opt_b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -995,18 +995,20 @@ pub(crate) async fn write_new<B: BlobStore, K: Kek, R: Serialize>(
     subject: &str,
     record: &R,
 ) -> Result<bool> {
-    Ok(store_new_record(safety, kek, name, bucket, subject, record)
-        .await?
-        .is_some())
+    let stored = store_record(safety, kek, name, bucket, subject, record, None).await?;
+    Ok(stored.is_some())
 }
 
-async fn store_new_record<B: BlobStore, K: Kek, R: Serialize>(
+/// Stores `record` only if `name` still has what the caller saw there: the
+/// blob with the tag `seen`, or none. `None`: it has something else.
+async fn store_record<B: BlobStore, K: Kek, R: Serialize>(
     safety: &B,
     kek: &K,
     name: &str,
     bucket: &BucketId,
     subject: &str,
     record: &R,
+    seen: Option<&str>,
 ) -> Result<Option<[u8; 32]>> {
     let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
     let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
@@ -1017,7 +1019,11 @@ async fn store_new_record<B: BlobStore, K: Kek, R: Serialize>(
         extent: &ExtentId::new(subject),
         cipher_sha256: &sha,
     };
-    Ok(safety.put_new(name, sealed, &meta).await?.then_some(sha))
+    let stored = match seen {
+        None => safety.put_new(name, sealed, &meta).await?,
+        Some(tag) => safety.put_over(name, sealed, &meta, tag).await?,
+    };
+    Ok(stored.then_some(sha))
 }
 
 /// `None` = no record at `name`. A record that does not open or parse is
@@ -1185,13 +1191,14 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
             index,
             extents: std::mem::take(&mut self.open),
         };
-        let sha = store_new_record(
+        let sha = store_record(
             self.safety,
             self.kek,
             &key,
             &self.bucket.id,
             &self.set,
             &segment,
+            None,
         )
         .await?
         .ok_or_else(|| BridgeError::Blob("recovery segment name already exists".into()))?;
@@ -1227,13 +1234,14 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
             .await?;
         let quota_fence = catalog.capture_quota_replay_fence().await?;
         let key = self.layout.generation_key(&generation.id);
-        store_new_record(
+        store_record(
             self.safety,
             self.kek,
             &key,
             &self.bucket.id,
             generation.id.as_str(),
             &head,
+            None,
         )
         .await?
         .ok_or_else(|| BridgeError::Blob("recovery head name already exists".into()))?;
@@ -1392,18 +1400,15 @@ pub async fn read_key_revocation<B: BlobStore, K: Kek>(
     read(safety, kek, &revocation_key(akid)).await
 }
 
-/// Writes the article plan record (`m/art/<extent_id>` in the flat
-/// layout) from the plan the catalogue holds. An
-/// extent's plan never changes, so a second write stores the same plan
-/// again; it also replaces a record that no longer opens. The caller
-/// posts only after this returned `Ok`.
+/// [`write_stored_plan`] for a plan that is not packed.
 pub async fn write_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     layout: &Layout,
     extent: &ExtentRow,
     plan: &[ArticleRow],
-) -> Result<()> {
+    seen: Option<&str>,
+) -> Result<bool> {
     write_stored_plan(
         safety,
         kek,
@@ -1414,28 +1419,28 @@ pub async fn write_article_plan<B: BlobStore, K: Kek>(
             packed: None,
             parity: None,
         },
+        seen,
     )
     .await
 }
 
+/// Writes the article plan record (`m/art/<extent_id>` in the flat layout)
+/// over the one with the tag `seen` ([`BlobStore::tag`]), or where none is.
+/// `false`: something else is there by now, and it stays. There is no write
+/// without this condition: a late one would undo that of a later plan.
 pub async fn write_stored_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     layout: &Layout,
     extent: &ExtentRow,
     plan: &StoredPlan,
-) -> Result<()> {
+    seen: Option<&str>,
+) -> Result<bool> {
     let name = layout.article_key(&extent.id);
     let record = ArticleManifest::of(extent, plan);
-    write(
-        safety,
-        kek,
-        &name,
-        &extent.bucket_id,
-        extent.id.as_str(),
-        &record,
-    )
-    .await
+    let (bucket, subject) = (&extent.bucket_id, extent.id.as_str());
+    let stored = store_record(safety, kek, &name, bucket, subject, &record, seen).await?;
+    Ok(stored.is_some())
 }
 
 fn names(name: &str, kind: RecordKind, id: &str) -> bool {
@@ -1521,15 +1526,17 @@ pub struct PlanRead {
     pub unreadable: Vec<String>,
 }
 
+/// The flat plan record, or the tenant one where that is missing or does
+/// not open. They differ when a call that stores a plan again ended between
+/// the two. It stores the flat one first, so that one is right. Revisions
+/// do not tell: an undo puts back the plan with the lower one.
 pub async fn read_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     extent: &ExtentId,
-    first: &Layout,
 ) -> Result<PlanRead> {
     let mut found = PlanRead::default();
-    let others = Layout::all().into_iter().filter(|l| l != first);
-    for layout in std::iter::once(first.clone()).chain(others) {
+    for layout in Layout::all() {
         let name = layout.article_key(extent);
         match read::<B, K, ArticleManifest>(safety, kek, &name).await {
             Ok(Some(a)) if a.extent_id == extent.as_str() => {

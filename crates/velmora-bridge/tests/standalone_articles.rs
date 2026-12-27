@@ -420,7 +420,7 @@ async fn the_plan_record_carries_the_parity_addendum() {
 #[ignore = "writes the inventory plan fixture"]
 async fn inventory_plan_fixture() {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use velmora_bridge::recovery::{read_article_plan, Layout};
+    use velmora_bridge::recovery::read_article_plan;
 
     let path = std::env::var("VELMORA_PLAN_FIXTURE").expect("set VELMORA_PLAN_FIXTURE");
     let mut plans = Vec::new();
@@ -431,14 +431,9 @@ async fn inventory_plan_fixture() {
         let rows = rig.post(&s).await;
         let extent = rig.bridge.catalog.extent(&s.extent);
         let stored = rig.bridge.catalog.stored_plan(&s.extent).await.unwrap();
-        let read = read_article_plan(
-            &rig.bridge.safety,
-            &rig.bridge.kek,
-            &s.extent,
-            &Layout::flat(),
-        )
-        .await
-        .unwrap();
+        let read = read_article_plan(&rig.bridge.safety, &rig.bridge.kek, &s.extent)
+            .await
+            .unwrap();
         let (Some(record), Some(name)) = (read.record, read.name) else {
             panic!("the bridge stored no plan record");
         };

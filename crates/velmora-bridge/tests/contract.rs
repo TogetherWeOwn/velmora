@@ -240,7 +240,7 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.max_extent_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.inflight_budget_bytes, 48 * 1024 * 1024);
     assert_eq!(cfg.job_budget_bytes, 90 * 1024 * 1024);
-    assert_eq!(cfg.safety_min_age_secs, 0);
+    assert_eq!(cfg.safety_min_age_secs, 2_592_000);
     assert_eq!(cfg.verify_delay_secs, 120);
     assert!(!cfg.release_at_verify);
     assert_eq!(
@@ -256,6 +256,13 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.gc_mode, GcMode::Off);
     assert_eq!(cfg.hot_cap_bytes, 100 * 1024 * 1024 * 1024);
     assert_eq!(cfg.hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
+    assert_ne!(
+        cfg.hot_ctl.mode,
+        velmora_bridge::config::HotCtlMode::Adaptive,
+        "production proposes sizes and applies none"
+    );
+    assert_eq!(cfg.hot_ctl.min_bytes, 10 << 30);
+    assert_eq!(cfg.hot_ctl.max_bytes, Some(100 << 30));
     let expected_maintenance = match prod["MAINTENANCE"].as_str() {
         "off" => Maintenance::Off,
         "restore" => Maintenance::Restore,
@@ -590,6 +597,19 @@ fn missing_secret_fails_closed() {
         vars.remove(name);
         if name == "HOT_CAP_BYTES" {
             assert_eq!(load(&vars).unwrap().hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
+            continue;
+        }
+        if let "HOT_CAP_MODE" | "HOT_CAP_MIN_BYTES" | "HOT_CAP_MAX_BYTES" = name.as_str() {
+            let default = velmora_bridge::config::HotCtlConfig::default();
+            for _ in 0..2 {
+                let ctl = load(&vars).unwrap().hot_ctl;
+                match name.as_str() {
+                    "HOT_CAP_MODE" => assert_eq!(ctl.mode, default.mode),
+                    "HOT_CAP_MIN_BYTES" => assert_eq!(ctl.min_bytes, default.min_bytes),
+                    _ => assert_eq!(ctl.max_bytes, default.max_bytes),
+                }
+                vars.insert(name.clone(), "  ".into());
+            }
             continue;
         }
         if name == "POST_SOCKETS" {
@@ -1790,6 +1810,7 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         etag: "\"e\"".into(),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     };
     let lease = Lease {
         extent: extent.id.clone(),
@@ -2013,7 +2034,7 @@ async fn contract_compiles_against_fakes() {
             body: Body::Empty,
         })
         .await;
-    assert!((200..600).contains(&resp.status));
+    assert!((200..=599).contains(&resp.status));
 }
 
 #[test]
@@ -3361,4 +3382,16 @@ fn scrub_settings_are_bounded() {
         with(&prod, &[("SCRUB_SOCKETS", "9")]).map(|_| ()),
         invalid("SCRUB_SOCKETS")
     );
+    let replan = |vars| with(&prod, vars).map(|c| (c.scrub.replan, c.scrub.replan_recovery));
+    assert_eq!(replan(&[]), Ok((false, 0)), "off as shipped");
+    assert_eq!(replan(&[("SCRUB_REPLAN", "on")]), Ok((true, 0)));
+    assert_eq!(replan(&[("SCRUB_REPLAN_RECOVERY", "8")]), Ok((false, 8)));
+    for (name, bad) in [
+        ("SCRUB_REPLAN", "1"),
+        ("SCRUB_REPLAN", "ON"),
+        ("SCRUB_REPLAN_RECOVERY", "9"),
+        ("SCRUB_REPLAN_RECOVERY", "on"),
+    ] {
+        assert_eq!(with(&prod, &[(name, bad)]).map(|_| ()), invalid(name));
+    }
 }

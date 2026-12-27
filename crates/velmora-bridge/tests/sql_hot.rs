@@ -1,7 +1,9 @@
 use velmora_bridge::hotctl::{Counters, FIRST, HIT_KEY, MISS_KEYS, OLDER, REUSE_HOURS};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{Catalog, ExtentId, HotShape, HotStats, SqlValue, UnixMs, MAX_SQL_PARAMS};
+use velmora_bridge::{
+    BridgeError, Catalog, ExtentId, HotShape, HotStats, SqlValue, UnixMs, MAX_SQL_PARAMS,
+};
 
 const CAP: &str = "hot_cap_target";
 const AT: &str = "hot_ctl_at";
@@ -148,6 +150,40 @@ async fn a_flush_adds_each_miss_to_the_bucket_of_its_reuse_age() {
         c.hot_ctl_load(&MISS_KEYS).await.unwrap(),
         [Some(2 * BYTES); MISS_KEYS.len()]
     );
+
+    const MAX_SAFE_INT: i64 = (1 << 53) - 1;
+    for (bytes, persisted) in [
+        (MAX_SAFE_INT as u64, Some(MAX_SAFE_INT)),
+        (MAX_SAFE_INT as u64 + 1, None),
+    ] {
+        let c = setup().await;
+        let mut misses = Counters::NONE;
+        misses.add_miss(7, now, Some(now));
+        misses.add_miss(bytes, now, None);
+        let result = c.hot_counters_add(&misses).await;
+        match persisted {
+            Some(_) => result.unwrap(),
+            None => assert!(matches!(result, Err(BridgeError::Sql(_))), "{result:?}"),
+        }
+        let mut expected = [None; MISS_KEYS.len()];
+        expected[0] = persisted.map(|_| 7);
+        expected[FIRST] = persisted;
+        assert_eq!(
+            c.hot_ctl_load(&MISS_KEYS).await.unwrap(),
+            expected,
+            "mixed flush with {bytes} first-read bytes"
+        );
+
+        let mut next = Counters::NONE;
+        next.add_miss(11, now, Some(now));
+        c.hot_counters_add(&next).await.unwrap();
+        expected[0] = Some(if persisted.is_some() { 18 } else { 11 });
+        assert_eq!(
+            c.hot_ctl_load(&MISS_KEYS).await.unwrap(),
+            expected,
+            "flush after {bytes} first-read bytes"
+        );
+    }
 }
 
 #[tokio::test]

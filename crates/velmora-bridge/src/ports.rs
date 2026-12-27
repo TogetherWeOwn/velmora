@@ -10,6 +10,7 @@ use crate::config::BridgeConfig;
 use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
+use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
 use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
 use crate::types::R2Copies;
 pub use crate::types::Result;
@@ -302,6 +303,22 @@ pub trait BlobStore {
     async fn put_new(&self, _key: &str, _bytes: Vec<u8>, _meta: &BlobMeta<'_>) -> Result<bool> {
         Err(BridgeError::NotImplemented("create-only put"))
     }
+    /// The store's name for the blob it has under `key` now, another one
+    /// after every put of other bytes; `None`: no blob is there.
+    async fn tag(&self, _key: &str) -> Result<Option<String>> {
+        Err(BridgeError::NotImplemented("blob tag"))
+    }
+    /// [`BlobStore::put_new`], but over the blob that has the tag `seen`:
+    /// `false` = another one is there by now, or none, and it stays.
+    async fn put_over(
+        &self,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _meta: &BlobMeta<'_>,
+        _seen: &str,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("compare-and-swap put"))
+    }
     /// Stores the `len` bytes that `body` gives, piece by piece, without
     /// holding them all. The contract every adapter keeps:
     ///
@@ -330,6 +347,13 @@ pub trait BlobStore {
         put_stream_whole(self, key, len, body, meta).await
     }
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>>;
+    /// The bytes of `span`, which is not empty, piece by piece and without
+    /// holding them all. A body that fails, or has another length than
+    /// `span`, gives an error before it ends. This default refuses: a
+    /// caller that streams has not charged for the whole span.
+    async fn get_stream(&self, _key: &str, _span: ByteSpan) -> Result<Option<ByteStream>> {
+        Err(BridgeError::NotImplemented("streamed get"))
+    }
     /// Speculative whole-object read. Call `reserve` with the size of
     /// the same response before buffering its body and validate that size.
     /// An adapter without that guarantee, or a refused reservation,
@@ -597,7 +621,7 @@ impl Lease {
     /// between any two renewals; every write of the job is fenced by
     /// the token whatever its renewals say.
     pub fn fresh_at(&self, now: UnixMs) -> bool {
-        (0..crate::post::KEEP_EVERY_MS).contains(&(now.0 - self.claimed_at.0))
+        now.own_wait_under(self.claimed_at, crate::post::KEEP_EVERY_MS)
     }
 }
 
@@ -722,6 +746,9 @@ pub struct Authority {
     pub key: Option<AccessKeyRow>,
     pub bucket: Option<Bucket>,
     pub perm: Option<Perm>,
+    /// [`Catalog::restore_pending`]: the key may be one that was revoked
+    /// after this copy of the catalogue was taken.
+    pub replaying: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1144,7 +1171,8 @@ pub trait Catalog {
     /// What [`Self::access_key`], [`Self::bucket_by_name`] and
     /// [`Self::grant`] answer for one request: the active key; only with
     /// it, the bucket named `bucket` (none for an empty name); only with
-    /// both, the key's permission on it.
+    /// both, the key's permission on it. [`Self::restore_pending`] is read
+    /// whatever the rest says.
     ///
     /// By default these are read in turn. A catalogue may read them with
     /// one statement.
@@ -1158,19 +1186,14 @@ pub trait Catalog {
             Some(b) => self.grant(akid, &b.id).await?,
             None => None,
         };
-        Ok(Authority { key, bucket, perm })
+        Ok(Authority {
+            key,
+            bucket,
+            perm,
+            replaying: self.restore_pending().await?,
+        })
     }
-    /// [`Self::authority`] for a request that writes, with
-    /// [`Self::restore_pending`]. The flag is read whatever the authority
-    /// says; the caller uses it only once the request is judged.
-    ///
-    /// By default these are read in turn. A catalogue may read them with
-    /// one statement.
-    async fn write_authority(&self, akid: &str, bucket: &str) -> Result<(Authority, bool)> {
-        let authority = self.authority(akid, bucket).await?;
-        Ok((authority, self.restore_pending().await?))
-    }
-    /// [`Self::write_authority`] for an UploadPart of `id`, with its
+    /// [`Self::authority`] for an UploadPart of `id`, with its
     /// [`Self::upload_status`]. The status, or the failure to read it, is
     /// used only once the request is judged. It is not read for a key that
     /// may carry limits the caller has yet to check, nor by default.
@@ -1180,9 +1203,8 @@ pub trait Catalog {
         bucket: &str,
         _key: &str,
         _id: &UploadId,
-    ) -> Result<(Authority, bool, StatusRead)> {
-        let (authority, replaying) = self.write_authority(akid, bucket).await?;
-        Ok((authority, replaying, None))
+    ) -> Result<(Authority, StatusRead)> {
+        Ok((self.authority(akid, bucket).await?, None))
     }
     /// [`Self::authority`] for a GET or HEAD of `q.key` in the bucket
     /// named `bucket`, with the key's live generation and the extents
@@ -1277,6 +1299,7 @@ pub trait Catalog {
     /// catalogue holds it already, or it was withdrawn.
     async fn replay_owner_change(
         &self,
+        run: UnixMs,
         change: &crate::reassign::OwnerChangeRecorded,
     ) -> Result<bool>;
 
@@ -1869,7 +1892,10 @@ pub trait Catalog {
     /// whose extent the catalogue does not say is deleted stays open.
     async fn gc_orphan_done(&self, id: i64, now: UnixMs) -> Result<()>;
 
-    // recovery replay (DESIGN §A.8); every call is idempotent
+    // recovery replay (DESIGN §A.8); every call is idempotent. A write
+    // names its replay by the mark `run` that `restore_begin` gave. The
+    // batch that writes checks that this replay is still under way, or it
+    // is `BridgeError::ReplayOver` and nothing is written.
     async fn replay_probe(&self, g: &GenerationRow) -> Result<ReplayProbe>;
     /// Makes the bucket, the extents (new ones staged, without a
     /// generation) and their article plans exist, and records a pinned
@@ -1881,6 +1907,7 @@ pub trait Catalog {
     /// give, so that their plan stays unreadable.
     async fn replay_extents(
         &self,
+        run: UnixMs,
         bucket: &Bucket,
         extents: &[ReplayExtent],
         now: UnixMs,
@@ -1956,6 +1983,25 @@ pub trait Catalog {
         now: UnixMs,
         catalogue: &str,
     ) -> Result<bool>;
+    /// The mark of the write fence ([`crate::stamp`]), if one stands and
+    /// no replay was started since it was raised.
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        Ok(None)
+    }
+    /// Raises the write fence, under the lock that every other write
+    /// takes: each of them has committed before, or finds the fence.
+    /// Answers with its mark, which no fence before it had. `Lost` = a
+    /// fence stands, a rollback is recorded or a replay has not ended.
+    async fn raise_write_fence(&self, _now: UnixMs, _catalogue: &str) -> Result<Guard<UnixMs>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
+    /// Lifts the fence with this mark. `Applied` = this call took it
+    /// down, so it stood from its raise until now. `Lost` = it does not
+    /// stand, and nothing changed. A fence that was lifted before is
+    /// `Lost` too, whoever did it: a write can have committed since.
+    async fn lift_write_fence(&self, _mark: UnixMs) -> Result<Guard<()>> {
+        Err(BridgeError::NotImplemented("write fence"))
+    }
     /// The replay with the mark `run`: its restore point and how far it
     /// has come. `None` = `run` is not the replay that was started last.
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>>;
@@ -1967,11 +2013,21 @@ pub trait Catalog {
     /// before `id`. `true` = a generation was retired.
     async fn replay_tombstone(
         &self,
+        run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
         now: UnixMs,
     ) -> Result<bool>;
+    /// [`Self::raise_floor`] for a record that a replay found damaged and
+    /// did not publish.
+    async fn replay_floor(
+        &self,
+        run: UnixMs,
+        bucket: &BucketId,
+        key: &str,
+        id: &GenerationId,
+    ) -> Result<()>;
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
@@ -1980,6 +2036,7 @@ pub trait Catalog {
     /// published on a key that has an older generation.
     async fn replay_publish(
         &self,
+        run: UnixMs,
         g: &GenerationRow,
         placements: &[ExtentPlacement],
         now: UnixMs,
@@ -2091,6 +2148,31 @@ pub trait Catalog {
     ) -> Result<Vec<ScrubCandidate>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
+    /// The extents with a check on `backbone` that is due at `now` and has a
+    /// loss on record, the one due longest first: at most `limit`, read from
+    /// indexes of only such checks. Each candidate has all the checks of the
+    /// extent due on the `counted` backbones.
+    async fn scrub_losses_due(
+        &self,
+        _backbone: &str,
+        _counted: &[String],
+        _now: UnixMs,
+        _limit: u32,
+    ) -> Result<Vec<ScrubCandidate>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Moves those of `checks` that have a loss to `next`, each only while
+    /// its deadline and that loss are still the ones on record. `false`: the
+    /// run of `token` no longer holds the lease.
+    async fn scrub_requeue(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _checks: &[crate::types::ScrubCheck],
+        _next: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
     /// The weekly age sample's next page on `backbone`: up to `limit`
     /// enrolled copies after `after` (`(newest post, id)`), oldest first,
     /// with that time. Each candidate has its copy's full
@@ -2136,6 +2218,20 @@ pub trait Catalog {
         _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
         _verified: Option<(UnixMs, u32)>,
     ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// [`Self::scrub_advance`] for checks that all passed. The same batch
+    /// records the extent `ok` at the given time, unless one of the given
+    /// backbones still has a loss of it on record. `Applied(false)`: the
+    /// checks moved and no result was recorded.
+    async fn scrub_advance_ok(
+        &self,
+        _token: u64,
+        _extent: &ExtentId,
+        _updates: &[(crate::types::ScrubCheck, UnixMs, Option<UnixMs>)],
+        _verified: Option<(UnixMs, u32)>,
+        _counted: (&[String], UnixMs),
+    ) -> Result<Guard<bool>> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     async fn scrub_has_loss(
@@ -2199,6 +2295,53 @@ pub trait Catalog {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     async fn scrub_drop_put_intent(&self, _key: &str) -> Result<()> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// What the catalogue says of an extent that may get a replacement
+    /// plan ([`crate::replan`]); `None`: no such extent or outbox row.
+    async fn replan_facts(&self, _extent: &ExtentId) -> Result<Option<ReplanFacts>> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Replaces the record of the replacement of plan `rev` under the
+    /// lease. `false`: the lease is gone, or the record is not `texts.0`.
+    async fn replan_save(
+        &self,
+        _l: &Lease,
+        _rev: u32,
+        _texts: (&str, &str),
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// How many of the `counting` backbones have, as their last check of
+    /// `plan`, a read of every article of it that matched.
+    async fn replan_passes(
+        &self,
+        _extent: &ExtentId,
+        _plan: &PlanForm,
+        _counting: &[String],
+    ) -> Result<u32> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// Makes the replacement the extent's plan and the row's stage `post`.
+    /// One batch, or nothing: the lease is unexpired, the safety copy held,
+    /// plan, digest and record are the ones given and, with a `proof`, a live
+    /// generation references the extent in a scrub repair and it was passed.
+    async fn replan_cut_over(
+        &self,
+        _l: &Lease,
+        _cut: &ReplanCut<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::Invalid("this catalogue has no scrub"))
+    }
+    /// An operator's change to a row that no job holds. The same guards.
+    async fn replan_move(
+        &self,
+        _extent: &ExtentId,
+        _row: &ReplanMove<'_>,
+        _now: UnixMs,
+    ) -> Result<bool> {
         Err(BridgeError::Invalid("this catalogue has no scrub"))
     }
     /// Whether the re-pin made at `at` is the one on the extent's row: the

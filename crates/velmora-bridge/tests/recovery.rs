@@ -145,7 +145,10 @@ async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         add(&mut total, step);
     }
@@ -642,8 +645,10 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     wipe(&rig);
     *store.fail_gets.borrow_mut() = Some((record, 2));
     let failed = rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default())
+        .in_replay(
+            rig.bridge
+                .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default()),
+        )
         .await;
     assert!(matches!(failed, Err(BridgeError::Blob(_))), "{failed:?}");
 }
@@ -684,15 +689,13 @@ async fn a_failed_presence_head_fails_the_step_only_when_it_is_needed() {
     let name = Layout::flat().generation_key(&generation.id);
     *rig.bridge.safety.fail_head.borrow_mut() = Some(name);
     let report = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap();
     assert_eq!((report.manifests, report.published), (1, 0), "{report:?}");
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)), "{error:?}");
@@ -711,8 +714,7 @@ async fn a_failed_pinned_head_does_not_wait_for_a_plan_read() {
     *rig.bridge.safety.fail_head.borrow_mut() = Some(extent.safety_key());
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)));
@@ -839,7 +841,7 @@ async fn removal_during_the_prior_record(case: Removed) {
             tokio::task::yield_now().await;
         };
         let (step, ()) = futures_util::future::join(
-            rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))),
+            rig.in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0)))),
             remove,
         )
         .await;
@@ -2650,7 +2652,13 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
         .await
         .unwrap()
         .unwrap();
-    replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    let mut next = Some(ReplayCursor {
+        run_ms: run.0,
+        ..ReplayCursor::start(UnixMs(0))
+    });
+    while let Some(at) = next {
+        next = rig.bridge.replay_step(at).await.unwrap().next;
+    }
     assert!(catalog
         .restore_finish(run, rig.now(), 0, stamp_seen(&rig).await, "main")
         .await
@@ -2881,7 +2889,7 @@ async fn a_failed_held_listing_falls_back_to_point_heads() {
     let mut cursor = ReplayCursor::start(UnixMs(0));
     cursor.phase = ReplayPhase::Held;
     cursor.after.clear();
-    let report = rig.bridge.replay_step(cursor).await.unwrap();
+    let report = rig.in_replay(rig.bridge.replay_step(cursor)).await.unwrap();
     assert_eq!(report.held_checked, 2);
     assert_eq!(report.held_missing, [missing.as_str()]);
 }
@@ -3708,15 +3716,17 @@ async fn plan_record(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &Layout::flat(),
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 
@@ -3752,7 +3762,7 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
         .safety
         .inner
         .lose(&layout.article_key(&extent.id));
-    velmora_bridge::recovery::write_stored_plan(
+    let written = velmora_bridge::recovery::write_stored_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &layout,
@@ -3762,9 +3772,11 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
             packed: Some(packed.clone()),
             parity: Some(parity.clone()),
         },
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     wipe(&rig);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!((report.published, report.article_plans), (1, 1));
@@ -3964,15 +3976,17 @@ async fn plan_record_in(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         layout,
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 
@@ -3994,7 +4008,10 @@ async fn answers_of_a_replay(
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         if let Some(next) = &cursor {
             let text = serde_json::to_string(next).unwrap();
@@ -4170,7 +4187,9 @@ async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
         wipe(&rig);
         let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
         assert_eq!(report.article_plans, 1, "{report:?}");
-        assert_eq!(report.unreadable, [broken]);
+        // The flat record is read first, and the other one only after it.
+        let read = plan != Layout::flat();
+        assert_eq!(report.unreadable == [broken], read, "{report:?}");
     }
 }
 

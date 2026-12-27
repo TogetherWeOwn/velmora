@@ -605,6 +605,32 @@ async fn read_conditions() {
     .expect_error(412, "PreconditionFailed");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn read_conditions_take_an_etag_without_its_quotes() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
+    let bare = md5_etag(b"payload").trim_matches('"').to_owned();
+    let other = "00000000000000000000000000000000";
+
+    let resp = get(&rig, &signer, "k", &[("if-match", &bare)]).await;
+    resp.expect(200);
+    assert_eq!(resp.body, b"payload");
+    let ranged = [("if-match", bare.as_str()), ("range", "bytes=0-2")];
+    let resp = get(&rig, &signer, "k", &ranged).await;
+    resp.expect(206);
+    assert_eq!(resp.body, b"pay");
+    get(&rig, &signer, "k", &[("if-match", other)])
+        .await
+        .expect_error(412, "PreconditionFailed");
+    get(&rig, &signer, "k", &[("if-none-match", &bare)])
+        .await
+        .expect(304);
+    get(&rig, &signer, "k", &[("if-none-match", other)])
+        .await
+        .expect(200);
+}
+
 fn cache_controls(resp: &Resp) -> Vec<&str> {
     resp.headers
         .iter()
@@ -3169,7 +3195,7 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
     resp.expect_error(503, "SlowDown");
     let once = CHARGE_WAIT_MS / CHARGE_POLL_MS;
     assert!(
-        (once..once + 10).contains(&looks.get()),
+        (once..=once + 9).contains(&looks.get()),
         "it looked {} times",
         looks.get()
     );
@@ -3272,6 +3298,90 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         assert_eq!(budget.in_use(), other.bytes());
     };
     local.run_until(test).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_last_look_of_a_cold_read_for_room_keeps_its_place_in_line() {
+    for (came_first, status) in [(false, 200), (true, 503)] {
+        let local = tokio::task::LocalSet::new();
+        let test = async {
+            let weak: Rc<RefCell<Weak<TestBridge<TcpConnector>>>> =
+                Rc::new(RefCell::new(Weak::new()));
+            let held: Rc<RefCell<Vec<Permit>>> = Rc::default();
+            let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
+            let backoffs = Rc::new(Cell::new(0u32));
+            let looks = Rc::new(tokio::sync::Notify::new());
+            let real = real_sleeper();
+            let sleeper: Sleeper = {
+                let (weak, held, taken) = (Rc::clone(&weak), Rc::clone(&held), Rc::clone(&taken));
+                let (backoffs, looks) = (Rc::clone(&backoffs), Rc::clone(&looks));
+                Rc::new(move |ms| {
+                    if is_watch(ms) {
+                        return real(ms);
+                    }
+                    if ms == CHARGE_POLL_MS {
+                        // No look but the one at the end of the backoff.
+                        let looks = Rc::clone(&looks);
+                        return Box::pin(async move { looks.notified().await });
+                    }
+                    backoffs.set(backoffs.get() + 1);
+                    let backoff = backoffs.get();
+                    let bridge = weak.borrow().upgrade().expect("rig is alive");
+                    let (held, taken) = (Rc::clone(&held), Rc::clone(&taken));
+                    Box::pin(async move {
+                        let budget = &bridge.budget;
+                        if backoff == 1 {
+                            let all = budget.capacity() - budget.in_use();
+                            *taken.borrow_mut() = budget.try_charge(all);
+                            let permits = core::mem::take(&mut *held.borrow_mut());
+                            for permit in &permits {
+                                bridge.catalog.release_permit(permit).await.unwrap();
+                            }
+                        } else {
+                            eventually("the read waits for room", || budget.waiting() > 0).await;
+                        }
+                        if came_first == (backoff == 1) {
+                            let (waiting, bridge) = (budget.waiting(), Rc::clone(&bridge));
+                            tokio::task::spawn_local(async move {
+                                drop(bridge.budget.charge_in_turn(100_000).await);
+                            });
+                            eventually("another waits", || budget.waiting() > waiting).await;
+                        }
+                        if backoff == 2 {
+                            assert_eq!(budget.waiting(), 2);
+                            taken.borrow_mut().take();
+                        }
+                    })
+                })
+            };
+            let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
+            let body = pattern(158, 200_000);
+            let extent = cold.put_and_post("cold.bin", &body).await;
+            evict(rig, &extent).await;
+            *held.borrow_mut() = hold_all_slots(rig).await;
+            let budget = &rig.bridge.budget;
+            let sockets = rig.bridge.cfg.cold_sockets;
+            let need = velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, sockets);
+            let other = budget
+                .try_charge(budget.capacity() - need - 50_000)
+                .unwrap();
+
+            let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+            assert_eq!(resp.status, status, "came first: {came_first}");
+            assert_eq!(backoffs.get(), 2);
+            if status == 200 {
+                assert!(resp.body == body);
+            } else {
+                resp.expect_error(503, "SlowDown");
+            }
+            looks.notify_waiters();
+            eventually("the other is served", || budget.waiting() == 0).await;
+            assert_eq!(budget.in_use(), other.bytes());
+        };
+        local.run_until(test).await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

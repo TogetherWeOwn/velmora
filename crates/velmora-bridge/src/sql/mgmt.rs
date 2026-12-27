@@ -14,6 +14,13 @@ pub(crate) struct OwnedBucket {
     pub(crate) objects: u64,
 }
 
+/// An owned bucket without its totals, for work that must not wait for a
+/// measurement.
+pub(crate) struct BucketIdentity {
+    pub(crate) id: BucketId,
+    pub(crate) name: String,
+}
+
 fn bucket(row: Row) -> Result<OwnedBucket> {
     let mut c = Cols::new(row);
     Ok(OwnedBucket {
@@ -25,13 +32,46 @@ fn bucket(row: Row) -> Result<OwnedBucket> {
     })
 }
 
+/// One answer from the usage counters, with their coverage as an extra last
+/// column, and the same answer counted from the tables.
+struct Stored {
+    counters: &'static str,
+    tables: &'static str,
+}
+
 impl<S: Sql> SqlCatalog<S> {
+    /// The counters miss rows until the first recount ends and are stale
+    /// after `/usage/off`, so without coverage the tables answer instead.
+    async fn stored(&self, statement: &Stored, params: &[SqlValue]) -> Result<Vec<Row>> {
+        let rows = self.sql.query(statement.counters, params).await?;
+        match rows.first().and_then(|row| row.last()) {
+            None | Some(SqlValue::Int(1)) => Ok(rows),
+            Some(_) => self.sql.query(statement.tables, params).await,
+        }
+    }
+
+    pub(crate) async fn mgmt_bucket_identity(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<BucketIdentity>> {
+        let rows = self.sql.query(IDENTITY, &[text(owner), text(id)]).await?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let mut c = Cols::new(row);
+        Ok(Some(BucketIdentity {
+            id: BucketId::new(c.text()?),
+            name: c.text()?,
+        }))
+    }
+
     pub(crate) async fn mgmt_bucket_by_id(
         &self,
         owner: &str,
         id: &str,
     ) -> Result<Option<OwnedBucket>> {
-        self.mgmt_bucket_point(BY_ID, owner, id).await
+        self.mgmt_bucket_point(&BY_ID, owner, id).await
     }
 
     pub(crate) async fn mgmt_bucket_by_name(
@@ -39,19 +79,16 @@ impl<S: Sql> SqlCatalog<S> {
         owner: &str,
         name: &str,
     ) -> Result<Option<OwnedBucket>> {
-        self.mgmt_bucket_point(BY_NAME, owner, name).await
+        self.mgmt_bucket_point(&BY_NAME, owner, name).await
     }
 
     async fn mgmt_bucket_point(
         &self,
-        statement: &str,
+        statement: &Stored,
         owner: &str,
         value: &str,
     ) -> Result<Option<OwnedBucket>> {
-        let rows = self
-            .sql
-            .query(statement, &[text(owner), text(value)])
-            .await?;
+        let rows = self.stored(statement, &[text(owner), text(value)]).await?;
         rows.into_iter().next().map(bucket).transpose()
     }
 
@@ -64,9 +101,8 @@ impl<S: Sql> SqlCatalog<S> {
         limit: u32,
     ) -> Result<Vec<OwnedBucket>> {
         let rows = self
-            .sql
-            .query(
-                PAGE,
+            .stored(
+                &PAGE,
                 &[text(owner), text(after), SqlValue::Int(i64::from(limit))],
             )
             .await?;
@@ -74,7 +110,7 @@ impl<S: Sql> SqlCatalog<S> {
     }
 
     pub(crate) async fn mgmt_usage_total(&self, owner: &str) -> Result<(u64, u64)> {
-        let rows = self.sql.query(USAGE_TOTAL, &[text(owner)]).await?;
+        let rows = self.stored(&USAGE_TOTAL, &[text(owner)]).await?;
         let mut cols = Cols::new(
             rows.into_iter()
                 .next()
@@ -95,7 +131,7 @@ impl<S: Sql> SqlCatalog<S> {
     pub(crate) async fn mgmt_delete_bucket(
         &self,
         owner: &str,
-        bucket: &OwnedBucket,
+        bucket: &BucketIdentity,
     ) -> Result<Guard<()>> {
         let result = auth::delete_bucket_guarded(
             self,
@@ -113,44 +149,96 @@ impl<S: Sql> SqlCatalog<S> {
     }
 }
 
-macro_rules! with_usage {
-    ($clause:literal) => {
+macro_rules! covered {
+    () => {
+        ", COALESCE((SELECT all_g FROM usage_global WHERE id = 1), 0) "
+    };
+}
+
+macro_rules! counted {
+    ($from:expr) => {
         concat!(
-            "SELECT b.id, b.name, b.created_at, COALESCE(u.live_bytes, 0), COALESCE(u.live_objects, 0) \
-             FROM buckets b LEFT JOIN usage_buckets u ON u.kind = 1 AND u.bucket_id = b.id ",
-            $clause,
+            "SELECT b.id, b.name, b.created_at, \
+             (SELECT CAST(COALESCE(SUM(g.size), 0) AS BIGINT) FROM generations g \
+               WHERE g.bucket_id = b.id AND g.state = 'live'), \
+             (SELECT COUNT(*) FROM generations g \
+               WHERE g.bucket_id = b.id AND g.state = 'live') FROM ",
+            $from,
         )
     };
 }
 
-const BY_ID: &str = with_usage!("WHERE b.owner = ?1 AND b.id = ?2");
-const BY_NAME: &str = with_usage!("WHERE b.owner = ?1 AND b.name = ?2");
+macro_rules! bucket_where {
+    ($clause:literal) => {
+        Stored {
+            counters: concat!(
+                "SELECT b.id, b.name, b.created_at, COALESCE(u.live_bytes, 0), COALESCE(u.live_objects, 0)",
+                covered!(),
+                "FROM buckets b LEFT JOIN usage_buckets u ON u.kind = 1 AND u.bucket_id = b.id WHERE ",
+                $clause,
+            ),
+            tables: counted!(concat!("buckets b WHERE ", $clause)),
+        }
+    };
+}
+
+macro_rules! page {
+    () => {
+        "(SELECT id, name, created_at FROM buckets WHERE owner = ?1 AND name > ?2 \
+          ORDER BY name LIMIT ?3) b ORDER BY b.name"
+    };
+}
+
+const IDENTITY: &str = "SELECT id, name FROM buckets WHERE owner = ?1 AND id = ?2";
+const BY_ID: Stored = bucket_where!("b.owner = ?1 AND b.id = ?2");
+const BY_NAME: Stored = bucket_where!("b.owner = ?1 AND b.name = ?2");
 // Keep the usage probes correlated to the limited owner page. PostgreSQL
 // can turn a left join into a hash join that scans all tenants' usage before
 // applying the limit, even though both join keys have indexes.
-const PAGE: &str = "SELECT b.id, b.name, b.created_at, \
-    COALESCE((SELECT u.live_bytes FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = b.id), 0), \
-    COALESCE((SELECT u.live_objects FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = b.id), 0) \
-    FROM (SELECT id, name, created_at FROM buckets WHERE owner = ?1 AND name > ?2 \
-          ORDER BY name LIMIT ?3) b ORDER BY b.name";
+const PAGE: Stored = Stored {
+    counters: concat!(
+        "SELECT b.id, b.name, b.created_at, \
+         COALESCE((SELECT u.live_bytes FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = b.id), 0), \
+         COALESCE((SELECT u.live_objects FROM usage_buckets u WHERE u.kind = 1 AND u.bucket_id = b.id), 0)",
+        covered!(),
+        "FROM ",
+        page!(),
+    ),
+    tables: counted!(page!()),
+};
 // Each aggregate feeds from one owner-index range. The scalar subqueries
 // prevent PostgreSQL choosing a full usage-table hash join, and keep the
 // SUMs (both fields and every bucket) in a single database snapshot.
-const USAGE_TOTAL: &str = "SELECT CAST(COALESCE(SUM((SELECT u.live_bytes FROM usage_buckets u \
-     WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT), \
-     CAST(COALESCE(SUM((SELECT u.live_objects FROM usage_buckets u \
-     WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT) \
-     FROM buckets b WHERE b.owner = ?1";
+const USAGE_TOTAL: Stored = Stored {
+    counters: concat!(
+        "SELECT CAST(COALESCE(SUM((SELECT u.live_bytes FROM usage_buckets u \
+         WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT), \
+         CAST(COALESCE(SUM((SELECT u.live_objects FROM usage_buckets u \
+         WHERE u.kind = 1 AND u.bucket_id = b.id)), 0) AS BIGINT)",
+        covered!(),
+        "FROM buckets b WHERE b.owner = ?1"
+    ),
+    tables: "SELECT CAST(COALESCE(SUM((SELECT SUM(g.size) FROM generations g \
+         WHERE g.bucket_id = b.id AND g.state = 'live')), 0) AS BIGINT), \
+         CAST(COALESCE(SUM((SELECT COUNT(*) FROM generations g \
+         WHERE g.bucket_id = b.id AND g.state = 'live')), 0) AS BIGINT) \
+         FROM buckets b WHERE b.owner = ?1",
+};
 const GUARD_OWNER: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE NOT EXISTS \
     (SELECT 1 FROM buckets WHERE owner = ?1 AND id = ?2 AND name = ?3)";
 
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
     super::pg_manifest(&[
-        (BY_ID, "TT"),
-        (BY_NAME, "TT"),
-        (PAGE, "TTI"),
-        (USAGE_TOTAL, "T"),
+        (IDENTITY, "TT"),
+        (BY_ID.counters, "TT"),
+        (BY_ID.tables, "TT"),
+        (BY_NAME.counters, "TT"),
+        (BY_NAME.tables, "TT"),
+        (PAGE.counters, "TTI"),
+        (PAGE.tables, "TTI"),
+        (USAGE_TOTAL.counters, "T"),
+        (USAGE_TOTAL.tables, "T"),
         (GUARD_OWNER, "TTT"),
         (mgmt_objects::OBJECT_PAGE_PG, "TTTTIITTTT"),
     ])
@@ -177,7 +265,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let stale = cat.mgmt_bucket_by_id(OWNER, ID).await.unwrap().unwrap();
+        let stale = cat.mgmt_bucket_identity(OWNER, ID).await.unwrap().unwrap();
         cat.sql
             .fixture_exec(
                 "UPDATE buckets SET owner = ?1 WHERE id = ?2",
@@ -276,29 +364,64 @@ mod tests {
         .unwrap();
         let cases = [
             (
+                "bucket-identity",
+                IDENTITY,
+                vec![text("owner-1"), text("bucket-id-1")],
+                "buckets_pkey",
+                "sqlite_autoindex_buckets_1",
+            ),
+            (
                 "bucket-by-id",
-                BY_ID,
+                BY_ID.counters,
+                vec![text("owner-1"), text("bucket-id-1")],
+                "buckets_pkey",
+                "sqlite_autoindex_buckets_1",
+            ),
+            (
+                "bucket-by-id-counted",
+                BY_ID.tables,
                 vec![text("owner-1"), text("bucket-id-1")],
                 "buckets_pkey",
                 "sqlite_autoindex_buckets_1",
             ),
             (
                 "name-lookup",
-                BY_NAME,
+                BY_NAME.counters,
+                vec![text("owner-1"), text("bucket-name-1")],
+                "buckets_name_key",
+                "sqlite_autoindex_buckets_2",
+            ),
+            (
+                "name-lookup-counted",
+                BY_NAME.tables,
                 vec![text("owner-1"), text("bucket-name-1")],
                 "buckets_name_key",
                 "sqlite_autoindex_buckets_2",
             ),
             (
                 "bucket-and-usage-page",
-                PAGE,
+                PAGE.counters,
+                vec![text("owner-1"), text(""), SqlValue::Int(101)],
+                "buckets_owner_name",
+                "buckets_owner_name",
+            ),
+            (
+                "bucket-and-usage-page-counted",
+                PAGE.tables,
                 vec![text("owner-1"), text(""), SqlValue::Int(101)],
                 "buckets_owner_name",
                 "buckets_owner_name",
             ),
             (
                 "usage-total",
-                USAGE_TOTAL,
+                USAGE_TOTAL.counters,
+                vec![text("owner-1")],
+                "buckets_owner_name",
+                "buckets_owner_name",
+            ),
+            (
+                "usage-total-counted",
+                USAGE_TOTAL.tables,
                 vec![text("owner-1")],
                 "buckets_owner_name",
                 "buckets_owner_name",
@@ -321,9 +444,15 @@ mod tests {
                     "USING PRIMARY KEY (kind=? AND bucket_id=?)",
                 )
             };
+            let generations_range = if TestSql::postgres_selected() {
+                "Index Cond: (bucket_id = b.id)"
+            } else {
+                "SEARCH g USING INDEX generations_"
+            };
             let plan = plan(&db, explain, statement, &bind).await;
             println!("{label}\n{plan}");
-            let owner_name_point = matches!(statement, BY_NAME | GUARD_OWNER)
+            let owner_name_point = [BY_NAME.counters, BY_NAME.tables, GUARD_OWNER]
+                .contains(&statement)
                 && plan.contains("buckets_owner_name")
                 && plan.contains(if TestSql::postgres_selected() {
                     "name ="
@@ -340,7 +469,13 @@ mod tests {
                 plan.contains(index) || unique_name_guard || owner_name_point,
                 "{label} did not use {index}: {plan}"
             );
-            if statement != GUARD_OWNER {
+            if statement.contains("FROM generations") {
+                assert_eq!(
+                    plan.matches(generations_range).count(),
+                    2,
+                    "{label}: {plan}"
+                );
+            } else if statement.contains("usage_buckets") {
                 assert!(plan.contains(usage_index), "{label}: {plan}");
             }
         }

@@ -12,10 +12,11 @@ never changed.
   dr_drill.py drill     --work DIR ...   production backup, read-only replay
   dr_drill.py preflight --release DIR   check local tools and archived modules
   dr_drill.py probe     --work DIR ...   PITR branch login probe
-  dr_drill.py teardown  --work DIR       delete everything a run created
+  dr_drill.py teardown  --work DIR       delete what a run created
 
 Every resource is written to DIR/state.json the moment it exists, so
-`teardown` can always finish an interrupted run. Credentials are read
+`teardown` can finish an interrupted run, or name what it cannot show to
+be the run's. Credentials are read
 from 0600 files and reach psql and wrangler only through their
 environment or 0600 files, never through argv or output.
 """
@@ -51,6 +52,7 @@ PS_API = "api.planetscale.com"
 CF_API = "api.cloudflare.com"
 DRILL_PREFIX = "velmora-drill-"
 BRANCH_PREFIX = "drill-"
+MAX_PAGES = 40
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?")
 BRANCH_ID = re.compile(r"[a-z0-9]{8,32}")
 # Catalogue tables that carry data. A staging source copy is emptied of
@@ -67,6 +69,9 @@ DATA_TABLES = (
 )
 KEPT_TABLES = ("meta", "restore_state", "rollback_stamp", "schema_migrations", "scrub_state",
                "tx_closed", "tx_customer_quota", "tx_guard", "usage_global")
+
+# Taken to mean that nothing was made, if a listing does not show the name.
+REFUSALS = (400, 401, 403, 422)
 
 
 class DrillError(SystemExit):
@@ -145,7 +150,7 @@ class State:
 
     def add(self, kind, **ids):
         """Records a resource; call it before the create call, with the
-        name, so a create whose answer is lost is still torn down."""
+        name, so teardown knows of a create whose answer is lost."""
         entry = {"kind": kind, **ids}
         self.data["resources"].append(entry)
         self.save()
@@ -179,6 +184,53 @@ def https(host, method, path, headers, body=None, timeout=60):
         return resp.status, resp.read(), dict(resp.getheaders())
     finally:
         conn.close()
+
+
+def every_page(name, key, read):
+    """The rows of a listing, page by page. `read(page)` gives the rows and what the API says about them:
+    the page it answered, the total of rows, the total of pages, and whether more follow (None: not said).
+
+    A drill acts on what a listing lacks. So a page that repeats a row, or contradicts the request or an
+    earlier page, is an error and never the end."""
+    seen, total = set(), None
+    for page in range(1, MAX_PAGES + 1):
+        rows, answered, count, pages, more = read(page)
+        if (not isinstance(rows, list)
+                or not all(isinstance(row, dict) and isinstance(row.get(key), str) for row in rows)
+                or any(said is not None and type(said) is not int for said in (answered, count, pages))):
+            raise DrillError(f"{name}, page {page}: a row or a number is unreadable")
+        total = count if total is None else total
+        new = {row[key] for row in rows} - seen
+        seen |= new
+        last = not more if more is not None else not rows or len(seen) == total
+        for wrong, why in (
+            (len(new) != len(rows), "rows are repeated"),
+            (answered not in (None, page), f"the answer is page {answered}"),
+            (count not in (None, total), f"the total went from {total} to {count}"),
+            (total is not None and (len(seen) > total or last and len(seen) < total), f"{len(seen)} of {total} rows"),
+            (pages is not None and (last and page < pages or rows and page > pages), f"the last page is {pages}"),
+        ):
+            if wrong:
+                raise DrillError(f"{name}, page {page}: {why}; cannot tell which rows are missing")
+        yield rows
+        if last:
+            return
+    raise DrillError(f"{name}: more than {MAX_PAGES} pages")
+
+
+def api_https(call, host, method, path, headers, body):
+    """`https` for the management APIs. A failure is named by its type alone:
+    its text can quote a header, and so the token."""
+    try:
+        return https(host, method, path, headers, None if body is None else json.dumps(body).encode())
+    except Exception as error:
+        failure = type(error).__name__
+    raise DrillError(f"{call}: {failure}")
+
+
+def reason(error):
+    """A failure for the log: the drill's own text, or only the type."""
+    return str(error) if isinstance(error, DrillError) else type(error).__name__
 
 
 class PlanetScaleRefused(DrillError):
@@ -220,11 +272,29 @@ class PlanetScale:
         self.protected = set()
 
     def call(self, method, path, body=None, ok=(200, 201, 202, 204)):
+        answer = self.answer(method, path, body, ok)
+        if answer and "next_page" in answer:
+            raise DrillError(f"PlanetScale {path.split('?')[0]}: a listing can have more pages; read it with pages()")
+        return answer
+
+    def pages(self, path, size):
+        """The rows of a listing, one page at a time."""
+        def read(page):
+            answer = self.answer("GET", f"{path}?per_page={size}&page={page}")
+            if not isinstance(answer, dict):
+                raise DrillError(f"PlanetScale {path}, page {page}: the answer is not an object")
+            following = answer.get("next_page", 0)  # null on the last page
+            if following not in (None, page + 1):
+                raise DrillError(f"PlanetScale {path}, page {page}: the next page is not said")
+            return (answer.get("data"), answer.get("current_page"), answer.get("total_count"),
+                    answer.get("total_pages"), following is not None)
+        return every_page(f"PlanetScale {path}", "id", read)
+
+    def answer(self, method, path, body=None, ok=(200, 201, 202, 204)):
         url = f"/v1/organizations/{self.org}/databases/{self.db}/{path}"
-        status, data, _ = https(PS_API, method, url, {
+        status, data, _ = api_https(f"PlanetScale {method} {path.split('?')[0]}", PS_API, method, url, {
             "Authorization": self.auth, "Accept": "application/json",
-            "Content-Type": "application/json"},
-            None if body is None else json.dumps(body).encode())
+            "Content-Type": "application/json"}, body)
         if status == 404 and 404 in ok:
             return None
         if status not in ok:
@@ -245,20 +315,23 @@ class PlanetScale:
         return branch
 
     def latest_backup(self, branch):
+        """The automatic backup of `branch` that completed last. The API states no order for the
+        listing, so every page is read, and a listing not read to its end names no backup."""
         # Automatic backups only (they carry the backup policy that made
         # them): a manual one, taken for a release, say, is not what a real
         # recovery would start from and would shorten the window measured.
-        done = []
-        page = 1
-        for _ in range(40):  # newest first; stop at the first page holding one
-            data = self.call("GET", f"branches/{branch}/backups?per_page=25&page={page}")
-            done = [b for b in data.get("data", []) if usable_backup(b)]
-            if done or not data.get("next_page"):
-                break
-            page = data["next_page"]
+        try:
+            done = [b for backups in self.pages(f"branches/{branch}/backups", 25)
+                    for b in backups if usable_backup(b)]
+        except (DrillError, OSError, http.client.HTTPException, ValueError) as why:
+            raise DrillError(f"the newest automatic backup of {branch} is not known, "
+                             f"as its backups were not all read: {why}") from why
         if not done:
             raise DrillError(f"no successful automatic backup of {branch}")
-        return max(done, key=lambda b: b.get("completed_at") or "")
+        # Compared as times: as text, "00.5Z" sorts before "00Z". On a tie the later start (the
+        # restore point) wins, then the id, so the order of the listing never decides.
+        return max(done, key=lambda b: (*(datetime.datetime.fromisoformat(b[k])
+                                          for k in ("completed_at", "started_at")), b["id"]))
 
     def backup_create(self, branch):
         return self.call("POST", f"branches/{branch}/backups", {})
@@ -335,18 +408,19 @@ class PlanetScale:
             raise DrillError("PlanetScale returned no usable branch host")
         return host
 
+    def roles_named(self, branch, name):
+        return [role for roles in self.pages(f"branches/{branch}/roles", 100)
+                for role in roles if role.get("name") == name]
+
     def role_delete(self, branch, role_name):
         """Drops a drill's API role on a branch by name and reads it back."""
         if not role_name.startswith("drill-host-"):
             raise DrillError(f"refusing to drop role {role_name}")
         if self.branch(branch) is None:
             return  # the role went with its branch
-        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
-        for role in roles:
-            if role.get("name") == role_name:
-                self.call("DELETE", f"branches/{branch}/roles/{role['id']}", ok=(200, 202, 204, 404))
-        roles = self.call("GET", f"branches/{branch}/roles?per_page=100").get("data", [])
-        if any(role.get("name") == role_name for role in roles):
+        for role in self.roles_named(branch, role_name):
+            self.call("DELETE", f"branches/{branch}/roles/{role['id']}", ok=(200, 202, 204, 404))
+        if self.roles_named(branch, role_name):
             raise DrillError(f"role {role_name} still on {branch}")
 
     def branch_wait(self, name, timeout_s=1800):
@@ -378,8 +452,29 @@ class PlanetScale:
         raise DrillError(f"branch {name} still listed after delete")
 
 
-class CloudflareBusy(DrillError):
-    """A server error (5xx) from the Cloudflare API."""
+class CloudflareRefused(DrillError):
+    """The Cloudflare API itself reported a failure. That does not show that it
+    did not carry out the call."""
+
+
+def api_answer(data):
+    """The Cloudflare API's answer as an object. None for a page, a broken
+    body or a repeated field (at any depth), which could be read two ways."""
+    try:
+        answer = json.loads(data, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def refusal(status, data):
+    """Whether an answer is the API's own report of a failure. After any other
+    the call may have been carried out."""
+    answer = api_answer(data) or {}
+    errors = answer.get("errors")
+    return (status in REFUSALS and answer.get("success") is False and answer.get("result") is None
+            and isinstance(errors, list) and bool(errors)
+            and all(isinstance(e, dict) and type(e.get("code")) is int for e in errors))
 
 
 class Cloudflare:
@@ -389,72 +484,140 @@ class Cloudflare:
         if not re.fullmatch(r"[0-9a-f]{32}", self.account):
             raise DrillError("invalid CLOUDFLARE_ACCOUNT_ID")
 
-    def call(self, method, path, body=None, ok=(200,), raw=False):
-        status, data, _ = https(CF_API, method, f"/client/v4/accounts/{self.account}/{path}",
-                                {"Authorization": f"Bearer {self.token}",
-                                 "Content-Type": "application/json"},
-                                None if body is None else json.dumps(body).encode())
+    def call(self, method, path, body=None, ok=(200,)):
+        answer = self.answer(method, path, body, ok)
+        result = answer and answer.get("result")
+        if isinstance(result, list):
+            raise DrillError(f"Cloudflare {path.split('?')[0]}: a listing can have more pages; read it with rows()")
+        return result
+
+    def pages(self, path, key, on_rows=None):
+        """The rows of a listing, one page at a time. `key` names the id of a row."""
+        def read(page):
+            answer = self.answer("GET", f"{path}?per_page=100&page={page}")
+            rows = answer.get("result")
+            if on_rows is not None and isinstance(rows, list):
+                on_rows(rows)
+            info = answer.get("result_info") or {}
+            return rows, info.get("page"), info.get("total_count"), info.get("total_pages"), None
+        return every_page(f"Cloudflare {path}", key, read)
+
+    def rows(self, path, key):
+        """Every row of a listing, from all its pages. `key` names the id of a row."""
+        return [row for rows in self.pages(path, key) for row in rows]
+
+    def answer(self, method, path, body=None, ok=(200,)):
+        name = f"Cloudflare {method} {re.split('[/?]', path)[0]}"
+        status, data, _ = api_https(name, CF_API, method, f"/client/v4/accounts/{self.account}/{path}",
+                                    {"Authorization": f"Bearer {self.token}",
+                                     "Content-Type": "application/json"}, body)
         if status == 404 and 404 in ok:
             return None
         if status not in ok:
             codes = re.findall(rb'"code":\s*(\d+)', data)[:3]
-            raise (CloudflareBusy if status >= 500 else DrillError)(f"Cloudflare {method} {path.split('/')[0]}: HTTP {status} "
-                             f"codes {[c.decode() for c in codes]}")
-        if raw:
-            return data
-        parsed = json.loads(data) if data else {}
-        return parsed.get("result", parsed)
+            raise (CloudflareRefused if refusal(status, data) else DrillError)(
+                f"{name}: HTTP {status} codes {[c.decode() for c in codes]}")
+        answer = api_answer(data) or {}
+        # Local rule: only a 404 counts as gone.
+        if (answer.get("success") is not True or answer.get("errors")
+                or (method == "GET" and answer.get("result") is None)):
+            raise DrillError(f"{name}: HTTP {status} without a clear success")
+        return answer
 
     def subdomain(self):
         return self.call("GET", "workers/subdomain")["subdomain"]
 
-    def create(self, kind, name, make):
-        """A create that Cloudflare answered with a server error may still
-        have happened: look for it by its unique name before trying again."""
-        for attempt in range(4):
-            try:
-                return make()
-            except CloudflareBusy:
-                if attempt == 3:
-                    raise
-                time.sleep(5 * (attempt + 1))
-                found = self.ids_named(kind, name)
-                if len(found) == 1:
-                    return found[0]
-                if found:
-                    raise DrillError(f"{len(found)} {kind} resources named {name}") from None
+    def create(self, state, kind, path, body, name_key, id_key):
+        """Creates a run's resource with one call. Only a clear success with an
+        id makes it the run's (`answered`). After any other end it may exist,
+        and a second call could make a duplicate. A refusal is recorded
+        (`refused`), and teardown looks whether the name is listed."""
+        name = body[name_key]
+        entry = state.add(kind, name=name, answered=False)
+        try:
+            answer = self.call("POST", path, body)
+            made = answer.get(id_key) if isinstance(answer, dict) and answer.get(name_key, name) == name else None
+            if not (made and isinstance(made, str)):
+                raise DrillError(f"Cloudflare returned no clear id for {kind} {name}")
+        except CloudflareRefused:
+            entry["refused"] = True
+            state.save()
+            raise
+        except BaseException as error:
+            log("create_unanswered", kind=kind, name=name, error=reason(error))
+            raise
+        entry.update(id=made, answered=True)
+        state.save()
+        return made
 
-    def hyperdrive_create(self, name, pg, limit):
-        return self.create("hyperdrive", name, lambda: self._hyperdrive_create(name, pg, limit))
+    def delete_answered(self, entry, state=None):
+        """Deletes a resource by the id its own create returned. Without that
+        nothing shows whose a resource of the name is, not even the id in an
+        older version's record. Then it only collects the ids for a person:
+        `kept` has all seen so far (saved as each page arrives, even before
+        inconsistent pagination fails the lookup), `listed` those of this
+        lookup (None until a whole listing is read). A refused create counts
+        as never carried out once a whole listing lacks its name and no
+        earlier one showed it."""
+        kind, own = entry["kind"], entry.get("id")
+        if entry.get("answered") is True:
+            (self.hyperdrive_delete if kind == "hyperdrive" else self.queue_delete)(own)
+            return
+        kept = list(dict.fromkeys([*([own] if own else []), *entry.get("kept", [])]))
+        entry.update(kept=kept, listed=None)
 
-    def _hyperdrive_create(self, name, pg, limit):
-        return self.call("POST", "hyperdrive/configs", {
+        def remember(ids):
+            if not ids:
+                return
+            merged = list(dict.fromkeys([*entry["kept"], *ids]))
+            if merged != entry["kept"]:
+                entry["kept"] = merged
+                if state is not None:
+                    state.save()
+
+        listed = [rid for ids in self.named_pages(kind, entry["name"], on_rows=remember) for rid in ids]
+        entry["listed"] = listed
+        refused = entry.get("refused") is True
+        if refused and not entry["kept"]:
+            entry["deleted"] = "never created"
+            return
+        why = "its create was refused, but its name was listed" if refused else "no clear answer to its create is recorded"
+        raise DrillError(f"{why}, so a person has to find out what is the run's")
+
+    def hyperdrive_create(self, state, name, pg, limit):
+        return self.create(state, "hyperdrive", "hyperdrive/configs", {
             "name": name,
             "origin": {"host": pg["PGHOST"], "port": int(pg.get("PGPORT", "5432")),
                        "database": pg["PGDATABASE"], "user": pg["PGUSER"],
                        "password": pg["PGPASSWORD"], "scheme": "postgres"},
             "caching": {"disabled": True},
             "origin_connection_limit": limit,
-        })["id"]
+        }, "name", "id")
 
     def hyperdrive_delete(self, config_id):
         self.call("DELETE", f"hyperdrive/configs/{config_id}", ok=(200, 404))
         if self.call("GET", f"hyperdrive/configs/{config_id}", ok=(200, 404)) is not None:
             raise DrillError(f"Hyperdrive config {config_id} still exists")
 
-    def ids_named(self, kind, name):
-        """Ids of drill resources by their unique name (a create whose
-        answer was lost)."""
+    def named_pages(self, kind, name, on_rows=None):
+        """Matching ids under a drill resource's name, one listing page at a time."""
         if not name.startswith(DRILL_PREFIX):
             raise DrillError(f"refusing to look up {name}: not a drill resource")
-        if kind == "hyperdrive":
-            return [c["id"] for c in self.call("GET", "hyperdrive/configs") if c["name"] == name]
-        return [q["queue_id"] for q in self.call("GET", "queues?per_page=100")
-                if q["queue_name"] == name]
+        path, key, named = (("hyperdrive/configs", "id", "name") if kind == "hyperdrive"
+                            else ("queues", "queue_id", "queue_name"))
+        seen_rows = (lambda rows: on_rows([
+            row[key] for row in rows
+            if isinstance(row, dict) and isinstance(row.get(key), str) and row.get(named) == name
+        ])) if on_rows is not None else None
+        for rows in self.pages(path, key, on_rows=seen_rows):
+            yield [row[key] for row in rows if row[named] == name]
 
-    def queue_create(self, name):
-        return self.create("queue", name,
-                           lambda: self.call("POST", "queues", {"queue_name": name})["queue_id"])
+    def ids_named(self, kind, name):
+        """Ids listed under a drill resource's name, whoever made them."""
+        return [rid for ids in self.named_pages(kind, name) for rid in ids]
+
+    def queue_create(self, state, name):
+        return self.create(state, "queue", "queues", {"queue_name": name}, "queue_name", "queue_id")
 
     def queue_delete(self, queue_id):
         self.call("DELETE", f"queues/{queue_id}", ok=(200, 404))
@@ -1382,9 +1545,7 @@ def wire_branch(args, state, ps, cf, prod, branch, tag, login_from=None):
     pools = {}
     for side, limit in (("w", 5), ("r", 8)):
         name = f"{DRILL_PREFIX}{state.data['facts']['stamp']}-{tag}-{side}"
-        entry = state.add("hyperdrive", name=name)
-        pools[side] = entry["id"] = cf.hyperdrive_create(name, app, limit)
-        state.save()
+        pools[side] = cf.hyperdrive_create(state, name, app, limit)
     state.mark(f"{tag}_wired")
     return app, migrate, pools
 
@@ -1449,9 +1610,7 @@ def drill_resources(state, cf):
     queues = []
     for side in ("post", "verify"):
         name = f"{DRILL_PREFIX}{stamp}-{side}"
-        entry = state.add("queue", name=name)
-        entry["id"] = cf.queue_create(name)
-        state.save()
+        cf.queue_create(state, name)
         queues.append(name)
     worker = f"{DRILL_PREFIX}{stamp}"
     state.add("worker", name=worker)
@@ -1806,8 +1965,12 @@ def teardown(state, ps, cf):
         wipe_local(state)
     if failures:
         log("teardown_incomplete", failures=failures)
-        raise DrillError("teardown incomplete; run `teardown` again")
+        raise DrillError("teardown incomplete; run `teardown` again, and check by hand what it kept")
     log("teardown_done")
+
+
+def id_text(ids):
+    return "unknown" if ids is None else ", ".join(map(str, ids)) or "none"
 
 
 def remote_teardown(state, ps, cf):
@@ -1821,12 +1984,8 @@ def remote_teardown(state, ps, cf):
                 ps.branch_delete(res["name"], res.get("id"))
             elif kind == "backup":
                 ps.backup_delete(res["branch"], res["id"])
-            elif kind == "hyperdrive":
-                for config_id in ([res["id"]] if res.get("id") else cf.ids_named("hyperdrive", res["name"])):
-                    cf.hyperdrive_delete(config_id)
-            elif kind == "queue":
-                for queue_id in ([res["id"]] if res.get("id") else cf.ids_named("queue", res["name"])):
-                    cf.queue_delete(queue_id)
+            elif kind in ("hyperdrive", "queue"):
+                cf.delete_answered(res, state)
             elif kind == "worker":
                 cf.worker_delete(res["name"])
             elif kind == "role":
@@ -1836,10 +1995,13 @@ def remote_teardown(state, ps, cf):
                     path = state.work / name
                     if path.exists():
                         path.unlink()
-            res["deleted"] = iso(now_ms())
-            log("deleted", kind=kind, name=res.get("name") or res.get("id"))
-        except (DrillError, OSError, KeyError, AttributeError) as error:
-            failures.append(f"{kind}: {error}")
+            if not res.get("deleted"):  # else it was never created
+                res["deleted"] = iso(now_ms())
+                log("deleted", kind=kind, name=res.get("name") or res.get("id"))
+        except (DrillError, OSError, KeyError, AttributeError, TypeError, ValueError,
+                http.client.HTTPException) as error:
+            ids = f"; seen so far: {id_text(res['kept'])}; listed now: {id_text(res.get('listed'))}" if "kept" in res else ""
+            failures.append(f"{kind} {res.get('name') or res.get('id') or ''}: {reason(error)}{ids}")
         state.save()
     return failures
 

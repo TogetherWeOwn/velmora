@@ -455,7 +455,7 @@ async function listAll(bucket, prefix) {
   do {
     const out = await api("/list", { query: { bucket, prefix, recursive: "1", ...(token ? { token } : {}) } });
     keys.push(...out.files.map((f) => f.key));
-    token = out.truncated ? out.next : null;
+    token = out.next;
   } while (token);
   return keys;
 }

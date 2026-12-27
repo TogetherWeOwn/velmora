@@ -10,7 +10,7 @@ use velmora::rng::SystemRng;
 use velmora::rs::{reconstruct, DataShard, ParityShard};
 use velmora::yenc::decode_part_to;
 use velmora_bridge::parity::{self, ParityPlan};
-use velmora_bridge::recovery::{read_article_plan, Layout};
+use velmora_bridge::recovery::read_article_plan;
 use velmora_bridge::*;
 
 const MIB: usize = 1024 * 1024;
@@ -225,16 +225,11 @@ async fn the_addendum_is_stored_before_the_first_post() {
     let mut seen = None;
     let outcome = rig
         .run_post_and(&s, 0, 1, async || {
-            let record = read_article_plan(
-                &rig.bridge.safety,
-                &rig.bridge.kek,
-                &s.extent,
-                &Layout::flat(),
-            )
-            .await
-            .unwrap()
-            .record
-            .expect("the plan record is stored");
+            let record = read_article_plan(&rig.bridge.safety, &rig.bridge.kek, &s.extent)
+                .await
+                .unwrap()
+                .record
+                .expect("the plan record is stored");
             seen = Some((addendum(&rig, &s), record.parity));
         })
         .await;

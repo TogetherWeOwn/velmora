@@ -31,12 +31,14 @@ SMALL_BYTES = (1_000, 4_000, 64_000, 256_000, 1_000_000)
 RETRY_AFTER = re.compile(r"[1-9][0-9]{0,8}")
 RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{7,39}")
 BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+FAIRNESS_BURSTS = 12
+MIB = 1024 * 1024
 
 
 @dataclass(frozen=True)
 class Account:
     index: int
-    plan: str
+    plan: str | None
     bucket: str
     key_id: str
     secret: str
@@ -57,10 +59,14 @@ def validate_staging(origin, expected):
         )
 
 
-def manifest(path, expected):
+def fixture_data(path):
     if not path.is_file() or path.stat().st_mode & 0o077:
         raise ValueError("set fixture credentials file permissions to 0600")
-    data = json.loads(path.read_text())
+    return json.loads(path.read_text())
+
+
+def manifest(path, expected):
+    data = fixture_data(path)
     validate_staging(data["origin"], expected)
     rows = [
         Account(i, row["plan"], row["bucket"], row["key_id"], row["secret"])
@@ -82,6 +88,48 @@ def manifest(path, expected):
             "fixture accounts require nonempty credentials and path-style bucket names"
         )
     return rows
+
+
+def fairness_manifest(path, expected):
+    data = fixture_data(path)
+    origin = data["origin"]
+    local = re.fullmatch(r"https?://127\.0\.0\.1:[1-9][0-9]{0,4}", origin)
+    site = re.fullmatch(
+        r"https://ts-velmora-[a-z0-9]+-s3\.[a-z0-9-]+\.workers\.dev", origin
+    )
+    if site or (local and urlsplit(origin).port):
+        if origin != expected:
+            raise ValueError("the fairness manifest must match the selected origin")
+    else:
+        validate_staging(origin, expected)
+
+    tenants = data["tenants"]
+    key_counts = sorted(len(t["keys"]) for t in tenants)
+    if (
+        not 3 <= len(tenants) <= 5
+        or key_counts.count(1) != len(tenants) - 1
+        or not 2 <= key_counts[-1] <= 4
+    ):
+        raise ValueError("use one tenant with 2–4 keys and 2–4 single-key tenants")
+    buckets = set()
+    key_ids = set()
+    groups = []
+    for row in tenants:
+        bucket = row["bucket"]
+        if not BUCKET.fullmatch(bucket) or bucket in buckets:
+            raise ValueError("each tenant requires a distinct path-style bucket")
+        buckets.add(bucket)
+        group = []
+        for key in row["keys"]:
+            key_id, secret = key["key_id"], key["secret"]
+            if not isinstance(key_id, str) or not key_id or key_id in key_ids:
+                raise ValueError("each key requires a distinct access key ID")
+            if not isinstance(secret, str) or not secret:
+                raise ValueError("each key requires a secret")
+            group.append(Account(len(key_ids), None, bucket, key_id, secret))
+            key_ids.add(key_id)
+        groups.append(group)
+    return groups
 
 
 def payload(key, size, part=0):
@@ -130,6 +178,12 @@ def cf_ray(value):
     return match[1].lower() if match else None
 
 
+def s3_request_id(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{19}-local", value):
+        return value
+    return cf_ray(value)
+
+
 class Run:
     def __init__(self, receipt, upload_limit):
         self.receipt = receipt
@@ -156,13 +210,15 @@ class Run:
         with self.lock:
             self.receipt.write(json.dumps(point, separators=(",", ":")) + "\n")
 
-    def call(self, operation, actor, fn, size=0, *, download=None):
+    def call(self, operation, actor, fn, size=0, *, download=None, burst=None):
         if size:
             self.reserve(size)
         offset = self.elapsed()
         started = time.monotonic()
+        headers = {}
         try:
             response = fn()
+            headers = response["ResponseMetadata"].get("HTTPHeaders", {})
             status, code, retry = (
                 response["ResponseMetadata"]["HTTPStatusCode"],
                 "",
@@ -171,11 +227,19 @@ class Run:
         except (BotoCoreError, ClientError, OSError) as error:
             status, code, retry = send_error(error)
             response = None
-            if download is not None and isinstance(error, ClientError):
+            if isinstance(error, ClientError):
                 headers = error.response.get("ResponseMetadata", {}).get(
                     "HTTPHeaders", {}
                 )
-                download.ray = cf_ray(headers.get("cf-ray", ""))
+                if download is not None:
+                    download.ray = cf_ray(headers.get("cf-ray", ""))
+        detail = {}
+        if burst is not None:
+            detail = {
+                "burst": burst,
+                "request_id": s3_request_id(headers.get("x-amz-request-id")),
+                "retry_after_seconds": int(headers["retry-after"]) if retry else None,
+            }
         self.record(
             op=operation,
             actor=actor,
@@ -188,11 +252,14 @@ class Run:
             bytes=size if response is not None else 0,
             offered_upload_bytes=size,
             download_bytes=download.bytes_read if download is not None else 0,
-            cf_ray=download.ray if download is not None else None,
+            cf_ray=download.ray
+            if download is not None
+            else cf_ray(headers.get("cf-ray")),
             download_verified=response is not None and response.get("matches", False)
             if download is not None
             else None,
             first_byte=response.get("first_byte") if response is not None else None,
+            **detail,
         )
         return response
 
@@ -503,18 +570,196 @@ def cleanup(client, account, prefix):
             if not item["Key"].startswith(prefix):
                 raise ValueError("fixture listing escaped the run prefix")
             client.delete_object(Bucket=account.bucket, Key=item["Key"])
+    require_empty_prefix(client, account, prefix)
+
+
+def require_empty_prefix(client, account, prefix):
+    target = {"Bucket": account.bucket, "Prefix": prefix}
     uploads = client.list_multipart_uploads(**target)
     objects = client.list_objects_v2(**target)
     if (
         uploads.get("Uploads")
         or uploads.get("IsTruncated")
+        or objects.get("Contents")
         or objects.get("KeyCount", 0)
         or objects.get("IsTruncated")
     ):
-        raise ValueError("fixture teardown listing is nonempty")
+        raise ValueError("fixture prefix listing is nonempty")
 
 
-def execute(args, accounts, prefix):
+def require_unversioned(client, account):
+    if client.get_bucket_versioning(Bucket=account.bucket).get("Status"):
+        raise ValueError("fairness requires buckets that have never been versioned")
+
+
+def fairness_teardown(clients, groups, prefix):
+    results = []
+    for tenant, (account, *_) in enumerate(groups):
+        try:
+            require_unversioned(clients[account.index], account)
+            cleanup(clients[account.index], account, prefix)
+        except (BotoCoreError, ClientError, OSError, ValueError) as error:
+            results.append({"tenant": tenant, "error": send_error(error)[1]})
+        else:
+            results.append({"tenant": tenant, "objects": 0, "multipart_uploads": 0})
+    return results
+
+
+def fairness_bursts(run, clients, accounts, prefix, size):
+    admitted = []
+    run.started = time.monotonic()
+    run.record(op="marker", name="fairness_started", utc=datetime.now(UTC).isoformat())
+
+    def put(account, *, burst, gate):
+        client = clients[account.index]
+        key = f"{prefix}burst-{burst}-{account.index}"
+        data = payload(key, size)
+        gate.wait()
+        response = run.call(
+            "PutObject",
+            account.index,
+            partial(client.put_object, Bucket=account.bucket, Key=key, Body=data),
+            size,
+            burst=burst,
+        )
+        if response and 200 <= response["ResponseMetadata"]["HTTPStatusCode"] < 300:
+            return account, key, hashlib.sha256(data).digest()
+        return None
+
+    with ThreadPoolExecutor(max_workers=len(accounts)) as pool:
+        for burst in range(FAIRNESS_BURSTS):
+            gate = threading.Barrier(len(accounts), timeout=5)
+            admitted.extend(
+                item
+                for item in pool.map(partial(put, burst=burst, gate=gate), accounts)
+                if item is not None
+            )
+    run.record(op="marker", name="fairness_finished", utc=datetime.now(UTC).isoformat())
+    return sum(
+        run.verify(clients[a.index], a, key, size, digest, "GetFairnessObject")
+        for a, key, digest in admitted
+    )
+
+
+def fairness_summary(path, groups):
+    bursts = defaultdict(list)
+    with path.open() as receipt:
+        for line in receipt:
+            point = json.loads(line)
+            if "burst" in point:
+                bursts[point["burst"]].append(point)
+
+    def admitted(point):
+        return 200 <= point["status"] < 300
+
+    def throttled(point):
+        return (
+            point["status"] == 503
+            and point["code"] == "SlowDown"
+            and point["retry_after"]
+        )
+
+    rows = [
+        {
+            "tenant": tenant,
+            "keys": len(group),
+            "offered": 0,
+            "admitted": 0,
+            "accepted_bytes": 0,
+            "slow_downs": 0,
+        }
+        for tenant, group in enumerate(groups)
+    ]
+    by_actor = {a.index: row for row, group in zip(rows, groups) for a in group}
+    contended = []
+    unexpected = 0
+    total_admitted = 0
+    for burst, points in bursts.items():
+        unexpected += sum(not (admitted(p) or throttled(p)) for p in points)
+        total_admitted += sum(admitted(p) for p in points)
+        if (
+            {p["actor"] for p in points} != by_actor.keys()
+            or max(p["start"] for p in points) >= min(p["end"] for p in points)
+            or not any(throttled(p) for p in points)
+        ):
+            continue
+        contended.append(burst)
+        for point in points:
+            row = by_actor[point["actor"]]
+            row["offered"] += 1
+            row["admitted"] += admitted(point)
+            row["accepted_bytes"] += point["bytes"] if admitted(point) else 0
+            row["slow_downs"] += throttled(point)
+    admitted_under_contention = sum(row["admitted"] for row in rows)
+    for row in rows:
+        row["admission_rate"] = (
+            row["admitted"] / row["offered"] if row["offered"] else None
+        )
+        row["admission_share"] = (
+            row["admitted"] / admitted_under_contention
+            if admitted_under_contention
+            else None
+        )
+    return {
+        "contended_bursts": sorted(contended),
+        "unexpected_put_results": unexpected,
+        "accepted_puts": total_admitted,
+        "tenants": rows,
+    }
+
+
+def execute_fairness(args, clients, accounts, groups, prefix):
+    if args.action == "fairness-cleanup":
+        teardown = fairness_teardown(clients, groups, prefix)
+        print(json.dumps(teardown, indent=2))
+        return int(any("error" in row for row in teardown))
+
+    for account, *_ in groups:
+        client = clients[account.index]
+        require_unversioned(client, account)
+        require_empty_prefix(client, account, prefix)
+
+    size = args.put_mib * MIB
+    with args.receipt.open("x", buffering=1) as receipt:
+        run = Run(receipt, len(accounts) * (FAIRNESS_BURSTS * size + SMALL_BYTES[0]))
+        run.record(
+            op="fairness_roster", tenants=[[a.index for a in group] for group in groups]
+        )
+        try:
+            for a in accounts:
+                if not small_put(
+                    run,
+                    clients[a.index],
+                    a,
+                    f"{prefix}seed-{a.index}",
+                    SMALL_BYTES[0],
+                    op="PutSeed",
+                ):
+                    raise ValueError("could not seed and verify every fixture key")
+            verified = fairness_bursts(run, clients, accounts, prefix, size)
+        finally:
+            teardown = fairness_teardown(clients, groups, prefix)
+            run.record(
+                op="fairness_teardown",
+                utc=datetime.now(UTC).isoformat(),
+                tenants=teardown,
+            )
+
+        summary = fairness_summary(args.receipt, groups)
+        passed = (
+            bool(summary["contended_bursts"])
+            and not summary["unexpected_put_results"]
+            and all(row["admitted"] > 0 for row in summary["tenants"])
+            and verified == summary["accepted_puts"]
+            and not any("error" in row for row in teardown)
+        )
+        summary.update(verified_puts=verified, teardown=teardown, passed=passed)
+        run.record(op="fairness_summary", **summary)
+    print(json.dumps(summary, indent=2))
+    return int(not passed)
+
+
+def execute(args, accounts, prefix, *, fairness_groups=None):
     session = boto3.Session()
     config = Config(
         signature_version="s3v4",
@@ -523,6 +768,9 @@ def execute(args, accounts, prefix):
         connect_timeout=5,
         read_timeout=30,
         max_pool_connections=PARALLEL_PARTS + 1,
+        proxies={}
+        if args.staging_origin.startswith(("http://127.0.0.1:", "https://127.0.0.1:"))
+        else None,
     )
     clients = [
         session.client(
@@ -543,6 +791,8 @@ def execute(args, accounts, prefix):
 
     for client in clients:
         client.meta.events.register("before-send.s3", check_destination)
+    if fairness_groups is not None:
+        return execute_fairness(args, clients, accounts, fairness_groups, prefix)
     if args.action == "cleanup":
         for client, account in zip(clients, accounts):
             cleanup(client, account, prefix)
@@ -620,34 +870,56 @@ def utc_timestamp(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["validate", "run", "cleanup", "summarize"])
+    fairness_actions = ("fairness", "fairness-cleanup")
+    parser.add_argument(
+        "action", choices=("validate", "run", "cleanup", "summarize", *fairness_actions)
+    )
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--staging-origin")
     parser.add_argument("--run-id")
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--max-upload-gb", type=int)
     parser.add_argument(
+        "--put-mib",
+        type=int,
+        choices=range(1, 5),
+        help="fairness PUT size (default 1 MiB)",
+    )
+    parser.add_argument(
         "--ramp-start",
         type=utc_timestamp,
         help="shared UTC ramp start for disjoint generator shards",
     )
     args = parser.parse_args()
-    if args.action in ("run", "summarize") and args.receipt is None:
+    if args.action in ("run", "summarize", "fairness") and args.receipt is None:
         parser.error("--receipt is required")
     if args.action == "summarize":
         print(json.dumps(summarize(args.receipt), indent=2))
         return 0
     if args.fixtures is None or args.staging_origin is None:
         parser.error("--fixtures and --staging-origin are required")
-    if args.action in ("run", "cleanup") and not RUN_NAME.fullmatch(args.run_id or ""):
+    if args.action in ("run", "cleanup", *fairness_actions) and not RUN_NAME.fullmatch(
+        args.run_id or ""
+    ):
         parser.error("--run-id requires 8–40 lowercase letters, digits or hyphens")
     if args.action == "run" and (args.max_upload_gb is None or args.max_upload_gb < 1):
         parser.error("--max-upload-gb must be positive")
+    if args.put_mib is not None and args.action != "fairness":
+        parser.error("--put-mib requires the fairness action")
     if args.ramp_start and (
         args.action != "run" or args.ramp_start <= datetime.now(UTC)
     ):
         parser.error("--ramp-start requires a future UTC timestamp and the run action")
     try:
+        if args.action in fairness_actions:
+            groups = fairness_manifest(args.fixtures, args.staging_origin)
+            args.put_mib = args.put_mib or 1
+            return execute(
+                args,
+                [a for group in groups for a in group],
+                f"opening-day-fairness-{args.run_id}/",
+                fairness_groups=groups,
+            )
         accounts = manifest(args.fixtures, args.staging_origin)
         if args.action == "validate":
             print("Validated 350 staging fixture accounts (no requests sent)")
@@ -664,6 +936,7 @@ def main():
         OSError,
         KeyError,
         TypeError,
+        threading.BrokenBarrierError,
         BotoCoreError,
         ClientError,
     ) as error:

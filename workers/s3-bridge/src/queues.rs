@@ -259,7 +259,7 @@ fn oldest_of(count: Option<f64>, oldest_ms: Option<f64>) -> Oldest {
         (Some(0.0), _) => Oldest::Empty,
         // Under 2^53: an exact integer.
         (Some(n), Some(ms))
-            if n.is_finite() && n > 0.0 && (1.0..9_007_199_254_740_992.0).contains(&ms) =>
+            if n.is_finite() && n > 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&ms) =>
         {
             Oldest::At(UnixMs(ms as i64))
         }
