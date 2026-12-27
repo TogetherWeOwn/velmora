@@ -113,11 +113,12 @@ impl Sql for OverSql {
     async fn query_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
         self.gate.pass(sql).await;
-        self.sql().query_locking(table, sql, params).await
+        self.sql().query_locking(table, names, sql, params).await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.gate.pass(sql).await;
@@ -126,11 +127,12 @@ impl Sql for OverSql {
     async fn exec_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
         self.gate.pass(sql).await;
-        self.sql().exec_locking(table, sql, params).await
+        self.sql().exec_locking(table, names, sql, params).await
     }
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
         self.gate.pass(sql).await;
