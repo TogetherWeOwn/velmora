@@ -293,28 +293,33 @@ test("a failed delete is never sent again, and the answer says that the copy exi
   }
 });
 
-test("a change by someone else between the two rechecks costs no file and no edit", async () => {
-  const removeCopy = (objects) => objects.delete("b");
-  const editSource = (objects) => (objects.get("a")["content-type"] = "text/csv");
-  for (const [held, change, type] of [["a", removeCopy, "text/plain"], ["b", editSource, "text/csv"]]) {
-    let deletes = 0;
-    let otherRead;
-    const other = new Promise((resolve) => (otherRead = resolve));
-    const { objects, move } = moveStore(
-      () => (deletes++ === 0 ? [503, "SlowDown"] : null),
-      async (key) => {
-        if (deletes !== 1) return;
-        if (key !== held) return otherRead();
-        await other;
-        change(objects);
-      },
-    );
-    const res = await move();
-    assert.equal(objects.get("a")?.["content-type"], type);
-    assert.equal(res.status, 502);
-    assert.equal((await res.json()).error, "SourceNotRemoved");
-    assert.equal(deletes, 1);
-  }
+// The first delete fails. The recheck of `held` is answered only after the other
+// name was read and someone else made `change`.
+async function moveWithChange(held, change) {
+  let deletes = 0;
+  let otherRead;
+  const other = new Promise((resolve) => (otherRead = resolve));
+  const { objects, move } = moveStore(
+    () => (deletes++ === 0 ? [503, "SlowDown"] : null),
+    async (key) => {
+      if (deletes !== 1) return;
+      if (key !== held) return otherRead();
+      await other;
+      change(objects);
+    },
+  );
+  const res = await move();
+  return { type: objects.get("a")?.["content-type"], status: res.status, error: (await res.json()).error, deletes };
+}
+
+test("a move keeps the original when the copy is removed between the two rechecks", async () => {
+  const result = await moveWithChange("a", (objects) => objects.delete("b"));
+  assert.deepEqual(result, { type: "text/plain", status: 502, error: "SourceNotRemoved", deletes: 1 });
+});
+
+test("a move keeps an edit of the original made between the two rechecks", async () => {
+  const result = await moveWithChange("b", (objects) => (objects.get("a")["content-type"] = "text/csv"));
+  assert.deepEqual(result, { type: "text/csv", status: 502, error: "SourceNotRemoved", deletes: 1 });
 });
 
 test("a move back survives a lost delete reply", async () => {
