@@ -345,6 +345,13 @@ pub trait BlobStore {
         put_stream_whole(self, key, len, body, meta).await
     }
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>>;
+    /// The bytes of `span`, which is not empty, piece by piece and without
+    /// holding them all. A body that fails, or has another length than
+    /// `span`, gives an error before it ends. This default refuses: a
+    /// caller that streams has not charged for the whole span.
+    async fn get_stream(&self, _key: &str, _span: ByteSpan) -> Result<Option<ByteStream>> {
+        Err(BridgeError::NotImplemented("streamed get"))
+    }
     /// Speculative whole-object read. Call `reserve` with the size of
     /// the same response before buffering its body and validate that size.
     /// An adapter without that guarantee, or a refused reservation,
