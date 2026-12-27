@@ -286,6 +286,10 @@ class AdminClient:
         self.retry_delay_s = retry_delay_s
         self.max_retries = max_retries
 
+    @staticmethod
+    def _redact_url_query(value: str) -> str:
+        return re.sub(r"\?[^\s'\"<>]+", "?<redacted>", value)
+
     def request(
         self,
         method: str,
@@ -345,8 +349,12 @@ class AdminClient:
                     if self.retry_delay_s > 0:
                         time.sleep(self.retry_delay_s)
                     continue
-                raise NoAnswer(f"HTTP {method} {path} transport error: {detail}") from exc
-        raise OpsFailure(f"HTTP {method} {path} failed after retries: {last_exc}")
+                safe_path = self._redact_url_query(path)
+                safe_detail = self._redact_url_query(str(detail))
+                raise NoAnswer(f"HTTP {method} {safe_path} transport error: {safe_detail}") from exc
+        safe_path = self._redact_url_query(path)
+        safe_last = self._redact_url_query(str(last_exc))
+        raise OpsFailure(f"HTTP {method} {safe_path} failed after retries: {safe_last}")
 
     def get_json(self, path: str, *, expected: tuple[int, ...] = (200,)) -> tuple[int, object]:
         resp = self.request("GET", path)

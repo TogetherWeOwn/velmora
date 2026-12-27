@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -36,7 +37,7 @@ from ops_lib import (  # noqa: E402
 KEK_NAME_RE = re.compile(r"^VELMORA_KEK_([1-9][0-9]*)$")
 B64_32_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 CRON_MARGIN_MS = 300_000
-REPLAY_REQUIRED_TOTALS = ("held_missing_total", "damaged_total", "other_bucket_total")
+REPLAY_REQUIRED_TOTALS = ("held_missing_total", "damaged_total", "other_bucket_total", "unchecked_total")
 REPLAY_REQUIRED_LISTS = (
     "held_missing",
     "damaged",
@@ -513,10 +514,11 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
         damaged = cur["damaged"]
         other_bucket_total = cur["other_bucket_total"]
         other_bucket = cur["other_bucket"]
+        unchecked_total = cur["unchecked_total"]
         unreadable = cur["unreadable"]
         unpublishable = cur["unpublishable"]
         twins = cur["twins"]
-        # PostgreSQL restore step 6: damaged_unpublished must be the only non-empty list.
+        # PostgreSQL restore step 6: damaged_unpublished must be the only non-empty list and unchecked_total must be 0.
         checks.extend(
             [
                 CheckResult(
@@ -533,6 +535,13 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
                     "other_bucket_zero",
                     other_bucket_total == 0 and len(other_bucket) == 0,
                     f"other_bucket_total={other_bucket_total} listed={len(other_bucket)}",
+                ),
+                CheckResult(
+                    "unchecked_zero",
+                    unchecked_total == 0,
+                    f"unchecked_total={unchecked_total}"
+                    if unchecked_total == 0
+                    else f"unchecked_total={unchecked_total} (account for every unchecked extent before continuing per README restore step 6)",
                 ),
                 CheckResult("unreadable_empty", len(unreadable) == 0, f"unreadable={len(unreadable)}"),
                 CheckResult("unpublishable_empty", len(unpublishable) == 0, f"unpublishable={len(unpublishable)}"),
@@ -808,6 +817,9 @@ def _validate_kek_escrow(path: Path, active_version: int | None) -> tuple[list[s
 def cmd_restore_kek(args: argparse.Namespace) -> int:
     wrangler_args = args.wrangler_arg or []
     worker_dir = Path(args.worker_dir).resolve() if args.worker_dir else WORKER_DIR
+    wrangler_bin = args.wrangler_bin
+    if os.sep in wrangler_bin or (os.altsep and os.altsep in wrangler_bin):
+        wrangler_bin = str(Path(wrangler_bin).resolve())
 
     def pre_check(ctx: dict) -> list[CheckResult]:
         checks = [
@@ -838,7 +850,7 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
         for name in names:
             try:
                 proc = subprocess.run(
-                    [args.wrangler_bin, "secret", "put", name, *wrangler_args],
+                    [wrangler_bin, "secret", "put", name, *wrangler_args],
                     input=ctx["secrets"][name],
                     cwd=str(worker_dir),
                     capture_output=True,
@@ -847,7 +859,7 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
                 )
             except OSError as exc:
                 ctx.pop("secrets", None)
-                raise OpsFailure(f"wrangler binary {args.wrangler_bin!r} failed: {exc.strerror or exc}") from exc
+                raise OpsFailure(f"wrangler binary {wrangler_bin!r} failed: {exc.strerror or exc}") from exc
             if proc.returncode != 0:
                 ctx.pop("secrets", None)
                 raise OpsFailure(f"wrangler secret put {name} failed (exit {proc.returncode})")
@@ -858,7 +870,7 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
     def post_check(ctx: dict) -> list[CheckResult]:
         try:
             proc = subprocess.run(
-                [args.wrangler_bin, "secret", "list", "--format", "json", *wrangler_args],
+                [wrangler_bin, "secret", "list", "--format", "json", *wrangler_args],
                 cwd=str(worker_dir),
                 capture_output=True,
                 text=True,
@@ -884,8 +896,8 @@ def cmd_restore_kek(args: argparse.Namespace) -> int:
             parts.extend(["--active-version", str(args.active_version)])
         if args.worker_dir:
             parts.extend(["--worker-dir", shlex.quote(args.worker_dir)])
-        if args.wrangler_bin != "wrangler":
-            parts.extend(["--wrangler-bin", shlex.quote(args.wrangler_bin)])
+        if wrangler_bin != "wrangler":
+            parts.extend(["--wrangler-bin", shlex.quote(wrangler_bin)])
         for warg in wrangler_args:
             parts.append(f"--wrangler-arg={shlex.quote(warg)}")
         return RollbackPlan(
