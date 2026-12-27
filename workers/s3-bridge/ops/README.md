@@ -738,7 +738,9 @@ older Worker cannot enforce it on a direct replay call.
    - 0: every one was read back whole. Go on.
    - 1: the check did not finish. Run it again.
    - 2: `lost_files` names the files that are lost: every configured
-     provider was asked, and the parity does not cover what is missing.
+     provider was asked, and the parity does not cover what is missing,
+     or the file was never posted and has no other copy (the replay
+     names those among its damage too, except older versions).
      Settle each one before step 6. Of an extent that more than 100
      versions share, `lost_files_unlisted` counts the ones not named:
      while it is above 0, the list is not all that is lost, so do not go
@@ -748,8 +750,8 @@ older Worker cannot enforce it on a direct replay call.
      could not be read now, or a configured provider is disabled or only
      posts and was not asked. This is not a success. Bring the providers
      back and run it again until `unresolved` is empty. An extent that
-     stays there with every provider up may have no whole article plan in
-     its record, so that no provider can be asked: settle its files as
+     stays there with every provider up may have an article plan that is
+     not whole, so that no provider can be asked: settle its files as
      lost ones. `files_total` above the number of `files` means that some
      are not named.
 

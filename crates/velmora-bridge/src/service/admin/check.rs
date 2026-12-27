@@ -45,10 +45,11 @@ struct CheckReport {
     unchecked_total: Option<u64>,
     whole: u32,
     /// Every configured provider was asked for what is missing, none had it
-    /// intact, and the parity does not cover it.
+    /// intact, and the parity does not cover it. Or there is no article plan:
+    /// it was never posted, and the replay found no other copy.
     lost: Vec<Unread>,
     /// Not read, and not known to be lost: a provider is off, posts only, is
-    /// busy or failed, or the catalogue has no whole article plan to ask with.
+    /// busy or failed, or its article plan is not whole.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
 }
@@ -56,6 +57,7 @@ struct CheckReport {
 enum Found {
     Whole,
     Missing,
+    NoPlan,
     Unknown,
 }
 
@@ -105,8 +107,8 @@ pub(super) async fn check<
         let read = drill_extent(bridge, &mut reader, extent, (&mut charge, bytes), counts);
         let found = match read.await {
             Ok(Some(_)) => Found::Whole,
-            Ok(None) if askable(bridge, extent).await => Found::Missing,
-            Ok(None) | Err(_) => Found::Unknown,
+            Ok(None) => unread(bridge, extent).await,
+            Err(_) => Found::Unknown,
         };
         reads.push((&extent.id, found));
         if bridge.clock.now() >= until {
@@ -135,6 +137,7 @@ pub(super) async fn check<
                 report.whole += 1;
                 continue;
             }
+            Found::NoPlan => &mut report.lost,
             Found::Missing if all_asked => &mut report.lost,
             Found::Missing | Found::Unknown => &mut report.unresolved,
         };
@@ -159,15 +162,21 @@ pub(super) async fn check<
     Ok(ok(&json!(report)))
 }
 
-/// Whether the drill could ask providers for this extent at all. Without a
-/// whole plan of posted articles it gives up before it asks any.
-async fn askable<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+/// Why the drill has no bytes of this extent. Without a whole plan of posted
+/// articles it gives up before it asks any provider.
+async fn unread<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     extent: &ExtentRow,
-) -> bool {
-    let plan = bridge.catalog.stored_plan(&extent.id).await;
-    plan.is_ok_and(|plan| {
-        plan_covers(&plan.rows, &article_spans(extent.cipher_size))
-            && plan.rows.iter().all(|a| a.state == ArticleState::Posted)
-    })
+) -> Found {
+    let Ok(plan) = bridge.catalog.stored_plan(&extent.id).await else {
+        return Found::Unknown;
+    };
+    let posted = plan.rows.iter().all(|a| a.state == ArticleState::Posted);
+    if plan.rows.is_empty() {
+        Found::NoPlan
+    } else if posted && plan_covers(&plan.rows, &article_spans(extent.cipher_size)) {
+        Found::Missing
+    } else {
+        Found::Unknown
+    }
 }

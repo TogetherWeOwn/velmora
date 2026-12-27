@@ -952,7 +952,7 @@ async fn a_file_no_provider_could_be_asked_for_is_not_called_lost() {
     w.lose_catalogue().await;
     w.replay(0).await;
     let db = &w.rig.bridge.catalog.sql.inner;
-    db.fixture_script("DELETE FROM articles; UPDATE extents SET plan = NULL;")
+    db.fixture_script("UPDATE articles SET idx = idx + 100;")
         .unwrap();
     let unasked = Checked {
         total: 3,
