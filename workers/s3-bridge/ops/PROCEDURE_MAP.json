@@ -74,6 +74,14 @@
       "reason": "Pre-arm restore_state inspection and stamp-to-since_ms computation enforced by check-rollback-stamp."
     },
     {
+      "heading": "### The write fence",
+      "classes": ["fact", "procedure", "decision"],
+      "disposition": "command+decision",
+      "command": "ops/ops_deploy.py rollback-floor",
+      "group": "group1",
+      "reason": "rollback-floor refuses while a fence stands; raising, looking and lifting stay by hand, because each step needs its proof and Engineering decides when one fails."
+    },
+    {
       "heading": "## Rollback floor",
       "classes": ["fact", "procedure", "decision", "history"],
       "disposition": "command+decision",

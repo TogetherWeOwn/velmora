@@ -361,7 +361,7 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
                 has_admin,
                 f"base_url={args.base_url}"
                 if has_admin
-                else "--base-url and --token-file are required to verify replay_unfinished is false before rollback",
+                else "--base-url and --token-file are required to verify replay_unfinished is false and write_fence is null before rollback",
             )
         )
         if has_admin:
@@ -376,6 +376,10 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
                     f"replay_unfinished={status.get('replay_unfinished')}",
                 )
             )
+            # A Worker from before the write fence obeys one but cannot lift it, and doesn't report the field.
+            fence = status.get("write_fence")
+            ctx["fence_down"] = fence is None
+            checks.append(CheckResult("write_fence_down", fence is None, f"write_fence={fence}"))
         versions = _fetch_all_versions(args)
         checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
         # Versions arrive newest-first; secret triggers inherit the preceding version's commit.
@@ -422,10 +426,10 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
         return [CheckResult("floor_computed", ctx.get("oldest_safe") is not None, "floor ready")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
-        if not ctx.get("replay_checked_clean") or not ctx.get("oldest_safe"):
+        if not ctx.get("replay_checked_clean") or not ctx.get("fence_down") or not ctx.get("oldest_safe"):
             return RollbackPlan(
-                command="Do not roll back until GET /_admin/status confirms replay_unfinished is false and a floor version is verified.",
-                notes="Never roll back while a replay is unfinished or before verifying the floor.",
+                command="Do not roll back until GET /_admin/status confirms replay_unfinished is false and write_fence is null, and a floor version is verified.",
+                notes="Never roll back while a replay is unfinished, while a write fence stands, or before verifying the floor.",
             )
         vid = ctx["oldest_safe"].get("id", "<version-id>")
         return RollbackPlan(

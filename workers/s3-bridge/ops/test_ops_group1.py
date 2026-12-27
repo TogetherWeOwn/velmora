@@ -1563,6 +1563,27 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc_unfin, 2)
         self.assertNotIn("wrangler rollback", rep_unfin["rollback"]["command"])
         self.state.status["replay_unfinished"] = False
+        # A Worker from before the write fence cannot lift one that stands.
+        self.state.status["write_fence"] = 7
+        rc_fence, rep_fence = _run_cli(
+            "ops_deploy.py",
+            [
+                "rollback-floor",
+                "--repo",
+                str(repo),
+                "--floor-commit",
+                c2,
+                "--versions-json",
+                str(versions_f),
+                "--base-url",
+                self.url,
+                "--token-file",
+                str(self.tok),
+            ],
+        )
+        self.assertEqual(rc_fence, 2)
+        self.assertNotIn("wrangler rollback", rep_fence["rollback"]["command"])
+        self.state.status["write_fence"] = None
         rc, rep = _run_cli(
             "ops_deploy.py",
             [
