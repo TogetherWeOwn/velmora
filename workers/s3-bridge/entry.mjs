@@ -47,10 +47,11 @@ async function answered(request, env, fetch) {
   try {
     return await fetch();
   } catch {
-    const ray = request.headers.get("cf-ray") ?? "";
-    const id = /^[0-9a-f]{16}$/.test(ray)
-      ? ray
-      : `${Date.now().toString(16).padStart(11, "0")}${crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0")}-local`;
+    // The two forms `velmora_bridge::ray_id` reads: with and without the data center.
+    const ray = /^([0-9a-f]{16})(?:-[A-Z]{3})?$/.exec(request.headers.get("cf-ray") ?? "")?.[1];
+    const id =
+      ray ??
+      `${Date.now().toString(16).padStart(11, "0")}${crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0")}-local`;
     const colo = request.cf?.colo;
     const body =
       request.method === "HEAD"
@@ -61,7 +62,7 @@ async function answered(request, env, fetch) {
       msg: "req",
       requestId: id,
       cfRay:
-        id === ray
+        ray
           ? /^[A-Z]{3}$/.test(colo ?? "")
             ? `${id}-${colo}`
             : id

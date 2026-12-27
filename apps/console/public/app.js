@@ -495,16 +495,19 @@ async function renameFolder(prefix) {
   const t = transfer(`Move ${prefix} → ${to}`, keys.length);
   let done = 0;
   let failed = 0;
+  let copied = 0;
   for (const k of keys) {
     if (t.cancelled) break;
     try {
       await api("/move", { method: "POST", body: { bucket, from: k, to: to + k.slice(prefix.length) } });
-    } catch {
+    } catch (e) {
       failed++;
+      if (e.code === "SourceNotRemoved") copied++;
     }
     t.progress(++done, `${done}/${keys.length}`);
   }
-  t.finish(failed ? `${failed} failed` : t.cancelled ? "stopped" : "done");
+  const kept = copied ? `, ${copied} of them copied with the original kept` : "";
+  t.finish(failed ? `${failed} failed${kept}` : t.cancelled ? "stopped" : "done");
   loadPage(false);
 }
 
