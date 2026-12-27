@@ -491,13 +491,17 @@ class Cloudflare:
             raise DrillError(f"Cloudflare {path.split('?')[0]}: a listing can have more pages; read it with rows()")
         return result
 
-    def rows(self, path, key):
-        """Every row of a listing, from all its pages. `key` names the id of a row."""
+    def pages(self, path, key):
+        """The rows of a listing, one page at a time. `key` names the id of a row."""
         def read(page):
             answer = self.answer("GET", f"{path}?per_page=100&page={page}")
             info = answer.get("result_info") or {}
             return answer.get("result"), info.get("page"), info.get("total_count"), info.get("total_pages"), None
-        return [row for rows in every_page(f"Cloudflare {path}", key, read) for row in rows]
+        return every_page(f"Cloudflare {path}", key, read)
+
+    def rows(self, path, key):
+        """Every row of a listing, from all its pages. `key` names the id of a row."""
+        return [row for rows in self.pages(path, key) for row in rows]
 
     def answer(self, method, path, body=None, ok=(200,)):
         name = f"Cloudflare {method} {re.split('[/?]', path)[0]}"
@@ -543,21 +547,30 @@ class Cloudflare:
         state.save()
         return made
 
-    def delete_answered(self, entry):
+    def delete_answered(self, entry, state=None):
         """Deletes a resource by the id its own create returned. Without that
         nothing shows whose a resource of the name is, not even the id in an
         older version's record. Then it only collects the ids for a person:
-        `kept` has all seen so far, `listed` those of this lookup. A refused
-        create counts as never carried out once a whole listing lacks its
-        name and no earlier one showed it."""
+        `kept` has all seen so far (saved as each page is read), `listed` those
+        of this lookup (None until a whole listing is read). A refused create
+        counts as never carried out once a whole listing lacks its name and no
+        earlier one showed it."""
         kind, own = entry["kind"], entry.get("id")
         if entry.get("answered") is True:
             (self.hyperdrive_delete if kind == "hyperdrive" else self.queue_delete)(own)
             return
-        kept = [*([own] if own else []), *entry.get("kept", [])]
-        entry.update(kept=list(dict.fromkeys(kept)), listed=None)
-        entry["listed"] = self.ids_named(kind, entry["name"])
-        entry["kept"] = list(dict.fromkeys(kept + entry["listed"]))
+        kept = list(dict.fromkeys([*([own] if own else []), *entry.get("kept", [])]))
+        entry.update(kept=kept, listed=None)
+        listed = []
+        for ids in self.named_pages(kind, entry["name"]):
+            listed.extend(ids)
+            if ids:
+                merged = list(dict.fromkeys([*entry["kept"], *ids]))
+                if merged != entry["kept"]:
+                    entry["kept"] = merged
+                    if state is not None:
+                        state.save()
+        entry["listed"] = listed
         refused = entry.get("refused") is True
         if refused and not entry["kept"]:
             entry["deleted"] = "never created"
@@ -580,13 +593,18 @@ class Cloudflare:
         if self.call("GET", f"hyperdrive/configs/{config_id}", ok=(200, 404)) is not None:
             raise DrillError(f"Hyperdrive config {config_id} still exists")
 
-    def ids_named(self, kind, name):
-        """Ids listed under a drill resource's name, whoever made them."""
+    def named_pages(self, kind, name):
+        """Matching ids under a drill resource's name, one listing page at a time."""
         if not name.startswith(DRILL_PREFIX):
             raise DrillError(f"refusing to look up {name}: not a drill resource")
-        if kind == "hyperdrive":
-            return [c["id"] for c in self.rows("hyperdrive/configs", "id") if c["name"] == name]
-        return [q["queue_id"] for q in self.rows("queues", "queue_id") if q["queue_name"] == name]
+        path, key, named = (("hyperdrive/configs", "id", "name") if kind == "hyperdrive"
+                            else ("queues", "queue_id", "queue_name"))
+        for rows in self.pages(path, key):
+            yield [row[key] for row in rows if row[named] == name]
+
+    def ids_named(self, kind, name):
+        """Ids listed under a drill resource's name, whoever made them."""
+        return [rid for ids in self.named_pages(kind, name) for rid in ids]
 
     def queue_create(self, state, name):
         return self.create(state, "queue", "queues", {"queue_name": name}, "queue_name", "queue_id")
@@ -1957,7 +1975,7 @@ def remote_teardown(state, ps, cf):
             elif kind == "backup":
                 ps.backup_delete(res["branch"], res["id"])
             elif kind in ("hyperdrive", "queue"):
-                cf.delete_answered(res)
+                cf.delete_answered(res, state)
             elif kind == "worker":
                 cf.worker_delete(res["name"])
             elif kind == "role":
