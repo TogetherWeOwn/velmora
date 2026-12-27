@@ -659,12 +659,12 @@ impl RusqliteSql {
         }
         let metered = self.meter.borrow().is_some();
         let (out, steps) = with_statement(&conn, metered, sql, |stmt| {
-            let cols = stmt.column_count();
             let mut rows = stmt
                 .query(params_from_iter(params.iter().map(to_value)))
                 .map_err(map_err)?;
             let mut out = Vec::new();
             while let Some(row) = rows.next().map_err(map_err)? {
+                let cols = row.as_ref().column_count();
                 let mut r = Vec::with_capacity(cols);
                 for i in 0..cols {
                     r.push(from_ref(row.get_ref(i).map_err(map_err)?)?);
@@ -1324,6 +1324,8 @@ pub fn post_jobs(
 
 #[cfg(test)]
 mod tests {
+    use super::{RusqliteSql, Sql, SqlValue};
+
     #[test]
     fn the_worker_build_never_enables_the_testkit() {
         let manifest = include_str!("../../../workers/s3-bridge/Cargo.toml");
@@ -1331,5 +1333,54 @@ mod tests {
             .split_once("[dev-dependencies]")
             .map_or(manifest, |(build, _)| build);
         assert!(!build.contains("testkit"));
+    }
+
+    #[tokio::test]
+    async fn repeated_select_star_reflects_columns_after_schema_change() {
+        let db = RusqliteSql::with_frozen_schema().unwrap();
+        db.apply(
+            "INSERT INTO buckets VALUES (1, 2, 3, zeroblob(73), 1, 0, 0);
+             INSERT INTO generations(
+                 id, bucket_id, key, state, size, etag,
+                 content_json, user_meta_json, extent_count, created_at
+             ) VALUES (4, 1, 5, 'live', 4, 6, 7, 8, 0, 0);",
+        )
+        .unwrap();
+
+        let q = "SELECT * FROM generations";
+        let before = db.query(q, &[]).await.unwrap();
+        db.apply_local_migrations().unwrap();
+        let after = db.query(q, &[]).await.unwrap();
+        let fresh = db
+            .query("SELECT * FROM generations AS g", &[])
+            .await
+            .unwrap();
+
+        assert!(after[0].len() > before[0].len());
+        assert_eq!(after, fresh);
+
+        let scratch = RusqliteSql::open_in_memory().unwrap();
+        scratch
+            .apply("CREATE TABLE items (a INTEGER NOT NULL); INSERT INTO items VALUES (1);")
+            .unwrap();
+        let select_all = "SELECT * FROM items";
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
+
+        scratch
+            .apply("ALTER TABLE items ADD COLUMN b INTEGER NOT NULL DEFAULT 2;")
+            .unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1), SqlValue::Int(2)]]
+        );
+
+        scratch.apply("ALTER TABLE items DROP COLUMN b;").unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
     }
 }
