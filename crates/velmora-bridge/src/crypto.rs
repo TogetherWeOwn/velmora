@@ -239,25 +239,45 @@ fn wrap_cipher(key: &[u8; KEY_LEN]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("XChaCha20-Poly1305 takes a 32-byte key")
 }
 
+/// Appends to `out` the sealed form of what `fill` appends. It is sealed
+/// where it lies, so a large plaintext is never held twice.
+fn wrap_onto<R: FillRandom>(
+    key: &[u8; KEY_LEN],
+    aad: &str,
+    out: &mut Vec<u8>,
+    rng: &mut R,
+    fill: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut nonce = [0u8; WRAP_NONCE_LEN];
+    rng.fill_bytes(&mut nonce).map_err(|_| ERR_RNG)?;
+
+    out.push(WRAP_VERSION);
+    out.extend_from_slice(&nonce);
+    let body = out.len();
+    fill(out)?;
+    let tag = wrap_cipher(key)
+        .encrypt_inout_detached(
+            &XNonce::from(nonce),
+            aad.as_bytes(),
+            (&mut out[body..]).into(),
+        )
+        .map_err(|_| ERR_WRAP)?;
+    out.extend_from_slice(tag.as_slice());
+    Ok(())
+}
+
 fn wrap_bytes<R: FillRandom>(
     key: &[u8; KEY_LEN],
     aad: &str,
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>> {
-    let mut nonce = [0u8; WRAP_NONCE_LEN];
-    rng.fill_bytes(&mut nonce).map_err(|_| ERR_RNG)?;
-
     // Holds plaintext until encryption has run, so it is wiped on failure.
     let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + WRAP_OVERHEAD));
-    out.push(WRAP_VERSION);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(plaintext);
-    let body = &mut out[1 + WRAP_NONCE_LEN..];
-    let tag = wrap_cipher(key)
-        .encrypt_inout_detached(&XNonce::from(nonce), aad.as_bytes(), body.into())
-        .map_err(|_| ERR_WRAP)?;
-    out.extend_from_slice(tag.as_slice());
+    wrap_onto(key, aad, &mut out, rng, |out| {
+        out.extend_from_slice(plaintext);
+        Ok(())
+    })?;
     // Ciphertext from here on: hand it out without the wipe.
     Ok(core::mem::take(&mut *out))
 }
@@ -383,6 +403,81 @@ pub fn unwrap_secret<K: Kek>(
     unwrap_bytes(key.expose(), &aad, wrapped)
 }
 
+// A restricted key carries public grant metadata as authenticated data.
+// 02 | JSON map of bucket id to prefix | NUL | ordinary wrap with extended AAD.
+// Older readers reject 02. Removing the header invalidates the tag.
+pub(crate) type GrantPrefixes = std::collections::BTreeMap<String, String>;
+
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) fn parse_prefixes(json: &[u8]) -> Result<GrantPrefixes> {
+    let prefixes: GrantPrefixes = serde_json::from_slice(json).map_err(|_| ERR_UNWRAP)?;
+    if prefixes.is_empty()
+        || !prefixes
+            .values()
+            .all(|p| velmora_mgmt_types::wire::valid_grant_prefix(p))
+    {
+        return Err(ERR_UNWRAP);
+    }
+    Ok(prefixes)
+}
+
+pub(crate) struct OpenedKey {
+    pub secret: Zeroizing<Vec<u8>>,
+    pub prefixes: GrantPrefixes,
+}
+
+pub(crate) fn open_key<K: Kek>(kek: &K, row: &crate::types::AccessKeyRow) -> Result<OpenedKey> {
+    let id = &row.access_key_id;
+    let version = row.kek_version;
+    let bytes = row.secret_wrapped.as_slice();
+    #[cfg(feature = "tenancy-catalogue")]
+    if let Some(header) = bytes.strip_prefix(&[2]) {
+        let n = header.iter().position(|b| *b == 0).ok_or(ERR_UNWRAP)?;
+        let json = std::str::from_utf8(&header[..n]).map_err(|_| ERR_UNWRAP)?;
+        let aad = format!("{}|grants|{json}", access_key_aad(id, version)?);
+        let key = kek_version(kek, version)?;
+        let secret = unwrap_bytes(key.expose(), &aad, &header[n + 1..])?;
+        if secret.is_empty() || secret.len() > MAX_SECRET_LEN {
+            return Err(ERR_UNWRAP);
+        }
+        return Ok(OpenedKey {
+            secret,
+            prefixes: parse_prefixes(json.as_bytes())?,
+        });
+    }
+    Ok(OpenedKey {
+        secret: unwrap_secret(kek, version, id, bytes)?,
+        prefixes: GrantPrefixes::new(),
+    })
+}
+
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) fn bind_prefixes<K: Kek>(
+    kek: &K,
+    row: &crate::types::AccessKeyRow,
+    prefixes: &GrantPrefixes,
+) -> Result<Vec<u8>> {
+    let opened = open_key(kek, row)?;
+    let key = kek_version(kek, row.kek_version)?;
+    let mut aad = access_key_aad(&row.access_key_id, row.kek_version)?;
+    let mut bytes = Vec::new();
+    if !prefixes.is_empty() {
+        let json = serde_json::to_string(prefixes).map_err(|_| ERR_UNWRAP)?;
+        bytes.push(2);
+        bytes.extend_from_slice(json.as_bytes());
+        bytes.push(0);
+        aad.push_str("|grants|");
+        aad.push_str(&json);
+    }
+    bytes.extend(wrap_bytes(
+        key.expose(),
+        &aad,
+        &opened.secret,
+        &mut velmora::rng::SystemRng,
+    )?);
+    Ok(bytes)
+}
+
 pub struct ListTokenKey(Zeroizing<[u8; KEY_LEN]>);
 
 pub fn list_token_key(kek: &KekBytes) -> ListTokenKey {
@@ -437,13 +532,30 @@ pub fn seal_manifest<K: Kek, R: FillRandom>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>> {
+    seal_manifest_from(kek, name, plaintext.len(), rng, |out| {
+        out.extend_from_slice(plaintext);
+        Ok(())
+    })
+}
+
+/// [`seal_manifest`] of the bytes `fill` appends to the buffer it is
+/// given, which becomes the sealed record. `room` is how many bytes to
+/// expect: with more, the buffer has to grow.
+pub(crate) fn seal_manifest_from<K: Kek, R: FillRandom>(
+    kek: &K,
+    name: &str,
+    room: usize,
+    rng: &mut R,
+    fill: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<Vec<u8>> {
     let (version, key) = kek.active();
     let aad = manifest_aad(name, version)?;
-    let sealed = wrap_bytes(&manifest_key(key), &aad, plaintext, rng)?;
-    let mut out = Vec::with_capacity(MANIFEST_VERSION_LEN + sealed.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        MANIFEST_VERSION_LEN + WRAP_OVERHEAD + room,
+    ));
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&sealed);
-    Ok(out)
+    wrap_onto(&manifest_key(key), &aad, &mut out, rng, fill)?;
+    Ok(core::mem::take(&mut *out))
 }
 
 pub fn open_manifest<K: Kek>(kek: &K, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {

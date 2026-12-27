@@ -366,9 +366,12 @@ pub async fn greeting<T: Transport>(socket: &mut T) -> Option<u16> {
             Ok(0) | Err(_) => return None,
             Ok(n) => {
                 line.extend_from_slice(&buf[..n]);
-                if line.windows(2).any(|w| w == b"\r\n") {
+                if let Some(end) = line.windows(2).position(|w| w == b"\r\n") {
+                    let line = &line[..end];
                     let code = line.get(..3)?;
-                    if !code.iter().all(u8::is_ascii_digit) {
+                    if !code.iter().all(u8::is_ascii_digit)
+                        || !matches!(line.get(3), None | Some(b' '))
+                    {
                         return None;
                     }
                     return core::str::from_utf8(code).ok()?.parse().ok();
@@ -976,6 +979,18 @@ mod tests {
         assert_eq!(s.written, b"QUIT\r\n");
         assert!(s.shut);
         assert!(ready(Some(201)));
+    }
+
+    #[test]
+    fn greeting_requires_a_space_or_end_of_line_after_the_code() {
+        let mut malformed = Script::new(vec![Ok(b"2000 same\r\n")]);
+        assert_eq!(run(greeting(&mut malformed)), None);
+
+        let mut split = Script::new(vec![Ok(b"201"), Ok(b"x same\r\n")]);
+        assert_eq!(run(greeting(&mut split)), None);
+
+        let mut bare = Script::new(vec![Ok(b"201\r\n")]);
+        assert_eq!(run(greeting(&mut bare)), Some(201));
     }
 
     #[test]

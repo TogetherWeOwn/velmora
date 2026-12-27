@@ -582,15 +582,16 @@ async fn a_long_body_item_is_given_back_when_the_upload_fails() {
 async fn whole_extents_are_stored_at_once_within_a_small_budget() {
     const AT_ONCE: u64 = 4;
     let budget = ByteBudget::new(AT_ONCE * STREAM_CHARGE_BYTES);
-    let rig = rig_with_budget(NoNntp, config(Vec::new()), budget);
+    let mut rig = rig_with_budget(NoNntp, config(Vec::new()), budget);
     let (bucket, signer) = rig.standard(BUCKET).await;
-    let body = pattern(11, 16 * MIB);
+    let uploads: Vec<_> = (0..AT_ONCE)
+        .map(|i| (format!("k{i}"), pattern(i as u8, 16 * MIB)))
+        .collect();
 
     *rig.bridge.safety.hold_put_prefix.borrow_mut() = Some("x/".into());
-    let sends = (0..AT_ONCE).map(|i| {
-        let req = mode_req(&rig, &signer, &format!("k{i}"), &body, Mode::Unsigned);
-        let bridge = Rc::clone(&rig.bridge);
-        async move { Resp::collect(bridge.handle(in_pieces(req, 4096)).await).await }
+    let sends = uploads.iter().map(|(key, body)| {
+        let req = mode_req(&rig, &signer, key, body, Mode::Unsigned);
+        send_in_pieces(&rig, req, 4096)
     });
     let all = futures_util::future::join_all(sends);
     let release = async {
@@ -623,11 +624,17 @@ async fn whole_extents_are_stored_at_once_within_a_small_budget() {
     }
     assert_eq!(rig.bridge.budget.peak(), AT_ONCE * STREAM_CHARGE_BYTES);
     assert_eq!(rig.bridge.budget.in_use(), 0);
-    let digest = sha256(&body);
-    for i in 0..AT_ONCE {
-        let (_, extents) = rig.live(&bucket, &format!("k{i}")).await.unwrap();
+
+    let bridge = Rc::get_mut(&mut rig.bridge).unwrap();
+    bridge.budget = ByteBudget::new(bridge.cfg.inflight_budget_bytes);
+    for (key, body) in uploads {
+        let got = get(&rig, &signer, &key).await;
+        got.expect(200);
+        assert!(got.body == body, "wrong body for {key}");
+
+        let (_, extents) = rig.live(&bucket, &key).await.unwrap();
         assert_eq!(extents.len(), 1);
-        assert_eq!(extents[0].plain_sha256, digest);
+        assert_eq!(extents[0].plain_sha256, sha256(&body));
         assert!(rig.bridge.safety.contains(&extents[0].id.safety_key()));
     }
 }

@@ -195,13 +195,15 @@ fn segments_limits_validate_boundary() {
         ..Limits::default()
     })
     .expect("at-cap segments limit must validate");
+    let err = Parser::new(Limits {
+        segments_per_file: SEGMENTS_CAP + 1,
+        ..Limits::default()
+    })
+    .err()
+    .expect("one past the segments cap must fail Limits validation");
     assert!(
-        Parser::new(Limits {
-            segments_per_file: SEGMENTS_CAP + 1,
-            ..Limits::default()
-        })
-        .is_err(),
-        "one past the segments cap must fail Limits validation"
+        matches!(err, Error::Malformed(_)),
+        "expected malformed parser limits, got {err:?}"
     );
 }
 
