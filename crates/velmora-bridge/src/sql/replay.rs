@@ -23,7 +23,9 @@ use super::uploads::{guarded, int};
 use super::SqlCatalog;
 use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::stamp::StampRow;
 use crate::types::{
     ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, GenerationId, GenerationRow,
@@ -428,11 +430,7 @@ pub(super) async fn replay_damaged<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
 ) -> Result<(u64, Vec<GenerationId>)> {
-    let count = c.sql.query(COUNT_DAMAGED, &[]).await?;
-    let count = match count.first().map(Vec::as_slice) {
-        Some([SqlValue::Int(n)]) => u64::try_from(*n).unwrap_or(0),
-        _ => return Err(BridgeError::Sql("row decode: damaged count".into())),
-    };
+    let count = count(c, COUNT_DAMAGED).await?;
     let rows = c
         .sql
         .query(LIST_DAMAGED, &[SqlValue::Int(i64::from(limit))])
@@ -447,11 +445,23 @@ pub(super) async fn replay_damaged<S: Sql>(
     Ok((count, ids))
 }
 
+pub(super) async fn replay_unchecked<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
+    count(c, COUNT_UNCHECKED).await
+}
+
+async fn count<S: Sql>(c: &SqlCatalog<S>, sql: &str) -> Result<u64> {
+    let bad = || BridgeError::Sql("row decode: replay count".into());
+    match c.sql.query(sql, &[]).await?.first().map(Vec::as_slice) {
+        Some([SqlValue::Int(n)]) => u64::try_from(*n).map_err(|_| bad()),
+        _ => Err(bad()),
+    }
+}
+
 pub(super) async fn held_extents<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
     limit: u32,
-) -> Result<Vec<ExtentId>> {
+) -> Result<Vec<HeldExtent>> {
     let rows = c
         .sql
         .query(
@@ -459,14 +469,17 @@ pub(super) async fn held_extents<S: Sql>(
             &[text(after), SqlValue::Int(i64::from(limit))],
         )
         .await?;
-    let mut ids = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         match row.as_slice() {
-            [SqlValue::Text(id)] => ids.push(ExtentId::new(id.clone())),
+            [SqlValue::Text(id), SqlValue::Int(live)] => out.push(HeldExtent {
+                id: ExtentId::new(id.clone()),
+                live: *live != 0,
+            }),
             _ => return Err(BridgeError::Sql("row decode: held extent".into())),
         }
     }
-    Ok(ids)
+    Ok(out)
 }
 
 const BEGIN_ATTEMPTS: u32 = 4;
@@ -1270,6 +1283,14 @@ const LIST_DAMAGED: &str = concat!(
     " ORDER BY o.generation_id LIMIT ?1"
 );
 
+/// Whether an extent has a plan makes no difference: without one it is
+/// damage, which `damaged!` finds for current objects only.
+const COUNT_UNCHECKED: &str = "SELECT COUNT(*) FROM extents e \
+     WHERE e.safety_state = 'deleted' \
+       AND EXISTS (SELECT 1 FROM generation_extents ge \
+         JOIN generations g ON g.id = ge.generation_id \
+         WHERE ge.extent_id = e.id AND g.state = 'live')";
+
 const UNREAD_PLAN_SIZES: &str = "SELECT e.id, length(e.plan) FROM json_each(?1) j \
                    CROSS JOIN extents e ON e.id = json_extract(j.value,'$[0]') \
                   WHERE +e.safety_state = 'deleted' AND e.plan IS NOT NULL";
@@ -1367,9 +1388,12 @@ const REPLACE_UNREADABLE_PLAN: &str =
                    parity = ?6, parity_count = ?7 \
                  WHERE id = ?1 AND plan = ?5";
 
-const REPLAY_HELD_PAGE: &str =
-    "SELECT id FROM extents WHERE id > ?1 AND safety_state IN ('held', 'releasing') \
-             ORDER BY id LIMIT ?2";
+const REPLAY_HELD_PAGE: &str = concat!(
+    "SELECT e.id, ",
+    live_ref!("e.id"),
+    " FROM extents e WHERE e.id > ?1 AND e.safety_state IN ('held', 'releasing') \
+             ORDER BY e.id LIMIT ?2"
+);
 
 const REPLAY_STATE: &str =
     "SELECT started_at, state = 'complete', since_ms FROM restore_state WHERE id = 1";
@@ -1559,6 +1583,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (LEVEL_STAMP_PG.to_owned(), vec![I, I, T, I]),
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),
+        (COUNT_UNCHECKED.to_owned(), vec![]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
         (COUNT_MATCHED_PLACEMENTS_PG.to_owned(), vec![T, T]),
