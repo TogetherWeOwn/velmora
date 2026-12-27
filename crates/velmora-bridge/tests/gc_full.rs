@@ -1,6 +1,7 @@
 mod service_support;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+#[expect(clippy::disallowed_types)]
 use serde_json::Value;
 use service_support::*;
 use velmora_bridge::config::{GcMode, FULL_GC_GRACE_MS};
@@ -33,6 +34,7 @@ async fn admin(rig: &Rig, target: &str, token: &str) -> Resp {
     .await
 }
 
+#[expect(clippy::disallowed_types)]
 async fn report(rig: &Rig, target: &str, status: u16) -> Value {
     let response = admin(rig, target, rig.bridge.cfg.admin_token.expose()).await;
     response.expect(status);
@@ -55,6 +57,7 @@ async fn put(rig: &Rig, bucket: &Bucket, signer: &Signer, key: &str) -> ExtentRo
     rig.live(bucket, key).await.unwrap().1.remove(0)
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn dry_run_works_with_gc_off_and_never_mutates() {
     let (rig, bucket, signer) = setup(GcMode::Off, Layout::flat()).await;
@@ -93,6 +96,7 @@ async fn dry_run_works_with_gc_off_and_never_mutates() {
     assert!(rig.bridge.safety.contains(&extent.id.safety_key()));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn full_collects_only_proven_ciphertext_and_does_not_shred() {
     let layout = Layout::default_tenant();
@@ -132,6 +136,7 @@ async fn full_collects_only_proven_ciphertext_and_does_not_shred() {
     assert_eq!(rig.bridge.run_job(&RUN).await, JobOutcome::Ack);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn an_unsettled_recovery_record_blocks_the_entire_page() {
     let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
@@ -172,6 +177,7 @@ async fn an_unsettled_recovery_record_blocks_the_entire_page() {
     assert!(rig.bridge.safety.contains(&extent.id.safety_key()));
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn every_copy_alias_needs_its_own_aged_tombstone() {
     let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
@@ -225,6 +231,7 @@ async fn every_copy_alias_needs_its_own_aged_tombstone() {
     );
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn full_final_window_reaches_the_resting_cursor() {
     let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
@@ -277,6 +284,7 @@ async fn versioning_on_another_bucket_blocks_collection() {
     assert!(rig.bridge.safety.contains(&extent.id.safety_key()));
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn bulk_delete_keeps_the_exact_postgres_tombstone_ids() {
     let (rig, bucket, signer) = setup(GcMode::Off, Layout::flat()).await;

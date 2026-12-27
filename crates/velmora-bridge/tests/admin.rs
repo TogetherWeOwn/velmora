@@ -90,6 +90,7 @@ struct Resp {
 }
 
 impl Resp {
+    #[expect(clippy::disallowed_types)]
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).expect("a JSON body")
     }
@@ -303,6 +304,7 @@ impl Fx {
         }
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn admin(&self, method: &str, path: &str, body: Option<Value>) -> Resp {
         let auth = format!("Bearer {TOKEN}");
         let body = body.map(|b| b.to_string());
@@ -557,6 +559,7 @@ fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
     ]
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn ops_tenant_bootstraps_only_the_fixed_active_tenant() {
     let fx = Fx::new().await;
@@ -774,6 +777,7 @@ async fn create_bucket_wraps_a_fresh_data_key() {
     assert_eq!(fx.scalar("SELECT COUNT(*) FROM buckets", &[]).await, "2");
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn key_secret_appears_exactly_once() {
     let fx = Fx::new().await;
@@ -955,6 +959,7 @@ async fn restore_maintenance_refuses_mutations() {
     assert_eq!(fx.get("/objects/scratch/k").await.status, 200);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn status_reports_outbox_dispatch_and_memory() {
     let fx = Fx::new().await;
@@ -1108,6 +1113,7 @@ async fn drill_skips_a_provider_that_does_not_read() {
     assert_eq!(fx.bridge.nntp.connects_to("p6"), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn object_status_evict_and_drill_after_release() {
     let mut fx = Fx::new().await;
@@ -1550,6 +1556,7 @@ async fn a_drill_asks_a_refusing_provider_once() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_drill_that_skipped_a_refusing_provider_is_never_a_mismatch() {
     let polls = Rc::new(Cell::new(0u32));
@@ -1709,6 +1716,7 @@ async fn a_drill_of_a_range_reads_its_extents_and_hashes_its_bytes() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn ranges_handed_their_state_give_the_digests_of_the_whole() {
     let fx = Fx::new().await;
@@ -1826,6 +1834,7 @@ const SLOTS: &str = "SELECT group_concat(provider_id || ':' || slot || ':' || to
                      FROM (SELECT * FROM provider_permits WHERE provider_id IN ('p0', 'p1') \
                            ORDER BY provider_id, slot)";
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_drill_reads_over_the_drill_connections_of_every_provider() {
     let fx = Fx::with_providers(Environment::Dev, Maintenance::Off, two_drill_providers(2)).await;
@@ -1922,6 +1931,7 @@ async fn a_drill_over_several_sockets_outlives_a_broken_session() {
     assert_eq!(blobs(&fx), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_catalogue_failure_under_a_drill_is_retried_then_a_slow_down() {
     for part in ["FROM articles", "SET lease_until = ?5"] {
@@ -2119,6 +2129,7 @@ async fn a_drill_rebuilds_from_a_reader_past_its_stated_retention() {
     assert_eq!(fx.bridge.budget.in_use(), 0);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn a_drill_of_an_object_replaced_under_it_is_not_a_mismatch() {
     for replaced in [true, false] {
@@ -2288,6 +2299,7 @@ async fn evict_ignores_a_read_back_from_a_backbone_no_longer_configured() {
     assert!(!fx.has_safety(&o));
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn status_reports_provider_health_without_credentials() {
     let fx = Fx::new().await;
@@ -2356,6 +2368,7 @@ async fn status_reports_provider_health_without_credentials() {
     fx.bridge.catalog.release_permit(&permit).await.unwrap();
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn health_of(fx: &Fx, id: &str) -> (Value, Value) {
     let status = fx.get("/status").await.json();
     let one = status["providers"]
@@ -2785,6 +2798,7 @@ async fn fx_with(edit: impl FnOnce(&mut BridgeConfig)) -> Fx {
     fx
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn ops_snapshot_reads_the_counters() {
     let fx = Fx::new().await;
@@ -2843,6 +2857,7 @@ async fn ops_snapshot_reads_the_counters() {
     assert_eq!(fx.get("/ops-snapshot?hours=x").await.status, 400);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn usage_buckets_pages_in_id_order() {
     let fx = Fx::new().await;
@@ -2923,6 +2938,7 @@ async fn cost_serves_the_meter_report_or_says_there_is_none() {
     assert_eq!(fx.get("/cost").await.status, 502);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn recount_runs_in_steps_and_off_switches_the_counters_off() {
     let fx = Fx::new().await;

@@ -13,7 +13,10 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Map;
+
+#[expect(clippy::disallowed_types)]
+type Value = serde_json::Value;
 
 use crate::codes::Code;
 use crate::ids::{
@@ -635,6 +638,7 @@ impl KeyUpdate {
             name: self.name.as_deref(),
             grants: grants.as_deref(),
         };
+        #[expect(clippy::disallowed_methods)]
         serde_json::to_vec(&body).unwrap_or_default()
     }
 }

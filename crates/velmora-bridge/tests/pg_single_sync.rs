@@ -365,6 +365,7 @@ async fn an_error_in_place_of_commit_is_statement_failed() {
     assert_eq!(s.count("m").await, 1);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_prelude_settings_hold_and_statement_timeout_is_per_statement() {
     let Some(s) = schema().await else { return };

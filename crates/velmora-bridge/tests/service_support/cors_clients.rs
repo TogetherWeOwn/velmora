@@ -19,6 +19,7 @@ fn checked(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[expect(clippy::disallowed_types)]
 fn clients(endpoint: &str, key: &str) {
     let url = format!("http://{HOST}");
     let bucket = &BUCKET[1..];

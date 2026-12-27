@@ -102,6 +102,7 @@ const SECRET_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstu
 
 type Admin<V> = core::result::Result<V, S3Response>;
 
+#[expect(clippy::disallowed_types)]
 fn json_response(status: u16, value: &Value) -> S3Response {
     S3Response {
         status,
@@ -110,6 +111,7 @@ fn json_response(status: u16, value: &Value) -> S3Response {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn ok(value: &Value) -> S3Response {
     json_response(200, value)
 }
@@ -661,6 +663,7 @@ async fn cost<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T:
             Err(e) => return Err(e).or_internal(),
         }
     };
+    #[expect(clippy::disallowed_types)]
     let report: Value = serde_json::from_slice(&bytes)
         .map_err(|_| fail(502, "BadCostReport", "The cost report is not JSON."))?;
     Ok(ok(&report))
@@ -1109,14 +1112,17 @@ struct CreateKeyBody {
     /// `crate::entry`). Kept as raw JSON so that an explicit `null` or a
     /// non-string is a `400`, not an S3 key.
     #[serde(default, deserialize_with = "present")]
-    kind: Option<serde_json::Value>,
+    kind: Option<KindField>,
 }
+
+#[expect(clippy::disallowed_types)]
+type KindField = serde_json::Value;
 
 /// `Some` for a field that is present, `null` included (`Option`'s own
 /// deserializer reads `null` as absent).
 fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
+) -> Result<Option<KindField>, D::Error> {
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
@@ -1185,6 +1191,7 @@ async fn create_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
         Perm::parse(&body.perm).ok_or_else(|| fail(400, "InvalidArgument", "perm is rw or ro."))?;
     let kind = match &body.kind {
         None => KeyKind::S3,
+        #[expect(clippy::disallowed_methods)]
         Some(kind) => kind
             .as_str()
             .and_then(KeyKind::parse)
@@ -1289,6 +1296,7 @@ async fn list_keys<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Ke
     let next = (keys.len() >= KEY_PAGE as usize)
         .then(|| keys.last().map(|k| k.access_key_id.clone()))
         .flatten();
+    #[expect(clippy::disallowed_types)]
     let keys: Vec<Value> = keys
         .iter()
         .map(|k| {
@@ -1597,6 +1605,7 @@ async fn assign<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         Assigned::NoSuchBucket => return Err(no_bucket()),
         Assigned::NoSuchAccessKey => return Err(no_access_key()),
         Assigned::CrossGrants(grants) => {
+            #[expect(clippy::disallowed_types)]
             let grants: Vec<Value> = grants
                 .iter()
                 .map(|g| json!({ "access_key_id": g.access_key_id, "bucket": g.bucket }))
@@ -1697,6 +1706,7 @@ async fn object_status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         } else {
             "absent"
         };
+        #[expect(clippy::disallowed_types)]
         let backbones: Vec<Value> = x
             .backbones
             .iter()
@@ -2215,6 +2225,7 @@ async fn drill<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
     if state.as_ref().is_some_and(|s| s.bytes() != start) {
         return Err(bad("state is not of the bytes before the range."));
     }
+    #[expect(clippy::disallowed_methods)]
     let running = state.unwrap_or_default();
 
     let mut reader = bridge.drill_reader(sockets).or_internal()?;
@@ -2296,6 +2307,7 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     let now = bridge.clock.now();
     let load = bridge.catalog.provider_status(now).await.or_internal()?;
     // Identity is `id` and `backbone` only: never a host or a login.
+    #[expect(clippy::disallowed_types)]
     let providers: Vec<Value> = bridge
         .cfg
         .providers
@@ -2520,6 +2532,7 @@ mod tests {
             let RespBody::Bytes(body) = response.body else {
                 panic!("expected a JSON body");
             };
+            #[expect(clippy::disallowed_types)]
             let report: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(report["providers"][0]["held"], 1);
             let idle_report = &report["providers"][1];

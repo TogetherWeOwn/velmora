@@ -24,6 +24,7 @@ fn digest(s: &str) -> String {
         .collect()
 }
 
+#[expect(clippy::disallowed_types)]
 async fn mgmt(
     rig: &Rig,
     method: &str,
@@ -35,6 +36,7 @@ async fn mgmt(
     request(rig, method, path, token, idem, body, true).await
 }
 
+#[expect(clippy::disallowed_types)]
 async fn request(
     rig: &Rig,
     method: &str,
@@ -103,6 +105,7 @@ async fn seed_tenant(rig: &Rig) {
         .unwrap();
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_revoked_key_fails_on_its_next_request_presigned_too() {
     let rig = rig_selected();
@@ -181,6 +184,7 @@ async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
     .await;
     let path = format!("/v1/tenants/{T}/keys/{AKID}");
     let read = mgmt(&rig, "GET", &path, STD, "r-1", None).await;
+    #[expect(clippy::disallowed_types)]
     let read: Value = serde_json::from_slice(&read.body).unwrap();
     assert_eq!(
         (read["status"].clone(), read["seq"].clone()),
@@ -202,6 +206,7 @@ async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
 
     let read = mgmt(&rig, "GET", &path, STD, "r-2", None).await;
     assert_eq!(read.status, 200);
+    #[expect(clippy::disallowed_types)]
     let read: Value = serde_json::from_slice(&read.body).unwrap();
     assert_eq!(
         read,
@@ -226,6 +231,7 @@ async fn a_tenant_key_without_a_plane_row_revoked_by_admin_is_revoked() {
     assert_eq!(rows, vec![vec![SqlValue::Text(AKID.into())]]);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn scoped_key_limits_survive_cached_reads_and_presigning() {
     let rig = rig_selected();
@@ -331,6 +337,7 @@ async fn scoped_key_limits_survive_cached_reads_and_presigning() {
         .expect_error(403, "AccessDenied");
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
     let rig = rig_selected();
@@ -447,6 +454,7 @@ async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
         .expect(200);
 }
 
+#[expect(clippy::disallowed_types)]
 async fn admin(rig: &Rig, target: &str, body: Value) {
     let body = body.to_string().into_bytes();
     let token = "Bearer admin-token-fixture-admin-token-fixture";
@@ -465,6 +473,7 @@ async fn admin(rig: &Rig, target: &str, body: Value) {
 }
 
 /// A bucket's move drops its grants and leaves their limits in the wrap.
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_grant_change_leaves_exactly_the_limits_it_names() {
     let rig = rig_selected();

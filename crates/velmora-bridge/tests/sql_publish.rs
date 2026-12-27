@@ -1632,6 +1632,7 @@ async fn unread_plans_are_read_in_runs_bounded_by_their_bytes() {
             .filter(|(sql, _)| sql.contains(text))
             .map(|(_, params)| match &params[0] {
                 SqlValue::Text(json) => {
+                    #[expect(clippy::disallowed_types)]
                     let ids: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
                     ids.len()
                 }

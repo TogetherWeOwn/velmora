@@ -186,6 +186,7 @@ async fn every_mode_and_every_cut_reads_back() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_refused_in_its_last_slice_leaves_nothing_after_one_sweep() {
     let count = refused_bodies(

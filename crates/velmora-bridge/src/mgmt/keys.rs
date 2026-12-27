@@ -435,6 +435,7 @@ async fn update<S: Sql, B: BlobStore, K: Kek>(
         }
     }
     let list = input.grants.as_deref().map(grant_list);
+    #[expect(clippy::disallowed_methods)]
     let prefixes = input.grants.as_deref().map(limits).unwrap_or_default();
     let old: GrantPrefixes = current
         .grants
@@ -610,6 +611,7 @@ mod tests {
         }))
         .unwrap();
         let with = with_secret(&name, b"S").unwrap();
+        #[expect(clippy::disallowed_types)]
         let v: serde_json::Value = serde_json::from_slice(&with).unwrap();
         assert_eq!(v["secret_access_key"], "S");
         assert_eq!(v["name"], "\"secret_access_key\":null");

@@ -3131,6 +3131,7 @@ fn every_shipped_job_queue_has_one_consumer_and_bindings_have_no_gap() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 fn table_body(header: &str) -> Vec<String> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3162,6 +3163,7 @@ fn table_body(header: &str) -> Vec<String> {
     body
 }
 
+#[expect(clippy::disallowed_methods)]
 fn wrangler_tables() -> (Vec<String>, Vec<String>, Vec<String>) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3198,6 +3200,7 @@ fn wrangler_tables() -> (Vec<String>, Vec<String>, Vec<String>) {
     (prod, env, root)
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn production_declares_and_binds_the_gate_and_takes_permits_from_it() {
     let (prod, env, root) = wrangler_tables();

@@ -330,6 +330,7 @@ mod tests {
         };
         let values = placement_values(&all, limits).unwrap();
         assert_eq!(values.len(), 3);
+        #[expect(clippy::disallowed_types)]
         let rows: Vec<usize> = values
             .iter()
             .map(|v| {

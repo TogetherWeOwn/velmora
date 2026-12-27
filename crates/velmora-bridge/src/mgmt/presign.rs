@@ -61,7 +61,9 @@ pub(super) async fn serve<S: Sql, K: Kek>(
         Some(key) => object_path(&bucket.name, key).map_err(|_| Code::InternalError)?,
         None => format!("/{}", bucket.name),
     };
+    #[expect(clippy::disallowed_methods)]
     let part = input.part_number.map(|n| n.to_string()).unwrap_or_default();
+    #[expect(clippy::disallowed_methods)]
     let upload_id = input.upload_id.as_deref().unwrap_or_default();
     let (method, subresources): (&str, &[(&str, &str)]) = match input.op {
         PresignOp::GetObject => ("GET", &[]),

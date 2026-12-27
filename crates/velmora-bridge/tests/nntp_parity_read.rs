@@ -1341,6 +1341,7 @@ enum ShortfallRetry {
     ChargeAtDeadline,
 }
 
+#[expect(clippy::disallowed_types)]
 async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
     let drill = retry == ShortfallRetry::Drill;
     let charge_at_deadline = retry == ShortfallRetry::ChargeAtDeadline;
@@ -1913,6 +1914,7 @@ async fn deferred_of(len: usize, with_parity: bool, sleeper: Option<Sleeper>) ->
     deferred_with(len, with_parity, false, sleeper, |_| {}).await
 }
 
+#[expect(clippy::disallowed_methods)]
 async fn deferred_with(
     len: usize,
     with_parity: bool,

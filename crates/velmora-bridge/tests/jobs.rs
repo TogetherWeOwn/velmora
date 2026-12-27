@@ -1438,6 +1438,7 @@ async fn empty_server() -> TestNntpServer {
     TestNntpServer::spawn(config).await
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn release_with_a_backbone_that_never_has_the_extent() {
     let mut fx = Fx::new().await;

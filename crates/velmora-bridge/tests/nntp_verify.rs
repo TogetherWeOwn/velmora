@@ -503,6 +503,7 @@ async fn without_a_minimum_age_the_release_follows_verify_and_asks_again() {
     );
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn release_unpins_the_safety_copy_on_fresh_evidence() {
     let rig = two_backbone_rig().await;
@@ -709,6 +710,7 @@ async fn three_backbone_rig() -> Rig {
     rig
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn verify_reads_one_backbone_in_full_and_stats_the_next() {
     let rig = two_backbone_rig().await;
@@ -838,6 +840,7 @@ async fn stat_passes_do_not_release_without_the_backbone_read_in_full() {
     assert_eq!(rig.rows(&s).len(), 3);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn a_stat_answer_does_not_count_where_the_full_read_failed() {
     let mut rig = three_backbone_rig().await;

@@ -356,10 +356,12 @@ fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[expect(clippy::disallowed_types)]
     fn published_vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("../tests/fixtures/published-crypto.json")).unwrap()
     }
 
+    #[expect(clippy::disallowed_methods)]
     #[test]
     fn rfc4231_case_one_hmac_sha256() {
         let vectors = published_vectors();
@@ -372,6 +374,7 @@ mod tests {
         );
     }
 
+    #[expect(clippy::disallowed_methods)]
     #[test]
     fn published_botocore_s3_query_signature() {
         // Published test_s3_sigv4_presign in Botocore's test_signers.py,

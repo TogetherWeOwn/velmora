@@ -1026,6 +1026,7 @@ fn delete_document(
         Ok(resp) => resp.body,
         Err(_) => {
             let failed = vec![DeleteError::Internal.outcome(); keys.len()];
+            #[expect(clippy::disallowed_methods)]
             delete_result_versions(keys, version_ids, &failed, quiet)
                 .map(|resp| resp.body)
                 .unwrap_or_default()

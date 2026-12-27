@@ -108,6 +108,7 @@ fn summary(v: &VerificationRow) -> (&str, VerifyKind, VerifyResult, u32, u32) {
     )
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn release_waits_for_every_parity_article_on_the_second_backbone() {
     let mut rig = parity_rig(false).await;
@@ -168,6 +169,7 @@ async fn release_waits_for_every_parity_article_on_the_second_backbone() {
     }
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn verify_release_records_presence_of_every_parity_article() {
     let mut rig = parity_rig(false).await;
@@ -229,6 +231,7 @@ async fn a_resumed_release_asks_the_earlier_backbone_for_its_parity() {
     assert_eq!((outbox.stage, outbox.cursor), (OutboxStage::Verify, 0));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn evidence_without_parity_has_no_parity_count() {
     let mut rig = parity_rig(false).await;
@@ -635,6 +638,7 @@ async fn a_release_left_half_done_asks_for_the_parity_articles_again() {
     assert!(rig.safety_held(&s));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn a_release_left_half_done_is_decided_again_and_finished() {
     let rig = parity_rig(false).await;

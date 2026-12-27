@@ -73,6 +73,7 @@ impl WriteReport {
             ..WriteReport::default()
         };
         for (k, v) in &self.by_table {
+            #[expect(clippy::disallowed_methods)]
             let e = earlier.by_table.get(k).copied().unwrap_or_default();
             let d = Tally {
                 rows: v.rows - e.rows,
@@ -83,6 +84,7 @@ impl WriteReport {
             }
         }
         for (k, v) in &self.by_statement {
+            #[expect(clippy::disallowed_methods)]
             let e = earlier.by_statement.get(k).copied().unwrap_or_default();
             let d = Tally {
                 rows: v.rows - e.rows,

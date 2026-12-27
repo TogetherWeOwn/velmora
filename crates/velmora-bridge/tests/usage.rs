@@ -669,6 +669,7 @@ async fn the_first_recount_switches_the_counters_on_in_bounded_steps() {
     assert_eq!(last, Some(done));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn a_recount_reports_a_difference_and_replaces_only_when_asked() {
     let db = TestSql::with_schema().unwrap();

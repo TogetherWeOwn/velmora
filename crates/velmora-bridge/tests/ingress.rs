@@ -1327,6 +1327,7 @@ fn the_settled_line_has_the_wire_status_and_its_reason() {
     assert!(line.ends_with(" status=404 id=ray-1"), "{line}");
 }
 
+#[expect(clippy::disallowed_types)]
 fn record_json(
     method: &str,
     target: &str,
@@ -1338,6 +1339,7 @@ fn record_json(
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[test]
 fn record_names_the_operation_and_hashes_the_bucket() {
     let presigned = "/photos/2026/a.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKVLSECRETID0000000%2F20261113%2Fauto%2Fs3%2Faws4_request&X-Amz-Signature=deadbeefcafe&x-amz-security-token=tok";
@@ -1424,6 +1426,7 @@ fn record_names_the_operation_and_hashes_the_bucket() {
 }
 
 /// The vectors `workers/s3-bridge/test/entry.test.mjs` runs on `entry.mjs`.
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[test]
 fn ray_id_reads_the_same_values_as_the_entry_module() {
     let vectors: Vec<serde_json::Value> =
@@ -1470,6 +1473,7 @@ fn record_error_class_is_the_s3_code_or_the_status() {
     );
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn record_keeps_request_data_out() {
     let answer = ingress::Answer {

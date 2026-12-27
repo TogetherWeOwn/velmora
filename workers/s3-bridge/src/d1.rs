@@ -245,6 +245,7 @@ fn error_text(e: &JsValue) -> String {
         Some(err) => String::from(err.message()),
         None => v.as_string().unwrap_or_else(|| {
             // A plain `{message}` rejection must still reach the guard rule.
+            #[expect(clippy::disallowed_methods)]
             Reflect::get(v, &JsValue::from_str("message"))
                 .ok()
                 .and_then(|m| m.as_string())

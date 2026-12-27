@@ -151,6 +151,7 @@ fn restore_rig() -> Rig {
     rig_with_selected(NoNntp, cfg)
 }
 
+#[expect(clippy::disallowed_types)]
 async fn restore_call(rig: &Rig, body: Value) -> Resp {
     let body = body.to_string().into_bytes();
     rig.send(Req {
@@ -170,6 +171,7 @@ async fn full_restore(rig: &Rig, since_ms: i64) {
     full_restore_from(rig, json!({ "since_ms": since_ms, "margin_ms": 0 })).await;
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn full_restore_from(rig: &Rig, first: Value) {
     let mut body = first;
     for _ in 0..100 {
@@ -792,6 +794,7 @@ async fn a_present_tenant_under_another_reference_is_a_conflict() {
     );
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_reference_held_under_another_id_is_a_conflict_not_an_overwrite() {
     let rig = rig_selected();
@@ -853,6 +856,7 @@ async fn the_management_entrypoint_is_closed_until_the_replay_has_ended() {
     assert!(management_open(c, Maintenance::Off).await.is_err());
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn after_a_partial_tenant_replay_the_entrypoint_stays_closed() {
     let rig = restore_rig();
@@ -936,6 +940,7 @@ fn reached_phase(rig: &Rig) -> SqlValue {
         .clone()
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_with_a_conflict_commits_the_others_and_keeps_its_place() {
     let rig = restore_rig();

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use bytes::BytesMut;
+#[expect(clippy::disallowed_types)]
 use serde_json::Value;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type};
 use tokio_postgres::Client;
@@ -80,6 +81,7 @@ struct PlanMetrics {
     nodes: Vec<String>,
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64, nodes: &mut Vec<String>) {
     let loops = node
         .get("Actual Loops")
@@ -127,6 +129,7 @@ fn walk_plan(node: &Value, scan_rows: &mut u64, rows_removed: &mut u64, nodes: &
     }
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn explain_metrics(
     client: &Client,
     sql: &str,

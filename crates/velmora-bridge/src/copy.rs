@@ -144,7 +144,7 @@ use std::future::Future;
 
 use futures_util::future::FutureExt;
 use futures_util::stream::{self, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use velmora::rng::SystemRng;
 use velmora_s3_proto::sign::Listed;
@@ -312,34 +312,31 @@ impl JobReport {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 enum Phase {
+    #[serde(rename = "r")]
     Held,
+    #[serde(rename = "d")]
     Tombstones,
+    #[serde(rename = "g")]
     Generations,
+    #[serde(rename = "e")]
     TenantTombstones,
+    #[serde(rename = "h")]
     TenantGenerations,
+    #[serde(rename = "a")]
     Low,
+    #[serde(rename = "b")]
     High,
+    #[serde(rename = "c")]
     TenantLow,
+    #[serde(rename = "f")]
     TenantHigh,
+    #[serde(rename = "z")]
     Tail,
+    #[serde(rename = "x")]
     Plan,
 }
-
-const PHASES: [(Phase, &str); 11] = [
-    (Phase::Held, "r"),
-    (Phase::Tombstones, "d"),
-    (Phase::Generations, "g"),
-    (Phase::TenantTombstones, "e"),
-    (Phase::TenantGenerations, "h"),
-    (Phase::Low, "a"),
-    (Phase::High, "b"),
-    (Phase::TenantLow, "c"),
-    (Phase::TenantHigh, "f"),
-    (Phase::Tail, "z"),
-    (Phase::Plan, "x"),
-];
 
 impl Phase {
     fn walking(self) -> bool {
@@ -393,18 +390,30 @@ impl Phase {
 /// `d` (destination) and `t`, each left out when empty or zero. A member of another name
 /// is passed over; one of another type is no cursor, and neither is
 /// an object that is not plain JSON of small depth.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Place {
+    #[serde(rename = "p", deserialize_with = "phase_name")]
     phase: Phase,
+    #[serde(rename = "k")]
     key: String,
+    #[serde(rename = "g", default, skip_serializing_if = "String::is_empty")]
     generation: String,
+    #[serde(rename = "n", default, skip_serializing_if = "zero")]
     plans: u32,
-    destination: String,
+    #[serde(rename = "t", default, skip_serializing_if = "zero")]
     made: i64,
+    #[serde(rename = "d", default, skip_serializing_if = "String::is_empty")]
+    destination: String,
 }
 
-fn quoted(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_default()
+// Serde also accepts {"a":null} for a unit variant. Only a name is a phase.
+fn phase_name<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Phase, D::Error> {
+    use serde::de::IntoDeserializer;
+    Phase::deserialize(String::deserialize(d)?.into_deserializer())
+}
+
+fn zero<T: Into<i64> + Copy>(value: &T) -> bool {
+    (*value).into() == 0
 }
 
 impl Place {
@@ -419,59 +428,22 @@ impl Place {
         }
     }
 
-    /// Read through the JSON value, and written by hand, rather than
-    /// by derived code: the Worker has a size budget.
     fn parse(cursor: &str) -> Option<Place> {
-        let value: serde_json::Value = serde_json::from_str(cursor).ok()?;
-        let object = value.as_object()?;
-        let name = object.get("p")?.as_str()?;
-        let phase = PHASES.iter().find(|(_, p)| *p == name)?.0;
-        let key = object.get("k")?.as_str()?.to_string();
-        let generation = match object.get("g") {
-            Some(generation) => generation.as_str()?.to_string(),
-            None => String::new(),
-        };
-        let plans = match object.get("n") {
-            Some(plans) => u32::try_from(plans.as_u64()?).ok()?,
-            None => 0,
-        };
-        let made = match object.get("t") {
-            Some(made) => made.as_i64()?,
-            None => 0,
-        };
-        Some(Place {
-            phase,
-            key,
-            generation,
-            plans,
-            destination: object
-                .get("d")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            made,
-        })
+        if cursor.is_empty() {
+            return None;
+        }
+        // Serde also accepts a positional array for a struct.
+        if cursor.trim_start().starts_with('{') {
+            if let Ok(place) = serde_json::from_str(cursor) {
+                return Some(place);
+            }
+        }
+        crate::trace::alert(|| "recovery-copy: malformed cursor, restarting pass".into());
+        None
     }
 
     fn cursor(&self) -> String {
-        let name = PHASES.iter().find(|(p, _)| *p == self.phase);
-        let name = name.map_or("", |(_, name)| name);
-        let mut out = format!("{{\"p\":\"{name}\",\"k\":{}", quoted(&self.key));
-        if !self.generation.is_empty() {
-            out.push_str(",\"g\":");
-            out.push_str(&quoted(&self.generation));
-        }
-        for (name, number) in [("n", i64::from(self.plans)), ("t", self.made)] {
-            if number != 0 {
-                out.push_str(&format!(",\"{name}\":{number}"));
-            }
-        }
-        if !self.destination.is_empty() {
-            out.push_str(",\"d\":");
-            out.push_str(&quoted(&self.destination));
-        }
-        out.push('}');
-        out
+        serde_json::to_string(self).expect("a copy cursor contains only strings and integers")
     }
 
     fn walking(&self) -> bool {
@@ -791,6 +763,7 @@ impl PlanScan<'_> {
     fn next_plans(&self) -> &[String] {
         match self.named {
             Named::Plans(keys) => &keys[self.confirmed..],
+            #[expect(clippy::disallowed_methods)]
             Named::Segments(head) => self.segment.as_ref().map_or(&[], |(at, keys)| {
                 self.confirmed
                     .checked_sub(head.segments[*at].seq as usize)
@@ -986,7 +959,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             return (outcome, report);
         }
         let started = self.clock.now();
-        let (outcome, counts, why) = self.run_step(jobs, pass, cursor, place, &mut report).await;
+        let (outcome, counts, why) = self.run_step(jobs, pass, place, &mut report).await;
         let undone = why.is_some() || counts.as_ref().is_some_and(|c| !c.clean());
         if undone && outcome == JobOutcome::Ack {
             self.want_walk().await;
@@ -1001,7 +974,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         &self,
         jobs: &J,
         pass: UnixMs,
-        cursor: &str,
         place: Option<Place>,
         report: &mut JobReport,
     ) -> (JobOutcome, Option<CopyCounts>, Option<StepError>) {
@@ -1030,7 +1002,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         let mut counts = CopyCounts::default();
         let step = match self
-            .step_counted(pass, cursor, &mut counts, &mut report.timing)
+            .step_counted(pass, place, &mut counts, &mut report.timing)
             .await
         {
             Ok(step) => step,
@@ -1120,7 +1092,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     ) -> std::result::Result<CopyStep, StepError> {
         self.step_counted(
             pass,
-            cursor,
+            Place::parse(cursor),
             &mut CopyCounts::default(),
             &mut JobTiming::default(),
         )
@@ -1130,7 +1102,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     async fn step_counted(
         &self,
         pass: UnixMs,
-        cursor: &str,
+        cursor: Option<Place>,
         counts: &mut CopyCounts,
         timing: &mut JobTiming,
     ) -> std::result::Result<CopyStep, StepError> {
@@ -1143,11 +1115,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         };
         let mut known = Known::default();
         let parallel = self.remote.parallel_fresh();
-        if !parallel && cursor.is_empty() {
+        if !parallel && cursor.is_none() {
             self.load_known(&mut known, &span(Phase::Tombstones, pass))
                 .await;
         }
-        let place = Place::parse(cursor)
+        let place = cursor
             .filter(|place| parallel || place.phase != Phase::Held)
             .unwrap_or_else(|| {
                 if parallel {
@@ -1228,8 +1200,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             *slot = mark.map_err(|_| StepError::Source)?;
         }
         let [left, ended, start, store] = read;
-        let left = left.and_then(|bytes| String::from_utf8(bytes).ok());
-        let left = left.unwrap_or_default();
+        let left = match left.map(String::from_utf8).transpose() {
+            Ok(Some(key)) => key,
+            Ok(None) => String::new(),
+            Err(_) => {
+                crate::trace::alert(|| "recovery-copy: malformed walk key, restarting walk".into());
+                String::new()
+            }
+        };
         let stale = !left.is_empty();
         let place = walk_from(left, pass);
         let same = store == Some(here);
@@ -1389,7 +1367,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let mut saved: BTreeMap<String, u32> = match self.read_bounded(SWEEP_KEY, SWEEP_BYTES).await
         {
             Ok(Bounded::Over) => return,
-            Ok(Bounded::Body(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(Bounded::Body(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(saved) => saved,
+                Err(_) => {
+                    crate::trace::alert(|| {
+                        "recovery-copy: malformed sweep marker, rechecking plans".into()
+                    });
+                    return;
+                }
+            },
             Ok(Bounded::Absent) => BTreeMap::new(),
             Err(_) => {
                 known.unread = true;
@@ -1426,12 +1412,17 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if let Some(tag) = known.destination_tag() {
             known.plans.insert(tag, 0);
         }
-        let mut body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        let Ok(mut body) = serde_json::to_vec(&known.plans) else {
+            return false;
+        };
         if body.len() > SWEEP_BYTES {
             known
                 .plans
                 .retain(|entry, _| !entry.starts_with(WAIT_PREFIX));
-            body = serde_json::to_vec(&known.plans).unwrap_or_default();
+            let Ok(trimmed) = serde_json::to_vec(&known.plans) else {
+                return false;
+            };
+            body = trimmed;
         }
         put_mark(self.safety, SWEEP_KEY, body).await.is_ok()
     }
@@ -1783,10 +1774,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 if plans {
                     place.generation = key.clone();
                     place.plans = n as u32;
-                    place.destination = if n > 0 {
-                        known.destination.clone().unwrap_or_default()
-                    } else {
-                        String::new()
+                    place.destination = match &known.destination {
+                        Some(tag) if n > 0 => tag.clone(),
+                        _ => String::new(),
                     };
                 }
                 if parallel {

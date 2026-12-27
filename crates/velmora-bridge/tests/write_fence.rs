@@ -280,6 +280,7 @@ impl Worker {
         req
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn admin(&self, method: Method, path: &str, body: Value) -> Resp {
         let body = match body {
             Value::Null => Vec::new(),
@@ -289,6 +290,7 @@ impl Worker {
             .await
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn status(&self) -> Value {
         json_of(
             self.admin(Method::Get, "/status", Value::Null)
@@ -297,6 +299,7 @@ impl Worker {
         )
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn fence(&self) -> Option<i64> {
         let answer = self.admin(Method::Get, "/write-fence", Value::Null).await;
         let answer = json_of(answer.expect(200));
@@ -304,6 +307,7 @@ impl Worker {
         answer["fence"].as_i64()
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn raise(&self) -> i64 {
         let answer = self
             .admin(Method::Post, "/write-fence", json!({ "action": "raise" }))
@@ -318,20 +322,24 @@ impl Worker {
         self.admin(Method::Post, "/write-fence", body).await
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn restore(&self) -> Value {
         self.restore_step(json!({ "since_ms": 0 })).await
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn restore_step(&self, body: Value) -> Value {
         let answer = self.admin(Method::Post, "/restore", body).await;
         json_of(answer.expect(200))["next"].clone()
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn json_of(resp: &Resp) -> Value {
     serde_json::from_slice(&resp.body).unwrap()
 }
 
+#[expect(clippy::disallowed_methods)]
 #[track_caller]
 fn expect_code(resp: &Resp, status: u16, code: &str) {
     let answer = json_of(resp);

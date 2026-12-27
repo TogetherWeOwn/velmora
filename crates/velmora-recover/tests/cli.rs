@@ -173,6 +173,7 @@ fn changed_and_truncated_authenticated_index_frames_create_no_output() {
     assert_closed(&kit.0, kit.run("key", DECRYPT));
 }
 
+#[expect(clippy::disallowed_types)]
 #[test]
 fn single_restore_does_not_require_packs_but_full_verification_does() {
     let kit = Fixture::new();

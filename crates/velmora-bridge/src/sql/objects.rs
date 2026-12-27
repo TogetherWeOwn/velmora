@@ -991,6 +991,7 @@ pub(super) async fn list<S: Sql>(
     };
 
     let mut from = q.prefix.clone();
+    #[expect(clippy::disallowed_methods)]
     let mut after = before_nul(q.after.as_deref().unwrap_or_default()).to_owned();
     let mut skip: Option<String> = None;
     if let Some(done) = &q.skip_prefix {
@@ -1097,6 +1098,7 @@ pub(super) async fn list_heads<S: Sql>(
             None => return Ok(Vec::new()),
         }
     }
+    #[expect(clippy::disallowed_methods)]
     let after = before_nul(q.after.as_deref().unwrap_or_default()).to_owned();
     let (bound, exclusive) = if after >= from {
         (after, true)

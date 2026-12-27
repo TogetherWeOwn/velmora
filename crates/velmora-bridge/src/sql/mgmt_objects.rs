@@ -30,6 +30,7 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
     } else {
         successor(&q.prefix).unwrap_or_else(high)
     };
+    #[expect(clippy::disallowed_methods)]
     let delimiter = q
         .delimiter
         .as_deref()
@@ -54,6 +55,8 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         }
         lower
     };
+    #[expect(clippy::disallowed_methods)]
+    let end = successor(delimiter).unwrap_or_default();
     vec![
         text(bucket),
         text(owner),
@@ -62,7 +65,7 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         SqlValue::Int(i64::from(q.max_keys) + 1),
         SqlValue::Int(q.prefix.chars().count() as i64),
         text(delimiter),
-        text(&successor(delimiter).unwrap_or_default()),
+        text(&end),
         text("\u{1}"),
         text("\u{10ffff}"),
     ]
@@ -87,6 +90,7 @@ pub(super) async fn list<S: Sql>(
     for row in rows {
         let mut cols = Cols::new(row);
         let Some(key) = cols.opt_text()? else { break };
+        #[expect(clippy::disallowed_methods)]
         let prefix = group(&key, &q.prefix, q.delimiter.as_deref().unwrap_or_default());
         if let Some(prefix) = prefix {
             page.common_prefixes.push(prefix.to_owned());

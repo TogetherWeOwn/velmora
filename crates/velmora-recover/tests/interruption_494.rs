@@ -296,6 +296,7 @@ impl World {
             .expect(204);
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn admin(&self, method: Method, target: &str, body: Value) -> Resp {
         self.rig.bridge.clock.advance_ms(1_000);
         let body = body.to_string().into_bytes();
@@ -470,6 +471,7 @@ impl World {
 
     /// Says what `ops/catalog-replay.sh` would call damage, and how many
     /// extents it would call unchecked.
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     async fn replay(&mut self, since_ms: i64) -> (String, Option<u64>) {
         self.bridge().cfg.maintenance = Maintenance::Restore;
         let mut request = json!({ "since_ms": since_ms, "margin_ms": 0 });
@@ -587,6 +589,7 @@ impl Offline {
         command
     }
 
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     async fn run(&self, args: &[&str]) -> String {
         let mut command = self.command(args);
         let done = tokio::task::spawn_blocking(move || command.output());
@@ -782,6 +785,7 @@ async fn a_replay_never_ends_clean_with_an_extent_unchecked() {
     assert_eq!(w.replay(0).await, unchecked(0));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_counts_missing_held_copies_of_live_extents_as_unchecked() {
     let mut w = World::empty().await;

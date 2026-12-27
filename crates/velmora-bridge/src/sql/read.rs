@@ -308,6 +308,7 @@ pub(super) async fn read_lookup<S: Sql>(
         // The extents are a guess at what the body needs: one that does
         // not decode is read again by the plan, after the conditions and
         // the range were judged, so it never answers in their place.
+        #[expect(clippy::disallowed_methods)]
         Ok(LiveRead {
             generation: Some(generation),
             versioned,

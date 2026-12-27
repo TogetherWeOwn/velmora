@@ -97,6 +97,7 @@ impl Rig {
             .collect()
     }
 
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     fn evidence(&self, s: &Seeded) -> Vec<(String, String, UnixMs, Option<String>)> {
         let extent = self.bridge.catalog.extent(&s.extent);
         let json: serde_json::Value =

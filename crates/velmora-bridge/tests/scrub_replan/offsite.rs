@@ -83,6 +83,7 @@ impl HttpSend for &OffSite {
 }
 
 impl OffSite {
+    #[expect(clippy::disallowed_methods)]
     fn list(&self, query: &str) -> String {
         let field = |name: &str| {
             let mut fields = query.split('&').filter_map(|f| f.split_once('='));

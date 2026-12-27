@@ -866,6 +866,7 @@ where
             let stored = self.catalog.scrub_sample_state(backbone);
             let (mut state, mut saved) = match self.idle(reader, walk.stats, stored).await {
                 Ok(stored) => {
+                    #[expect(clippy::disallowed_methods)]
                     let state = stored
                         .clone()
                         .filter(|s| s.week == week)

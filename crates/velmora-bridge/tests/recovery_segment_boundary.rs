@@ -152,6 +152,7 @@ async fn write(n: u32) -> Written {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn opened(w: &Written, name: &str) -> (Vec<u8>, Value) {
     let blob = w.rig.bridge.safety.inner.stored(name).unwrap();
     assert_eq!(
@@ -162,6 +163,7 @@ fn opened(w: &Written, name: &str) -> (Vec<u8>, Value) {
     (blob.bytes, serde_json::from_slice(&plain).unwrap())
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn int(v: &Value) -> u64 {
     v.as_u64().unwrap()
 }
@@ -169,6 +171,7 @@ fn int(v: &Value) -> u64 {
 /// The stored head and segments, checked against the catalogue placements
 /// without any reader: names, digests, owner, order, counts and sizes. The
 /// records as pg_inventory reads them, and the catalogue they must match.
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn verified(n: u32) -> Value {
     let w = write(n).await;
     let layout = &w.rig.bridge.cfg.records;
@@ -351,6 +354,7 @@ async fn verified(n: u32) -> Value {
     })
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn the_normal_writer_and_readers_agree_across_the_segment_split() {
     assert_eq!(

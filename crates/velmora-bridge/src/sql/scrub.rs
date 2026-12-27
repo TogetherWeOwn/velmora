@@ -142,6 +142,7 @@ pub(super) async fn state<S: Sql>(c: &SqlCatalog<S>) -> Result<ScrubState> {
         return Ok(ScrubState::default());
     };
     let mut r = Cols::new(row);
+    #[expect(clippy::disallowed_methods)]
     Ok(ScrubState {
         lease_token: r.num()?,
         lease_until: r.opt_ms()?,

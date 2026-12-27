@@ -851,6 +851,7 @@ async fn live_read_by_parts<C: Catalog + ?Sized>(
     // them is met again by the plan, after the conditions and the range
     // were judged, never in their place.
     let extents = match read_window(q.window, generation.size, q.max_len) {
+        #[expect(clippy::disallowed_methods)]
         Some((start, end)) => c
             .extents_to_serve(&generation.id, start, end)
             .await

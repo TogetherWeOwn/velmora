@@ -99,6 +99,7 @@ impl Hub {
         f(self.counts.borrow_mut().entry(label).or_default());
     }
 
+    #[expect(clippy::disallowed_types)]
     fn trace(&self, kind: &str, stmts: &[(&str, &[SqlValue])], ok: bool) {
         let mut trace = self.trace.borrow_mut();
         let Some(out) = trace.as_mut() else {
@@ -122,6 +123,7 @@ impl Hub {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn param_json(v: &SqlValue) -> serde_json::Value {
     match v {
         SqlValue::Null => serde_json::Value::Null,
@@ -727,6 +729,7 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 impl Bench {
+    #[expect(clippy::disallowed_methods)]
     async fn new(trace: Option<File>, late: bool, set: &[(&str, &str)]) -> Bench {
         let mut cfg = ServerConfig::for_test();
         cfg.group = GROUP.to_string();
@@ -1448,6 +1451,7 @@ async fn scenario(s: &Scale, trace: Option<File>, late: bool, set: &[(&str, &str
     b
 }
 
+#[expect(clippy::disallowed_types)]
 fn report(b: &Bench, scale: &str) -> serde_json::Value {
     let keep = [
         "ENVIRONMENT",
@@ -1593,6 +1597,7 @@ async fn bench_trace_switches_the_counters_on_first() {
         .flush()
         .expect("trace flush");
     let text = std::fs::read_to_string(&path).expect("trace");
+    #[expect(clippy::disallowed_types)]
     let first: serde_json::Value =
         serde_json::from_str(text.lines().next().expect("a traced call")).expect("trace line");
     assert_eq!(first["l"], "setup");
@@ -1601,6 +1606,7 @@ async fn bench_trace_switches_the_counters_on_first() {
     assert_eq!(first["s"][0]["q"], velmora_bridge::testkit::ARM_USAGE);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_smoke() {
     let set = [("SAFETY_MIN_AGE_SECS", "0")];

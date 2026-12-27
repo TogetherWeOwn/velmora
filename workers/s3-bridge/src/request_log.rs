@@ -109,6 +109,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::disallowed_types)]
     fn json(line: &str) -> serde_json::Value {
         serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"))
     }
@@ -126,6 +127,7 @@ mod tests {
         assert_eq!(bytes_out("GET", &object, 0), 0);
     }
 
+    #[expect(clippy::disallowed_methods)]
     #[test]
     fn each_answer_writes_one_record_with_the_wire_status_and_its_reason() {
         written();

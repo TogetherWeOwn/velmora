@@ -350,6 +350,7 @@ impl T {
         self.maintenance(Maintenance::Off);
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn restore_call(&self, body: &Value) -> (u16, Value) {
         let mut req = Req {
             method: Method::Post,
@@ -921,6 +922,7 @@ fn operator_abort(upload: &str, now: UnixMs) -> String {
     )
 }
 
+#[expect(clippy::disallowed_methods)]
 async fn replay_held_counts(t: &T) -> (u64, u64, Vec<String>) {
     let mut body = json!({ "since_ms": 0 });
     let (mut dropped, mut missing, mut listed) = (0, 0, Vec::new());

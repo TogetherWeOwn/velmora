@@ -1844,6 +1844,7 @@ async fn a_record_is_bound_to_its_name() {
     assert_eq!(rig.count("generations"), 0);
 }
 
+#[expect(clippy::disallowed_types)]
 async fn admin(rig: &Rig, path: &str, body: Value) -> Resp {
     let mut req = Req {
         method: Method::Post,
@@ -1884,6 +1885,7 @@ async fn restore_route_refuses_to_replay_an_incomplete_import() {
     admin(&restoring, "/restore", body).await.expect(200);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn restore_route_runs_only_in_maintenance() {
     let serving = rig_selected();
@@ -2747,6 +2749,7 @@ async fn a_replay_that_starts_after_the_gate_refuses_the_commit() {
     get(&rig, &signer, "a").await.expect(404);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_cursor_ahead_of_the_replay_is_refused() {
     let serving = rig_selected();

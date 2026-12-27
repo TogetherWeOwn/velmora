@@ -58,6 +58,7 @@ impl Relayed {
 
     /// The object reads back whole from Usenet, as the drill of the
     /// operator says.
+    #[expect(clippy::disallowed_types)]
     async fn drilled(&self, key: &str, o: &Obj, case: &str) {
         let token = self.w.bridge().cfg.admin_token.expose().to_string();
         let sent = self.w.rig.send(Req {
@@ -74,6 +75,7 @@ impl Relayed {
         assert_eq!(said["plaintext_sha256"], json!(sha256), "{case}");
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn inspected(&self, o: &Obj) -> [String; 2] {
         let said = self.answer("inspect", &[self.target(o).await]).await.1;
         ["outcome", "stage"].map(|f| said["rows"][0][f].as_str().unwrap().to_owned())

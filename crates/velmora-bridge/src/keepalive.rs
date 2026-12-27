@@ -129,6 +129,7 @@ impl Deferred {
 
     fn fallback(&mut self) -> Vec<u8> {
         self.shared.borrow_mut().state = State::Taken;
+        #[expect(clippy::disallowed_methods)]
         self.fallback.take().map(|f| f()).unwrap_or_default()
     }
 

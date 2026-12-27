@@ -234,6 +234,7 @@ async fn legacy_articles_verify_and_read_cold() {
     verify_and_cold_read_in(Form::Legacy, 6).await;
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_plan_record_keeps_each_rows_form() {
     let rig = simple_rig().await;
@@ -253,6 +254,7 @@ async fn the_plan_record_keeps_each_rows_form() {
     assert_eq!(names, want);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_plan_record_carries_a_seeded_plan() {
     use velmora_bridge::plan::{
@@ -324,6 +326,7 @@ async fn the_plan_record_carries_a_seeded_plan() {
     assert_eq!(repack(&extent.id, size, &odd, Some(&blob)), None);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test]
 async fn the_plan_record_carries_the_parity_addendum() {
     use velmora_bridge::parity;

@@ -1760,6 +1760,7 @@ pub fn record(
     }
     let grant_refused = status == 403 && observed.and_then(|o| o.grant_refusal()).is_some();
     if status >= 500 || grant_refused {
+        #[expect(clippy::disallowed_methods)]
         let observed = observed.copied().unwrap_or_default();
         line["stage"] = observed
             .stage()

@@ -85,6 +85,7 @@ fn key_rows(rows: Vec<Row>) -> Result<Vec<MgmtKey>> {
         let bucket_name = c.opt_text()?;
         let perm = c.opt_text()?;
         if keys.last().is_none_or(|k| k.id != id) {
+            #[expect(clippy::disallowed_methods)]
             let limits = c
                 .opt_blob()?
                 .as_deref()

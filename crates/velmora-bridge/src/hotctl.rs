@@ -187,6 +187,7 @@ impl Sample {
         } else {
             1.
         };
+        #[expect(clippy::disallowed_methods)]
         let previous = self.rates.unwrap_or_default();
         let update = |old: f64, start: u64, end: u64| {
             if !old.is_finite() || old < 0. {

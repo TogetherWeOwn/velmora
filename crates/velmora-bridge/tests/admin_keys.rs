@@ -9,6 +9,7 @@ use velmora_bridge::*;
 const BUCKET: &str = "bkt-keys";
 const TOKEN: &str = "admin-token-fixture-admin-token-fixture";
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn admin_req(method: Method, target: &str, auth: Option<&str>, body: Option<&Value>) -> Req {
     let mut headers = Vec::new();
     if let Some(auth) = auth {
@@ -27,6 +28,7 @@ fn admin_req(method: Method, target: &str, auth: Option<&str>, body: Option<&Val
     }
 }
 
+#[expect(clippy::disallowed_types)]
 async fn admin<N: NntpConnector + 'static>(
     rig: &Rig<N>,
     method: Method,
@@ -38,6 +40,7 @@ async fn admin<N: NntpConnector + 'static>(
         .await
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn mint<N: NntpConnector + 'static>(rig: &Rig<N>, buckets: &[&str], perm: &str) -> Signer {
     let r = admin(
         rig,
@@ -74,6 +77,7 @@ fn assert_no_secret(resp: &Resp, secrets: &[&str]) {
     assert!(!text.contains("secret_wrapped"));
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn revoked_key_is_refused_on_the_next_request_signed_or_presigned() {
     let rig = rig_selected();
@@ -231,6 +235,7 @@ async fn a_failed_record_write_leaves_the_key_and_a_retry_revokes_it() {
     assert_eq!(rig.put(&key, BUCKET, "k", b"x").await.status, 403);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn list_shows_ids_grants_and_times_never_secrets() {
     let rig = rig_selected();
@@ -289,6 +294,7 @@ async fn list_shows_ids_grants_and_times_never_secrets() {
     assert_eq!(v["keys"][0]["access_key_id"], b.akid.as_str());
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn list_pages_past_five_hundred_keys() {
     let rig = rig_selected();
@@ -423,6 +429,7 @@ async fn a_restore_forgets_keys_revoked_after_the_export() {
     assert_eq!(r.status, 200);
 }
 
+#[expect(clippy::disallowed_types)]
 async fn grant_req<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str, body: Value) -> Resp {
     admin(
         rig,
@@ -433,6 +440,7 @@ async fn grant_req<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str, body: V
     .await
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn listed_grants<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str) -> Option<Value> {
     let v: Value = serde_json::from_slice(&list(rig, "").await.body).unwrap();
     v["keys"]
@@ -443,6 +451,7 @@ async fn listed_grants<N: NntpConnector + 'static>(rig: &Rig<N>, akid: &str) -> 
         .map(|k| k["grants"].clone())
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_grant_opens_another_bucket_to_the_key() {
     let rig = rig_selected();
@@ -526,6 +535,7 @@ async fn a_second_grant_widens_the_first() {
     );
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn grant_requests_that_name_nothing_or_are_malformed_change_nothing() {
     let rig = rig_selected();
@@ -630,6 +640,7 @@ async fn other_methods_on_grants_are_405_and_revoke_nothing() {
     assert_eq!(revoke(&rig, &key.akid).await.status, 204);
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_revoked_key_cannot_be_granted() {
     let rig = rig_selected();
@@ -769,6 +780,7 @@ async fn a_guarded_grant_after_revocation_or_bucket_deletion_writes_nothing() {
     assert_eq!(rig.count("access_keys"), 0);
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_grant_is_never_narrowed() {
     let rig = rig_selected();
@@ -959,6 +971,7 @@ async fn admin_refusals_of_the_precheck_are_no_store() {
     }
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn app_passwords_are_minted_with_their_own_prefix() {
     let rig = rig_selected();

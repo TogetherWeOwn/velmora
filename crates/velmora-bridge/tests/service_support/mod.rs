@@ -1729,10 +1729,12 @@ impl Resp {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
+    #[expect(clippy::disallowed_methods)]
     pub fn code(&self) -> String {
         self.values("Code").into_iter().next().unwrap_or_default()
     }
 
+    #[expect(clippy::disallowed_methods)]
     pub fn message(&self) -> String {
         self.values("Message")
             .into_iter()

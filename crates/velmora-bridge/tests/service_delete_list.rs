@@ -1157,6 +1157,7 @@ async fn a_write_that_lost_its_bucket_stores_no_record() {
     assert_eq!(rig.bridge.safety.keys(), stored);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn replay_all(rig: &Rig) -> u64 {
     let mut body = serde_json::json!({ "since_ms": 0, "margin_ms": 0 });
     let mut other_bucket = 0;

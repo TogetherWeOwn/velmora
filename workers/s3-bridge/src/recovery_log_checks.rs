@@ -81,6 +81,7 @@ fn job_and_walk_rows_follow_only_successful_mark_writes_and_not_hints() {
     assert_eq!(rows[1][3], SqlValue::Int(0));
 }
 
+#[expect(clippy::disallowed_types)]
 #[test]
 fn refused_and_error_job_rows_append_without_a_deduplication_key() {
     let db = Db::default();
@@ -150,6 +151,7 @@ fn refused_and_error_job_rows_append_without_a_deduplication_key() {
         .all(|r| r[2] == SqlValue::Int(10) && r[4] == SqlValue::Int(1)));
 }
 
+#[expect(clippy::disallowed_types)]
 #[test]
 fn a_config_refusal_is_a_pass_problem_with_fixed_detail() {
     let db = Db::default();

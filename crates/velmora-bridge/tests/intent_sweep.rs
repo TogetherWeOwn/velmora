@@ -797,6 +797,7 @@ fn guard_rows(s: &Setup, state: &str, names: &str) -> WriteId {
     WriteId::new("w_guard")
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_write_with_a_catalogue_row_is_neither_fenced_nor_held() {
     let s = setup().await;
@@ -1884,6 +1885,7 @@ impl World {
         }
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn finish(mut self) -> (u64, u64) {
         if let Some(p) = self.paused.take() {
             self.ended(p.key, p.body, None);

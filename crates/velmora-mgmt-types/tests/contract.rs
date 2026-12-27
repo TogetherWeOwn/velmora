@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+#[expect(clippy::disallowed_types)]
 use serde_json::Value;
 use velmora_mgmt_types::codes::{Code, ErrorBody, KofraMapping, TenancyMapping};
 use velmora_mgmt_types::examples::{Example, BUCKET, EXAMPLES, KEY, TENANT};
@@ -14,6 +15,7 @@ use velmora_mgmt_types::query::{self, BucketQuery, KeyQuery, List, UsageDaysQuer
 use velmora_mgmt_types::wire::*;
 use velmora_mgmt_types::{headers, paths, Validate};
 
+#[expect(clippy::disallowed_types)]
 fn round_trip<T: DeserializeOwned + Serialize>(json: &str) -> T {
     let typed: T = serde_json::from_str(json).unwrap_or_else(|e| panic!("{e}: {json}"));
     let back = serde_json::to_value(&typed).unwrap();
@@ -300,6 +302,7 @@ fn an_answer_takes_a_field_it_does_not_know() {
     assert_eq!(b.name, "photos");
 }
 
+#[expect(clippy::disallowed_types)]
 #[test]
 fn a_usage_day_tells_measured_zero_placeholder_and_unknown_apart() {
     let old = r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#;
@@ -593,6 +596,7 @@ fn grant_lists() {
     assert_eq!(pc(&n_grants(MAX_GRANTS + 1)), Err(Code::GrantLimitReached));
 }
 
+#[expect(clippy::disallowed_types)]
 #[test]
 fn the_largest_key_fits_the_stored_answer() {
     let grants = (0..MAX_GRANTS)

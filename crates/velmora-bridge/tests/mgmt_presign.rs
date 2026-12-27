@@ -37,6 +37,7 @@ async fn tenant(rig: &Rig, owner: &str) {
     ).await.unwrap();
 }
 
+#[expect(clippy::disallowed_types)]
 async fn mgmt(
     rig: &Rig,
     method: Method,
@@ -47,6 +48,7 @@ async fn mgmt(
     mgmt_as(rig, TOKEN, method, target, payload, switch).await
 }
 
+#[expect(clippy::disallowed_types)]
 async fn mgmt_as(
     rig: &Rig,
     token: &str,
@@ -109,6 +111,7 @@ async fn issue(rig: &Rig, owner: &str, bucket: &Bucket, key: &str) -> Served {
 }
 
 /// Issues the presign `fields` name for `bucket`, with `token`.
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn issue_as(rig: &Rig, token: &str, bucket: &Bucket, fields: Value) -> Served {
     let mut body = json!({"bucket_id": bucket.id.as_str(), "expires_s": 900});
     body.as_object_mut()
@@ -214,6 +217,7 @@ async fn internal_ids(rig: &Rig, owner: &str) -> Vec<String> {
         .collect()
 }
 
+#[expect(clippy::disallowed_types)]
 async fn admin(rig: &Rig, method: Method, target: String, body: Option<Value>) -> Resp {
     let body = body.map_or_else(Vec::new, |v| v.to_string().into_bytes());
     let token = rig.bridge.cfg.admin_token.expose();
@@ -469,6 +473,7 @@ async fn presigned_writes_run_against_the_s3_front_door() {
         .key_of("AKVLREADER", secret(), KeyStatus::Active, TENANT)
         .await;
     rig.grant(&reader.akid, &bucket, Perm::Ro).await;
+    #[expect(clippy::disallowed_types)]
     let write = |fields: Value| async { link(&issue_as(&rig, CONFIRMED, &bucket, fields).await) };
     let read = |key: &'static str| get_as(&rig, &reader, key);
     let once = [("if-none-match", "*")];
@@ -612,6 +617,7 @@ async fn issuance_requires_a_customer_host_or_explicit_local_http() {
     redeem(&rig, &issued).await.expect_error(404, "NoSuchKey");
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test]
 async fn admin_can_revoke_but_cannot_reassign_or_change_internal_grants() {
     let mut rig = rig_with_selected(NoNntp, config_with_customer());

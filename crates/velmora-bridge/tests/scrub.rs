@@ -4864,6 +4864,7 @@ async fn a_re_verify_retry_is_on_record_before_its_safety_write() {
     );
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn admin_evict_keeps_a_last_copy_and_honours_the_pause() {
     let mut w = world().await;
@@ -6235,6 +6236,7 @@ async fn sampling_world(per_week: u32) -> World {
 }
 
 impl World {
+    #[expect(clippy::disallowed_methods)]
     async fn sample_state(&self, backbone: &str) -> ScrubSampleState {
         self.bridge()
             .catalog

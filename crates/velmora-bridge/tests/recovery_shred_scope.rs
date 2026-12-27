@@ -9,6 +9,7 @@ const SOURCE: &str = "g_00000000000010000000000000000";
 const COPY: &str = "g_00000000000020000000000000000";
 const SCOPE_SQL: &str = include_str!("../../../workers/s3-bridge/ops/recovery_shred_scope.sql");
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test]
 async fn client_delete_can_raise_the_shred_scope_floor_above_the_stored_tombstone() {
     if !TestSql::postgres_selected() {

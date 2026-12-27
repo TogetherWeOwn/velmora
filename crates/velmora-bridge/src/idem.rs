@@ -104,6 +104,7 @@ impl StoredAnswer {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 struct Unique(serde_json::Value);
 
 impl<'de> serde::Deserialize<'de> for Unique {
@@ -115,6 +116,7 @@ impl<'de> serde::Deserialize<'de> for Unique {
 struct UniqueVisitor;
 
 impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+    #[expect(clippy::disallowed_types)]
     type Value = serde_json::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,6 +169,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn holds_secret(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map
@@ -323,6 +326,7 @@ mod tests {
             "{ \"id\" : \"k\",\n \"secret_access_key\" : null, \"n\": [1, 2.5, true] }",
         )
         .unwrap();
+        #[expect(clippy::disallowed_types)]
         let value: serde_json::Value = serde_json::from_str(a.body()).unwrap();
         assert_eq!(
             value,

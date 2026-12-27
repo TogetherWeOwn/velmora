@@ -1174,6 +1174,7 @@ pub(super) async fn redrive_underverified<S: Sql>(
 ) -> Result<u64> {
     let labels =
         serde_json::to_string(backbones).map_err(|_| BridgeError::Invalid("backbone labels"))?;
+    #[expect(clippy::disallowed_methods)]
     let after = c
         .sql
         .query(REDRIVE_CURSOR, &[])
@@ -1284,6 +1285,7 @@ const PACK_CHUNK: usize = 25;
 /// repost sets meanwhile is not lost. A plan whose articles were posted
 /// at a time nobody knows (rows of a replay) is packed as posted at 0.
 pub(super) async fn pack_plans<S: Sql>(c: &SqlCatalog<S>, limit: u32) -> Result<PackReport> {
+    #[expect(clippy::disallowed_methods)]
     let after = c
         .sql
         .query(PACK_CURSOR, &[])
@@ -2005,6 +2007,7 @@ mod pg_plan_tests {
     use serde_json::Value;
     use tokio_postgres::{SimpleQueryMessage, Transaction};
 
+    #[expect(clippy::disallowed_types)]
     async fn explain(tx: &Transaction<'_>, statement: &str) -> Value {
         let sql = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE {statement}");
         let results = tx.simple_query(&sql).await.unwrap();
@@ -2017,6 +2020,7 @@ mod pg_plan_tests {
         json[0]["Plan"].clone()
     }
 
+    #[expect(clippy::disallowed_types, clippy::disallowed_methods)]
     fn bounded_plan(plan: &Value, name: &str, window: usize) {
         let get = |key: &str| plan[key].as_f64().unwrap_or_default();
         if let Some(table) = plan["Relation Name"].as_str() {

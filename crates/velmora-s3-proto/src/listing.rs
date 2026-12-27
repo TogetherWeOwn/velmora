@@ -188,6 +188,7 @@ impl ListObjectsV2 {
         let token = target.one("continuation-token")?.map(str::to_owned);
         let cursor = match &token {
             Some(t) => resolve_token(token_key, t, &scope)?,
+            #[expect(clippy::disallowed_methods)]
             None => Cursor {
                 after: scope.start_after.clone().unwrap_or_default(),
                 skip_prefix: marker_group(&scope),
@@ -224,6 +225,7 @@ impl ListObjectsV2 {
             url_encoding: encoding.is_some(),
         };
         let skip_prefix = marker_group(&scope);
+        #[expect(clippy::disallowed_methods)]
         Ok(Self {
             has_after: scope.start_after.is_some(),
             cursor: Cursor {

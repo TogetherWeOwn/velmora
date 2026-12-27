@@ -5,6 +5,7 @@ use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-probe";
 
+#[expect(clippy::disallowed_methods)]
 fn code(resp: &Resp) -> String {
     let text = resp.text();
     text.split_once("<Code>")

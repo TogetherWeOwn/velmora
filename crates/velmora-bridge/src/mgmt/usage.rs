@@ -89,6 +89,7 @@ pub(super) async fn days(
     let mut rows = traffic.rows.into_iter().peekable();
     let items = (first..=last)
         .map(|day| {
+            #[expect(clippy::disallowed_methods)]
             let row = rows.next_if(|row| row.day == day).unwrap_or_default();
             let status = if row.under_review || (day >= created && day < coverage_start) {
                 DayStatus::UnderReview

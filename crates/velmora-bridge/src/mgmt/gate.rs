@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+#[expect(clippy::disallowed_types)]
 use serde_json::Value;
 use velmora_mgmt_types::headers::{ACTING_OWNER_REF, IDEMPOTENCY_KEY};
 use velmora_mgmt_types::idem::{fingerprint, TokenClass as WireTokenClass};
@@ -88,6 +89,7 @@ impl Answer {
         Answer {
             status: code.status(),
             code: code.as_str(),
+            #[expect(clippy::disallowed_methods)]
             body: serde_json::to_vec(&code.body()).unwrap_or_default(),
             retry_after,
             allow: None,
@@ -323,6 +325,7 @@ fn active(tenant: Tenant, call: &Call) -> Result<Tenant, Code> {
 /// serde would otherwise take a JSON array for a struct, field by position.
 pub async fn object_body(body: Body) -> Result<Vec<u8>, Code> {
     let bytes = read_bounded(body, MAX_REQUEST_BYTES).await?;
+    #[expect(clippy::disallowed_types)]
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(_)) => Ok(bytes),
         _ => Err(Code::BadRequest),

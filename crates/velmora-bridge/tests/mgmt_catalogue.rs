@@ -229,10 +229,12 @@ async fn objects(cat: &Cat, body: &str) -> Answer {
     .await
 }
 
+#[expect(clippy::disallowed_types)]
 fn body(a: &Answer) -> Value {
     serde_json::from_slice(&a.body).unwrap()
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn bucket_read_list_lookup_usage_and_objects_match_examples() {
     let cat = fixture().await;
@@ -444,6 +446,7 @@ async fn usage_counts_owned_buckets_on_both_sides_of_the_batch_boundary() {
     assert_eq!(usage["stored_bytes"], 52_428_800 + 257 * 2);
 }
 
+#[expect(clippy::disallowed_methods)]
 async fn assert_stored(cat: &Cat, when: &str, objects: u64, bytes: u64) {
     let usage = get(cat, "/usage").await;
     assert_eq!(usage.status, 200, "{when}");
@@ -620,6 +623,7 @@ fn bucket_create_request(owner: &str, name: &str, key: &str) -> S3Request {
     )
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn bucket_create_matches_the_wire_example_and_replays_exact_bytes() {
     let cat = bucket_create_fixture().await;
@@ -846,6 +850,7 @@ async fn bucket_create_rejects_queries_before_writing() {
     assert!(cat.bucket_by_name("query-name").await.unwrap().is_none());
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn keyset_pages_use_the_last_returned_name_even_after_deletion() {
     let cat = fixture().await;
@@ -966,6 +971,7 @@ async fn undefined_queries_are_refused_before_any_effect() {
         .is_none());
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn values_above_the_wire_integer_limit_are_not_returned() {
     let cat = fixture().await;
@@ -1370,6 +1376,7 @@ async fn tenant_create_refuses_when_catalogue_returns_none() {
     assert_eq!(logged.get(), Some("mgmt_tenant_id_conflict"));
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
     let cat = fixture().await;
@@ -1416,6 +1423,7 @@ async fn tenant_creation_adopts_the_same_id_and_refuses_bad_refs() {
     );
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     use futures_util::future::LocalBoxFuture;
@@ -1575,6 +1583,7 @@ async fn billed_usage_pages_include_idle_days_and_keep_tenants_separate() {
     }
     let since_2025 = "/days?after_day=2025-11-20&limit=1000";
     let history = body(&read(TENANT, since_2025, settled, STD).await);
+    #[expect(clippy::disallowed_methods)]
     let days = history["items"].as_array().unwrap();
     assert_eq!(days.first().unwrap()["day"], "2025-11-21");
     assert_eq!(days.last().unwrap()["day"], "2026-12-01");
@@ -1619,7 +1628,9 @@ async fn smoke_tenant_reads_are_live_and_erase_cannot_reach_customer_rows() {
     let reference = "smoke-ws_0123456789abcdefghjkmnpqrs";
     let create = json!({"external_ref": reference, "limits": wire::SMOKE_TENANT_LIMITS});
     let create_without_limits = json!({"external_ref": reference});
+    #[expect(clippy::disallowed_types)]
     let request = |method, path, token, acting, key, body: Option<&Value>| {
+        #[expect(clippy::disallowed_types)]
         let body = body.map(Value::to_string);
         request(method, path, token, acting, key, body.as_deref())
     };

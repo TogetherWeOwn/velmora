@@ -379,6 +379,7 @@ impl Resp {
         }
     }
 
+    #[expect(clippy::disallowed_types)]
     fn json(&self, step: &str, what: &str) -> serde_json::Value {
         serde_json::from_slice(&self.body)
             .unwrap_or_else(|_| fail(step, what, "a JSON body", self.summary()))
@@ -467,6 +468,7 @@ impl Rig {
         Rig::with_backbones(extra, 1).await
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn with_backbones(extra: &[(&'static str, &str)], backbones: usize) -> Rig {
         let mut cfg = ServerConfig::for_test();
         cfg.group = GROUP.to_string();
@@ -600,6 +602,7 @@ impl Rig {
         }
     }
 
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     async fn admin(&self, method: Method, path: &str, json: Option<serde_json::Value>) -> Resp {
         let body = json.map(|j| j.to_string().into_bytes()).unwrap_or_default();
         let mut headers = vec![
@@ -619,6 +622,7 @@ impl Rig {
         .await
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn admin_json(
         &self,
         step: &str,
@@ -631,6 +635,7 @@ impl Rig {
         r.json(step, &format!("admin {path}"))
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn setup_buckets_and_key(&self, step: &str) {
         for name in ["slice", "other"] {
             let r = self
@@ -1054,6 +1059,7 @@ async fn sampled_job_points_follow_the_fake_nntp_post_verify_release() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn slice_acceptance() {
     let rig = Rig::new().await;
@@ -1615,6 +1621,7 @@ async fn slice_acceptance() {
     );
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn copy_outlives_its_source() {
     let rig = Rig::new().await;
@@ -1819,6 +1826,7 @@ async fn copy_outlives_its_source() {
     );
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn permits_never_exceed_max_conns() {
     let rig = Rig::new().await;
@@ -1893,6 +1901,7 @@ const WIPE: &str = "DELETE FROM generation_extents; DELETE FROM outbox; DELETE F
      DELETE FROM objects; DELETE FROM extents; DELETE FROM generations; \
      DELETE FROM grants; DELETE FROM access_keys; DELETE FROM buckets;";
 
+#[expect(clippy::disallowed_methods)]
 async fn rebuild_from_usenet(packed_plans: &str) {
     use velmora_bridge::replay::ReplayCursor;
 
@@ -2297,6 +2306,7 @@ async fn rebuild_from_usenet(packed_plans: &str) {
     expect_eq(s, "dead outbox rows", 0, rig.outbox_dead());
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_sliced_put_posts_verifies_and_reads_back_from_usenet() {
     use velmora_bridge::replay::ReplayCursor;
@@ -2572,6 +2582,7 @@ async fn parts_completed_late_keep_their_safety_copy_for_the_minimum_age() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_backfill_packs_posted_plans_and_they_read_from_usenet() {
     use velmora_bridge::replay::ReplayCursor;
@@ -3059,6 +3070,7 @@ async fn a_packed_plan_posted_but_not_recorded_is_not_posted_twice() {
     expect_bytes(s, "GET w/one.bin body", &body, &r.body);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_plan_with_parity_is_posted_and_recorded_as_a_whole() {
     let rig = Rig::with_vars(&[("PACKED_PLANS", "on"), ("PARITY", "on")]).await;
@@ -3513,6 +3525,7 @@ async fn rows_written_per_put_object() {
     assert_eq!(rows_written_per_put(true).await, 17);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn signer_matches_the_published_aws_example() {
     // The GetObject example of the AWS SigV4 documentation: us-east-1,

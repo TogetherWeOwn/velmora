@@ -35,6 +35,7 @@ async fn send(
     rig.send(req).await
 }
 
+#[expect(clippy::disallowed_methods)]
 fn code(resp: &Resp) -> String {
     let body = String::from_utf8_lossy(&resp.body);
     body.split_once("<Code>")

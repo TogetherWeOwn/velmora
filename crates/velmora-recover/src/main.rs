@@ -158,6 +158,7 @@ fn load_kek(path: &Path, version: Option<u32>) -> Result<RecoveryKeys, &'static 
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn emit(data: serde_json::Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &data).map_err(io::Error::other)?;

@@ -127,6 +127,7 @@ impl Rig {
         panic!("{what}: verify never passed");
     }
 
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     fn evidence(&self, s: &Seeded) -> Vec<serde_json::Value> {
         let extent = self.bridge.catalog.extent(&s.extent);
         let json: serde_json::Value =
@@ -135,6 +136,7 @@ impl Rig {
     }
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn walk(check: Check, parity: bool, n: u8) {
     let what = format!("{check:?}, parity {parity}");
     let rig = rig_of(check, parity).await;

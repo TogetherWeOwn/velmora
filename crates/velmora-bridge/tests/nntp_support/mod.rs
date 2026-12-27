@@ -139,6 +139,7 @@ impl TcpConnector {
         *self.park.borrow_mut() = Some(Rc::clone(&release));
         release
     }
+    #[expect(clippy::disallowed_methods)]
     pub fn calls(&self) -> Vec<(&'static str, UnixMs)> {
         let slow = self.slow.borrow();
         slow.as_ref().map(|s| s.calls.clone()).unwrap_or_default()
@@ -915,6 +916,7 @@ impl Catalog for MemCatalog {
         })
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn articles(&self, extent: &ExtentId) -> Result<Vec<ArticleRow>> {
         let entries = self.entries.borrow();
         Ok(entries
@@ -1006,11 +1008,13 @@ impl Catalog for MemCatalog {
         })
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn backbone_status(&self, extent: &ExtentId) -> Result<Vec<BackboneStatus>> {
         let entries = self.entries.borrow();
         Ok(entries.get(extent).map(Self::statuses).unwrap_or_default())
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn body_checks(&self, extent: &ExtentId) -> Result<Vec<BackboneStatus>> {
         let entries = self.entries.borrow();
         let found = entries.get(extent).map(Self::body_checks);
@@ -1878,6 +1882,7 @@ impl Catalog for MemCatalog {
     async fn abort_upload(&self, _: &UploadTarget<'_>, _: UnixMs) -> Result<Guard<()>> {
         unused()
     }
+    #[expect(clippy::disallowed_methods)]
     async fn provider_load(&self, now: UnixMs) -> Result<Vec<ProviderLoad>> {
         self.loads.set(self.loads.get() + 1);
         if matches!(self.fail_asks.get(), Some((n, false)) if self.loads.get() >= n) {

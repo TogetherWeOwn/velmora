@@ -56,6 +56,7 @@ struct Seen {
     bytes: usize,
 }
 
+#[expect(clippy::disallowed_methods)]
 async fn tls_front(server: &TestNntpServer) -> (SocketAddr, Arc<Mutex<Seen>>) {
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()

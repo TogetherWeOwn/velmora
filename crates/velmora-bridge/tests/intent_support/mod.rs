@@ -621,12 +621,14 @@ pub async fn admin<N: NntpConnector + 'static>(
     rig.send(req).await
 }
 
+#[expect(clippy::disallowed_types)]
 pub async fn status(rig: &Rig) -> Value {
     let r = admin(rig, Method::Get, "/status", b"").await;
     r.expect(200);
     serde_json::from_slice(&r.body).unwrap()
 }
 
+#[expect(clippy::disallowed_types)]
 pub async fn intent_status(rig: &Rig) -> Value {
     status(rig).await["write_intents"].clone()
 }
@@ -642,6 +644,7 @@ pub async fn restore(rig: &mut Rig) {
     restore_from(rig, 0).await;
 }
 
+#[expect(clippy::disallowed_types)]
 pub async fn restore_from<N: NntpConnector + 'static>(rig: &mut Rig<N>, since_ms: i64) {
     maintenance(rig, Maintenance::Restore);
     let mut body = json!({ "since_ms": since_ms, "margin_ms": 0 });

@@ -269,6 +269,7 @@ mod tests {
             (400, Some("AccessDenied"), false),
             (404, Some("Unrecognized"), false),
         ] {
+            #[expect(clippy::disallowed_methods)]
             let response = HttpResponse {
                 status,
                 headers: code

@@ -240,6 +240,7 @@ impl Fixture {
         self.get_with(out, &[])
     }
 
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     fn get_with(&self, out: &str, more: &[&str]) -> Run {
         self.spool.lock().unwrap().requests.clear();
         let started = Instant::now();
@@ -275,6 +276,7 @@ impl Fixture {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 struct Run {
     exit: i32,
     last: Value,

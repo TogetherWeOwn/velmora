@@ -9,4 +9,18 @@ disallowed-methods = [
   # and `.` segments and rewrites `\` to `/`: SigV4 would then be verified over
   # a different target than the client signed.
   { path = "worker::Request::url", reason = "normalizes the request target; use req.inner().url() via origin_form" },
+  { path = "core::result::Result::unwrap_or_default", reason = "a failed read is not an empty result. Use serde_json::from_slice::<T> and propagate errors with ?" },
+  { path = "core::option::Option::unwrap_or_default", reason = "use Option::ok_or for required fields and #[serde(default)] only for fields the writer omits" },
+  { path = "serde_json::Value::get", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_str", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_u64", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_i64", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_f64", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_bool", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_array", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+  { path = "serde_json::Value::as_object", reason = "use Job::from_json or serde_json::from_slice::<T> to check every field together" },
+]
+
+disallowed-types = [
+  { path = "serde_json::Value", reason = "use Job::from_json or serde_json::from_slice::<T> so malformed fields cannot look absent" },
 ]

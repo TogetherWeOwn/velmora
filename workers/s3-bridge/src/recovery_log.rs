@@ -44,6 +44,7 @@ impl Log {
         }
     }
 
+    #[expect(clippy::disallowed_types)]
     fn detail(&self, counts: serde_json::Value) -> serde_json::Value {
         let first = self.first.map(|p| {
             serde_json::json!({
@@ -53,6 +54,7 @@ impl Log {
         serde_json::json!({ "destination": self.destination, "counts": counts, "first": first })
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn insert(
         &self,
         db: &impl Sql,

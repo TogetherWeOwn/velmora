@@ -378,6 +378,7 @@ impl Parser {
             .and_then(|d| d.parse().ok())
             .filter(|&d| d >= 0)
             .ok_or_else(|| Error::Malformed(format!("file {ordinal} has invalid date")))?;
+        #[expect(clippy::disallowed_methods)]
         let subject = attrs.get("subject").cloned().unwrap_or_default();
         if subject.trim().is_empty() {
             return Err(Error::Malformed(format!("file {ordinal} has no subject")));

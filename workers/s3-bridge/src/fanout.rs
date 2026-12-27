@@ -170,6 +170,7 @@ impl SubPipe for SelfPipe {
     }
 
     async fn refusal(&self, (body, _): Self::Body, cap: usize) -> Vec<u8> {
+        #[expect(clippy::disallowed_methods)]
         JsFuture::from(self.output.refusal(&body, cap))
             .await
             .map(|bytes| Uint8Array::from(bytes).to_vec())

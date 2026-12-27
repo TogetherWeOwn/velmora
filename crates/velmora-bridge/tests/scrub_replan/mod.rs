@@ -175,6 +175,7 @@ impl Relayed {
         (scrub.replan, scrub.replan_recovery) = (read.replan, read.replan_recovery);
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn target(&self, o: &Obj) -> Value {
         let catalogue = &self.w.bridge().catalog;
         let job = catalogue.job_extent(&o.extent, &o.generation).await;
@@ -188,6 +189,7 @@ impl Relayed {
 
     /// `target` for an undo of the plan that is live now, as an operator
     /// takes it from what `inspect` answers.
+    #[expect(clippy::disallowed_types)]
     async fn live(&self, o: &Obj) -> Value {
         let mut target = self.target(o).await;
         let said = self.answer("inspect", std::slice::from_ref(&target)).await;
@@ -200,6 +202,7 @@ impl Relayed {
 
     /// What `/_admin/replan` answers: the outcome of each row, or the code
     /// of the refusal.
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types)]
     async fn admin(&self, action: &str, extents: &[Value]) -> Vec<String> {
         let (status, said) = self.answer(action, extents).await;
         let text = |v: &Value| v.as_str().unwrap().to_owned();
@@ -212,6 +215,7 @@ impl Relayed {
         }
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn answer(&self, action: &str, extents: &[Value]) -> (u16, Value) {
         let token = self.w.bridge().cfg.admin_token.expose().to_string();
         let body = json!({ "action": action, "extents": extents }).to_string();
@@ -568,6 +572,7 @@ async fn dead_rows_are_repaired_one_and_then_a_few_as_an_operator_names_them() {
     assert_eq!(r.rows(&objs[0]).await, done);
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_dead_row_is_armed_only_as_the_operator_saw_it_and_with_its_copy() {
     let mut r = relayed(&[("SCRUB_REPLAN_RECOVERY", "1")]).await;

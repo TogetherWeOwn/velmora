@@ -1,6 +1,7 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/tests/s3_contract.rs. License: MIT.
 
+#[expect(clippy::disallowed_types)]
 use serde_json::Value;
 use velmora_s3_proto::sign::{object_path, presign, presign_get, SigningKey};
 use velmora_s3_proto::*;
@@ -11,6 +12,7 @@ const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991
 const ABC_SHA_B64: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
 const AWS_EXAMPLE_SECRET: &[u8] = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[test]
 fn presigned_get_matches_aws_and_botocore() {
     let published: Value =
@@ -279,10 +281,12 @@ fn limits() -> Limits {
 fn policy() -> Policy {
     Policy::new(HOST.into(), "us-east-1".into(), limits()).unwrap()
 }
+#[expect(clippy::disallowed_types)]
 fn fixture(name: &str) -> Value {
     let all: Vec<Value> = serde_json::from_str(include_str!("fixtures/s3-static.json")).unwrap();
     all.into_iter().find(|v| v["name"] == name).unwrap()
 }
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn fields(v: &Value) -> Vec<(String, String)> {
     v["headers"]
         .as_array()
@@ -326,6 +330,7 @@ fn authority() -> Auth {
         allowed: true,
     }
 }
+#[expect(clippy::disallowed_methods)]
 fn verified(name: &str) -> VerifiedRequest {
     let v = fixture(name);
     verify(
@@ -340,6 +345,7 @@ fn verified(name: &str) -> VerifiedRequest {
     .unwrap()
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn only_presigned_reads_accept_an_unsigned_range_or_if_range() {
     for (fixture_name, extra, allowed) in [
@@ -428,6 +434,7 @@ fn if_range_matches_only_the_exact_strong_etag() {
     }
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[test]
 fn static_botocore_canonical_and_signature_goldens() {
     let all: Vec<Value> = serde_json::from_str(include_str!("fixtures/s3-static.json")).unwrap();
@@ -503,6 +510,7 @@ fn static_botocore_canonical_and_signature_goldens() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn endpoint_host_casing_preserves_signed_bytes_and_port() {
     for name in [
@@ -593,6 +601,7 @@ fn raw_paths_and_queries_are_not_generic_url_normalized() {
     );
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn signature_clock_scope_tls_and_revocation_boundaries() {
     let v = fixture("header-empty");
@@ -706,6 +715,7 @@ fn signature_clock_scope_tls_and_revocation_boundaries() {
     .is_err());
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn unknown_integrity_encryption_tokens_and_policy_fields_fail_closed() {
     let v = fixture("header-empty");
@@ -1028,6 +1038,7 @@ fn header<'a>(plan: &'a ReadPlan, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn authenticated_metadata_survives_commit_and_read_without_whitespace_folding() {
     for (name, expected) in [
@@ -1350,6 +1361,7 @@ fn repeated_and_quoted_metadata_have_one_authenticated_semantics() {
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 #[test]
 fn persistent_metadata_cannot_be_added_to_an_existing_presign() {
     let v = fixture("presign-put");

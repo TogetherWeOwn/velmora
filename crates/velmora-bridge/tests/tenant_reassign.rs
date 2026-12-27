@@ -16,6 +16,7 @@ const OTHER: &str = "admin-other";
 const K1: &str = "AKIDMOVES00000000001";
 const K2: &str = "AKIDSTAYS00000000002";
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 fn admin_req(method: Method, target: &str, body: Option<&Value>) -> Req {
     let mut headers = vec![("authorization".to_string(), format!("Bearer {TOKEN}"))];
     let body = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
@@ -31,6 +32,7 @@ fn admin_req(method: Method, target: &str, body: Option<&Value>) -> Req {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 async fn assign(rig: &Rig, tenant: &str, body: Value) -> Resp {
     rig.send(admin_req(
         Method::Post,
@@ -40,6 +42,7 @@ async fn assign(rig: &Rig, tenant: &str, body: Value) -> Resp {
     .await
 }
 
+#[expect(clippy::disallowed_types)]
 fn json_of(resp: &Resp) -> Value {
     serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
 }
@@ -329,6 +332,7 @@ async fn world() -> World {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn move_files() -> Value {
     json!({ "buckets": [FILES], "keys": [K1] })
 }
@@ -551,6 +555,7 @@ async fn a_reassignment_back_to_admin_undoes_one() {
     assert_eq!(records(rig).len(), 2);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn requests_that_name_nothing_or_are_malformed_change_nothing() {
     let w = world().await;

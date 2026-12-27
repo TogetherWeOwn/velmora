@@ -95,6 +95,7 @@ impl<'a, R: FillRandom> Replay<'a, R> {
 
 impl<R: FillRandom> FillRandom for Replay<'_, R> {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> velmora::Result<()> {
+        #[expect(clippy::disallowed_methods)]
         let have = self.drawn.get(self.at..).unwrap_or_default();
         let n = have.len().min(dest.len());
         let (old, new) = dest.split_at_mut(n);

@@ -275,6 +275,7 @@ pub(super) fn host_value_refused(host: &str, cfg: &BridgeConfig) -> Option<S3Res
 
 fn claimed_region(headers: &Headers, target: &Target) -> Option<String> {
     let credential = match headers.get("authorization") {
+        #[expect(clippy::disallowed_methods)]
         Some(value) => value
             .split_once("Credential=")
             .map(|(_, rest)| rest.split(',').next().unwrap_or_default().to_owned())?,
@@ -304,6 +305,7 @@ pub(super) fn auth_refused(
     target: &Target,
 ) -> S3Response {
     let expected = policy.region();
+    #[expect(clippy::disallowed_methods)]
     let named = claimed_region(headers, target)
         .map(|r| format!("the region '{r}' is wrong; "))
         .unwrap_or_default();
@@ -735,6 +737,7 @@ where
         };
         return Err(auth_refused(code, &policy, &headers, &target));
     }
+    #[expect(clippy::disallowed_methods)]
     let mut authority = OneKey {
         akid: claimed
             .filter(|akid| entry.admits(akid))
@@ -1236,9 +1239,13 @@ pub(super) fn stored_checksum(g: &GenerationRow) -> Option<StoredChecksum> {
 }
 
 pub(super) fn parse_stored_checksum(json: &str) -> Option<StoredChecksum> {
+    #[expect(clippy::disallowed_types)]
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    #[expect(clippy::disallowed_methods)]
     let algorithm = ChecksumAlgorithm::from_name(v.get("algorithm")?.as_str()?)?;
+    #[expect(clippy::disallowed_methods)]
     let value = v.get("value")?.as_str()?;
+    #[expect(clippy::disallowed_methods)]
     match (v.get("type")?.as_str()?, algorithm) {
         ("FULL_OBJECT", _) => StoredChecksum::full(algorithm, value.to_owned()).ok(),
         ("COMPOSITE", ChecksumAlgorithm::Sha256) => {

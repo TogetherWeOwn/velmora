@@ -34,6 +34,7 @@ pub fn bind(env: &Env) -> bool {
 /// Queue metadata may be absent or throw. An unrecognized/empty name is
 /// mapped to `aux` by the point encoder; it cannot interrupt the job.
 pub fn queue_name<E>(read: impl FnOnce() -> Result<Option<String>, E>) -> String {
+    #[expect(clippy::disallowed_methods)]
     read().ok().flatten().unwrap_or_default()
 }
 

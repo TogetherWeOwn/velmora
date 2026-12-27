@@ -124,6 +124,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if keys.is_empty() {
             return Walked::End;
         }
+        #[expect(clippy::disallowed_methods)]
         let after: Rotation = self
             .read_mark(AFTER_KEY, MAX_KEY_BYTES + 64)
             .await
@@ -228,6 +229,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 pass: pass.0,
                 key: key.clone(),
             };
+            #[expect(clippy::disallowed_methods)]
             let bytes = serde_json::to_vec(&mark).unwrap_or_default();
             known.mark_failed |= put_mark(self.safety, AFTER_KEY, bytes).await.is_err();
         }

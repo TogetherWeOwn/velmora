@@ -529,6 +529,7 @@ impl RusqliteSql {
     }
 
     pub fn writes(&self) -> WriteReport {
+        #[expect(clippy::disallowed_methods)]
         self.meter
             .borrow()
             .as_ref()

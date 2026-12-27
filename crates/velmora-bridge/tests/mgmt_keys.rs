@@ -229,6 +229,7 @@ async fn get(cat: &Cat, path: &str) -> Answer {
         .answer
 }
 
+#[expect(clippy::disallowed_types)]
 async fn patch(cat: &Cat, token: &str, k: &str, idem: &str, body: Value) -> Served {
     serve(
         cat,
@@ -253,14 +254,17 @@ async fn revoke_on(cat: &Cat, safety: &MemBlobStore, t: &str, k: &str, idem: &st
     .answer
 }
 
+#[expect(clippy::disallowed_types)]
 fn body(a: &Answer) -> Value {
     serde_json::from_slice(&a.body).unwrap()
 }
 
+#[expect(clippy::disallowed_methods)]
 fn code(a: &Answer) -> (u16, String) {
     (a.status, body(a)["code"].as_str().unwrap_or("").to_string())
 }
 
+#[expect(clippy::disallowed_methods)]
 fn created(served: &Served) -> (String, String) {
     assert_eq!(
         served.answer.status,
@@ -740,6 +744,7 @@ async fn a_revoke_that_cannot_store_its_record_changes_nothing() {
     assert_eq!(get(&cat, &key_path(T, &id)).await.status, 200);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn lists_page_in_creation_order_and_filter_by_kind() {
     let cat = fixture().await;
@@ -926,6 +931,7 @@ async fn the_gate_checks_come_first() {
     assert_eq!(written(&cat).await, before);
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn the_internal_key_is_hidden_and_refused() {
     const INTERNAL: &str = "AIVLINTERNALKEY00001";
@@ -1247,6 +1253,7 @@ async fn hooked_serve(cat: &SqlCatalog<HookSql>, req: S3Request) -> Answer {
     serve_on(cat, &MemBlobStore::new(), req).await.answer
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     let move_b2 = format!("UPDATE buckets SET owner = '{OTHER_T}' WHERE id = '{B2}'");
@@ -1366,6 +1373,7 @@ async fn an_owner_change_between_the_checks_and_the_batch_writes_nothing() {
     assert_eq!(hooked_written(&cat).await, seq_moved);
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn identical_concurrent_creates_make_one_key_with_one_secret() {
     let cat = fixture().await;
@@ -1422,6 +1430,7 @@ async fn identical_concurrent_creates_make_one_key_with_one_secret() {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn body_of(a: &Answer) -> Value {
     serde_json::from_slice(&a.body).unwrap()
 }
@@ -1439,6 +1448,7 @@ fn twenty_keys() -> String {
     )
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn the_batch_guards_hold_against_changes_after_the_checks() {
     let cat = hooked().await;

@@ -135,6 +135,7 @@ async fn admin(rig: &Rig, method: Method, path: &str, body: &[u8]) -> Resp {
     rig.send(req).await
 }
 
+#[expect(clippy::disallowed_types)]
 async fn status(rig: &Rig) -> Value {
     let r = admin(rig, Method::Get, "/status", b"").await;
     r.expect(200);
@@ -145,10 +146,12 @@ fn maintenance(rig: &mut Rig, mode: Maintenance) {
     Rc::get_mut(&mut rig.bridge).unwrap().cfg.maintenance = mode;
 }
 
+#[expect(clippy::disallowed_types)]
 async fn restore(rig: &Rig) -> Value {
     restore_with(rig, || ()).await
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 async fn restore_with(rig: &Rig, before_step: impl Fn()) -> Value {
     let mut body = json!({ "since_ms": 0 });
     loop {
@@ -516,6 +519,7 @@ async fn a_replay_that_did_not_end_leaves_the_catalogue_closed() {
     assert_eq!(row(&rig).await, level(4));
 }
 
+#[expect(clippy::disallowed_methods)]
 #[tokio::test(flavor = "current_thread")]
 async fn the_last_call_of_an_ended_replay_does_not_clear_a_later_rollback() {
     let mut rig = rig_selected();
@@ -556,6 +560,7 @@ async fn the_last_call_of_an_ended_replay_does_not_clear_a_later_rollback() {
     assert_eq!(get(&rig, &signer, "b").await.expect(200).body, b"b");
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
     let mut rig = rig_selected();
@@ -619,6 +624,7 @@ async fn a_rollback_into_a_replay_is_not_cleared_by_that_replay() {
         .expect(200);
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_starts_at_its_restore_point_after_the_runbook_statement() {
     let mut rig = rig_selected();
@@ -884,6 +890,7 @@ async fn gc_and_eviction_check_the_stamp_before_they_delete() {
     assert_eq!(row(&rig).await, level(1));
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_stamp_of_another_catalogue_id_is_not_used() {
     let mut rig = rig_selected();

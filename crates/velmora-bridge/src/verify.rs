@@ -360,12 +360,17 @@ pub fn release_rule<'a>(
 }
 
 pub fn evidence_passes(raw: &str, plan_rev: u32) -> Option<Vec<(String, VerifyKind)>> {
+    #[expect(clippy::disallowed_types)]
     let rows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
+        #[expect(clippy::disallowed_methods)]
         let row = row.as_object()?;
+        #[expect(clippy::disallowed_methods)]
         let backbone = row.get("backbone")?.as_str()?;
+        #[expect(clippy::disallowed_methods)]
         let rev = u32::try_from(row.get("plan_rev")?.as_u64()?).ok()?;
+        #[expect(clippy::disallowed_methods)]
         let kind = VerifyKind::parse(row.get("kind")?.as_str()?)?;
         if rev == plan_rev {
             out.push((backbone.to_owned(), kind));

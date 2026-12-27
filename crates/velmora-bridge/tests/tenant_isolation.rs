@@ -1129,6 +1129,7 @@ async fn the_rule_adds_no_catalogue_round_trip() {
     assert_eq!(trips(create(&w.a, B_BUCKET)).await, (403, AUTH_TRIPS));
 }
 
+#[expect(clippy::disallowed_types)]
 async fn admin(rig: &Rig, method: Method, target: &str, body: Value) -> Resp {
     let body = body.to_string().into_bytes();
     rig.send(Req {
@@ -1165,6 +1166,7 @@ fn row(name: &str, perm: &str) -> Row {
     ]
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn admin_grant_route_refuses_a_grant_across_owners() {
     let w = world().await;
@@ -1231,6 +1233,7 @@ async fn admin_grant_route_refuses_a_grant_across_owners() {
     let _ = legacy_bucket;
 }
 
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
 #[tokio::test(flavor = "current_thread")]
 async fn admin_key_minting_refuses_a_bucket_of_another_owner() {
     let w = world().await;

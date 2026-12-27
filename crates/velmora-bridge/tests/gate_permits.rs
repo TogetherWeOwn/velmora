@@ -146,6 +146,7 @@ impl World {
             .clone()
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn gate(&self, name: &str) -> Rc<Gate<Db, Store>> {
         let store = self.store(name);
         let gate = self

@@ -1623,6 +1623,7 @@ fn with_body(mut r: Req, body: Vec<u8>, content_length: bool) -> Req {
     r
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test]
 async fn aws_chunked_put_and_upload_part_round_trip() {
     let rig = Rig::new().await;
@@ -1783,6 +1784,7 @@ async fn frozen_d1_schema_keeps_legacy_sha256_multipart_transfers() {
     assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, bytes);
 }
 
+#[expect(clippy::disallowed_types)]
 #[tokio::test]
 async fn sha256_composite_survives_part_replacement_and_completion_retry() {
     let mut cfg = config("off");

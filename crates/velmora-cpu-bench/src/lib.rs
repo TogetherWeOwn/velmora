@@ -74,6 +74,7 @@ impl<'a> Mem<'a> {
     }
 
     pub fn wire(&self) -> &[u8] {
+        #[expect(clippy::disallowed_methods)]
         self.wire.as_deref().unwrap_or_default()
     }
 }

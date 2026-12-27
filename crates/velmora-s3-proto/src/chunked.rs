@@ -148,6 +148,7 @@ impl ChunkedDecoder {
         {
             return Err(ErrorCode::InvalidRequest);
         }
+        #[expect(clippy::disallowed_methods)]
         let previous = seed
             .as_ref()
             .map(|s| s.signature.clone())

@@ -494,6 +494,7 @@ async fn list_objects<S: Sql>(
         Some(ObjectPosition::Prefix(prefix)) => (None, Some(prefix)),
         None => (None, None),
     };
+    #[expect(clippy::disallowed_methods)]
     let page = from_store(
         catalog
             .mgmt_list_owned(

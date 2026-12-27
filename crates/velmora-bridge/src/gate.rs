@@ -731,6 +731,7 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
         if self.started() {
             return Ok(());
         }
+        #[expect(clippy::disallowed_methods)]
         let mut record = self.store.load().await?.unwrap_or_default();
         let saved = record.clone();
         if record.boot != self.boot {
@@ -1611,6 +1612,7 @@ impl<T: GateTransport> GateClient<T> {
             .push((op.clone(), slot.clone()));
         let _asking = Asking(slot.clone());
         YieldOnce(false).await;
+        #[expect(clippy::disallowed_methods)]
         let mut batch = self.queue.borrow_mut().remove(gate).unwrap_or_default();
         batch.retain(|(op, slot)| !(slot.borrow().gone && matches!(op, GateOp::Acquire { .. })));
         if !batch.is_empty() {

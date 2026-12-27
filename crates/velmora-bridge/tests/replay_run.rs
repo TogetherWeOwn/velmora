@@ -245,6 +245,7 @@ fn deploy(rig: &Rig, maintenance: Maintenance, read_ahead: bool) -> Worker {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn admin_req(token: &str, method: Method, path: &str, body: &Value) -> Req {
     let body = match body {
         Value::Null => Vec::new(),
@@ -268,15 +269,18 @@ impl Worker {
         spawn_local(async move { Resp::collect(bridge.handle(req.into_request()).await).await })
     }
 
+    #[expect(clippy::disallowed_types)]
     fn admin_start(&self, method: Method, path: &str, body: &Value) -> JoinHandle<Resp> {
         let token = self.bridge.cfg.admin_token.expose();
         self.start(admin_req(token, method, path, body))
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn admin(&self, method: Method, path: &str, body: &Value) -> Resp {
         within(self.admin_start(method, path, body)).await.unwrap()
     }
 
+    #[expect(clippy::disallowed_types)]
     async fn status(&self) -> Value {
         json_of(
             self.admin(Method::Get, "/status", &Value::Null)
@@ -285,11 +289,13 @@ impl Worker {
         )
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn fence(&self) -> Option<i64> {
         let answer = self.admin(Method::Get, "/write-fence", &Value::Null).await;
         json_of(answer.expect(200))["fence"].as_i64()
     }
 
+    #[expect(clippy::disallowed_methods)]
     async fn raise(&self) -> i64 {
         let body = json!({ "action": "raise" });
         let answer = self.admin(Method::Post, "/write-fence", &body).await;
@@ -303,6 +309,7 @@ impl Worker {
 
     /// Goes on with a replay from the call with this body to its end, as
     /// `ops/catalog-replay.sh` does.
+    #[expect(clippy::disallowed_types)]
     async fn replay_from(&self, mut body: Value) {
         loop {
             let answer = self.admin(Method::Post, "/restore", &body).await;
@@ -315,6 +322,7 @@ impl Worker {
     }
 }
 
+#[expect(clippy::disallowed_types)]
 fn json_of(resp: &Resp) -> Value {
     serde_json::from_slice(&resp.body).unwrap()
 }
@@ -492,6 +500,7 @@ enum Record {
 /// The rest of every scenario: `stopped` ends the replay from `body` on,
 /// the way of `when` is gone, and only then `call` goes on. Answers with
 /// what is wrong, if anything is.
+#[expect(clippy::disallowed_types)]
 async fn goes_on_late(
     rig: &Rig,
     extent: &ExtentId,
