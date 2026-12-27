@@ -162,12 +162,9 @@ impl PartUploadValidator {
         Ok(self.0.validate()?.md5)
     }
 
-    pub fn finish_with_sha256(self) -> Result<([u8; 16], Option<String>)> {
+    pub fn finish_with_checksum(self) -> Result<([u8; 16], Option<UploadChecksum>)> {
         let validated = self.0.validate()?;
-        let sha256 = validated.checksum.and_then(|(algorithm, value)| {
-            (algorithm == ChecksumAlgorithm::Sha256).then_some(value)
-        });
-        Ok((validated.md5, sha256))
+        Ok((validated.md5, validated.checksum))
     }
 }
 

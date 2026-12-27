@@ -616,6 +616,7 @@ async fn s3_complete_abort_and_replacement_leave_a_consistent_upload() {
             etag: "\"part\"".into(),
             uploaded_at: NOW,
             checksum_sha256: None,
+            checksum_other: None,
         };
         assert_eq!(
             c.put_upload_part(&t, &part(&old), &old, NOW).await.unwrap(),
@@ -1028,6 +1029,7 @@ async fn orphan_claim_recognizes_the_part_of_an_aborted_upload() {
         etag: "\"part\"".into(),
         uploaded_at: NOW,
         checksum_sha256: None,
+        checksum_other: None,
     };
     assert_eq!(
         c.put_upload_part(&target, &part, &x, NOW).await.unwrap(),

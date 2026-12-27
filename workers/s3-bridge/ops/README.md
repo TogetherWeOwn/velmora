@@ -658,10 +658,15 @@ older Worker cannot enforce it on a direct replay call.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
-     record, so it takes longer; it is always correct. A copy older than
-     `SAFETY_MIN_AGE_SECS` is likely to need it, and with the shipped 0 a
-     copy of any age can, because a copy may be released minutes after
-     its post.
+     record, so it takes longer; it is always correct. A database copy
+     older than `SAFETY_MIN_AGE_SECS` is likely to need it. Production
+     ships `2592000` (30 days) now, for a temporary hold (#559), and
+     development `0`. A younger database copy can need it too, whatever
+     the age is: a safety copy can be released and deleted soon after the
+     restore point, because its articles were posted long before that, or
+     because the age was shorter then. With `0` that can be minutes after
+     its post. A released copy that is still in the store, as under
+     `EVICTION=paused`, is not counted.
    - Set `REPLAY_READ_AHEAD = "on"` on the restore Worker to enable
      bounded parallel reads and steps of up to 250 records and 1,000
      extents. Unset or `"off"` retains sequential reads and the 50-record,
@@ -1944,8 +1949,11 @@ second round of `STAT`, its job and its writes are not made.
   before the minimum age was over. If there is no provider slot or
   the extra check runs out of reconnects, the row goes to the release
   stage, which asks every backbone.
-- Production ships with the switch off and a minimum age of `0`: a
-  passing verify round can schedule the release job without an added
+- Production ships with the switch off and a minimum age of `2592000`
+  (30 days) now, for a temporary hold (#559): a passing verify round
+  hands off to the release job, which releases nothing before that age is
+  over. Development ships with the switch on and `0`. With the switch off
+  and `0`, a passing round can schedule the release job without an added
   wait. With the switch on and a positive minimum age, a passing round
   that finishes before `SAFETY_MIN_AGE_SECS` has elapsed since the newest
   post hands off to the release job. A repost restarts that minimum age.
@@ -2344,12 +2352,16 @@ A read from Usenet (an extent that is neither in the cache nor a safety
 copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
 
 - **Verified, then sent.** The articles of an extent arrive on whichever
-  connection is free, each is checked against its hash, the extent
-  against its own, and only then is it decrypted and sent. The cache
-  write of an extent normally runs beside the read of the next one. If
-  the next extent cannot charge the bytes for a rebuild, the GET waits
-  for its own previous cache write, then tries that charge once more
-  before giving up on that rebuild attempt. A cache write that fails
+  connection is free, and each is checked against its hash. A read of the
+  whole extent also checks the extent against its own hash. For the last
+  extent of a range that is not to be cached (see "Cold-read cache
+  admission"), the read may ask only for the articles that hold the
+  range, and then the hash of the extent is not checked. In both cases
+  every chunk is authenticated as it is decrypted, and only then sent.
+  The cache write of an extent normally runs beside the read of the next
+  one. If the next extent cannot charge the bytes for a rebuild, the GET
+  waits for its own previous cache write, then tries that charge once
+  more before giving up on that rebuild attempt. A cache write that fails
   does not fail the read.
 - **One step ahead, no further.** The Worker reads one extent ahead of
   the client and holds one cache write, all within
@@ -2363,11 +2375,16 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   shipped 48 MiB budget already fits.
 - **A failed article.** An article a provider lacks, or sends wrong, is
   asked for from the next provider that has a connection or a permit. A
-  connection that breaks is opened again a bounded number of times,
-  and a provider that keeps failing is left for the others. The
-  read fails only when no provider can supply an article, and then the
-  download breaks as described above: never a short body that looks
-  complete.
+  provider that said it lacks one is asked once more after the other
+  articles, as a fresh article can take a moment to appear. A range read
+  that asks for its own articles first goes on with all the others, over
+  the same connections, as soon as one of them does not arrive intact. A
+  retry after that, and every extent that another one of the range
+  follows, is read whole from the start. A connection that breaks is
+  opened again a bounded number of times, and a provider that keeps
+  failing is left for the others. The read fails only when no provider
+  can supply an article, and then the download breaks as described
+  above: never a short body that looks complete.
 - **A slow connection.** A connection that takes over three times as
   long per article as the others, and over a second, holds up every
   extent. It is ended and another is opened in its place, at most
@@ -2497,14 +2514,19 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Reads and repairs.** STAT does not download bodies. Full checks read the actual bytes on the selected backbone. Healthy checks write no blobs or `verifications` rows. A repair can write a verified safety copy and pays for the existing verify and release stages.
 
-**Holding every safety copy.** The normal minimum age is `0`. A copy is then released minutes after its extent passed verify, and eviction can delete it. A longer age in `wrangler.toml`, such as 30 days, is a hold for a time, and step 5 takes it back. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings:
+**Holding every safety copy.** Production ships with a minimum age of `2592000` (30 days) now, `SAFETY_MIN_AGE_SECS` in the `[vars]` of `wrangler.toml`. That is a temporary hold (#559): the age was `0` before it and can change again. With an age above `0` no copy is released before its newest article is that old. Development (`[env.dev]`) ships with `0`. With an age of `0` a copy can be released minutes after its extent passed verify, and eviction can then delete it. A longer age does not make a released copy `held` again. Hold the copies when you want to be able to go back for a time, for example until a first full copy of the data to another place is checked, or while plans are replaced (below). It takes two settings, and `wrangler.toml` has only the first:
 
 | Setting | What it keeps | What it does not keep |
 |---|---|---|
 | `SAFETY_MIN_AGE_SECS` above `0` | A copy stays `held` until its newest article is that old. | A copy that is released already, or whose newest article is older than the age. Such a copy is released by the usual rules. |
 | `EVICTION=paused` | The bytes of every copy, `held` or `released`. | The state. A copy is still released, and `undo` then answers `released`. |
 
-1. Set `SAFETY_MIN_AGE_SECS` in `wrangler.toml` to more than the work and its check will take, for example `2592000` (30 days). The deploy workflow has no variable for it, so this is a commit. Set the variable `VELMORA_EVICTION` to `paused`. Deploy both.
+1. Before you change anything, record for step 5: `SAFETY_MIN_AGE_SECS` in `wrangler.toml`, the variable `VELMORA_EVICTION` (`on`, `paused`, or unset, which is `on`), and both settings as they are deployed. Read those with `wrangler versions view <id> --json`, for every version that takes traffic. A version without `EVICTION` has eviction on. When the file and the variable do not agree with what is deployed, or a value cannot be read, change nothing and report it. Then change only what the hold still needs, and record each change:
+
+   - *The age.* It counts from the newest article of an extent. So it must be more than the time since that article was posted and the time that the work and its check will take, together. If the age that is deployed is long enough, leave it. If not, raise it. The deploy workflow has no variable for it, so this is a commit. That commit must also change the age that the test `config_loads_from_documented_vars` expects (`crates/velmora-bridge/tests/contract.rs`), or CI refuses it.
+   - *The pause.* Set `VELMORA_EVICTION` to `paused`. If it is `paused` already, leave it: that pause belongs to something else, such as another hold or the durability fence (above).
+
+   Deploy what you changed.
 2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before. Then check that the hold is on. The file and the variable do not prove what is deployed: `wrangler versions view <id> --json` must show both settings for every version that takes traffic.
 3. Do the work and check its result in full.
 4. When it takes longer, raise the age and deploy at least 16 minutes before the first row is due, and check it as in step 2. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
@@ -2515,7 +2537,12 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
    It is the first date of all rows, uploads that have nothing to do with the work included. For the rows of the work alone, add `AND extent_id IN (...)`. A deploy moves no date: a row keeps its old `next_at` until that is due, and its job then finds the longer age and puts the row off. So an old date after the deploy does not mean that the longer age is not on.
 
-5. To end the hold, set the age back (after plans were replaced, only as "Ending the hold after a replacement" says, below), set `VELMORA_EVICTION` to `on`, and deploy. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+5. To end the hold, put back only what this work changed, and after plans were replaced only as "Ending the hold after a replacement" says, below. First read the settings as in step 1. Put nothing back, keep the hold and report it when the record of step 1 is missing, when the settings are not the ones this work left, or when Engineering has not confirmed that no other work needs the longer age or the pause. Otherwise:
+
+   - *The age.* If this work raised it, set it back to the recorded one. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
+   - *The pause.* If this work set it, set `VELMORA_EVICTION` back to the recorded value, `on` or unset. If it was `paused` before, leave it `paused`.
+
+   Deploy what you changed, and check what is deployed as in step 1. The 30 days that production ships now are a hold of their own (#559), and this step does not end that one.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -2946,14 +2973,83 @@ writes it to CACHE. Unset or `reread` caches it only if the extent's
 creation time for eviction order. For extents under 1 MiB, the first
 actual read replaces that creation stamp and a subsequent cold read can
 promote the extent. When the read skips promotion, the GET serves from
-the ciphertext the cold reader checked against the extent's SHA-256,
-authenticates every chunk it serves, and stamps the read, so a re-read
-within 24 hours fills.
+the ciphertext the cold reader holds, authenticates every chunk it
+serves, and stamps the read, so a re-read within 24 hours fills.
 Such a read skips the fill PUT and its readback GET. Any CACHE probes
 the GET made before reading Usenet are charged as for any cold read.
-`always` restores
-a fill and readback on every cold read. Extents that are not released,
-or no longer releasable, always fill, the latter as their safety copy.
+
+What the cold reader checked depends on what it read:
+
+- **Only the articles that hold the range.** Each matched the SHA-256 of
+  its plan row. The extent's SHA-256 was not checked, because the rest
+  of the extent was not read. These bytes are never written to CACHE.
+- **The whole extent.** Every article and the extent's SHA-256 matched.
+  This is the only ciphertext a fill writes. A range read also ends here
+  when one of its articles does not arrive intact, or when the extent
+  turns out to need a fill.
+
+`always` restores a fill and readback on every cold read. Extents that
+are not released, or no longer releasable, always fill, the latter as
+their safety copy.
+
+### Hot-cache size proposals
+
+Production sets `HOT_CAP_MODE = "shadow"`. About once an hour the
+dispatcher stores a proposed cap between `HOT_CAP_MIN_BYTES` (10 GiB)
+and `HOT_CAP_MAX_BYTES` (100 GiB). Eviction uses `HOT_CAP_BYTES`
+(100 GiB) and nothing else. The maximum equals the cap, so demand for
+more reads `capped_at_max` and never proposes a larger cache.
+
+`GET /_admin/status` shows the latest decision under `hot`:
+
+- `cap_bytes` and `ctl.cap_after` are the cap that eviction uses. In
+  shadow both stay `107374182400`.
+- `ctl.target`, `ctl.reason`, `ctl.step` and `ctl.at` are the proposal.
+  The status keeps only the latest one, and the Worker's log line for
+  each decision is not retained. Record the status every hour to keep a
+  history.
+- A decision with valid inputs and no stored sample reads `hold_err`.
+  It stores a baseline sample and proposes nothing.
+
+Each decision turns the counts since the stored sample into daily
+rates. Fixed mode pauses counting and makes no decisions, but it leaves
+the stored sample and proposal in place. After a return to shadow, the
+next decision divides the counts by the whole time since that sample,
+the uncounted fixed period included. It can propose a shrink at once,
+with reason `idle` or `shrink` and `ctl.reads_day` far below the real
+reads. The rates are averages over past decisions, so that low estimate
+also weighs on the proposals that follow.
+
+Reads are counted in each isolate and sent in batches. When a batch
+fails or its answer is lost, the counter `hotc_unsure` in `meta` goes
+up. The next decision then reads `hold_unsure`: it keeps the last
+proposal and starts a new sample. Counts held by an isolate that the
+runtime evicts are lost without a trace, so a proposal can be too low.
+
+Held copies are not in the measured set. While `SAFETY_MIN_AGE_SECS`
+holds new uploads, their bytes are left out but their reads are not,
+so proposals made in that time can be far below the size needed.
+Proposals can also stay low after the hold ends and the released
+copies join the measured set.
+
+Disregard a proposal that a return from fixed or held copies can bias.
+Use it only when representative, continuous measurements support it:
+hourly status records over normal traffic, with no fixed period and no
+`hold_unsure` among them.
+
+To stop proposing, set `HOT_CAP_MODE = "fixed"` in `wrangler.toml` and
+deploy. Fixed mode ignores the stored state, so nothing needs cleaning
+up. It keeps that state, and a later return to shadow starts from it.
+
+Before `adaptive` is ever deployed, check the stored state:
+
+```sql
+SELECT k, v FROM meta WHERE k IN ('hot_cap_target', 'hot_ctl_applied_cap');
+```
+
+`hot_ctl_applied_cap` must be absent or `0`, and `hot_cap_target` at
+most `HOT_CAP_MAX_BYTES`. Adaptive keeps a stored cap above the maximum
+when the two rows match.
 
 ### Sampled queue attempts
 
@@ -3203,6 +3299,8 @@ request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
 error repeats it in `<RequestId>` and `<HostId>`. A request through a service
 binding has no ray ID and gets an ID ending in `-local`. A client that quotes
 the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+A request whose `cf-ray` header has the suffix gets the ID without it; any other
+value than these two forms is no ray ID, and the request gets a `-local` ID.
 
 The fetch handler writes one JSON record per answered request
 (`src/request_log.rs`, built by `ingress::record`):
@@ -3218,7 +3316,8 @@ The fetch handler writes one JSON record per answered request
 | `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
-| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `bytesIn`               | the request's `Content-Length`; 0 when unknown                                         |
+| `bytesOut`              | the size of a buffered body, or the `Content-Length` of a streamed one (0 when unknown); 0 for HEAD |
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 
@@ -3284,6 +3383,14 @@ The escrow file holds one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line
 per version, mode 0600, outside any repository. `ops/kek-restore.sh` sets
 each one as a Worker secret through stdin. Nothing else can replace a lost
 KEK.
+
+A ListObjectsV2 continuation token is signed with the active version
+(`VELMORA_KEK_ACTIVE`). A Worker accepts a token of any version it holds, so
+keep the earlier secrets after a rotation: a listing that began before it
+then goes on. A Worker cannot check a token of a version above its own
+active one. While a rotation, or its rollback, splits traffic between two
+Worker versions, a listing can still stop with `400 InvalidArgument`, and
+the client has to start it again.
 
 ## Naming a wasm frame
 
@@ -3438,6 +3545,9 @@ Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integrati
 cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
 and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
 an existing shared or production cluster.
+`tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
+synthetic files at each step, rolls back with R0 and compares every file and key;
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
 
 ### Rolling back grouped queue notifications
 
@@ -3825,10 +3935,66 @@ a drill costs customers nothing and has no fail-back step.
 
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
-and credential file the moment it exists. The run deletes all of them
-at its end and reads back that each is gone; after an interrupted run,
+and credential file the moment it exists. The run deletes them at its
+end, except what it cannot show to be its own (below), and reads back
+that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
+
+A Hyperdrive config or queue is the run's only when Cloudflare answered
+its create with one clear success and an id (`answered` in `state.json`).
+Teardown deletes by that id alone, then checks that the same id is gone.
+It never searches for such a resource by name, and neither touches nor
+reports another one of the same name.
+
+After any other answer, or none, the resource may still exist, also
+while no listing shows it. The drill does not send that create again,
+because a second one could make a duplicate: the run stops and tears
+down the rest. An answer with a repeated field is not clear.
+
+One kind of answer can close the record without a person: the API's own
+well-formed report of a failure with status 400, 401, 403 or 422
+(`refused` in `state.json`). Teardown then looks once for the name. If a whole listing lacks it and no page showed an id, the record is
+closed as `never created`. If an id is listed on any page, the record
+stays open like any other below. If the lookup fails, for example because
+the token may not read the listing, the record stays open until a later
+teardown can read it, keeping any readable id seen on a page it read. One gap
+remains: a resource that was made despite the refusal and is listed only
+after that lookup stays behind, and teardown does not report it. Whether
+Cloudflare ever does this was not checked.
+
+Nothing in a listing shows who made a resource. Another owner's can have
+the same name, settings and time, and can be listed when the run's own
+is not. So after a create without a clear answer the run uses nothing of
+the name and teardown deletes nothing of it. Each time, teardown looks
+once for the name, reports the ids, exits with an error and leaves the
+record open, whatever it finds; only a refusal can be closed (above). In `state.json`, `kept` holds every id seen under the name so far, saved
+as each page is read (even if that page fails pagination checks), and
+`listed` holds those of the last lookup saved
+there, or null when that lookup failed or was interrupted after saving a
+new id. An interrupted lookup that saw no new id is not saved, so
+`listed` can still show an earlier one. They are
+leads for a person: an id in `kept` may be gone, and neither shows whose
+it is. A lookup reads every page (40 at most) but shows one moment, so a
+missing name does not show that nothing was made or that it is gone. A
+listing that cannot be read to its end counts as a failed lookup.
+
+A record of an older version (no `answered`) is treated the same, and
+the id it holds is in `kept` too: that version could take over another
+owner's resource.
+
+A run can therefore leave one Hyperdrive config or one queue behind, the
+one whose create ended it. A run of an older version can have several
+open records, up to every config and queue it made. A person reconciles
+each one: look for its name and its `kept` ids in the Cloudflare
+account, find out from everyone who uses the account whose they are, and
+delete what is the drill's. Teardown does not learn of this and keeps
+failing.
+
+Keep the `--work` directory until both are true: every open record is
+reconciled and nothing else is left to tear down, and the replay's
+findings (below) are resolved. `state.json` and `replay-evidence.jsonl`
+hold the only record of them.
 
 The replay's findings stay in `replay-evidence.jsonl`: each id an answer
 lists, once, synced before the call counts as progress. The file is mode
@@ -3852,7 +4018,8 @@ stays unresolved with its reason; `state.json` holds the counts
 (`replay_links`). Linking is optional: if it fails, `replay_links`
 says why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
-once the findings are dealt with.
+only once the findings are resolved and every open record in
+`state.json` is reconciled (above).
 
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
@@ -3954,7 +4121,10 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
 1. **t0:** the incident is declared. The newest successful automatic
    backup of `main` (one with a backup policy; manual backups taken
    for a release are skipped) is what a real recovery starts from; its start is
-   the restore point. The 50 newest generation ids are read from `main`
+   the restore point. It is the one that completed last on any page of the
+   listing. If the listing cannot be read to its end (40 pages at most), the
+   drill stops before it restores anything and says the newest backup is not
+   known. The 50 newest generation ids are read from `main`
    with `kofra_ro` (primary-key order, read only).
 2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
    two Hyperdrive configs, counts how many of the 50 generations the
