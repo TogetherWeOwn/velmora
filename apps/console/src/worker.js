@@ -13,7 +13,6 @@ import { observeConsole } from "./telemetry.js";
 export const PART_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_DELETE_KEYS = 1000;
-const MOVE_DELETE_TRIES = 3;
 
 const BEACON_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js";
 const BEACON_COLLECTOR = "https://cloudflareinsights.com/cdn-cgi/rum";
@@ -380,42 +379,34 @@ async function api(request, env, s3, claims, url, observation) {
     }
     const sourceChanged = () => error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
     const unconfirmed = () => error(502, "MoveUnconfirmed", `Could not verify the move. Check both ${from} and ${to} before deleting anything.`);
-    const recheck = (key) => s3.headHeaders(bucket, key, { allowMissing: true });
-    for (let tries = 1; ; tries++) {
-      let retry;
-      try {
-        await s3.deleteObject(bucket, from, etag);
-        break;
-      } catch (e) {
-        const status = e instanceof UpstreamError ? e.status : 500;
-        if (status === 412) return sourceChanged();
-        if (status === 404) break;
-        retry = status >= 500 && status !== 501 && tries < MOVE_DELETE_TRIES;
-      }
-      if (retry) await new Promise((resolve) => setTimeout(resolve, 250 * tries));
-
-      // A lost reply can hide a committed delete. Check both names after
-      // the delay, before retrying or telling the user to delete anything.
-      let copy, current;
-      try {
-        [copy, current] = await Promise.all([recheck(to), recheck(from)]);
-      } catch {
-        return unconfirmed();
-      }
-      const metadata = moveMetadata(source);
-      const modified = source.get("last-modified");
-      const matches = (h) => h.get("etag") === etag && moveMetadata(h) === metadata;
-      if (!copy || !matches(copy)) {
-        return error(409, "DestinationChanged", "The copy was removed or changed. Check both names before trying again.");
-      }
-      if (!current) break;
-      if (!matches(current) || current.get("last-modified") !== modified) return sourceChanged();
-      if (!modified && !metadata) return unconfirmed();
-      if (!retry) {
-        return error(502, "SourceNotRemoved", `Copied to ${to}, but the original could not be removed. Delete it to finish the move.`);
-      }
+    try {
+      await s3.deleteObject(bucket, from, etag);
+      return json(200, { from, to });
+    } catch (e) {
+      if (e instanceof UpstreamError && e.status === 412) return sourceChanged();
+      if (e instanceof UpstreamError && e.status === 404) return json(200, { from, to });
     }
-    return json(200, { from, to });
+
+    // Never repeat the delete: its `If-Match` cannot see a copy that is gone
+    // or an edit of metadata only, and a read before it can be out of date.
+    // A lost reply can hide a committed delete, so read to choose the answer.
+    const recheck = (key) => s3.headHeaders(bucket, key, { allowMissing: true });
+    let copy, current;
+    try {
+      [copy, current] = await Promise.all([recheck(to), recheck(from)]);
+    } catch {
+      return unconfirmed();
+    }
+    const metadata = moveMetadata(source);
+    const modified = source.get("last-modified");
+    const matches = (h) => h.get("etag") === etag && moveMetadata(h) === metadata;
+    if (!copy || !matches(copy)) {
+      return error(409, "DestinationChanged", "The copy was removed or changed. Check both names before trying again.");
+    }
+    if (!current) return json(200, { from, to });
+    if (!matches(current) || current.get("last-modified") !== modified) return sourceChanged();
+    if (!modified && !metadata) return unconfirmed();
+    return error(502, "SourceNotRemoved", `Copied to ${to}, but the original could not be removed. Compare both files, then delete the one you do not need.`);
   }
 
   if (path === "/delete" && m === "POST") {
