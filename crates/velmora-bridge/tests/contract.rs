@@ -256,6 +256,13 @@ fn config_loads_from_documented_vars() {
     assert_eq!(cfg.gc_mode, GcMode::Off);
     assert_eq!(cfg.hot_cap_bytes, 100 * 1024 * 1024 * 1024);
     assert_eq!(cfg.hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
+    assert_ne!(
+        cfg.hot_ctl.mode,
+        velmora_bridge::config::HotCtlMode::Adaptive,
+        "production proposes sizes and applies none"
+    );
+    assert_eq!(cfg.hot_ctl.min_bytes, 10 << 30);
+    assert_eq!(cfg.hot_ctl.max_bytes, Some(100 << 30));
     let expected_maintenance = match prod["MAINTENANCE"].as_str() {
         "off" => Maintenance::Off,
         "restore" => Maintenance::Restore,
@@ -528,6 +535,28 @@ fn replay_read_ahead_requires_explicit_opt_in() {
     );
 }
 
+/// A Worker that may not write records and serves writes would lose them.
+#[test]
+fn a_read_only_safety_bucket_needs_maintenance() {
+    let (prod, dev) = wrangler_vars();
+    for shipped in [&prod, &dev] {
+        assert!(!shipped.contains_key("SAFETY_READ_ONLY"));
+    }
+    let mut vars = with_secrets(prod, &prod_providers());
+    for (maintenance, setting, expected) in [
+        ("off", "", Ok(false)),
+        ("restore", "off", Ok(false)),
+        ("restore", "on", Ok(true)),
+        ("off", "on", Err(())),
+        ("restore", "true", Err(())),
+    ] {
+        vars.insert("MAINTENANCE".into(), maintenance.into());
+        vars.insert("SAFETY_READ_ONLY".into(), setting.into());
+        let loaded = load(&vars).map(|cfg| cfg.safety_read_only);
+        assert_eq!(loaded.map_err(|_| ()), expected, "{maintenance} {setting}");
+    }
+}
+
 #[test]
 fn record_layout_is_flat_unless_tenant_is_asked_for() {
     use velmora_bridge::recovery::Layout;
@@ -590,6 +619,19 @@ fn missing_secret_fails_closed() {
         vars.remove(name);
         if name == "HOT_CAP_BYTES" {
             assert_eq!(load(&vars).unwrap().hot_cap_bytes, DEFAULT_HOT_CAP_BYTES);
+            continue;
+        }
+        if let "HOT_CAP_MODE" | "HOT_CAP_MIN_BYTES" | "HOT_CAP_MAX_BYTES" = name.as_str() {
+            let default = velmora_bridge::config::HotCtlConfig::default();
+            for _ in 0..2 {
+                let ctl = load(&vars).unwrap().hot_ctl;
+                match name.as_str() {
+                    "HOT_CAP_MODE" => assert_eq!(ctl.mode, default.mode),
+                    "HOT_CAP_MIN_BYTES" => assert_eq!(ctl.min_bytes, default.min_bytes),
+                    _ => assert_eq!(ctl.max_bytes, default.max_bytes),
+                }
+                vars.insert(name.clone(), "  ".into());
+            }
             continue;
         }
         if name == "POST_SOCKETS" {
@@ -1790,6 +1832,7 @@ async fn exercise_catalog<C: Catalog>(c: &C) {
         etag: "\"e\"".into(),
         uploaded_at: T0,
         checksum_sha256: None,
+        checksum_other: None,
     };
     let lease = Lease {
         extent: extent.id.clone(),

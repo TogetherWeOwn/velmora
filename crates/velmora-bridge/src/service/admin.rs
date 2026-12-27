@@ -19,7 +19,9 @@
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. The catalogue keeps which of the two a replay is, and a cursor of the other kind is refused (`409`). With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `GET /_admin/write-fence` | `200` `{fence}`: the mark of the write fence that stands, or `null` ([`crate::stamp`]) |
+//! | `POST /_admin/write-fence` `{action: "raise"}` or `{action: "lift", fence}` | `raise`: `200` `{fence}` with the mark of the fence, the same one while it stands; `409` unless `MAINTENANCE=restore`, during a replay, or behind the rollback stamp. `lift`: `200` `{lifted}` only to the call that takes the fence with that mark down, which then stood without a break since it was raised; `409` `WriteFenceLost` to any other, a second one with the same mark included, and nothing changes |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
 //! | `POST /_admin/replan` `{action, extents: [{extent, generation, plan_rev, cipher_sha256[, live_at]}]}` | `200` `{action, rows}`, a row per extent named (8 at most) with its `outcome`: `inspect` changes nothing, `arm` gives a dead scrub repair that no provider can post its attempts again for a fresh article plan, `undo` puts the replaced plan back while the safety copy is held, for the activation `live_at` that `inspect` reports ([`crate::replan`]); `409` `ReplanRecoveryOff` for `arm` while `SCRUB_REPLAN_RECOVERY` is 0; `400` for more rows than it allows |
 //! | `POST /_admin/dev/guard-selftest` | `200` in dev, `404` otherwise |
@@ -447,6 +449,14 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
             }
             restore(bridge, body).await
         }
+        "/write-fence" if get => {
+            let fence = bridge.write_fence().await.or_internal()?;
+            Ok(ok(&json!({ "fence": fence })))
+        }
+        "/write-fence" if post => {
+            let body: WriteFenceBody = read_json(bridge, req).await?;
+            write_fence(bridge, body).await
+        }
         "/ops-snapshot" if get => ops_snapshot(bridge, &req.raw_target).await,
         "/usage/buckets" if get => usage_buckets(bridge, &req.raw_target).await,
         "/cost" if get => cost(bridge).await,
@@ -461,8 +471,57 @@ async fn route<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T
         }
         "/status" | "/gc-dry-run" | "/buckets" | "/keys" | "/restore" | "/pack-plans"
         | "/replan" | "/ops-snapshot" | "/usage/buckets" | "/cost" | "/usage/recount"
-        | "/usage/off" => Err(wrong_method()),
+        | "/usage/off" | "/write-fence" => Err(wrong_method()),
         _ => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum WriteFenceBody {
+    Raise,
+    Lift { fence: i64 },
+}
+
+async fn write_fence<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    body: WriteFenceBody,
+) -> Admin<S3Response> {
+    match body {
+        WriteFenceBody::Raise => {
+            // A fence stops every write of a site. It is raised only
+            // where new ones are refused already.
+            if bridge.cfg.maintenance != Maintenance::Restore {
+                return Err(fail(
+                    409,
+                    "NotInMaintenance",
+                    "The write fence is raised only while MAINTENANCE=restore.",
+                ));
+            }
+            let fence = bridge.raise_write_fence().await.or_internal()?;
+            let fence = fence.ok_or_else(|| {
+                fail(
+                    409,
+                    "WriteFenceRefused",
+                    "A replay is not finished, or the catalogue is behind its rollback stamp.",
+                )
+            })?;
+            Ok(ok(&json!({ "fence": fence })))
+        }
+        // Whatever MAINTENANCE says: without this a fence would be left
+        // standing after the write stop was lost.
+        WriteFenceBody::Lift { fence } => {
+            let mark = crate::types::UnixMs(fence);
+            if !bridge.lift_write_fence(mark).await.or_internal()? {
+                return Err(fail(
+                    409,
+                    "WriteFenceLost",
+                    "No fence with this number stands: what was read under it proves nothing. \
+                     Keep the hold, or put it back, and start over.",
+                ));
+            }
+            Ok(ok(&json!({ "lifted": fence })))
+        }
     }
 }
 
@@ -693,12 +752,28 @@ struct RestoreBody {
     since_ms: Option<i64>,
     margin_ms: Option<i64>,
     cursor: Option<ReplayCursor>,
+    /// Has to say what the Worker is, so that a drill cannot run on one that
+    /// writes. A build that does not know the field refuses the body.
+    #[serde(default)]
+    read_only: bool,
 }
 
 async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     body: RestoreBody,
 ) -> Admin<S3Response> {
+    let read_only = bridge.cfg.safety_read_only;
+    if body.read_only != read_only {
+        return Err(fail(
+            409,
+            "OperationAborted",
+            if read_only {
+                "This Worker may not write recovery records (SAFETY_READ_ONLY). It runs a drill (read_only: true), not a restore."
+            } else {
+                "This Worker writes recovery records. A read_only replay needs SAFETY_READ_ONLY=on."
+            },
+        ));
+    }
     let bad = || fail(400, "InvalidArgument", "Send since_ms or cursor.");
     let earlier = || {
         fail(
@@ -718,6 +793,20 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                 .await
                 .or_internal()?
                 .ok_or_else(earlier)?;
+            // The catalogue also knows what the replay was started as.
+            // One that may not write steps over held records: a restore
+            // behind it would end with deletes undecided.
+            if progress.read_only != read_only {
+                return Err(fail(
+                    409,
+                    "OperationAborted",
+                    if read_only {
+                        "This cursor is of a restore. A drill cannot go on with it: start one with since_ms."
+                    } else {
+                        "This cursor is of a drill (read_only), which leaves deletes undecided. Start a restore with since_ms."
+                    },
+                ));
+            }
             if !cursor.follows(&progress) {
                 return Err(fail(
                     400,
@@ -738,10 +827,13 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             forget_revoked_keys(bridge).await.or_internal()?;
             // From here until the last step, the catalogue refuses
             // writes, whatever MAINTENANCE says.
-            let run = bridge
-                .catalog
-                .restore_begin(from, bridge.clock.now())
-                .await
+            let now = bridge.clock.now();
+            let begun = if read_only {
+                bridge.catalog.restore_begin_read_only(from, now).await
+            } else {
+                bridge.catalog.restore_begin(from, now).await
+            };
+            let run = begun
                 .or_internal()?
                 .map_err(|unfinished| {
                     json_response(
@@ -799,12 +891,22 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         } else {
             ReplayReport::default()
         };
-        let value = serde_json::to_value(&report)
-            .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
-        return Ok(ok(&value));
+        return replay_answer(&report, read_only);
     }
-    let report = match bridge.replay_step(cursor).await {
+    let report = match bridge.replay_step(cursor.clone()).await {
         Ok(report) => report,
+        // Another call ended the replay, or a later one took its place,
+        // while this call was under way. What it had left to write was
+        // refused. It gets the answer of a call that comes now.
+        Err(BridgeError::ReplayOver) => {
+            let again = RestoreBody {
+                since_ms: None,
+                margin_ms: None,
+                cursor: Some(cursor),
+                read_only,
+            };
+            return Box::pin(restore(bridge, again)).await;
+        }
         Err(BridgeError::Invalid(why)) if matches!(crate::replay::ERR_NO_TENANT_STATE, BridgeError::Invalid(w) if w == why) =>
         {
             // Nothing is recorded: the replay goes on on a build that
@@ -834,7 +936,7 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         // from here and no further.
         Some(next) => bridge
             .catalog
-            .restore_advance(run, &next.mark())
+            .restore_advance(run, &next.mark(), read_only)
             .await
             .or_internal()?,
         // Only the replay that is recorded as under way is ended: the
@@ -849,32 +951,47 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
                 .await
                 .or_internal()?
                 .ok_or_else(rolled_back)?;
-            // The catalogue holds every record again: its stamp counter
-            // is brought level with the newest stamp object.
-            if !bridge
-                .catalog
-                .restore_finish(
-                    run,
-                    bridge.clock.now(),
-                    stamp,
-                    seen,
-                    &bridge.cfg.catalogue_id,
-                )
-                .await
-                .or_internal()?
-            {
+            // A replay that may not write can leave deletes undecided, so it
+            // is never recorded as ended: no Worker takes writes after it.
+            let current = if read_only {
+                let progress = bridge.catalog.restore_progress(run).await;
+                progress.or_internal()?.is_some_and(|now| !now.ended)
+            } else {
+                // The catalogue holds every record again: its stamp counter
+                // is brought level with the newest stamp object.
+                bridge
+                    .catalog
+                    .restore_finish(
+                        run,
+                        bridge.clock.now(),
+                        stamp,
+                        seen,
+                        &bridge.cfg.catalogue_id,
+                    )
+                    .await
+                    .or_internal()?
+            };
+            if !current {
                 return Err(earlier());
             }
             // The run ended between the read of its progress and here
             // (another call ended it): if the catalogue was rolled back
-            // since, that replay does not cover it.
-            if bridge.stamp_row().await.or_internal()?.rolled_back {
+            // since, that replay does not cover it. A read-only one never
+            // ends, so it also leaves a mark, or a fence, from before it.
+            if !read_only && bridge.stamp_row().await.or_internal()?.rolled_back {
                 return Err(rolled_back());
             }
         }
     }
-    let value = serde_json::to_value(&report)
+    replay_answer(&report, read_only)
+}
+
+fn replay_answer(report: &ReplayReport, read_only: bool) -> Admin<S3Response> {
+    let mut value = serde_json::to_value(report)
         .map_err(|_| fail(500, "InternalError", "The report could not be encoded."))?;
+    if read_only {
+        value["read_only"] = true.into();
+    }
     Ok(ok(&value))
 }
 
@@ -2218,6 +2335,11 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         Err(e) if crate::stamp::is_catalogue_id_error(&e) => (None, true),
         Err(e) => return Err(internal(&e)),
     };
+    // A fence is the mark of a rollback, set on purpose.
+    let fence = match rolled_back {
+        Some(true) => bridge.write_fence().await.or_internal()?,
+        _ => None,
+    };
     let now = bridge.clock.now();
     let load = bridge.catalog.provider_status(now).await.or_internal()?;
     // Identity is `id` and `backbone` only: never a host or a login.
@@ -2290,8 +2412,9 @@ async fn status<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
             Maintenance::Off => "off",
             Maintenance::Restore => "restore",
         },
-        "replay_unfinished": replaying,
-        "catalogue_rolled_back": rolled_back,
+        "replay_unfinished": replaying && fence.is_none(),
+        "catalogue_rolled_back": rolled_back.map(|marked| marked && fence.is_none()),
+        "write_fence": fence,
         "catalogue_id_mismatch": id_mismatch,
         "gc_mode": cfg.gc_mode.as_str(),
         "real_data_ready": REAL_DATA_READY,
@@ -2369,6 +2492,7 @@ mod tests {
                 defer_part_stamps: false,
                 records: crate::recovery::Layout::flat(),
                 replay_read_ahead: false,
+                safety_read_only: false,
                 packed_plans: false,
                 parity: false,
                 required_backbones: 1,

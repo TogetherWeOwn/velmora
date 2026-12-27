@@ -856,6 +856,18 @@ json=$(run_aws "DeleteObjects, quiet" \
   "${S3API[@]}" --output json delete-objects --bucket "$OB" --delete "file://$T/delete.json")
 jcheck "a quiet delete reports nothing" '((.Deleted // []) | length == 0) and ((.Errors // []) | length == 0)' "${json:-{\}}"
 expect_err "HEAD b/keep after the quiet delete" '\(404\)' "${S3API[@]}" head-object --bucket "$OB" --key b/keep
+ETAG_OLD=$(run_aws "PUT b/etag" "${S3API[@]}" --output json put-object --bucket "$OB" --key b/etag \
+  --body "$T/part1.bin" | jq -r .ETag)
+run_aws "PUT b/etag-same" "${S3API[@]}" put-object --bucket "$OB" --key b/etag-same --body "$T/part1.bin" >/dev/null
+run_aws "replace b/etag" "${S3API[@]}" put-object --bucket "$OB" --key b/etag --body "$T/small.bin" >/dev/null
+jq -n --arg e "$ETAG_OLD" '{Objects: [("b/etag", "b/etag-same", "b/etag-never") | {Key: ., ETag: $e}]}' >"$T/delete.json"
+json=$(run_aws "DeleteObjects held to an ETag" \
+  "${S3API[@]}" --output json delete-objects --bucket "$OB" --delete "file://$T/delete.json")
+jcheck "only the unchanged object is deleted" \
+  '(.Deleted | map(.Key) == ["b/etag-same"]) and (.Errors | map([.Key, .Code]) == [["b/etag", "PreconditionFailed"], ["b/etag-never", "NoSuchKey"]])' "$json"
+run_aws "HEAD b/etag, which was replaced" "${S3API[@]}" head-object --bucket "$OB" --key b/etag >/dev/null
+run_aws "DELETE b/etag" "${S3API[@]}" delete-object --bucket "$OB" --key b/etag >/dev/null
+expect_err "HEAD b/etag-same after DeleteObjects" '\(404\)' "${S3API[@]}" head-object --bucket "$OB" --key b/etag-same
 jq -n '{Objects: [range(1001) | {Key: "b/k\(.)"}]}' >"$T/delete.json"
 expect_err "DeleteObjects of 1001 keys" MalformedXML \
   "${S3API[@]}" delete-objects --bucket "$OB" --delete "file://$T/delete.json"

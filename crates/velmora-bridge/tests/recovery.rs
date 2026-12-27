@@ -145,7 +145,10 @@ async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         add(&mut total, step);
     }
@@ -642,8 +645,10 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     wipe(&rig);
     *store.fail_gets.borrow_mut() = Some((record, 2));
     let failed = rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default())
+        .in_replay(
+            rig.bridge
+                .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default()),
+        )
         .await;
     assert!(matches!(failed, Err(BridgeError::Blob(_))), "{failed:?}");
 }
@@ -684,15 +689,13 @@ async fn a_failed_presence_head_fails_the_step_only_when_it_is_needed() {
     let name = Layout::flat().generation_key(&generation.id);
     *rig.bridge.safety.fail_head.borrow_mut() = Some(name);
     let report = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap();
     assert_eq!((report.manifests, report.published), (1, 0), "{report:?}");
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)), "{error:?}");
@@ -711,8 +714,7 @@ async fn a_failed_pinned_head_does_not_wait_for_a_plan_read() {
     *rig.bridge.safety.fail_head.borrow_mut() = Some(extent.safety_key());
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)));
@@ -839,7 +841,7 @@ async fn removal_during_the_prior_record(case: Removed) {
             tokio::task::yield_now().await;
         };
         let (step, ()) = futures_util::future::join(
-            rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))),
+            rig.in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0)))),
             remove,
         )
         .await;
@@ -2650,7 +2652,13 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
         .await
         .unwrap()
         .unwrap();
-    replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    let mut next = Some(ReplayCursor {
+        run_ms: run.0,
+        ..ReplayCursor::start(UnixMs(0))
+    });
+    while let Some(at) = next {
+        next = rig.bridge.replay_step(at).await.unwrap().next;
+    }
     assert!(catalog
         .restore_finish(run, rig.now(), 0, stamp_seen(&rig).await, "main")
         .await
@@ -2805,7 +2813,7 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
         after: "m/gen/zzzz".into(),
         extent: 9,
     };
-    catalog.restore_advance(run, &back).await.unwrap();
+    catalog.restore_advance(run, &back, false).await.unwrap();
     assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(reached));
 
     let mut body = json!({ "cursor": next });
@@ -2881,7 +2889,7 @@ async fn a_failed_held_listing_falls_back_to_point_heads() {
     let mut cursor = ReplayCursor::start(UnixMs(0));
     cursor.phase = ReplayPhase::Held;
     cursor.after.clear();
-    let report = rig.bridge.replay_step(cursor).await.unwrap();
+    let report = rig.in_replay(rig.bridge.replay_step(cursor)).await.unwrap();
     assert_eq!(report.held_checked, 2);
     assert_eq!(report.held_missing, [missing.as_str()]);
 }
@@ -4000,7 +4008,10 @@ async fn answers_of_a_replay(
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         if let Some(next) = &cursor {
             let text = serde_json::to_string(next).unwrap();

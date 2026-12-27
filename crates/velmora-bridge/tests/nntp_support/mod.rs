@@ -1531,7 +1531,11 @@ impl Catalog for MemCatalog {
     async fn owner_change_forget(&self, _: &str, _: Option<u64>) -> Result<()> {
         unused()
     }
-    async fn replay_owner_change(&self, _: &reassign::OwnerChangeRecorded) -> Result<bool> {
+    async fn replay_owner_change(
+        &self,
+        _: UnixMs,
+        _: &reassign::OwnerChangeRecorded,
+    ) -> Result<bool> {
         unused()
     }
     async fn live_object(
@@ -1678,6 +1682,7 @@ impl Catalog for MemCatalog {
     }
     async fn replay_extents(
         &self,
+        _: UnixMs,
         _: &Bucket,
         _: &[velmora_bridge::replay::ReplayExtent],
         _: UnixMs,
@@ -1691,6 +1696,13 @@ impl Catalog for MemCatalog {
         unused()
     }
     async fn restore_begin(
+        &self,
+        _: UnixMs,
+        _: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        unused()
+    }
+    async fn restore_begin_read_only(
         &self,
         _: UnixMs,
         _: UnixMs,
@@ -1735,11 +1747,13 @@ impl Catalog for MemCatalog {
         &self,
         _: UnixMs,
         _: &velmora_bridge::replay::ReplayMark,
+        _: bool,
     ) -> Result<()> {
         unused()
     }
     async fn replay_tombstone(
         &self,
+        _: UnixMs,
         _: &BucketId,
         _: &str,
         _: &GenerationId,
@@ -1747,11 +1761,15 @@ impl Catalog for MemCatalog {
     ) -> Result<bool> {
         unused()
     }
+    async fn replay_floor(&self, _: UnixMs, _: &BucketId, _: &str, _: &GenerationId) -> Result<()> {
+        unused()
+    }
     async fn replay_damaged(&self, _: u32) -> Result<(u64, Vec<GenerationId>)> {
         unused()
     }
     async fn replay_publish(
         &self,
+        _: UnixMs,
         _: &GenerationRow,
         _: &[velmora_bridge::ExtentPlacement],
         _: UnixMs,
@@ -2107,6 +2125,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,

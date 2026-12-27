@@ -248,6 +248,49 @@ test("a source replaced during the move is kept", async () => {
   assert.equal((await res.json()).error, "SourceChanged");
 });
 
+// A small store: the copy and the delete change it, and `failDelete` can answer for the delete.
+function moveStore(failDelete) {
+  const objects = new Map([["a", '"src-1"']]);
+  const refuse = (status, code) => new Response(`<Error><Code>${code}</Code></Error>`, { status });
+  const up = fakeUpstream((c) => {
+    const key = c.url.pathname.slice("/files/".length);
+    if (c.method === "HEAD") return new Response(null, { status: objects.has(key) ? 200 : 404, headers: { etag: '"src-1"' } });
+    if (c.method === "PUT") {
+      if (objects.has(key)) return refuse(412, "PreconditionFailed");
+      objects.set(key, '"src-1"');
+      return new Response("<CopyObjectResult/>");
+    }
+    const failure = failDelete();
+    if (failure) return refuse(...failure);
+    return new Response(null, { status: objects.delete(key) ? 204 : 404 });
+  });
+  return { up, objects };
+}
+
+test("a move finishes when the delete of the source is refused once", async () => {
+  for (const status of [500, 503]) {
+    let deletes = 0;
+    const { up, objects } = moveStore(() => (deletes++ === 0 ? [status, "SlowDown"] : null));
+    const res = await call(up, "/api/move", { method: "POST", body: { bucket: "files", from: "a", to: "b" } });
+    assert.equal(res.status, 200);
+    assert.deepEqual([...objects.keys()], ["b"]);
+    assert.ok(up.calls.filter((c) => c.method === "DELETE").every((c) => c.headers["if-match"] === '"src-1"'));
+  }
+});
+
+test("a move that cannot remove the source says that the copy exists", async () => {
+  for (const [status, tries] of [[503, 3], [501, 1], [403, 1]]) {
+    const { up, objects } = moveStore(() => [status, "Refused"]);
+    const res = await call(up, "/api/move", { method: "POST", body: { bucket: "files", from: "a", to: "b" } });
+    assert.equal(res.status, 502);
+    const { error, message } = await res.json();
+    assert.equal(error, "SourceNotRemoved");
+    assert.match(message, /^Copied to b, but the original could not be removed/);
+    assert.deepEqual([...objects.keys()], ["a", "b"]);
+    assert.equal(up.calls.filter((c) => c.method === "DELETE").length, tries);
+  }
+});
+
 test("unfinished uploads are listed across pages, also when one key spans two", async () => {
   const row = (key, id) => `<Upload><Key>${key}</Key><UploadId>${id}</UploadId></Upload>`;
   const twoPages = (idMarker) =>

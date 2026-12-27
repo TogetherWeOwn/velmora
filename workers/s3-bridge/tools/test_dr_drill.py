@@ -606,19 +606,215 @@ class LateListingTest(unittest.TestCase):
                     self.assert_open(state, self.teardown(state), name, f"{kind}-1")
                     self.assertEqual(provider.deleted, [])
 
-    def test_a_definite_refusal_leaves_nothing_to_look_for(self):
-        for make, kind, name in ((self.pools, "hyperdrive", self.POOL), (self.queues, "queue", self.QUEUE)):
-            for status in (400, 401, 403, 422):
+    def test_a_real_refusal_is_looked_up_once_and_ends_clean(self):
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
                 with self.subTest(kind=kind, status=status):
                     provider = FakeCloudflare(f"refused:{status}")
                     state, cf = self.run_with(provider)
-                    other = provider.put(kind, name)
+                    unrelated = provider.put(kind, "other-name")
                     self.assertIsNone(self.attempt(make, state, cf))
-                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     log = self.teardown(state)
                     self.assert_done(log)
+                    self.assertEqual(self.record(state, name)["deleted"], "never created")
                     self.assertNotIn(name, [e.get("name") for e in log])
-                    self.assertEqual((provider.created, provider.lists, list(provider.held)), ([name], 0, [other]))
+                    self.assert_later_teardowns_finish(provider, state, name, unrelated)
+                    self.assertEqual((provider.created, provider.lists, provider.deleted), ([name], 1, []))
+
+    def test_a_refused_create_whose_name_is_listed_stays_open(self):
+        """Carried out after all, or another owner's: the listing does not
+        show which, so the id is named and nothing is deleted."""
+        self.assertEqual(sorted(dr_drill.REFUSALS), [400, 401, 403, 422])
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for step, others in (("lost", 0), ("lost", 1), ("refused", 1)):
+                    with self.subTest(kind=kind, status=status, step=step, others=others):
+                        provider = FakeCloudflare(f"{step}:{status}")
+                        state, cf = self.run_with(provider)
+                        for _ in range(others):
+                            provider.put(kind, name)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        held = list(provider.held)
+                        self.assertEqual(len(held), others + (step == "lost"))
+                        for lookups in (1, 2):
+                            log = self.teardown(state)
+                            self.assert_open(state, log, name, *held)
+                            self.assertIn("its create was refused", log[-2]["failures"][0])
+                            self.assertEqual((provider.lists, list(provider.held)), (lookups, held))
+                        provider.held.clear()
+                        self.assert_open(state, self.teardown(state), name, *held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+
+    def test_a_refusal_is_not_closed_before_a_whole_listing_was_read(self):
+        def interrupted(rows):
+            raise KeyboardInterrupt
+        for make, kind, name in self.both():
+            for step in ("lost", "refused"):
+                with self.subTest(kind=kind, step=step):
+                    provider = FakeCloudflare(f"{step}:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    provider.listing = b"<html></html>"
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name)
+                    self.assertIn("; seen so far: none; listed now: unknown", log[-2]["failures"][0])
+                    provider.listing, provider.shown = None, interrupted
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.teardown(state)
+                    provider.shown = lambda rows: rows
+                    if step == "lost":
+                        self.assert_open(state, self.teardown(state), name, f"{kind}-1")
+                    else:
+                        self.assert_later_teardowns_finish(provider, state, name)
+                    self.assertEqual(provider.deleted, [])
+
+    def test_a_refusal_keeps_ids_seen_before_a_later_page_fails_or_stops(self):
+        class Page2Fault(FakeCloudflare):
+            fault = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == "GET" and re.search(r"\bpage=2\b", path) and self.fault is not None:
+                    if isinstance(self.fault, int):
+                        return self.answer(self.fault)
+                    raise self.fault
+                return super().https(host, method, path, *args, **kwargs)
+
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for fault_name, fault in (("error", 500), ("interrupt", KeyboardInterrupt())):
+                    with self.subTest(kind=kind, status=status, fault=fault_name):
+                        provider = Page2Fault(f"lost:{status}")
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        own = f"{kind}-1"
+                        for i in range(100):
+                            provider.put(kind, f"other-{i}")
+                        provider.fault = fault
+                        if fault_name == "interrupt":
+                            with self.assertRaises(KeyboardInterrupt):
+                                self.teardown(state)
+                            rec = self.record(state, name)
+                            self.assertNotIn("deleted", rec)
+                            self.assertEqual((rec["kept"], rec["listed"]), ([own], None))
+                        else:
+                            log = self.teardown(state)
+                            self.assert_open(state, log, name, own)
+                            self.assertIsNone(self.record(state, name)["listed"])
+                            self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                        provider.fault = None
+                        provider.held.clear()
+                        retry = self.teardown(state)
+                        self.assert_open(state, retry, name, own)
+                        self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                         ([own], []))
+                        self.assertIn("its create was refused", retry[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: none", retry[-2]["failures"][0])
+                        self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+            with self.subTest(kind=kind, case="deduplicated_across_partial_retries"):
+                provider = Page2Fault("lost:403")
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(make, state, cf))
+                own, other = f"{kind}-1", provider.put(kind, name)
+                for i in range(100):
+                    provider.put(kind, f"other-{i}")
+                provider.fault = 500
+                for _ in range(2):
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name, own, other)
+                    self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                     ([own, other], None))
+                    self.assertIn(f"; seen so far: {own}, {other}; listed now: unknown", log[-2]["failures"][0])
+                provider.fault = None
+                provider.held.clear()
+                retry = self.teardown(state)
+                self.assert_open(state, retry, name, own, other)
+                self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                 ([own, other], []))
+                self.assertEqual((provider.created, provider.deleted), ([name], []))
+            with self.subTest(kind=kind, case="clean_multipage_no_match"):
+                provider = Page2Fault("refused:403")
+                state, cf = self.run_with(provider)
+                self.assertIsNone(self.attempt(make, state, cf))
+                unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                provider.fault = 500
+                log = self.teardown(state)
+                self.assert_open(state, log, name)
+                self.assertIsNone(self.record(state, name)["listed"])
+                self.assertIn("; seen so far: none; listed now: unknown", log[-2]["failures"][0])
+                provider.fault = None
+                self.assert_later_teardowns_finish(provider, state, name, *unrelated)
+                self.assertEqual(self.record(state, name)["deleted"], "never created")
+                self.assertEqual((provider.created, provider.deleted), ([name], []))
+
+    def test_a_refusal_keeps_ids_on_a_page_with_inconsistent_pagination(self):
+        class DriftListing(FakeCloudflare):
+            pages_by_num = None
+
+            def https(self, host, method, path, *args, **kwargs):
+                if method == "GET" and self.pages_by_num is not None:
+                    page = int(re.search(r"\bpage=(\d+)", path)[1])
+                    rows, total = self.pages_by_num[page]
+                    return self.answer(200, rows, result_info={"page": page, "total_count": total})
+                return super().https(host, method, path, *args, **kwargs)
+
+        for make, kind, name in self.both():
+            for status in dr_drill.REFUSALS:
+                for direction in ("rising", "falling"):
+                    with self.subTest(kind=kind, status=status, direction=direction):
+                        provider = DriftListing(f"lost:{status}")
+                        state, cf = self.run_with(provider)
+                        self.assertIsNone(self.attempt(make, state, cf))
+                        own = f"{kind}-1"
+                        unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                        bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                        page1 = [bodies[rid] for rid in unrelated[:100]]
+                        if direction == "rising":
+                            provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]], bodies[own]], 102)}
+                        else:
+                            provider.pages_by_num = {1: (page1, 102), 2: ([bodies[own]], 101)}
+                        log = self.teardown(state)
+                        self.assert_open(state, log, name, own)
+                        self.assertIsNone(self.record(state, name)["listed"])
+                        self.assertIn("the total went from", log[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                        self.assertIn(own, provider.held)
+                        # Retry lists only the 101 unrelated rows while the provider still holds `own`.
+                        provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                        retry = self.teardown(state)
+                        self.assert_open(state, retry, name, own)
+                        self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                         ([own], []))
+                        self.assertIn("its create was refused", retry[-2]["failures"][0])
+                        self.assertIn(f"; seen so far: {own}; listed now: none", retry[-2]["failures"][0])
+                        self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                        self.assertIn(own, provider.held)
+                        self.assertEqual((provider.created, provider.deleted), ([name], []))
+            for extra_case in ("repeated_row", "unreadable_total_and_sibling"):
+                with self.subTest(kind=kind, case=extra_case):
+                    provider = DriftListing("lost:403")
+                    state, cf = self.run_with(provider)
+                    self.assertIsNone(self.attempt(make, state, cf))
+                    own = f"{kind}-1"
+                    unrelated = [provider.put(kind, f"other-{i}") for i in range(101)]
+                    bodies = {rid: provider.held[rid]["body"] for rid in (own, *unrelated)}
+                    page1 = [bodies[rid] for rid in unrelated[:100]]
+                    if extra_case == "repeated_row":
+                        provider.pages_by_num = {1: (page1, 102), 2: ([bodies[unrelated[99]], bodies[own]], 102)}
+                    else:
+                        provider.pages_by_num = {1: (page1, 102), 2: ([None, bodies[own]], "102")}
+                    log = self.teardown(state)
+                    self.assert_open(state, log, name, own)
+                    self.assertIsNone(self.record(state, name)["listed"])
+                    self.assertIn(f"; seen so far: {own}; listed now: unknown", log[-2]["failures"][0])
+                    provider.pages_by_num = {1: (page1, 101), 2: ([bodies[unrelated[100]]], 101)}
+                    retry = self.teardown(state)
+                    self.assert_open(state, retry, name, own)
+                    self.assertEqual((self.record(state, name)["kept"], self.record(state, name)["listed"]),
+                                     ([own], []))
+                    self.assertNotIn("teardown_done", [e["event"] for e in retry])
+                    self.assertIn(own, provider.held)
+                    self.assertEqual((provider.created, provider.deleted), ([name], []))
 
     def test_the_record_holds_no_password_or_login(self):
         for step in ("ok", "lost", "killed"):
@@ -997,6 +1193,47 @@ class ReplayTest(unittest.TestCase):
                 dr_drill.replay(dr_drill.State(work), "h", token, 5,
                                 step=lambda *a: (200, report(next=None), 0))
             self.assertIsNone(dr_drill.State(work).data["facts"]["replay_exit"])
+
+    def test_a_read_only_replay_goes_on_only_on_a_worker_that_says_so(self):
+        first = report(next=cursor(), read_only=True, undecided_deletes=2)
+        last = report(next=None, read_only=True)
+        silent = report(next=None)
+        for answers, code, pending in (([(200, first, 0), (200, last, 0)], 0, 2),
+                                       ([(200, first, 0), (200, silent, 0)], 1, 2),
+                                       ([(200, silent, 0)], 1, 0),
+                                       ([(400, {"error": "InvalidArgument"}, 0)], 1, 0)):
+            with self.subTest(answers=answers), tempfile.TemporaryDirectory() as work:
+                token = Path(work) / "admin.token"
+                token.write_text("t\n")
+                sent, calls = [], iter(answers)
+
+                def step(token, host, body, deadline):
+                    sent.append(body)
+                    return next(calls)
+                result = dr_drill.replay(dr_drill.State(work), "h", token, 5, step=step, read_only=True)
+                self.assertEqual((result[0], result[1]["undecided_deletes"]), (code, pending))
+                self.assertEqual([body.get("read_only") for body in sent], [True] * len(answers))
+
+    def test_a_read_only_replay_links_on_the_branch_it_leaves_closed(self):
+        piece, version = "x_" + "1" * 26, "g_" + "2" * 29
+        held = report(held_missing_total=1, held_missing=[piece], next=None, read_only=True)
+        cut = report(held_missing_total=1, held_missing=[piece], next=cursor(), read_only=True)
+        for answers, restore, linked in (([held, held], "replaying", 1), ([held, held], "complete", 0),
+                                         ([held, cut, report()], "replaying", 0)):
+            rows = ["catalogue|drill-1", f"restore|{restore}", f"extent|{piece}",
+                    f"link|{piece}|{version}|live|t_owner"]
+            found = dr_drill.subprocess.CompletedProcess([], 0, "\n".join(rows), "")
+            with self.subTest(restore=restore, linked=linked), tempfile.TemporaryDirectory() as work, \
+                 patch.object(dr_drill, "psql", return_value=found):
+                state = dr_drill.State(work)
+                state.fact(stamp="1")
+                (Path(work) / "admin.token").write_text("t\n")
+                calls, real = iter(answers), dr_drill.replay
+                with patch.object(dr_drill, "replay", side_effect=lambda *a, **k: real(
+                        *a, step=lambda *x: (200, next(calls), 0), **k)):
+                    with self.assertRaises(dr_drill.DrillError):
+                        dr_drill.replay_to_end(state, "h", 5, pg={}, read_only=True)
+                self.assertEqual(state.data["facts"]["replay_links"]["linked"], linked)
 
     def test_pieces_link_only_on_this_runs_ended_catalogue(self):
         piece, version = "x_" + "1" * 26, "g_" + "2" * 29
@@ -1384,7 +1621,8 @@ class ListingTest(unittest.TestCase):
                     self.others("a", "b", "c", "d")
                     self.change = lambda page, answer: {"success": True, **change(page, answer)}
                     entry = self.lost_create(kind)
-                    self.assertEqual((entry["kept"], entry["listed"]), ([], None))
+                    seen = [f"id-{self.NAME}"] if case == "a total never reached" else []
+                    self.assertEqual((entry["kept"], entry["listed"]), (seen, None))
 
     def test_a_role_is_dropped_from_a_later_page_and_never_on_a_guess(self):
         self.others("a", "b", "c", "d", self.ROLE)
@@ -1773,6 +2011,80 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check()
 
+    def test_a_drill_worker_on_a_production_bucket_cannot_write_there(self):
+        safety = "velmora-safety-of-production"
+        args = ["velmora-drill-x", "h.example", "/r", "hw", "hr", safety, "cache", ["q1", "q2"]]
+        rest = ["3", "drill-12031936ab12cd34ef56"]
+        with patch.object(dr_drill, "production_buckets", return_value={safety}):
+            for maintenance in ("restore", "off"):
+                with self.assertRaisesRegex(dr_drill.DrillError, "read-only"):
+                    dr_drill.drill_config(*args, maintenance, *rest)
+            with self.assertRaisesRegex(dr_drill.DrillError, "maintenance"):
+                dr_drill.drill_config(*args, "off", *rest, read_only=True)
+            config = dr_drill.drill_config(*args, "restore", *rest, read_only=True)
+        self.assertEqual(config["vars"]["SAFETY_READ_ONLY"], "on")
+
+    def drill(self, module, restore_state="replaying"):
+        """Runs `drill` with every outside call replaced. Returns what it deployed and replayed."""
+        backup = {"id": "b", "started_at": "2026-12-01T00:00:00Z"}
+        sampled = "g_" + "2" * 29
+        done = lambda out: dr_drill.subprocess.CompletedProcess([], 0, out, "")
+
+        def psql(pg, sql, check=True):
+            return done(restore_state if "restore_state" in sql else "1" if "count(*)" in sql else sampled)
+
+        def replay_to_end(state, host, since, margin=None, pg=None, **how):
+            seen["replay"] = how
+            state.fact(replay_counts={"undecided_deletes": 3})
+        seen = {"started": False, "report": None}
+        with tempfile.TemporaryDirectory() as work:
+            release = Path(work) / "release"
+            release.mkdir()
+            (release / "entry.js").write_bytes(b"entry")
+            (release / ("a" * 40 + "-index_bg.wasm")).write_bytes(module)
+            state = dr_drill.State(work)
+            state.fact(stamp="12031936ab12cd34ef56")
+            args = SimpleNamespace(
+                safety_bucket="production-safety", cache_bucket="stage-cache", release=str(release),
+                expect_digest=None, production_branch="main", pg_ro="ro", check_generations=1,
+                kek_file="k", keep=False)
+            ps = SimpleNamespace(latest_backup=lambda branch: backup)
+
+            def start(args):
+                seen["started"] = True
+                return state, ps, None
+            stubs = dict(
+                preflight=lambda args: None, start=start, prepare=lambda *a: {"id": "p"},
+                read_secret_file=lambda f: {"PGUSER": "ro.p"}, psql=psql,
+                restore_branch=lambda *a, **k: {}, wire_branch=lambda *a, **k: ({}, {}, {"w": "w", "r": "r"}),
+                isolate_catalogue=lambda *a: None, drop_access_keys=lambda *a: None,
+                migrate_and_arm=lambda *a: None, drill_resources=lambda *a: (["q1", "q2"], "w", "h"),
+                verify_release=lambda *a: None, worker_secrets=lambda *a: ("t", "3"),
+                deploy=lambda state, config, secrets: seen.update(vars=config["vars"]),
+                wait_http=lambda *a: None, check_fenced=lambda *a: None, replay_to_end=replay_to_end,
+                report=lambda state: seen.update(report=dict(state.data["facts"])), teardown=lambda *a: None,
+                production_buckets=lambda: {"production-safety"})
+            with patch.dict(os.environ, {"VELMORA_DRILL_PRODUCTION": "yes"}), \
+                 patch.multiple(dr_drill, **stubs):
+                try:
+                    dr_drill.cmd_drill(args)
+                except dr_drill.DrillError as error:
+                    seen["error"] = str(error)
+        return seen
+
+    def test_the_production_drill_is_read_only_and_leaves_its_branch_closed(self):
+        seen = self.drill(b"..SAFETY_READ_ONLY..")
+        self.assertNotIn("error", seen)
+        self.assertEqual((seen["vars"]["SAFETY_READ_ONLY"], seen["vars"]["MAINTENANCE"]), ("on", "restore"))
+        self.assertEqual(seen["replay"], {"read_only": True})
+        self.assertEqual(seen["report"]["undecided_deletes"], 3)
+        self.assertIn("restore_state", self.drill(b"..SAFETY_READ_ONLY..", "complete")["error"])
+
+    def test_a_release_without_the_read_only_mode_is_refused_before_a_run_starts(self):
+        seen = self.drill(b"an older module")
+        self.assertIn("SAFETY_READ_ONLY", seen["error"])
+        self.assertFalse(seen["started"])
+
     def test_drill_worker_sends_nothing_out(self):
         config = dr_drill.drill_config("velmora-drill-x", "h.example", "/r", "hw", "hr",
                                        "safety", "cache", ["q1", "q2"], "restore", "3",
@@ -1783,6 +2095,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(v["CATALOG_BACKEND"], "pg")
         self.assertEqual(v["VELMORA_KEK_ACTIVE"], "3")
         self.assertNotIn("PERMITS", v)
+        self.assertNotIn("SAFETY_READ_ONLY", v)
         for flag in ("GC_MODE", "GC_ORPHANS", "INTENT_SWEEP"):
             self.assertEqual(v[flag], "off")
         self.assertIn("nntp.invalid", v["NNTP_PROVIDERS"])
