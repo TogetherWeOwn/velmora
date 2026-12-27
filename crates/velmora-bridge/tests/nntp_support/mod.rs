@@ -1707,7 +1707,11 @@ impl Catalog for MemCatalog {
     ) -> Result<Vec<ExtentId>> {
         unused()
     }
-    async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<velmora_bridge::replay::HeldExtent>> {
         unused()
     }
     async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {

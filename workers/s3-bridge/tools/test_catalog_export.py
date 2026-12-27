@@ -1921,6 +1921,8 @@ class CatalogueReplayScript(unittest.TestCase):
             (dict(unchecked_total=0), {}, 0, ""),
             (dict(unchecked_total=3), {}, 4, "3 extents in service have no pinned copy"),
             (dict(unchecked_total=3, damaged_total=1), {}, 2, "finished with damage"),
+            (dict(unchecked_total=3), dict(held_missing_total=3), 2,
+             "3 extents in service have no pinned copy"),
             ({}, {}, 1, "does not say how many"),
             # Never taken from a call before the last one, and never summed.
             ({}, dict(unchecked_total=0), 1, "does not say how many"),

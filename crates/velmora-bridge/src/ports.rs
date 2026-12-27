@@ -11,7 +11,9 @@ use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
@@ -1909,7 +1911,7 @@ pub trait Catalog {
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>>;
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>>;
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>>;
     /// A replay starts: writes are refused until [`Self::restore_finish`].
     /// `Ok` = the mark of this replay: later than that of every replay
     /// before it. `Err` = refused: a replay from the restore point in

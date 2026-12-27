@@ -783,6 +783,35 @@ async fn a_replay_never_ends_clean_with_an_extent_unchecked() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_replay_counts_missing_held_copies_of_live_extents_as_unchecked() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.posts_left(2);
+    w.post().await;
+    let point = w.rig.bridge.clock.now().0 + 1_000;
+    w.lose_protected_copies();
+    w.bridge().cfg.maintenance = Maintenance::Restore;
+
+    let mut req = json!({ "since_ms": point, "margin_ms": 0 });
+    let mut held_missing = 0u64;
+    let unchecked = loop {
+        let resp = w.admin(Method::Post, "/restore", req).await;
+        let step: Value = serde_json::from_slice(&resp.expect(200).body).unwrap();
+        held_missing += step["held_missing_total"].as_u64().unwrap();
+        if step["next"].is_null() {
+            break step["unchecked_total"].as_u64();
+        }
+        req = json!({ "cursor": step["next"] });
+    };
+    assert_eq!((held_missing, unchecked), (3, Some(3)));
+    assert_eq!(
+        w.get("/vault/album.bin").await,
+        "cut off after 1048576 bytes"
+    );
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(3)));
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "fails until #546"]
 async fn a_replay_reports_a_file_lost_partway_through_posting() {
     let mut w = album_lost_partway_through_posting().await;
@@ -1175,9 +1204,8 @@ revoked: vault refused, shelf refused, empty refused
 
     w.hold(&[KEK_1]);
     // Three of the album, one of each other listed version, kept ones too.
-    let ended = ("no damage".to_owned(), Some(7));
-    assert_eq!(w.replay(0).await, ended);
-    assert_eq!(w.replay_and_reopen().await, "no damage");
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(7)));
+    w.bridge().cfg.maintenance = Maintenance::Off;
     assert_eq!(w.view().await, EVERYTHING);
 }
 

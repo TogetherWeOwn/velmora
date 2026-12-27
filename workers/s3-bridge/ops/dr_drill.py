@@ -1116,10 +1116,10 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
 REPLAY_PHASES = frozenset({"disables", "tenants", "manifests", "tombstones", "held"})
 # ReplayCursor fields (deny_unknown_fields there) and their JSON types.
 CURSOR_FIELDS = {"since_ms": int, "phase": str, "after": str, "extent": int, "name": str,
-                 "run_ms": int}
+                 "run_ms": int, "held_unchecked": int}
 CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent", "run_ms"})
 CURSOR_RANGE = {"since_ms": (-(1 << 63), 1 << 63), "run_ms": (-(1 << 63), 1 << 63),
-                "extent": (0, 1 << 32)}
+                "extent": (0, 1 << 32), "held_unchecked": (0, 1 << 63)}
 REPLAY_FIRST_IDS = {"other_bucket": "other_bucket_total", "held_missing": "held_missing_total",
                     "damaged": "damaged_total"}
 COUNT_MAX = 1 << 63

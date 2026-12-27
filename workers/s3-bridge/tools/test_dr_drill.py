@@ -1123,6 +1123,19 @@ class ReplayTest(unittest.TestCase):
                         report(next=None, unchecked_total=-1)):
                 self.assertEqual(end(bad), (1, None))
 
+            # Multi-page held scan carries held_unchecked across pages.
+            page1 = report(held_checked=2, held_missing_total=3, held_missing=["e1", "e2", "e3"],
+                           next=cursor(phase="held", held_unchecked=3))
+            page2 = report(held_checked=1, next=None, unchecked_total=3)
+            answers = iter([(200, page1, 0), (200, page2, 0)])
+            code = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
+                                   step=lambda *a: next(answers))[0]
+            self.assertEqual((code, state.data["facts"]["replay_unchecked"]), (2, 3))
+            for bad_cursor in (cursor(phase="held", held_unchecked=-1),
+                               cursor(phase="held", held_unchecked=True),
+                               cursor(phase="held", held_unchecked="3")):
+                self.assertFalse(dr_drill.well_formed_cursor(bad_cursor))
+
     def test_zero_requires_a_complete_pass_for_this_catalogue(self):
         unnumbered = {"since_ms": 0, "catalogue": "drill-current"}
         start = {**unnumbered, "pass": 1}

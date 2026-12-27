@@ -133,7 +133,9 @@ use crate::ports::{
 };
 use crate::recovery::Recorded;
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
     CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
@@ -1274,7 +1276,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<ExtentId>> {
         replay::replay_extents(self, run, bucket, extents, now).await
     }
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>> {
         replay::held_extents(self, after, limit).await
     }
     async fn restore_begin(

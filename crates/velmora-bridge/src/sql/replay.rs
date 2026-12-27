@@ -23,7 +23,9 @@ use super::uploads::{guarded, int};
 use super::SqlCatalog;
 use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::stamp::StampRow;
 use crate::types::{
     ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, GenerationId, GenerationRow,
@@ -459,7 +461,7 @@ pub(super) async fn held_extents<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
     limit: u32,
-) -> Result<Vec<ExtentId>> {
+) -> Result<Vec<HeldExtent>> {
     let rows = c
         .sql
         .query(
@@ -467,14 +469,17 @@ pub(super) async fn held_extents<S: Sql>(
             &[text(after), SqlValue::Int(i64::from(limit))],
         )
         .await?;
-    let mut ids = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         match row.as_slice() {
-            [SqlValue::Text(id)] => ids.push(ExtentId::new(id.clone())),
+            [SqlValue::Text(id), SqlValue::Int(live)] => out.push(HeldExtent {
+                id: ExtentId::new(id.clone()),
+                live: *live != 0,
+            }),
             _ => return Err(BridgeError::Sql("row decode: held extent".into())),
         }
     }
-    Ok(ids)
+    Ok(out)
 }
 
 const BEGIN_ATTEMPTS: u32 = 4;
@@ -1383,9 +1388,12 @@ const REPLACE_UNREADABLE_PLAN: &str =
                    parity = ?6, parity_count = ?7 \
                  WHERE id = ?1 AND plan = ?5";
 
-const REPLAY_HELD_PAGE: &str =
-    "SELECT id FROM extents WHERE id > ?1 AND safety_state IN ('held', 'releasing') \
-             ORDER BY id LIMIT ?2";
+const REPLAY_HELD_PAGE: &str = concat!(
+    "SELECT e.id, ",
+    live_ref!("e.id"),
+    " FROM extents e WHERE e.id > ?1 AND e.safety_state IN ('held', 'releasing') \
+             ORDER BY e.id LIMIT ?2"
+);
 
 const REPLAY_STATE: &str =
     "SELECT started_at, state = 'complete', since_ms FROM restore_state WHERE id = 1";
