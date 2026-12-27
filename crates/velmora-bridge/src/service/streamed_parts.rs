@@ -37,6 +37,8 @@ pub(super) struct StoredPartSlices {
 
 /// The plaintext of slices, in order.
 pub(super) trait PlainInput {
+    const BATCH_CHUNKS: u64;
+
     /// Fills [`Self::plain`] with the next `wanted` bytes, fewer only at
     /// the end of the input.
     async fn read(&mut self, wanted: usize) -> Result<(), SliceError>;
@@ -58,6 +60,8 @@ struct PartBody {
 }
 
 impl PlainInput for PartBody {
+    const BATCH_CHUNKS: u64 = PART_R2_STREAM_CHUNKS;
+
     fn plain(&self) -> &[u8] {
         &self.plain
     }
@@ -118,7 +122,7 @@ impl<I: PlainInput> SliceStream<I> {
             .sealer
             .remaining()
             .div_ceil(PLAIN_CHUNK_SIZE)
-            .min(PART_R2_STREAM_CHUNKS);
+            .min(I::BATCH_CHUNKS);
         if chunks == 1 {
             return self.next_piece().await;
         }

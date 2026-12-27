@@ -687,9 +687,49 @@ async fn an_empty_source_is_copied_while_the_budget_is_used_up() {
     assert!(get(&rig, &signer, "dst").await.body.is_empty());
 }
 
+fn observe_stream_charge(rig: &Rig) -> Rc<Cell<u64>> {
+    let charged = Rc::new(Cell::new(0));
+    let (seen, bridge) = (Rc::clone(&charged), Rc::downgrade(&rig.bridge));
+    rig.bridge.safety.on_piece.replace(Some(Box::new(move |_| {
+        seen.set(bridge.upgrade().unwrap().budget.in_use());
+    })));
+    charged
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_copy_fits_the_upload_budget_plus_at_most_one_source_window() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let budget = &rig.bridge.budget;
+    let charged = observe_stream_charge(&rig);
+
+    // The last case has room for a whole copy including the authentication tag.
+    for (len, extra) in [(320 * 1024, 256 * 1024), (16 * MIB, 0), (64 * 1024, 1024)] {
+        let bytes = pattern(8, len);
+        rig.put(&signer, BUCKET, "src", &bytes).await.expect(200);
+        let id = create(&rig, &signer, "dst").await;
+        charged.set(0);
+        let etag = part(&rig, &signer, "dst", &id, 1, &bytes).await;
+        let upload = charged.get();
+        assert!(upload > 0);
+        let free = upload + extra;
+        let held = budget.try_charge(budget.capacity() - free).unwrap();
+        let from = source("src");
+        let headers = [("x-amz-copy-source", from.as_str())];
+        let copied = part_copy(&rig, &signer, "dst", &id, 1, &headers).await;
+        copied.expect(200);
+        drop(held);
+        assert_eq!(copied_etag(&copied), etag);
+        complete(&rig, &signer, "dst", &id, &[etag])
+            .await
+            .expect(200);
+        assert!(get(&rig, &signer, "dst").await.body == bytes);
+    }
+}
+
 /// A request may hold 1.5 bytes for each byte it charges
-/// (`MAX_JOB_BUDGET_NUM`). Up to four chunks, one batch to the store: the
-/// stores of these tests hold all of a longer copy, R2 does not.
+/// (`MAX_JOB_BUDGET_NUM`). Limit this check to four chunks because the
+/// test stores buffer the entire copy in memory.
 #[tokio::test(flavor = "current_thread")]
 async fn a_short_copy_charges_for_the_memory_it_holds() {
     const CHUNK: usize = 64 * 1024;
@@ -697,11 +737,7 @@ async fn a_short_copy_charges_for_the_memory_it_holds() {
     let (_, signer) = rig.standard(BUCKET).await;
     let bytes = pattern(7, 5 * CHUNK);
     rig.put(&signer, BUCKET, "src", &bytes).await.expect(200);
-    let charged = Rc::new(Cell::new(0));
-    let (seen, bridge) = (Rc::clone(&charged), Rc::downgrade(&rig.bridge));
-    rig.bridge.safety.on_piece.replace(Some(Box::new(move |_| {
-        seen.set(bridge.upgrade().unwrap().budget.in_use());
-    })));
+    let charged = observe_stream_charge(&rig);
 
     for len in [1, 1000, CHUNK, 2 * CHUNK, 4 * CHUNK] {
         for start in [0, 777] {
