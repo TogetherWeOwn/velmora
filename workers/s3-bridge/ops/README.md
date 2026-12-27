@@ -1941,8 +1941,14 @@ other catalogue on the same bucket has to run with
 `SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
 records as they are, counts them (`undecided_deletes`) and never opens its
 catalogue for writes. Do not replay with a Worker from before held
-records (see "Rollback floor"). The default margin of one hour before the
-restore point covers every request that can still run.
+records (see "Rollback floor"). By default replay scans from one hour
+before the restore point (`margin_ms`, default one hour), which is not a
+request-lifetime bound: a held record is stamped before awaited storage
+and catalogue calls, so a request that is still running can hold an older
+record. Where outstanding requests can predate that window, pass a larger
+`margin_ms` or an earlier `since_ms`; `undecided_deletes` counts only
+held records within the scanned window and does not prove that older held
+records were settled.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are
