@@ -6931,7 +6931,7 @@ async fn a_sample_read_does_not_begin_after_its_week() {
 /// A legacy recheck asked for `retry_secs` ahead, on an extent whose own
 /// first full read comes in four hours. Its id alone sets how long after the
 /// release that is, so the release moves by the difference.
-async fn legacy_recheck_ahead(retry_secs: u32, due_secs: u32) {
+async fn legacy_recheck_ahead(retry_secs: u32, due_secs: u32, late_secs: u32) {
     let mut w = sampling_world(1).await;
     let scrub = &mut cfg_mut(&mut w).scrub;
     (scrub.interval_days, scrub.full_interval_days) = (90, Some(90));
@@ -6978,19 +6978,24 @@ async fn legacy_recheck_ahead(retry_secs: u32, due_secs: u32) {
     }
     w.bridge().clock.set(UnixMs(due.0 - 1));
     assert_eq!(w.scrub().await.checked, 0, "not before its deadline");
-    w.bridge().clock.set(due);
+    w.bridge().clock.set(due.plus_secs(late_secs));
     let run = w.scrub().await;
-    assert_eq!(run.suspect, 1, "read in full at its deadline");
+    assert_eq!(run.suspect, 1, "full read {late_secs}s after the deadline");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_legacy_recheck_ahead_survives_switching_full_reads_off() {
-    legacy_recheck_ahead(2 * 3600, 2 * 3600).await;
+    legacy_recheck_ahead(2 * 3600, 2 * 3600, 0).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_overdue_legacy_recheck_survives_switching_full_reads_off() {
+    legacy_recheck_ahead(2 * 3600, 2 * 3600, 60).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_enrollment_deadline_before_a_legacy_recheck_survives_switching_full_reads_off() {
-    legacy_recheck_ahead(6 * 3600, 4 * 3600).await;
+    legacy_recheck_ahead(6 * 3600, 4 * 3600, 0).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
