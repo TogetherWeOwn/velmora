@@ -1268,9 +1268,9 @@ where
     })
 }
 
-/// Stores the copy as `extent` while its source is read, if R2 has all of
-/// that. `None`: it does not, or a copy in it is damaged, and nothing is
-/// stored under `extent`.
+/// Stores the copy as `extent` while its source is read. If a smaller
+/// whole copy is needed or R2 cannot supply the source, returns `None`
+/// with nothing stored under `extent`.
 async fn copy_streamed<C, B, N, J, K, T>(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     bucket: &Bucket,
@@ -1297,11 +1297,20 @@ where
     let Some(pieces) = pieces.filter(|pieces| !pieces.is_empty()) else {
         return Ok(None);
     };
-    let charge = bridge
-        .budget
-        .charge(copy_charge(*len))
-        .await
-        .inspect_err(observed.on_error(Stage::Budget))?;
+    let bytes = copy_charge(*len);
+    let charge = if bytes > 2 * len {
+        // A short copy can fit whole even when the stream window cannot.
+        let Some(charge) = bridge.budget.try_charge(bytes) else {
+            return Ok(None);
+        };
+        charge
+    } else {
+        bridge
+            .budget
+            .charge(bytes)
+            .await
+            .inspect_err(observed.on_error(Stage::Budget))?
+    };
     let Some(hot) = HotSource::open(bridge, bucket, bdk, pieces, charge).await else {
         return Ok(None);
     };
