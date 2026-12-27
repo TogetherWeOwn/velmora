@@ -4,7 +4,7 @@
 use quick_xml::{events::Event, Reader};
 
 use super::{MultipartChecksum, PartEvidence};
-use crate::{decimal, upload::digest_value, ErrorCode, Policy, Result};
+use crate::{decimal, upload::digest_value, ChecksumAlgorithm, ErrorCode, Policy, Result};
 
 #[derive(Clone, Debug)]
 pub struct DeleteRequest {
@@ -381,19 +381,22 @@ pub fn parse_complete(
                 }
                 "ETag" if etag.is_none() => etag = Some(text.to_owned()),
                 name if value.is_none() => {
-                    let algorithm = match checksum {
-                        MultipartChecksum::None => return Err(ErrorCode::InvalidRequest),
-                        MultipartChecksum::CompositeSha256
-                        | MultipartChecksum::OptionalCompositeSha256 => {
-                            super::ChecksumAlgorithm::Sha256
+                    let algorithm = name
+                        .strip_prefix("Checksum")
+                        .and_then(ChecksumAlgorithm::from_name)
+                        .ok_or(ErrorCode::InvalidRequest)?;
+                    let expected = match checksum {
+                        MultipartChecksum::None => false,
+                        MultipartChecksum::CompositeSha256 => {
+                            algorithm == ChecksumAlgorithm::Sha256
                         }
-                        MultipartChecksum::Full(algorithm) => algorithm,
+                        MultipartChecksum::Optional => true,
+                        MultipartChecksum::Full(full) => algorithm == full,
                     };
-                    let size = algorithm.size();
-                    if name.strip_prefix("Checksum") != Some(algorithm.name()) {
+                    if !expected {
                         return Err(ErrorCode::InvalidRequest);
                     }
-                    value = Some(digest_value(text, size)?);
+                    value = Some((algorithm, digest_value(text, algorithm.size())?));
                 }
                 _ => return Err(ErrorCode::InvalidRequest),
             }

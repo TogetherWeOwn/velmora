@@ -1571,19 +1571,29 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
 }
 
-#[tokio::test]
-async fn slot_rows_and_several_gates_keep_the_limits_together() {
+#[tokio::main(flavor = "current_thread")]
+async fn slot_rows_and_gates_storms(cases: &[(u32, u64)]) -> u32 {
     let mut gates_took = 0;
-    for shards in [2, 3] {
-        for seed in 1..=12u64 {
-            let taken = storm(
-                &[(PermitMode::Catalog, 1), (PermitMode::Gate, shards)],
-                seed,
-            )
-            .await;
-            gates_took += taken[1];
-        }
+    for &(shards, seed) in cases {
+        let kinds = [(PermitMode::Catalog, 1), (PermitMode::Gate, shards)];
+        gates_took += storm(&kinds, seed).await[1];
     }
+    gates_took
+}
+
+#[test]
+fn slot_rows_and_several_gates_keep_the_limits_together() {
+    let cases: Vec<(u32, u64)> = [2, 3]
+        .into_iter()
+        .flat_map(|shards| (1..=12).map(move |seed| (shards, seed)))
+        .collect();
+    let gates_took: u32 = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(6)
+            .map(|cases| scope.spawn(move || slot_rows_and_gates_storms(cases)))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
     assert!(gates_took > 0, "the gates never took charge");
 }
 
@@ -2061,11 +2071,11 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     w.opens.set(0);
 
     w.stall.set(true);
-    let mut release = Box::pin(c.release_permit(&first));
+    let mut release = std::pin::pin!(c.release_permit(&first));
     for _ in 0..4 {
         assert!(step(release.as_mut()).is_pending());
     }
-    let mut one = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut one = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(one.as_mut()).is_pending());
     }
@@ -2077,7 +2087,7 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!(w.sessions(name), 0);
     w.stall.set(true);
     assert!(step(one.as_mut()).is_pending());
-    let mut two = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut two = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(two.as_mut()).is_pending());
         assert!(step(one.as_mut()).is_pending());
@@ -2140,7 +2150,7 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     let name = "permits:all:0";
     let a = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     w.late.set(true);
-    let mut more = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut more = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(more.as_mut()).is_pending());
     }
