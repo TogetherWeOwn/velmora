@@ -1021,6 +1021,17 @@ async fn empty_tenant_with_empty_bucket_stays_zero_across_counter_states() {
     )
     .await;
 
+    let started = h.recount_once(1, 1).await;
+    assert_eq!(started["recount"]["running"], true);
+    assert!(!h.counters_seeded().await);
+    h.assert_tenant_contract(
+        &meter,
+        "empty_bucket_during_recount",
+        &empty,
+        Some((pop_bucket_id.as_str(), "pop-bucket")),
+    )
+    .await;
+
     h.recount_to_completion().await;
     h.assert_tenant_contract(
         &meter,
@@ -1048,6 +1059,16 @@ async fn empty_tenant_with_empty_bucket_stays_zero_across_counter_states() {
     )
     .await;
 
+    h.recount_to_completion().await;
+    h.assert_tenant_contract(
+        &meter,
+        "empty_bucket_counters_reenabled",
+        &empty,
+        Some((pop_bucket_id.as_str(), "pop-bucket")),
+    )
+    .await;
+
+    h.disable_counters().await;
     let idem = h.next_idem("del-empty");
     let delete_target = format!("/v1/tenants/{}/buckets/{empty_bucket_id}", empty.id);
     let deleted = h
