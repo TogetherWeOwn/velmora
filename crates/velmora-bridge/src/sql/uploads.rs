@@ -7,6 +7,8 @@
 //! `uploads.revision`, so `revision = R` pins the exact part set a Complete
 //! validated. Statements are fixed-shape and bind at most 21 parameters.
 
+use velmora_s3_proto::ChecksumAlgorithm;
+
 use super::intents::{part_intents_close, part_intents_open};
 use super::objects::{
     before_nul, clear_floor, guard_newest, guard_precondition, skip_prefix_bound, successor,
@@ -336,14 +338,43 @@ pub(super) async fn upload<S: Sql>(
             etag: r.text()?,
             uploaded_at: UnixMs(r.num()?),
             checksum_sha256: None,
+            checksum_other: None,
         };
-        part.checksum_sha256 = r.opt_text()?.and_then(|value| {
-            let (extent, checksum) = value.split_once(':')?;
-            (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
-        });
+        if let Some(evidence) = r.opt_text()? {
+            read_evidence(&mut part, &evidence);
+        }
         parts.push(part);
     }
     Ok(Some((upload, parts)))
+}
+
+/// `sha256_evidence` of a part: `<extent>:<SHA-256>`, or
+/// `<algorithm>:<extent>:<checksum>`, which a Worker that knows only the
+/// first form reads as evidence of another extent, so as none.
+fn evidence(part: &UploadPartRow) -> Option<String> {
+    let extent = &part.extent_id;
+    match (&part.checksum_sha256, &part.checksum_other) {
+        (Some(sum), _) => Some(format!("{extent}:{sum}")),
+        (None, Some((algorithm, sum))) => Some(format!("{}:{extent}:{sum}", algorithm.name())),
+        (None, None) => None,
+    }
+}
+
+fn read_evidence(part: &mut UploadPartRow, evidence: &str) {
+    let mut fields = evidence.rsplitn(3, ':');
+    let (Some(sum), Some(extent)) = (fields.next(), fields.next()) else {
+        return;
+    };
+    if extent != part.extent_id.as_str() {
+        return;
+    }
+    match fields.next() {
+        None => part.checksum_sha256 = Some(sum.to_owned()),
+        Some(name) => {
+            part.checksum_other =
+                ChecksumAlgorithm::from_name(name).map(|algorithm| (algorithm, sum.to_owned()));
+        }
+    }
 }
 
 fn staged_extent(e: &ExtentRow) -> Result<Stmt> {
@@ -411,10 +442,7 @@ fn part_statements(
         ms(part.uploaded_at),
     ];
     let stmt = if sql.supports_multipart_sha256() {
-        let evidence = part
-            .checksum_sha256
-            .as_ref()
-            .map(|sum| format!("{}:{sum}", part.extent_id));
+        let evidence = evidence(part);
         args.push(opt(evidence.as_deref(), text));
         UPSERT_PART
     } else {
@@ -1157,6 +1185,7 @@ mod complete_fence_tests {
                 etag: format!("part-{part_number}"),
                 uploaded_at: now,
                 checksum_sha256: None,
+                checksum_other: None,
             };
             assert!(matches!(
                 cat.put_upload_part(&target, &part, &extent, now)

@@ -365,6 +365,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         assert_eq!(stored, Guard::Applied(()));
@@ -385,6 +386,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self
             .cat
