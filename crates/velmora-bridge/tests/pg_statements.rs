@@ -266,6 +266,24 @@ async fn postgres_testkit_preserves_private_type_lookup_statements() {
 }
 
 #[tokio::test]
+async fn synchronous_fixture_releases_the_catalogue_writer() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let key = db.postgres_lock_key().unwrap();
+    let lock = format!("SELECT CASE WHEN pg_try_advisory_lock({key}::bigint) THEN 1 ELSE 0 END");
+    let rows = db.fixture_query_now(&lock, &[]).unwrap();
+    assert_eq!(rows, vec![vec![SqlValue::Int(1)]]);
+    db.settle().await;
+    let written = db
+        .exec("DELETE FROM extents WHERE FALSE", &[])
+        .await
+        .unwrap();
+    assert_eq!(written, 0);
+}
+
+#[tokio::test]
 async fn postgres_testkit_fixture_locks_do_not_remain_held_after_return() {
     if !TestSql::postgres_selected() {
         return;
