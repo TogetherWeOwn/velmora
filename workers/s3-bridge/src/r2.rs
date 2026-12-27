@@ -388,7 +388,9 @@ fn stream_body<R: BodyReads + 'static>(reads: R, expected: u64, tier: Tier) -> B
     futures_util::stream::unfold(Some((reads, expected)), move |state| async move {
         let (mut reads, left) = state?;
         // One byte more than is left, so a longer body shows itself.
-        let mut item = vec![0u8; left.saturating_add(1).min(CIPHER_CHUNK_SIZE) as usize];
+        let want = usize::try_from(left.saturating_add(1).min(CIPHER_CHUNK_SIZE))
+            .expect("CIPHER_CHUNK_SIZE fits in usize");
+        let mut item = vec![0u8; want];
         let fault = match reads.read(&mut item).await {
             Ok(0) if left == 0 => {
                 record(tier, Operation::ReadBytes(expected));
