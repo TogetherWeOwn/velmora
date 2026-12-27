@@ -183,6 +183,16 @@ async function download(s3, url, request) {
   return new Response(upstream.body, { status: upstream.status, headers: h });
 }
 
+// CopyObject preserves these headers but gives the copy its own Last-Modified.
+const COPY_HEADERS = new Set([
+  "content-length", "content-type", "content-encoding", "content-language", "content-disposition", "cache-control", "expires",
+]);
+
+function moveMetadata(headers) {
+  const fields = [...headers].filter(([name]) => COPY_HEADERS.has(name) || name.startsWith("x-amz-meta-"));
+  return fields.length ? JSON.stringify(fields.sort()) : null;
+}
+
 async function api(request, env, s3, claims, url, observation) {
   observation?.route("unmatched");
   const path = url.pathname.slice("/api".length);
@@ -357,9 +367,8 @@ async function api(request, env, s3, claims, url, observation) {
     if (from === to) throw new BadRequest("same");
     // An object moved onto `dir/` would become that folder's marker.
     if (to.endsWith("/") && !from.endsWith("/")) throw new BadRequest("destination-is-folder");
-    // The move is of this version of the source: the copy takes only it,
-    // and the delete removes only it, so a concurrent replacement is kept.
-    const { etag } = await s3.head(bucket, from);
+    const source = await s3.headHeaders(bucket, from);
+    const etag = source.get("etag");
     if (!etag) return error(502, "UpstreamError", "The source has no ETag; nothing was moved.");
     try {
       await s3.copy(bucket, from, to, etag);
@@ -369,22 +378,41 @@ async function api(request, env, s3, claims, url, observation) {
       }
       throw e;
     }
-    // The copy now exists, so a repeated move would be refused. `If-Match`
-    // makes the delete safe to repeat here instead.
+    const sourceChanged = () => error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
+    const unconfirmed = () => error(502, "MoveUnconfirmed", `Could not verify the move. Check both ${from} and ${to} before deleting anything.`);
+    const recheck = (key) => s3.headHeaders(bucket, key, { allowMissing: true });
     for (let tries = 1; ; tries++) {
+      let retry;
       try {
         await s3.deleteObject(bucket, from, etag);
         break;
       } catch (e) {
         const status = e instanceof UpstreamError ? e.status : 500;
-        if (status === 412) {
-          return error(409, "SourceChanged", "Copied, but the source changed meanwhile and was kept.");
-        }
+        if (status === 412) return sourceChanged();
         if (status === 404) break;
-        if (status < 500 || status === 501 || tries === MOVE_DELETE_TRIES) {
-          return error(502, "SourceNotRemoved", `Copied to ${to}, but the original could not be removed. Delete it to finish the move.`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 250 * tries));
+        retry = status >= 500 && status !== 501 && tries < MOVE_DELETE_TRIES;
+      }
+      if (retry) await new Promise((resolve) => setTimeout(resolve, 250 * tries));
+
+      // A lost reply can hide a committed delete. Check both names after
+      // the delay, before retrying or telling the user to delete anything.
+      let copy, current;
+      try {
+        [copy, current] = await Promise.all([recheck(to), recheck(from)]);
+      } catch {
+        return unconfirmed();
+      }
+      const metadata = moveMetadata(source);
+      const modified = source.get("last-modified");
+      const matches = (h) => h.get("etag") === etag && moveMetadata(h) === metadata;
+      if (!copy || !matches(copy)) {
+        return error(409, "DestinationChanged", "The copy was removed or changed. Check both names before trying again.");
+      }
+      if (!current) break;
+      if (!matches(current) || current.get("last-modified") !== modified) return sourceChanged();
+      if (!modified && !metadata) return unconfirmed();
+      if (!retry) {
+        return error(502, "SourceNotRemoved", `Copied to ${to}, but the original could not be removed. Delete it to finish the move.`);
       }
     }
     return json(200, { from, to });

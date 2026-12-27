@@ -250,45 +250,130 @@ test("a source replaced during the move is kept", async () => {
 
 // A small store: the copy and the delete change it, and `failDelete` can answer for the delete.
 function moveStore(failDelete) {
-  const objects = new Map([["a", '"src-1"']]);
+  const objects = new Map([["a", { etag: '"src-1"', "content-type": "text/plain", "last-modified": "Mon, 16 Nov 2026 12:00:00 GMT" }]]);
   const refuse = (status, code) => new Response(`<Error><Code>${code}</Code></Error>`, { status });
-  const up = fakeUpstream((c) => {
+  const up = fakeUpstream(async (c) => {
     const key = c.url.pathname.slice("/files/".length);
-    if (c.method === "HEAD") return new Response(null, { status: objects.has(key) ? 200 : 404, headers: { etag: '"src-1"' } });
+    if (c.method === "HEAD") return new Response(null, { status: objects.has(key) ? 200 : 404, headers: objects.get(key) });
     if (c.method === "PUT") {
-      if (objects.has(key)) return refuse(412, "PreconditionFailed");
-      objects.set(key, '"src-1"');
+      const source = objects.get(c.headers["x-amz-copy-source"].slice("/files/".length));
+      if (objects.has(key) || source?.etag !== c.headers["x-amz-copy-source-if-match"]) return refuse(412, "PreconditionFailed");
+      objects.set(key, { ...source, "last-modified": "Mon, 16 Nov 2026 12:01:00 GMT" });
       return new Response("<CopyObjectResult/>");
     }
-    const failure = failDelete();
+    const failure = await failDelete(key);
     if (failure) return refuse(...failure);
+    if (objects.has(key) && objects.get(key).etag !== c.headers["if-match"]) return refuse(412, "PreconditionFailed");
     return new Response(null, { status: objects.delete(key) ? 204 : 404 });
   });
-  return { up, objects };
+  const move = (from = "a", to = "b") => call(up, "/api/move", { method: "POST", body: { bucket: "files", from, to } });
+  return { up, objects, move };
 }
 
 test("a move finishes when the delete of the source is refused once", async () => {
   for (const status of [500, 503]) {
     let deletes = 0;
-    const { up, objects } = moveStore(() => (deletes++ === 0 ? [status, "SlowDown"] : null));
-    const res = await call(up, "/api/move", { method: "POST", body: { bucket: "files", from: "a", to: "b" } });
+    const { up, objects, move } = moveStore(() => (deletes++ === 0 ? [status, "SlowDown"] : null));
+    const res = await move();
     assert.equal(res.status, 200);
     assert.deepEqual([...objects.keys()], ["b"]);
-    assert.ok(up.calls.filter((c) => c.method === "DELETE").every((c) => c.headers["if-match"] === '"src-1"'));
+    for (const del of up.calls.filter((c) => c.method === "DELETE")) {
+      assert.equal(del.headers["if-match"], '"src-1"');
+      await assertSigned(del, EMPTY_SHA256);
+    }
   }
 });
 
 test("a move that cannot remove the source says that the copy exists", async () => {
   for (const [status, tries] of [[503, 3], [501, 1], [403, 1]]) {
-    const { up, objects } = moveStore(() => [status, "Refused"]);
-    const res = await call(up, "/api/move", { method: "POST", body: { bucket: "files", from: "a", to: "b" } });
+    const { up, objects, move } = moveStore(() => [status, "Refused"]);
+    const res = await move();
     assert.equal(res.status, 502);
     const { error, message } = await res.json();
     assert.equal(error, "SourceNotRemoved");
-    assert.match(message, /^Copied to b, but the original could not be removed/);
+    assert.equal(message, "Copied to b, but the original could not be removed. Delete it to finish the move.");
     assert.deepEqual([...objects.keys()], ["a", "b"]);
     assert.equal(up.calls.filter((c) => c.method === "DELETE").length, tries);
   }
+});
+
+test("a move back survives a lost delete reply", async () => {
+  let back;
+  const { objects, move } = moveStore(async (key) => {
+    if (key === "a" && !back) {
+      objects.delete(key);
+      back = await move("b", "a");
+      throw new Error("reply lost");
+    }
+  });
+  const res = await move();
+  assert.equal(back.status, 200);
+  assert.deepEqual([...objects.keys()], ["a"]);
+  assert.equal(res.status, 409);
+});
+
+test("a move keeps the source when the copy disappears or is replaced before retry", async () => {
+  for (const replacement of [null, { etag: '"other"' }]) {
+    const { objects, move } = moveStore(() => {
+      if (objects.get("b")?.etag !== '"src-1"') return;
+      if (replacement) objects.set("b", replacement);
+      else objects.delete("b");
+      return [503, "SlowDown"];
+    });
+    const res = await move();
+    assert.equal(objects.get("a")?.etag, '"src-1"');
+    assert.equal((await res.json()).error, "DestinationChanged");
+  }
+});
+
+test("a move keeps a replacement with the same bytes and new metadata", async () => {
+  for (const [field, value] of [["content-type", "text/csv"], ["x-amz-meta-owner", "new"], ["last-modified", "Mon, 16 Nov 2026 12:02:00 GMT"]]) {
+    const { objects, move } = moveStore(() => {
+      if (objects.get("a")[field] === value) return;
+      objects.get("a")[field] = value;
+      return [503, "SlowDown"];
+    });
+    const res = await move();
+    assert.equal(objects.get("a")?.[field], value);
+    assert.notEqual(objects.get("b")[field], value);
+    assert.equal((await res.json()).error, "SourceChanged");
+  }
+});
+
+test("a refused delete never advises deleting a newer edit", async () => {
+  for (const status of [403, 503]) {
+    const { objects, move } = moveStore(() => {
+      objects.set("a", { etag: '"edited"' });
+      return [status, "Refused"];
+    });
+    const res = await move();
+    assert.equal((await res.json()).error, "SourceChanged");
+    assert.equal(objects.get("a").etag, '"edited"');
+  }
+});
+
+test("a committed delete with a lost reply counts as moved even if further deletes would fail", async () => {
+  for (const commit of [1, 3]) {
+    let attempts = 0;
+    const { objects, move } = moveStore((key) => {
+      if (++attempts === commit) {
+        objects.delete(key);
+        throw new Error("reply lost");
+      }
+      return [503, "SlowDown"];
+    });
+    const res = await move();
+    assert.equal(res.status, 200);
+    assert.deepEqual([...objects.keys()], ["b"]);
+  }
+});
+
+test("an ETag alone cannot confirm a move after a delete failure", async () => {
+  const { objects, move } = moveStore(() => [503, "SlowDown"]);
+  objects.set("a", { etag: '"src-1"' });
+  const res = await move();
+  assert.equal((await res.json()).error, "MoveUnconfirmed");
+  assert.deepEqual([...objects.keys()], ["a", "b"]);
 });
 
 test("unfinished uploads are listed across pages, also when one key spans two", async () => {
