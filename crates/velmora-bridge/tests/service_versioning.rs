@@ -422,6 +422,125 @@ async fn list_object_versions_pages_with_markers() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn deleting_each_page_of_versions_empties_the_bucket() {
+    let (rig, _, signer) = enabled_rig().await;
+    for key in ["a", "b"] {
+        put(&rig, &signer, key, b"one").await;
+        put(&rig, &signer, key, b"two").await;
+    }
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    delete(&rig, &signer, "a", &[]).await.expect(204);
+    put(&rig, &signer, "b", b"null").await;
+    let mut markers: Vec<(&str, String)> = Vec::new();
+    for _ in 0..10 {
+        let mut query = vec![("max-keys", "1")];
+        query.extend(markers.iter().map(|(name, v)| (*name, v.as_str())));
+        let page = list(&rig, &signer, &query).await;
+        for (key, id, _, _) in listed(&page) {
+            delete(&rig, &signer, &key, &[("versionId", &id)])
+                .await
+                .expect(204);
+        }
+        if page.values("IsTruncated") != ["true"] {
+            break;
+        }
+        markers = vec![
+            ("key-marker", page.values("NextKeyMarker").remove(0)),
+            (
+                "version-id-marker",
+                page.values("NextVersionIdMarker").remove(0),
+            ),
+        ];
+    }
+    assert_eq!(listed(&list(&rig, &signer, &[]).await), []);
+    for key in ["a", "b"] {
+        get(&rig, &signer, key, &[]).await.expect(404);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resuming_after_deleting_the_current_null_version_lists_the_new_latest() {
+    let (rig, _, signer) = enabled_rig().await;
+    let oldest = version(&put(&rig, &signer, "k", b"one").await);
+    let newest = version(&put(&rig, &signer, "k", b"two").await);
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    assert_eq!(version(&put(&rig, &signer, "k", b"current").await), "null");
+
+    let first = list(&rig, &signer, &[("max-keys", "1")]).await;
+    assert_eq!(listed(&first), [("k".into(), "null".into(), true, false)]);
+    assert_eq!(first.values("IsTruncated"), ["true"]);
+    let key = first.values("NextKeyMarker").remove(0);
+    let id = first.values("NextVersionIdMarker").remove(0);
+    let resume = [
+        ("key-marker", key.as_str()),
+        ("version-id-marker", id.as_str()),
+    ];
+    assert_eq!(
+        listed(&list(&rig, &signer, &resume).await),
+        [
+            ("k".into(), newest.clone(), false, false),
+            ("k".into(), oldest.clone(), false, false),
+        ]
+    );
+
+    delete(&rig, &signer, "k", &[("versionId", "null")])
+        .await
+        .expect(204);
+    let current = get(&rig, &signer, "k", &[]).await;
+    current.expect(200);
+    assert_eq!(version(&current), newest);
+    assert_eq!(current.body, b"two");
+    let survivors = [
+        ("k".into(), newest, true, false),
+        ("k".into(), oldest, false, false),
+    ];
+    assert_eq!(listed(&list(&rig, &signer, &[]).await), survivors);
+    for _ in 0..2 {
+        let next = list(&rig, &signer, &resume).await;
+        assert_eq!(listed(&next), survivors);
+        assert_eq!(next.values("IsTruncated"), ["false"]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_goes_on_below_a_null_version_deleted_since() {
+    let (rig, _, signer) = enabled_rig().await;
+    let oldest = version(&put(&rig, &signer, "k", b"oldest").await);
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    put(&rig, &signer, "k", b"null").await;
+    set_versioning(&rig, &signer, &doc("Enabled"))
+        .await
+        .expect(200);
+    let newest = version(&put(&rig, &signer, "k", b"newest").await);
+    let first = list(&rig, &signer, &[("max-keys", "2")]).await;
+    assert_eq!(
+        listed(&first),
+        [
+            ("k".into(), newest, true, false),
+            ("k".into(), "null".into(), false, false),
+        ]
+    );
+    delete(&rig, &signer, "k", &[("versionId", "null")])
+        .await
+        .expect(204);
+    let key = first.values("NextKeyMarker").remove(0);
+    let id = first.values("NextVersionIdMarker").remove(0);
+    let next = list(
+        &rig,
+        &signer,
+        &[("key-marker", &key), ("version-id-marker", &id)],
+    )
+    .await;
+    assert_eq!(listed(&next), [("k".into(), oldest, false, false)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn copy_reads_a_version_by_id() {
     let (rig, _, signer) = enabled_rig().await;
     let v1 = version(&put(&rig, &signer, "src", b"old bytes").await);
@@ -514,6 +633,50 @@ async fn multipart(rig: &Rig, signer: &Signer, key: &str, bytes: &[u8]) -> (Stri
          <ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
     (id, xml)
+}
+
+/// S3 lets the last part of an upload be empty. Such a version is copied
+/// and restored as any other is.
+#[tokio::test(flavor = "current_thread")]
+async fn copy_reads_a_version_that_ends_with_an_empty_part() {
+    let (rig, _, signer) = enabled_rig().await;
+    let target = path(BUCKET, "src");
+    let bytes = vec![7u8; 5 * 1024 * 1024];
+    let (id, xml) = multipart(&rig, &signer, "src", &bytes).await;
+    let query = [("partNumber", "2"), ("uploadId", id.as_str())];
+    let tail = rig
+        .call(&signer, Method::Put, &target, &query, &[], b"")
+        .await;
+    tail.expect(200);
+    let end = "</CompleteMultipartUpload>";
+    let part = format!(
+        "<Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>{end}",
+        tail.header("etag").unwrap()
+    );
+    let query = [("uploadId", id.as_str())];
+    let xml = xml.replace(end, &part);
+    let done = rig
+        .call(&signer, Method::Post, &target, &query, &[], xml.as_bytes())
+        .await;
+    done.expect(200);
+    let v1 = version(&done);
+    put(&rig, &signer, "src", b"newer").await;
+
+    let source = format!("/{BUCKET}/src?versionId={v1}");
+    for key in ["dst", "src"] {
+        let copied = rig
+            .call(
+                &signer,
+                Method::Put,
+                &path(BUCKET, key),
+                &[],
+                &[("x-amz-copy-source", source.as_str())],
+                b"",
+            )
+            .await;
+        copied.expect(200);
+        assert!(get(&rig, &signer, key, &[]).await.body == bytes, "{key}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

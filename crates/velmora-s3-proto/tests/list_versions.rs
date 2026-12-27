@@ -30,6 +30,7 @@ fn version(key: &str, id: &str, is_latest: bool) -> VersionRow {
     VersionRow {
         key: key.into(),
         version_id: id.into(),
+        position: id.into(),
         is_latest,
         delete_marker: false,
         last_modified_ms: T0,
