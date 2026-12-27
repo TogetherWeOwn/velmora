@@ -924,9 +924,11 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         })
         .collect();
     let outcome = rig
-        .bridge
-        .catalog
-        .replay_publish(&replayed, &placements, rig.now())
+        .in_replay(
+            rig.bridge
+                .catalog
+                .replay_publish(UnixMs(0), &replayed, &placements, rig.now()),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -947,9 +949,11 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         ..current.clone()
     };
     let refused = rig
-        .bridge
-        .catalog
-        .replay_publish(&older, &placements, rig.now())
+        .in_replay(
+            rig.bridge
+                .catalog
+                .replay_publish(UnixMs(0), &older, &placements, rig.now()),
+        )
         .await
         .unwrap();
     assert!(!matches!(
@@ -959,9 +963,14 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
 
     let tomb = velmora_bridge::recovery::id_after(rig.now(), Some(&id), [5; 8]);
     assert!(rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, "k", &tomb, rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &tomb,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let gone = get(&rig, &signer, "k", &[]).await;
@@ -972,11 +981,45 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         b"first"
     );
     assert!(!rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, "k", &tomb, rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &tomb,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replayed_marker_keeps_the_time_of_its_delete() {
+    let (rig, _, signer) = enabled_rig().await;
+    put(&rig, &signer, "k", b"one").await;
+    rig.bridge.clock.advance_secs(60);
+    let marker = version(&delete(&rig, &signer, "k", &[]).await);
+    let before = list(&rig, &signer, &[]).await.text();
+
+    let older = "DELETE FROM generations WHERE delete_marker = 1; \
+                 INSERT INTO objects(bucket_id, key, generation_id) \
+                 SELECT bucket_id, key, id FROM generations;";
+    rig.bridge.catalog.sql.inner.fixture_script(older).unwrap();
+    assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"one");
+    rig.bridge.clock.advance_secs(86_400);
+    let mut next = Some(velmora_bridge::replay::ReplayCursor::start(UnixMs(0)));
+    while let Some(at) = next {
+        next = rig
+            .in_replay(rig.bridge.replay_step(at))
+            .await
+            .unwrap()
+            .next;
+    }
+
+    assert_eq!(list(&rig, &signer, &[]).await.text(), before);
+    let read = get(&rig, &signer, "k", &[("versionId", &marker)]).await;
+    let deleted = "Fri, 15 Jan 2027 08:01:00 GMT";
+    assert_eq!(read.header("last-modified"), Some(deleted));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1178,9 +1221,14 @@ async fn an_older_replayed_tombstone_changes_nothing() {
     assert_eq!(before, [("k".into(), "null".into(), true, false)]);
     let old = velmora_bridge::recovery::id_after(UnixMs(1), None, [3; 8]);
     assert!(!rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, "k", &old, rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &old,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     assert_eq!(listed(&list(&rig, &signer, &[]).await), before);
@@ -1191,9 +1239,14 @@ async fn an_older_replayed_tombstone_changes_nothing() {
     let v = version(&put(&rig, &signer, "k", b"two").await);
     let old = velmora_bridge::recovery::id_after(UnixMs(2), None, [4; 8]);
     assert!(!rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, "k", &old, rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &old,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let after = listed(&list(&rig, &signer, &[]).await);
@@ -1337,9 +1390,14 @@ async fn a_kept_record_replays_as_a_marker(rig: &Rig, signer: &Signer, b: &Bucke
     assert_eq!(ids.len(), 1, "the refused delete's record stays");
     let (live, _) = rig.live(b, key).await.unwrap();
     assert!(rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, key, &ids[0], rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            key,
+            &ids[0],
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let gone = get(rig, signer, key, &[]).await;
@@ -1445,11 +1503,16 @@ async fn replaying_the_same_records_twice_lists_the_same() {
     let mut listings = Vec::new();
     for _ in 0..2 {
         for (key, id) in &records {
-            rig.bridge
-                .catalog
-                .replay_tombstone(&b.id, key, id, rig.now())
-                .await
-                .unwrap();
+            rig.in_replay(rig.bridge.catalog.replay_tombstone(
+                UnixMs(0),
+                &b.id,
+                key,
+                id,
+                rig.now(),
+                rig.now(),
+            ))
+            .await
+            .unwrap();
         }
         listings.push(listed(&list(&rig, &signer, &[]).await));
     }
@@ -1478,9 +1541,14 @@ async fn a_replayed_marker_put_meanwhile_is_refused_in_the_batch() {
         ),
     ));
     assert!(!rig
-        .bridge
-        .catalog
-        .replay_tombstone(&b.id, "k", &marker, rig.now())
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &marker,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     assert!(rig.bridge.catalog.sql.before_matching.borrow().is_none());

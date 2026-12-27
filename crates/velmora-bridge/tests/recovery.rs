@@ -136,6 +136,7 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.twins.extend(step.twins);
     total.damaged_total = step.damaged_total;
     total.damaged = step.damaged;
+    total.unchecked_total = step.unchecked_total;
 }
 
 async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport, u32) {
@@ -145,7 +146,10 @@ async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         add(&mut total, step);
     }
@@ -642,8 +646,10 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     wipe(&rig);
     *store.fail_gets.borrow_mut() = Some((record, 2));
     let failed = rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default())
+        .in_replay(
+            rig.bridge
+                .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default()),
+        )
         .await;
     assert!(matches!(failed, Err(BridgeError::Blob(_))), "{failed:?}");
 }
@@ -684,15 +690,13 @@ async fn a_failed_presence_head_fails_the_step_only_when_it_is_needed() {
     let name = Layout::flat().generation_key(&generation.id);
     *rig.bridge.safety.fail_head.borrow_mut() = Some(name);
     let report = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap();
     assert_eq!((report.manifests, report.published), (1, 0), "{report:?}");
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)), "{error:?}");
@@ -711,8 +715,7 @@ async fn a_failed_pinned_head_does_not_wait_for_a_plan_read() {
     *rig.bridge.safety.fail_head.borrow_mut() = Some(extent.safety_key());
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)));
@@ -839,7 +842,7 @@ async fn removal_during_the_prior_record(case: Removed) {
             tokio::task::yield_now().await;
         };
         let (step, ()) = futures_util::future::join(
-            rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))),
+            rig.in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0)))),
             remove,
         )
         .await;
@@ -1934,6 +1937,7 @@ async fn restore_route_runs_only_in_maintenance() {
     }
 
     let mut body = json!({ "since_ms": 0 });
+    let mut passed = Value::Null;
     let (mut published, mut deleted, mut calls) = (0, 0, 0);
     loop {
         calls += 1;
@@ -1945,13 +1949,23 @@ async fn restore_route_runs_only_in_maintenance() {
         assert!(!r.text().contains("\"key\""));
         if report["next"].is_null() {
             assert_eq!(report["damaged_total"], 0);
+            assert_eq!(report["unchecked_total"], 0);
             break;
         }
+        assert_eq!(report.get("unchecked_total"), None);
         assert_eq!(restore_state(&restoring), ["replaying"]);
         body = json!({ "cursor": report["next"] });
+        if passed.is_null() {
+            passed = body.clone();
+        }
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!((published, deleted, calls), (2, 1, 3));
+
+    let late = admin(&restoring, "/restore", passed).await;
+    let late: Value = serde_json::from_slice(&late.expect(200).body).unwrap();
+    assert_eq!(late["next"], Value::Null);
+    assert_eq!(late.get("unchecked_total"), None, "it counted nothing");
 
     let first = admin(&restoring, "/restore", json!({ "since_ms": 0 })).await;
     first.expect(200);
@@ -2650,7 +2664,13 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
         .await
         .unwrap()
         .unwrap();
-    replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    let mut next = Some(ReplayCursor {
+        run_ms: run.0,
+        ..ReplayCursor::start(UnixMs(0))
+    });
+    while let Some(at) = next {
+        next = rig.bridge.replay_step(at).await.unwrap().next;
+    }
     assert!(catalog
         .restore_finish(run, rig.now(), 0, stamp_seen(&rig).await, "main")
         .await
@@ -2881,7 +2901,7 @@ async fn a_failed_held_listing_falls_back_to_point_heads() {
     let mut cursor = ReplayCursor::start(UnixMs(0));
     cursor.phase = ReplayPhase::Held;
     cursor.after.clear();
-    let report = rig.bridge.replay_step(cursor).await.unwrap();
+    let report = rig.in_replay(rig.bridge.replay_step(cursor)).await.unwrap();
     assert_eq!(report.held_checked, 2);
     assert_eq!(report.held_missing, [missing.as_str()]);
 }
@@ -4000,7 +4020,10 @@ async fn answers_of_a_replay(
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         if let Some(next) = &cursor {
             let text = serde_json::to_string(next).unwrap();

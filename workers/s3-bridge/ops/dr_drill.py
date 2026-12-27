@@ -70,7 +70,7 @@ DATA_TABLES = (
 KEPT_TABLES = ("meta", "restore_state", "rollback_stamp", "schema_migrations", "scrub_state",
                "tx_closed", "tx_customer_quota", "tx_guard", "usage_global")
 
-# Assumed to mean that nothing was made.
+# Taken to mean that nothing was made, if a listing does not show the name.
 REFUSALS = (400, 401, 403, 422)
 
 
@@ -453,7 +453,7 @@ class PlanetScale:
 
 
 class CloudflareRefused(DrillError):
-    """The Cloudflare API itself reported a failure. The drill assumes that it
+    """The Cloudflare API itself reported a failure. That does not show that it
     did not carry out the call."""
 
 
@@ -491,13 +491,20 @@ class Cloudflare:
             raise DrillError(f"Cloudflare {path.split('?')[0]}: a listing can have more pages; read it with rows()")
         return result
 
-    def rows(self, path, key):
-        """Every row of a listing, from all its pages. `key` names the id of a row."""
+    def pages(self, path, key, on_rows=None):
+        """The rows of a listing, one page at a time. `key` names the id of a row."""
         def read(page):
             answer = self.answer("GET", f"{path}?per_page=100&page={page}")
+            rows = answer.get("result")
+            if on_rows is not None and isinstance(rows, list):
+                on_rows(rows)
             info = answer.get("result_info") or {}
-            return answer.get("result"), info.get("page"), info.get("total_count"), info.get("total_pages"), None
-        return [row for rows in every_page(f"Cloudflare {path}", key, read) for row in rows]
+            return rows, info.get("page"), info.get("total_count"), info.get("total_pages"), None
+        return every_page(f"Cloudflare {path}", key, read)
+
+    def rows(self, path, key):
+        """Every row of a listing, from all its pages. `key` names the id of a row."""
+        return [row for rows in self.pages(path, key) for row in rows]
 
     def answer(self, method, path, body=None, ok=(200,)):
         name = f"Cloudflare {method} {re.split('[/?]', path)[0]}"
@@ -522,8 +529,9 @@ class Cloudflare:
 
     def create(self, state, kind, path, body, name_key, id_key):
         """Creates a run's resource with one call. Only a clear success with an
-        id makes it the run's (`answered`). After any other end but a refusal
-        it may exist, and a second call could make a duplicate."""
+        id makes it the run's (`answered`). After any other end it may exist,
+        and a second call could make a duplicate. A refusal is recorded
+        (`refused`), and teardown looks whether the name is listed."""
         name = body[name_key]
         entry = state.add(kind, name=name, answered=False)
         try:
@@ -532,7 +540,7 @@ class Cloudflare:
             if not (made and isinstance(made, str)):
                 raise DrillError(f"Cloudflare returned no clear id for {kind} {name}")
         except CloudflareRefused:
-            entry["deleted"] = "never created"
+            entry["refused"] = True
             state.save()
             raise
         except BaseException as error:
@@ -542,20 +550,39 @@ class Cloudflare:
         state.save()
         return made
 
-    def delete_answered(self, entry):
+    def delete_answered(self, entry, state=None):
         """Deletes a resource by the id its own create returned. Without that
         nothing shows whose a resource of the name is, not even the id in an
         older version's record. Then it only collects the ids for a person:
-        `kept` has all seen so far, `listed` those of this lookup."""
+        `kept` has all seen so far (saved as each page arrives, even before
+        inconsistent pagination fails the lookup), `listed` those of this
+        lookup (None until a whole listing is read). A refused create counts
+        as never carried out once a whole listing lacks its name and no
+        earlier one showed it."""
         kind, own = entry["kind"], entry.get("id")
         if entry.get("answered") is True:
             (self.hyperdrive_delete if kind == "hyperdrive" else self.queue_delete)(own)
             return
-        kept = [*([own] if own else []), *entry.get("kept", [])]
-        entry.update(kept=list(dict.fromkeys(kept)), listed=None)
-        entry["listed"] = self.ids_named(kind, entry["name"])
-        entry["kept"] = list(dict.fromkeys(kept + entry["listed"]))
-        raise DrillError("no clear answer to its create is recorded, so a person has to find out what is the run's")
+        kept = list(dict.fromkeys([*([own] if own else []), *entry.get("kept", [])]))
+        entry.update(kept=kept, listed=None)
+
+        def remember(ids):
+            if not ids:
+                return
+            merged = list(dict.fromkeys([*entry["kept"], *ids]))
+            if merged != entry["kept"]:
+                entry["kept"] = merged
+                if state is not None:
+                    state.save()
+
+        listed = [rid for ids in self.named_pages(kind, entry["name"], on_rows=remember) for rid in ids]
+        entry["listed"] = listed
+        refused = entry.get("refused") is True
+        if refused and not entry["kept"]:
+            entry["deleted"] = "never created"
+            return
+        why = "its create was refused, but its name was listed" if refused else "no clear answer to its create is recorded"
+        raise DrillError(f"{why}, so a person has to find out what is the run's")
 
     def hyperdrive_create(self, state, name, pg, limit):
         return self.create(state, "hyperdrive", "hyperdrive/configs", {
@@ -572,13 +599,22 @@ class Cloudflare:
         if self.call("GET", f"hyperdrive/configs/{config_id}", ok=(200, 404)) is not None:
             raise DrillError(f"Hyperdrive config {config_id} still exists")
 
-    def ids_named(self, kind, name):
-        """Ids listed under a drill resource's name, whoever made them."""
+    def named_pages(self, kind, name, on_rows=None):
+        """Matching ids under a drill resource's name, one listing page at a time."""
         if not name.startswith(DRILL_PREFIX):
             raise DrillError(f"refusing to look up {name}: not a drill resource")
-        if kind == "hyperdrive":
-            return [c["id"] for c in self.rows("hyperdrive/configs", "id") if c["name"] == name]
-        return [q["queue_id"] for q in self.rows("queues", "queue_id") if q["queue_name"] == name]
+        path, key, named = (("hyperdrive/configs", "id", "name") if kind == "hyperdrive"
+                            else ("queues", "queue_id", "queue_name"))
+        seen_rows = (lambda rows: on_rows([
+            row[key] for row in rows
+            if isinstance(row, dict) and isinstance(row.get(key), str) and row.get(named) == name
+        ])) if on_rows is not None else None
+        for rows in self.pages(path, key, on_rows=seen_rows):
+            yield [row[key] for row in rows if row[named] == name]
+
+    def ids_named(self, kind, name):
+        """Ids listed under a drill resource's name, whoever made them."""
+        return [rid for ids in self.named_pages(kind, name) for rid in ids]
 
     def queue_create(self, state, name):
         return self.create(state, "queue", "queues", {"queue_name": name}, "queue_name", "queue_id")
@@ -1191,7 +1227,8 @@ class Evidence:
 def well_formed(answer):
     """A whole replay report: `next` present (null or a cursor object), every
     field the Worker always writes present (it leaves out only
-    REPLAY_OPTIONAL when zero or empty), every count a non-negative 63-bit
+    REPLAY_OPTIONAL when zero or empty, and `unchecked_total` before the
+    last answer), every count a non-negative 63-bit
     integer, every list a list and no longer than the total it lists the
     first ids of, and `next` a ReplayCursor. Anything else (a cut-off or
     foreign body) is refused with a fixed message, so no field
@@ -1202,7 +1239,8 @@ def well_formed(answer):
         return False
     if answer["next"] is not None and not well_formed_cursor(answer["next"]):
         return False
-    for k in (*REPLAY_SUMS, "damaged_total"):
+    ending = ("unchecked_total",) if answer["next"] is None else ()
+    for k in (*REPLAY_SUMS, "damaged_total", *ending):
         if k not in answer and k not in REPLAY_OPTIONAL:
             return False
         v = answer.get(k, 0)
@@ -1220,11 +1258,15 @@ def well_formed(answer):
 def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, limit_s=6 * 3600,
            deadline=None):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
-    same sums and exit status) driven from here. Its answers can name
+    same sums and exit status) driven from here. The one difference: where
+    the script ends with 4, this ends with 0 and `replay_unchecked` above 0.
+    A drill reaches no Usenet provider, so it proves the catalogue only and
+    says nothing about those extents. The answers can name
     buckets and objects, so only counts and list lengths leave, and the
     ids they list go to the private `Evidence` alone, never the bucket or
     object names. A pass that has not ended shows no exit status."""
-    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None, replay_links=None)
+    state.fact(replay_exit=None, replay_unchecked=None, replay_counts=None, replay_list_lengths=None,
+               replay_links=None)
     token = Path(token_file).read_text().strip()
     evidence = Evidence(state.work)
     run = evidence.passes + 1
@@ -1236,7 +1278,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     capped = set()
     lengths = {k: 0 for k in REPLAY_LISTS}
     calls = resent = 0
-    code = None
+    code = unchecked = None
     try:
         evidence.write({"pass": run, "since_ms": since_ms, "catalogue": catalogue_of(state)})
     except OSError:
@@ -1294,6 +1336,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
         log("replay_call", call=calls, extents=counts["extents"],
             phase=answer["next"]["phase"] if answer["next"] is not None else None)
         if answer.get("next") is None:
+            unchecked = answer["unchecked_total"]
             code = 0
         elif body.get("cursor") == answer["next"]:
             log("replay_cursor_stuck", call=calls)
@@ -1313,10 +1356,12 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
         log("replay_evidence_unwritten", call=calls)
         code = 1
     runs = state.data["facts"].get("replays", []) + [
-        {"since_ms": since_ms, "exit": code, "calls": calls, "resent": resent, "counts": counts,
+        {"since_ms": since_ms, "exit": code, "unchecked": unchecked, "calls": calls, "resent": resent,
+         "counts": counts,
          "lists": lengths, **({"lists_capped": sorted(capped)} if capped else {})}]
-    state.fact(replays=runs, replay_exit=code, replay_counts=counts, replay_list_lengths=lengths)
-    log("replay", exit=code, counts=counts, lists=lengths)
+    state.fact(replays=runs, replay_exit=code, replay_unchecked=unchecked, replay_counts=counts,
+               replay_list_lengths=lengths)
+    log("replay", exit=code, unchecked=unchecked, counts=counts, lists=lengths)
     return code, counts, lengths
 
 
@@ -1949,7 +1994,7 @@ def remote_teardown(state, ps, cf):
             elif kind == "backup":
                 ps.backup_delete(res["branch"], res["id"])
             elif kind in ("hyperdrive", "queue"):
-                cf.delete_answered(res)
+                cf.delete_answered(res, state)
             elif kind == "worker":
                 cf.worker_delete(res["name"])
             elif kind == "role":
@@ -1959,8 +2004,9 @@ def remote_teardown(state, ps, cf):
                     path = state.work / name
                     if path.exists():
                         path.unlink()
-            res["deleted"] = iso(now_ms())
-            log("deleted", kind=kind, name=res.get("name") or res.get("id"))
+            if not res.get("deleted"):  # else it was never created
+                res["deleted"] = iso(now_ms())
+                log("deleted", kind=kind, name=res.get("name") or res.get("id"))
         except (DrillError, OSError, KeyError, AttributeError, TypeError, ValueError,
                 http.client.HTTPException) as error:
             ids = f"; seen so far: {id_text(res['kept'])}; listed now: {id_text(res.get('listed'))}" if "kept" in res else ""

@@ -207,6 +207,10 @@ impl ReplayCursor {
         }
     }
 
+    fn run(&self) -> UnixMs {
+        UnixMs(self.run_ms)
+    }
+
     pub fn follows(&self, progress: &RestoreProgress) -> bool {
         let reached = match &progress.reached {
             Some(mark) => mark.clone(),
@@ -309,6 +313,12 @@ pub struct ReplayReport {
     pub held_dropped_total: u32,
     pub damaged_total: u64,
     pub damaged: Vec<String>,
+    /// Extents of the versions in service with no pinned copy, whenever
+    /// their records were replayed. A plan record is written before the
+    /// first POST, so it does not show that their articles exist. Only
+    /// the last call counts them; no other may read as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked_total: Option<u64>,
     pub twins: Vec<String>,
     pub unreadable: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -877,7 +887,12 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     safety_present,
                 });
             }
-            for extent in self.catalog.replay_extents(&bucket, &chunk, now).await? {
+            let run = cursor.run();
+            for extent in self
+                .catalog
+                .replay_extents(run, &bucket, &chunk, now)
+                .await?
+            {
                 let named = Layout::all().iter().any(|l| {
                     let name = l.article_key(&extent);
                     report.unreadable.contains(&name)
@@ -909,7 +924,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 };
                 match self
                     .catalog
-                    .replay_publish(&generation, &placements, now)
+                    .replay_publish(cursor.run(), &generation, &placements, now)
                     .await?
                 {
                     ReplayPublish::Published => report.published += 1,
@@ -919,11 +934,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         // on the key from now on sorts after the record,
                         // also if its data is found again.
                         self.catalog
-                            .raise_floor(
+                            .replay_floor(
+                                cursor.run(),
                                 &generation.bucket_id,
                                 &generation.key,
                                 &generation.id,
-                                true,
                             )
                             .await?;
                         report.damaged_unpublished.push(RecordRef {
@@ -990,7 +1005,14 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 let (bucket, id) = (BucketId::new(t.bucket_id), GenerationId::new(t.id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(&bucket, &t.key, &id, now)
+                    .replay_tombstone(
+                        cursor.run(),
+                        &bucket,
+                        &t.key,
+                        &id,
+                        UnixMs(t.deleted_at),
+                        now,
+                    )
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1027,7 +1049,11 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             if !below {
                 match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
                     Ok(Some(change)) => {
-                        if self.catalog.replay_owner_change(&change).await? {
+                        if self
+                            .catalog
+                            .replay_owner_change(cursor.run(), &change)
+                            .await?
+                        {
                             report.owner_changes += 1;
                         }
                     }
@@ -1198,6 +1224,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         let (total, ids) = self.catalog.replay_damaged(DAMAGED_LISTED).await?;
         report.damaged_total = total;
         report.damaged = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        report.unchecked_total = Some(self.catalog.replay_unchecked().await?);
         Ok(None)
     }
 }
