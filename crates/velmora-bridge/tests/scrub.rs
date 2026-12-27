@@ -6165,7 +6165,12 @@ async fn a_replay_after_the_scrub_keeps_a_bad_copy_restores_it_held() {
     let mut cursor = Some(velmora_bridge::replay::ReplayCursor::start(UnixMs(0)));
     let mut steps = 0;
     while let Some(at) = cursor {
-        cursor = w.bridge().replay_step(at).await.unwrap().next;
+        cursor = w
+            .rig
+            .in_replay(w.bridge().replay_step(at))
+            .await
+            .unwrap()
+            .next;
         steps += 1;
         assert!(steps < 20, "the replay ends");
     }
