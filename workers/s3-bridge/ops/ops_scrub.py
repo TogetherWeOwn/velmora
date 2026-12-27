@@ -60,10 +60,11 @@ def _extract_vars(version_json: dict) -> dict[str, str]:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
     now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         state_rows = psql.query_json_rows(
             "SELECT runs, checked, ok, suspect, repaired, unrecoverable, stalled, incidents, "
             "bytes_read, last_run_at, last_unrecoverable_at, last_incident_at, last_incident, "
@@ -172,10 +173,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_hold_status(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
     now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+        ctx["psql"] = psql
         checks: list[CheckResult] = []
         versions = json.loads(Path(args.serving_versions_json).read_text(encoding="utf-8"))
         if isinstance(versions, dict):
@@ -306,9 +308,9 @@ def cmd_fence_check(args: argparse.Namespace) -> int:
 
 
 def cmd_invalid_indexes(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         rows = psql.query_tsv("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid;")
         invalid = [r[0].split(".")[-1] for r in rows if r and r[0]]
         unknown = [idx for idx in invalid if idx not in ALLOWED_SCRUB_INDEXES]
@@ -325,6 +327,7 @@ def cmd_invalid_indexes(args: argparse.Namespace) -> int:
         invalid = ctx["invalid"]
         if dry_run:
             return [ActionRecord("DROP INDEX CONCURRENTLY", False, f"would drop {invalid}", data={"indexes": invalid})]
+        psql: PsqlRunner = ctx["psql"]
         actions = ctx.setdefault("_actions", [])
         for idx in invalid:
             psql.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {idx};")
@@ -332,6 +335,7 @@ def cmd_invalid_indexes(args: argparse.Namespace) -> int:
         return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        psql: PsqlRunner = ctx["psql"]
         rows = psql.query_tsv("SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid;")
         rem = [r[0] for r in rows if r and r[0]]
         return [CheckResult("no_invalid_indexes", len(rem) == 0, f"remaining={rem}")]

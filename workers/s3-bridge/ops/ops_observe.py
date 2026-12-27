@@ -165,6 +165,7 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                 snap_after = _read_ops_snapshot(client)
             except OpsFailure as snap_exc:
                 ctx["snapshot_after"] = None
+                ctx["new_last_recount"] = None
                 partial.append(
                     ActionRecord(
                         "GET /_admin/ops-snapshot (after error)",
@@ -196,10 +197,15 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                         f"(adopted=true, rows={new_last.get('rows')}, drift={new_last.get('drift')}) — counters were replaced."
                     ) from exc
                 if last_adopted is False:
-                    restart_cmd = _recount_cmd(args, adopt=True, restart=True)
+                    if args.adopt:
+                        restart_cmd = _recount_cmd(args, adopt=True, restart=True)
+                        raise OpsFailure(
+                            f"{exc}; GET /_admin/ops-snapshot shows a new finished recount (adopted=false); "
+                            f"counters were not changed. Run `{restart_cmd}`."
+                        ) from exc
                     raise OpsFailure(
-                        f"{exc}; GET /_admin/ops-snapshot shows a new finished recount (adopted=false); "
-                        f"counters were not changed. Run `{restart_cmd}`."
+                        f"{exc}; GET /_admin/ops-snapshot shows a new finished comparison recount "
+                        f"(adopted=false, rows={new_last.get('rows')}, drift={new_last.get('drift')}) — counters were not changed."
                     ) from exc
             if isinstance(rec_state, dict) and rec_state.get("running") is True:
                 if args.adopt and rec_state.get("adopt") is True:
@@ -213,6 +219,19 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                     raise OpsFailure(
                         f"{exc}; GET /_admin/ops-snapshot shows an open comparison pass "
                         f"(adopt=false, rows_seen={rec_state.get('rows_seen')}). Run `{restart_cmd}`."
+                    ) from exc
+                if not args.adopt:
+                    if rec_state.get("adopt") is False or ctx.get("seeded_before") is False:
+                        plain_cmd = _recount_cmd(args, adopt=False, restart=False)
+                        raise OpsFailure(
+                            f"{exc}; GET /_admin/ops-snapshot shows the recount is still running "
+                            f"(rows_seen={rec_state.get('rows_seen')}, adopt={rec_state.get('adopt')}). "
+                            f"Run `{plain_cmd}` (without --restart) to continue."
+                        ) from exc
+                    raise OpsFailure(
+                        f"{exc}; GET /_admin/ops-snapshot shows an open adopting pass "
+                        f"(adopt=true, rows_seen={rec_state.get('rows_seen')}); continuing without --restart "
+                        "will replace live totals, or run with --restart for a fresh comparison pass."
                     ) from exc
             raise OpsFailure(
                 f"{exc}; outcome unknown — GET /_admin/ops-snapshot did not confirm a new finished recount or running pass. "
@@ -298,7 +317,8 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
         restart_cmd = _recount_cmd(args, adopt=True, restart=True)
         snap_after = ctx.get("snapshot_after")
         new_last = ctx.get("new_last_recount")
-        rec_state = (snap_after or {}).get("recount") or ctx.get("last_recount_state")
+        err_rec_state = snap_after.get("recount") if isinstance(snap_after, dict) else None
+        loop_rec_state = (snap_after or {}).get("recount") or ctx.get("last_recount_state")
 
         if args.dry_run:
             if seeded_before is False:
@@ -307,13 +327,19 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                     notes="POST /_admin/usage/off disables usage counters cleanly (counters were off before this run).",
                     automated=True,
                 )
-            if seeded_before is True and args.adopt:
-                return RollbackPlan(
-                    command="No automated rollback: counters are already on, so --adopt will replace live totals without saving the previous ones.",
-                    notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
-                    automated=False,
-                )
             if seeded_before is True:
+                will_adopt = args.adopt or (
+                    not args.restart
+                    and isinstance(ctx.get("recount_before"), dict)
+                    and ctx["recount_before"].get("running") is True
+                    and ctx["recount_before"].get("adopt") is True
+                )
+                if will_adopt:
+                    return RollbackPlan(
+                        command="No automated rollback: counters are already on, so this pass will replace live totals without saving the previous ones.",
+                        notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
+                        automated=False,
+                    )
                 return RollbackPlan(
                     command="No rollback needed: counters are already on and plain usage-recount does not replace live totals.",
                     notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
@@ -358,18 +384,30 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                         command="No rollback needed: GET /_admin/ops-snapshot shows the comparison pass finished with adopted=false and did not replace live totals.",
                         automated=False,
                     )
-            if isinstance(rec_state, dict) and rec_state.get("running") is True:
-                if args.adopt and rec_state.get("adopt") is True:
+            if isinstance(err_rec_state, dict) and err_rec_state.get("running") is True:
+                if args.adopt and err_rec_state.get("adopt") is True:
                     return RollbackPlan(
                         command=continue_cmd,
-                        notes=f"GET /_admin/ops-snapshot shows the adopting recount is still running (rows_seen={rec_state.get('rows_seen')}); rerun without --restart to continue.",
+                        notes=f"GET /_admin/ops-snapshot shows the adopting recount is still running (rows_seen={err_rec_state.get('rows_seen')}); rerun without --restart to continue.",
                         automated=True,
                     )
-                if args.adopt and rec_state.get("adopt") is False:
+                if args.adopt and err_rec_state.get("adopt") is False:
                     return RollbackPlan(
                         command=restart_cmd,
                         notes="An open comparison pass (adopt=false) is running, so adopt=1 was ignored; --restart --adopt restarts from zero as an adopting pass.",
                         automated=True,
+                    )
+                if not args.adopt:
+                    if err_rec_state.get("adopt") is False or seeded_before is False:
+                        return RollbackPlan(
+                            command=_recount_cmd(args, adopt=False, restart=False),
+                            notes=f"GET /_admin/ops-snapshot shows the recount is still running (rows_seen={err_rec_state.get('rows_seen')}, adopt={err_rec_state.get('adopt')}); rerun without --restart to continue.",
+                            automated=True,
+                        )
+                    return RollbackPlan(
+                        command="An open adopting pass (adopt=true) is still running; inspect GET /_admin/ops-snapshot before deciding whether to continue or restart.",
+                        notes=f"rows_seen={err_rec_state.get('rows_seen')}. Continuing without --restart will replace live totals; pass --restart for a fresh comparison pass.",
+                        automated=False,
                     )
             return RollbackPlan(
                 command="Outcome unknown; inspect GET /_admin/ops-snapshot (recount and last_recount) before re-running usage-recount.",
@@ -379,13 +417,13 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
 
         if not ctx.get("finished"):
             if args.adopt:
-                if isinstance(rec_state, dict) and rec_state.get("running") is True and rec_state.get("adopt") is True:
+                if isinstance(loop_rec_state, dict) and loop_rec_state.get("running") is True and loop_rec_state.get("adopt") is True:
                     return RollbackPlan(
                         command=continue_cmd,
-                        notes=f"Adopting recount is still running (rows_seen={rec_state.get('rows_seen')}); rerun without --restart to continue.",
+                        notes=f"Adopting recount is still running (rows_seen={loop_rec_state.get('rows_seen')}); rerun without --restart to continue.",
                         automated=True,
                     )
-                if isinstance(rec_state, dict) and rec_state.get("running") is True and rec_state.get("adopt") is False:
+                if isinstance(loop_rec_state, dict) and loop_rec_state.get("running") is True and loop_rec_state.get("adopt") is False:
                     return RollbackPlan(
                         command=restart_cmd,
                         notes="An open comparison pass (adopt=false) is running, so adopt=1 was ignored; --restart --adopt restarts from zero as an adopting pass.",
@@ -396,10 +434,16 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                     notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
                     automated=False,
                 )
-            if isinstance(rec_state, dict) and rec_state.get("running") is True:
+            if isinstance(loop_rec_state, dict) and loop_rec_state.get("running") is True:
+                if loop_rec_state.get("adopt") is True and seeded_before is True:
+                    return RollbackPlan(
+                        command="An open adopting pass (adopt=true) is still running; inspect GET /_admin/ops-snapshot before deciding whether to continue or restart.",
+                        notes=f"rows_seen={loop_rec_state.get('rows_seen')}. Continuing without --restart will replace live totals; pass --restart for a fresh comparison pass.",
+                        automated=False,
+                    )
                 return RollbackPlan(
                     command=_recount_cmd(args, adopt=False, restart=False),
-                    notes=f"Comparison recount is still running (rows_seen={rec_state.get('rows_seen')}); rerun to continue.",
+                    notes=f"Comparison recount is still running (rows_seen={loop_rec_state.get('rows_seen')}); rerun to continue.",
                     automated=True,
                 )
             return RollbackPlan(
@@ -425,15 +469,21 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
                 notes="POST /_admin/usage/off disables usage counters cleanly (counters were off before this run).",
                 automated=True,
             )
-        if seeded_before is True and args.adopt:
-            return RollbackPlan(
-                command="No automated rollback: counters were already on before --adopt replaced them, and previous totals were not saved.",
-                notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
-                automated=False,
-            )
         if seeded_before is True:
+            if ctx.get("adopted") is True:
+                return RollbackPlan(
+                    command="No automated rollback: counters were already on before this recount replaced live totals (finished.adopted=true), and previous totals were not saved.",
+                    notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
+                    automated=False,
+                )
+            if ctx.get("adopted") is False:
+                return RollbackPlan(
+                    command="No rollback needed: counters were already on and this recount finished with adopted=false without replacing live totals.",
+                    notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
+                    automated=False,
+                )
             return RollbackPlan(
-                command="No rollback needed: counters were already on and plain usage-recount did not replace live totals.",
+                command="No automated rollback: counters were already on and finished.adopted was not reported; inspect GET /_admin/ops-snapshot before acting.",
                 notes="Do not run usage-off (it turns seeded=false and can cause 503s when tenant quotas are on).",
                 automated=False,
             )
@@ -477,17 +527,9 @@ def cmd_usage_off(args: argparse.Namespace) -> int:
             if resp.status != 200:
                 raise OpsFailure(f"POST /_admin/usage/off returned HTTP {resp.status}: {resp.text()[:240]}")
         except OpsFailure as exc:
+            ctx["usage_off_error"] = str(exc)
             try:
                 snap_after = _read_ops_snapshot(client)
-                ctx["snapshot_after"] = snap_after
-                partial.append(
-                    ActionRecord(
-                        "GET /_admin/ops-snapshot (after error)",
-                        True,
-                        f"seeded={snap_after['seeded']}",
-                        data=snap_after,
-                    )
-                )
             except OpsFailure as snap_exc:
                 ctx["snapshot_after"] = None
                 partial.append(
@@ -497,7 +539,22 @@ def cmd_usage_off(args: argparse.Namespace) -> int:
                         f"snapshot unavailable: {snap_exc}",
                     )
                 )
-            raise
+                raise OpsFailure(
+                    f"{exc}; outcome unknown because GET /_admin/ops-snapshot failed ({snap_exc}). "
+                    "Inspect GET /_admin/ops-snapshot before re-running usage-off or usage-recount."
+                ) from exc
+            ctx["snapshot_after"] = snap_after
+            partial.append(
+                ActionRecord(
+                    "GET /_admin/ops-snapshot (after error)",
+                    True,
+                    f"seeded={snap_after['seeded']}",
+                    data=snap_after,
+                )
+            )
+            if snap_after["seeded"] is True:
+                raise OpsFailure(f"{exc}; GET /_admin/ops-snapshot shows seeded=true — counters are still on.") from exc
+            raise OpsFailure(f"{exc}; GET /_admin/ops-snapshot shows seeded=false — counters were turned off.") from exc
         return [ActionRecord("POST /_admin/usage/off", True, "counters off")]
 
     def post_check(ctx: dict) -> list[CheckResult]:
@@ -509,14 +566,37 @@ def cmd_usage_off(args: argparse.Namespace) -> int:
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         seeded_before = ctx.get("seeded_before")
+        recount_cmd = (
+            f"python3 ops/ops_observe.py usage-recount --base-url {_sh_arg(args.base_url)} "
+            f"--token-file {_sh_arg(args.token_file)}"
+        )
         if not args.dry_run and not ctx.get("usage_off_sent"):
             return RollbackPlan(command="Nothing was changed; no rollback required.", automated=False)
+        if ctx.get("usage_off_error"):
+            snap_after = ctx.get("snapshot_after")
+            if isinstance(snap_after, dict) and snap_after.get("seeded") is True:
+                return RollbackPlan(
+                    command="Counters are still on (GET /_admin/ops-snapshot shows seeded=true); no rollback required.",
+                    automated=False,
+                )
+            if isinstance(snap_after, dict) and snap_after.get("seeded") is False:
+                if seeded_before is True:
+                    return RollbackPlan(
+                        command=recount_cmd,
+                        notes="Re-seed usage counters via usage-recount. Note: usage-off zeroes hourly event totals, which usage-recount cannot restore.",
+                        automated=True,
+                    )
+                return RollbackPlan(
+                    command="Counters were already off; no rollback required.",
+                    automated=False,
+                )
+            return RollbackPlan(
+                command="Outcome unknown; inspect GET /_admin/ops-snapshot (seeded) before deciding whether to run usage-recount.",
+                automated=False,
+            )
         if seeded_before is True:
             return RollbackPlan(
-                command=(
-                    f"python3 ops/ops_observe.py usage-recount --base-url {_sh_arg(args.base_url)} "
-                    f"--token-file {_sh_arg(args.token_file)}"
-                ),
+                command=recount_cmd,
                 notes="Re-seed usage counters via usage-recount. Note: usage-off zeroes hourly event totals, which usage-recount cannot restore.",
                 automated=True,
             )
@@ -1306,11 +1386,13 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
 
 
 def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
-    admin = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
     now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
 
     def pre_check(ctx: dict) -> list[CheckResult]:
+        admin = _client(args)
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["admin"] = admin
+        ctx["psql"] = psql
         st = admin.get_status()
         ctx["dispatch_before"] = st.get("last_dispatch_at")
         rows = psql.query_json_rows(
@@ -1344,6 +1426,7 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
     def post_check(ctx: dict) -> list[CheckResult]:
         if not args.verify_after:
             return [CheckResult("post_dispatch_pending", True, "re-run with --verify-after after single SITE.scheduled() call")]
+        admin: AdminClient = ctx["admin"]
         st = admin.get_status()
         outbox = st.get("outbox") or {}
         empty_ob = not any(outbox.get(s, 0) for s in ("post", "verify", "release"))

@@ -64,10 +64,11 @@ def _client(args: argparse.Namespace) -> AdminClient:
 
 
 def cmd_gc_preflight(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
+        ctx["client"] = client
+        ctx["psql"] = psql
         now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
         checks = [
             CheckResult(
@@ -151,7 +152,7 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
 
     def post_check(ctx: dict) -> list[CheckResult]:
         skipped = ctx.get("skipped_checks") or []
-        if psql is None:
+        if ctx.get("psql") is None:
             detail = f"incomplete (not verified against PostgreSQL); skipped: {', '.join(skipped)}"
         elif skipped:
             detail = f"PostgreSQL and gc-dry-run passed; skipped: {', '.join(skipped)}"
@@ -177,9 +178,9 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
 
 
 def cmd_orphan_check(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         now_ms = args.now_ms if args.now_ms is not None else int(time.time() * 1000)
         marked = psql.query_json_rows(
             "SELECT b.name AS bucket, f.key, f.floor_id FROM key_floors f "
@@ -231,10 +232,11 @@ def cmd_orphan_check(args: argparse.Namespace) -> int:
 
 
 def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["client"] = client
+        ctx["psql"] = psql
         status = client.get_status()
         rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
         ctx["upload_ids"] = [r[0] for r in rows if r and r[0]]
@@ -257,6 +259,7 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
         ids: list[str] = ctx["upload_ids"]
         if dry_run:
             return [ActionRecord("abort open uploads", False, f"would abort {len(ids)} open upload(s)", data={"upload_ids": ids})]
+        psql: PsqlRunner = ctx["psql"]
         actions: list[ActionRecord] = ctx.setdefault("_actions", [])
         for uid in ids:
             lit = sql_literal(uid)
@@ -281,6 +284,7 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
         return list(actions)
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        psql: PsqlRunner = ctx["psql"]
         rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
         remaining = [r[0] for r in rows if r and r[0]]
         return [CheckResult("zero_open_uploads", len(remaining) == 0, f"remaining={len(remaining)}")]
@@ -489,10 +493,11 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
 
 
 def cmd_quota_preflight(args: argparse.Namespace) -> int:
-    client = _client(args)
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        client = _client(args)
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["client"] = client
+        ctx["psql"] = psql
         _, raw_snap = client.get_json("/_admin/ops-snapshot")
         snap = json_object(raw_snap, label="GET /_admin/ops-snapshot")
         seeded = require_bool(snap, "seeded", label="GET /_admin/ops-snapshot")

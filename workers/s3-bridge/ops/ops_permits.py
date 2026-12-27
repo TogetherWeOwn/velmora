@@ -40,9 +40,9 @@ def _gate_holders(holders: list[dict]) -> list[dict]:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         holders = _query_holders(psql)
         gates = _gate_holders(holders)
         ctx["holders"] = holders
@@ -82,9 +82,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_switch_mode(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         holders = _query_holders(psql)
         gates = _gate_holders(holders)
         ctx["gate_holders"] = gates
@@ -134,6 +134,7 @@ def cmd_switch_mode(args: argparse.Namespace) -> int:
         ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        psql: PsqlRunner = ctx["psql"]
         holders = _query_holders(psql)
         gates = _gate_holders(holders)
         if args.target_mode == "do":
@@ -160,9 +161,9 @@ def cmd_switch_mode(args: argparse.Namespace) -> int:
 
 
 def cmd_clear_stranded(args: argparse.Namespace) -> int:
-    psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
-
     def pre_check(ctx: dict) -> list[CheckResult]:
+        psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin)
+        ctx["psql"] = psql
         gates = _gate_holders(_query_holders(psql))
         ctx["stranded"] = gates
         return [
@@ -178,6 +179,7 @@ def cmd_clear_stranded(args: argparse.Namespace) -> int:
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
             return [ActionRecord("clear stranded do-gate rows", False, f"would clear {len(ctx['stranded'])} group(s)", data={"stranded": ctx["stranded"]})]
+        psql: PsqlRunner = ctx["psql"]
         psql.execute(
             "UPDATE provider_permits SET holder = NULL, lease_until = 0, pool = NULL "
             "WHERE holder LIKE 'do-gate:%' OR holder LIKE 'do-gate-idle:%';"
@@ -185,6 +187,7 @@ def cmd_clear_stranded(args: argparse.Namespace) -> int:
         return [ActionRecord("clear stranded do-gate rows", True, "UPDATE provider_permits committed")]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        psql: PsqlRunner = ctx["psql"]
         rem = _gate_holders(_query_holders(psql))
         return [CheckResult("zero_stranded_rows", len(rem) == 0, f"remaining={len(rem)}")]
 

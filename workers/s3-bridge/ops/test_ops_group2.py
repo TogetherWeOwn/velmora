@@ -1552,8 +1552,16 @@ class Group2OpsTest(unittest.TestCase):
         drop_on_finish: bool = False,
         snapshot_fail_after_drop: bool = False,
         open_comparison: bool = False,
+        open_adopt: bool = False,
+        error_on_call: dict[int, int | None] | None = None,
+        usage_off_status: int = 200,
     ) -> tuple[str, dict]:
         # Mirrors crates/velmora-bridge/src/sql/usage.rs recount_start / recount_step / ops_snapshot.
+        initial_recount = {"running": False, "started_at": 0, "rows_seen": 0, "table": "", "adopt": False}
+        if open_comparison:
+            initial_recount = {"running": True, "started_at": 1699999999000, "rows_seen": 1000, "table": "extents", "adopt": False}
+        elif open_adopt:
+            initial_recount = {"running": True, "started_at": 1699999999000, "rows_seen": 8000, "table": "extents", "adopt": True}
         state: dict = {
             "seeded": seeded,
             "total": total,
@@ -1563,11 +1571,7 @@ class Group2OpsTest(unittest.TestCase):
             "restarts": 0,
             "dropped": False,
             "now": 1700000000000,
-            "recount": (
-                {"running": True, "started_at": 1699999999000, "rows_seen": 1000, "table": "extents", "adopt": False}
-                if open_comparison
-                else {"running": False, "started_at": 0, "rows_seen": 0, "table": "", "adopt": False}
-            ),
+            "recount": initial_recount,
             "last_recount": None,
         }
 
@@ -1611,6 +1615,9 @@ class Group2OpsTest(unittest.TestCase):
                 parsed = urllib.parse.urlsplit(self.path)
                 qs = urllib.parse.parse_qs(parsed.query)
                 if parsed.path == "/_admin/usage/off":
+                    if usage_off_status != 200:
+                        self._send(usage_off_status, {"error": "usage_off_failed"})
+                        return
                     state["seeded"] = False
                     state["total"] = 0
                     self._send(200, {"counters": "off"})
@@ -1624,6 +1631,13 @@ class Group2OpsTest(unittest.TestCase):
                 restart_q = qs.get("restart", ["0"])[0] == "1"
                 state["call_count"] += 1
                 state["now"] += 10
+                if error_on_call and state["call_count"] in error_on_call:
+                    err_status = error_on_call[state["call_count"]]
+                    if err_status is None:
+                        self.close_connection = True
+                        return
+                    self._send(err_status, {"error": "injected_error"})
+                    return
                 started = False
                 if restart_q or not state["recount"]["running"]:
                     if restart_q and state["recount"]["running"]:
@@ -1751,7 +1765,11 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(st["total"], 400, st)
             self.assertNotIn("not changed", (rep.get("error") or "").lower(), rep)
             self.assertNotIn("not changed", rep["rollback"]["command"].lower(), rep)
-            self.assertIn("unknown", ((rep.get("error") or "") + " " + rep["rollback"]["command"]).lower(), rep)
+            self.assertIn("unknown", (rep.get("error") or "").lower(), rep)
+            self.assertIn("unknown", rep["rollback"]["command"].lower(), rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertNotIn("--adopt", rep["rollback"]["command"], rep)
+            self.assertNotIn("still running", rep["rollback"]["notes"].lower(), rep)
 
         with self.subTest("3 --adopt exceeding default 200 calls prints continuation without --restart"):
             u, st = self._start_usage_server(seeded=True, total=900, true_total=400, total_rows=2_000_000)
@@ -1881,6 +1899,136 @@ class Group2OpsTest(unittest.TestCase):
             detail = rep["actions"][0]["detail"].lower()
             self.assertIn("no rows were changed", detail, rep)
             self.assertNotIn("some rows may be done", detail, rep)
+
+    def test_usage_recount_verdict_8133460690_cases(self) -> None:
+        with self.subTest("bug 1 plain comparison drop does not suggest --restart --adopt"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400, total_rows=16000, drop_on_finish=True)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 900, st)
+            err = rep.get("error") or ""
+            self.assertNotIn("--restart", err, rep)
+            self.assertNotIn("--adopt", err, rep)
+            self.assertIn("not changed", err.lower(), rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertNotIn("--adopt", rep["rollback"]["command"], rep)
+            self.assertNotIn("usage-off", rep["rollback"]["command"], rep)
+
+        with self.subTest("bug 2 --adopt drop plus snapshot 503 does not emit automated --adopt"):
+            u, st = self._start_usage_server(
+                seeded=True,
+                total=900,
+                true_total=400,
+                total_rows=16000,
+                drop_on_finish=True,
+                snapshot_fail_after_drop=True,
+            )
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertEqual(st["total"], 400, st)
+            self.assertEqual(st["call_count"], 2, st)
+            self.assertIn("unknown", (rep.get("error") or "").lower(), rep)
+            self.assertIn("unknown", rep["rollback"]["command"].lower(), rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertNotIn("--adopt", rep["rollback"]["command"], rep)
+            self.assertNotIn("rows_seen=8000", rep["rollback"]["notes"], rep)
+
+        for label, seeded_init, err_kind in (
+            ("bug 3 plain mid-run drop seeded=true", True, None),
+            ("bug 3 plain mid-run 503 seeded=true", True, 503),
+            ("bug 3 plain mid-run drop seeded=false", False, None),
+        ):
+            with self.subTest(label):
+                u, st = self._start_usage_server(
+                    seeded=seeded_init,
+                    total=900 if seeded_init else 0,
+                    true_total=400,
+                    total_rows=24000,
+                    error_on_call={2: err_kind},
+                )
+                rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+                self.assertEqual(rc, 1, rep)
+                self.assertTrue(st["recount"]["running"], st)
+                self.assertEqual(st["recount"]["rows_seen"], 8000, st)
+                err = rep.get("error") or ""
+                self.assertNotIn("unknown", err.lower(), rep)
+                self.assertIn("usage-recount", err, rep)
+                self.assertTrue(rep["rollback"]["automated"], rep)
+                rb_cmd = rep["rollback"]["command"]
+                self.assertIn("usage-recount", rb_cmd, rep)
+                self.assertNotIn("--restart", rb_cmd, rep)
+                self.assertNotIn("--adopt", rb_cmd, rep)
+                rc2, rep2 = _run_cli("ops_observe.py", shlex.split(rb_cmd)[2:])
+                self.assertEqual(rc2, 0, rep2)
+                self.assertFalse(st["recount"]["running"], st)
+                self.assertTrue(st["seeded"], st)
+                self.assertEqual(st["total"], 900 if seeded_init else 400, st)
+                self.assertEqual(st["restarts"], 0, st)
+
+        with self.subTest("bug 4 plain usage-recount finishing open adopting pass reports replacement"):
+            u, st = self._start_usage_server(
+                seeded=True,
+                total=900,
+                true_total=400,
+                total_rows=16000,
+                open_adopt=True,
+            )
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertTrue(rep["actions"][0]["data"]["adopted"], rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertNotIn("did not replace", rep["rollback"]["command"].lower(), rep)
+            self.assertNotIn("usage-off", rep["rollback"]["command"], rep)
+            self.assertIn("replaced", rep["rollback"]["command"].lower(), rep)
+
+        with self.subTest("note 1 usage-off HTTP 503 leaving seeded=true does not emit automated usage-recount"):
+            u, st = self._start_usage_server(seeded=True, total=900, usage_off_status=503)
+            rc, rep = _run_cli("ops_observe.py", ["usage-off", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertNotIn("usage-recount", rep["rollback"]["command"], rep)
+            self.assertIn("still on", (rep.get("error") or "").lower(), rep)
+            self.assertIn("still on", rep["rollback"]["command"].lower(), rep)
+
+        with self.subTest("note 2 non-0600 secret files exit 2 JSON with empty stderr"):
+            bad_tok = self.tmp / "bad.tok"
+            bad_tok.write_text("b" * 40, encoding="utf-8")
+            os.chmod(bad_tok, 0o644)
+            bad_pg = self.tmp / "bad_pg.env"
+            bad_pg.write_text("PGHOST=127.0.0.1\nPGDATABASE=test\n", encoding="utf-8")
+            os.chmod(bad_pg, 0o644)
+            ver_f = self.tmp / "ver_mode.json"
+            ver_f.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+            cases = [
+                ("gc-preflight", "ops_storage.py", ["gc-preflight", "--base-url", self.url, "--token-file", str(bad_tok), "--bucket-versioning", "off"]),
+                ("abort-stale-uploads", "ops_storage.py", ["abort-stale-uploads", "--base-url", self.url, "--token-file", str(bad_tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--gc-orphans", "off"]),
+                ("quota-preflight", "ops_storage.py", ["quota-preflight", "--base-url", self.url, "--token-file", str(bad_tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]),
+                ("orphan-check", "ops_storage.py", ["orphan-check", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql)]),
+                ("recovery-site-refused-post", "ops_observe.py", ["recovery-site-refused-post", "--base-url", self.url, "--token-file", str(bad_tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--extent-id", "x_1"]),
+                ("permits status", "ops_permits.py", ["status", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql)]),
+                ("permits switch-mode", "ops_permits.py", ["switch-mode", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql), "--target-mode", "d1", "--traffic-split-percent", "100", "--has-permit-gate-binding"]),
+                ("permits clear-stranded", "ops_permits.py", ["clear-stranded", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql), "--confirm-zero-do-workers", "--elapsed-secs", "125"]),
+                ("scrub watch", "ops_scrub.py", ["watch", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql), "--backbone", "alpha"]),
+                ("scrub hold-status", "ops_scrub.py", ["hold-status", "--serving-versions-json", str(ver_f), "--elapsed-since-deploy-secs", "1000", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql)]),
+                ("scrub invalid-indexes", "ops_scrub.py", ["invalid-indexes", "--pg-env", str(bad_pg), "--psql-bin", str(self.fake_psql)]),
+            ]
+            for label, script, cli_args in cases:
+                with self.subTest(label):
+                    proc = subprocess.run(
+                        [PYTHON, "-I", str(OPS_DIR / script), *cli_args],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, f"{label}: rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}")
+                    self.assertEqual(proc.stderr, "", label)
+                    rep = json.loads(proc.stdout)
+                    self.assertFalse(rep["ok"], label)
+                    self.assertIn("0600", rep.get("error") or "", label)
 
 
 if __name__ == "__main__":
