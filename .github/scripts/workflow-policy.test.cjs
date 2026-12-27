@@ -109,7 +109,7 @@ function triggers(text) {
 // A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
 const reachesProduction = (text) =>
   Object.values(jobs(text)).some((block) =>
-    /production|\$\{\{/.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
+    /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
   ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text);
 
 // These hold a production credential and run on a schedule. None of them publishes code.
@@ -195,7 +195,7 @@ function ungatedJobs(text) {
       const all = steps(block);
       const secret = all.findIndex((step) => /secrets\./.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate > secret));
+      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
@@ -204,8 +204,15 @@ test("each production job checks its commit before it reads a secret", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
   const run = "        run: bash .github/scripts/release-gate.sh\n";
-  for (const broken of ["", `        if: false\n${run}`, `        continue-on-error: true\n${run}`]) {
-    assert.deepEqual(ungatedJobs(text.replaceAll(run, broken)), ["deploy", ...finishing], broken || "the gate removed");
+  for (const broken of [
+    "",
+    `        if: false\n${run}`,
+    `        continue-on-error: true\n${run}`,
+    `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
+  ]) {
+    // `deploy-build` reads no secret, so it counts only when the change adds one.
+    const ungated = ungatedJobs(text.replaceAll(run, broken)).filter((name) => name !== "deploy-build");
+    assert.deepEqual(ungated, ["deploy", ...finishing], broken || "the gate removed");
   }
 });
 

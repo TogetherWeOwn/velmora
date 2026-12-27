@@ -48,7 +48,7 @@ jobs:
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
-      checks: read
+      checks: read # Read the Check result of the release commit.
       contents: read
     outputs:
       release-id: ${{ steps.release.outputs.artifact-id }}
@@ -123,7 +123,7 @@ jobs:
     environment:
       name: production
     permissions:
-      checks: read
+      checks: read # Read the Check result of the release commit.
       contents: read
     outputs:
       # true only when the deploy steps ran and all succeeded.
@@ -802,7 +802,7 @@ jobs:
     environment:
       name: production
     permissions:
-      checks: read
+      checks: read # Read the Check result of the release commit.
       contents: read
     outputs:
       # true only when the alerts deploy ran and succeeded.
@@ -847,7 +847,7 @@ jobs:
     environment:
       name: production
     permissions:
-      checks: read
+      checks: read # Read the Check result of the release commit.
       contents: read
     outputs:
       # true only when the console was promoted and verified.
