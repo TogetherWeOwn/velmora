@@ -57,7 +57,7 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
 
 ## What CI runs
 
-`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` on every push to `main`):
+`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` when a maintainer [starts it](../internals/01_architecture.md#deploy-path)):
 
 1. The `gitleaks` job scans the full history and maps changed paths to areas.
 2. Per area, it runs:

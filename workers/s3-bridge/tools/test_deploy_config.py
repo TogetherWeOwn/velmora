@@ -40,7 +40,7 @@ END = "PY"
 # The keys of the step, in this order. No `shell:`, no
 # `continue-on-error:`: the default shell stops at the first failure
 # and a failed step fails the job.
-STEP_KEYS = ["if", "working-directory", "env", "run"]
+STEP_KEYS = ["working-directory", "env", "run"]
 
 HOST = "s3.generator-test.example"
 DBID = "0f0e0d0c-0b0a-4908-8706-050403020100"
@@ -91,7 +91,6 @@ class Step:
     The step must have this shape and no other, or nothing is run:
 
         - name: Generate the production wrangler config
-          if: ...
           working-directory: ...
           env:
             NAME: ${{ vars.NAME }}      (one line for each variable)

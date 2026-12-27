@@ -110,9 +110,17 @@ the same PR.
 
 ## Deploy path
 
-Every push to `main` runs `.github/workflows/deploy-production.yml`, unless it
-changes only files in that workflow's `paths-ignore`, mainly tests. There is no
-staging stage and no manual gate. `deploy-build` packages the Worker with no secrets;
+A merge to `main` changes nothing in production. Start a deploy of the head of `main`
+once its `Check` is green:
+
+```sh
+gh workflow run deploy-production.yml --ref main
+```
+
+Nothing else starts `.github/workflows/deploy-production.yml`. `.github/scripts/release-gate.sh`
+stops the run before anything changes when `main` has moved on or its `Check` has not
+passed. Start a new run then; a rerun keeps the old commit. There is no staging stage.
+`deploy-build` packages the Worker with no secrets;
 the `deploy` job (environment `production`, which admits only `main`) works in this
 order:
 
@@ -123,7 +131,8 @@ order:
 
 `deploy-alerts` follows when the active alerts version differs from the checked-out
 revision, then `deploy-console` promotes `apps/console`, and a `deploy / production`
-commit status marks the commit. A newer push supersedes an older queued run.
+commit status marks the commit. A merge during a deploy does
+not stop it. One more run can wait, and a newer one replaces it.
 A pull request labeled `preview` deploys isolated `*.workers.dev` Workers
 (`.github/workflows/preview.yml`) and removes them in the same run. Database
 migrations ship only as rollback-safe expand/contract changes: the `diff rules`
