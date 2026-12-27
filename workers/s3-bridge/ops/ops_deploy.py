@@ -262,6 +262,11 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         ]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        if "serving_vars" not in ctx:
+            return RollbackPlan(
+                command=f"Cannot generate rollback: current serving value of {args.switch_var} was not verified.",
+                notes="Read the current serving version before changing any switch.",
+            )
         prior = ctx.get("prior_value")
         prior_str = prior if prior is not None else "<unset>"
         note = "Rerun the switch-only deploy with the previous value."
