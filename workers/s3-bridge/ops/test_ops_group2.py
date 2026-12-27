@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1040,6 +1041,8 @@ class Group2OpsTest(unittest.TestCase):
             def _recount_bad(method: str, path: str, _qs: str, _body: bytes, *, bad=bad_rc, counter=rc_n):
                 if path == "/_admin/status":
                     return 200, {"maintenance": "off", "replay_unfinished": False}
+                if path == "/_admin/ops-snapshot":
+                    return 200, {"seeded": True}
                 if method == "POST" and path == "/_admin/usage/recount":
                     counter["n"] += 1
                     if counter["n"] == 1:
@@ -1051,13 +1054,16 @@ class Group2OpsTest(unittest.TestCase):
             proc, rep = _run_raw("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
             self.assertEqual(proc.returncode, 1, label)
             self.assertFalse(rep["ok"], label)
-            self.assertEqual(len(rep["actions"]), 1, label)
+            self.assertEqual(len(rep["actions"]), 2, label)
             self.assertIn("(call 1)", rep["actions"][0]["action"], label)
+            self.assertEqual(rep["actions"][1]["action"], "GET /_admin/ops-snapshot (after error)", label)
 
         # usage-off rejects non-object /_admin/usage/buckets rather than reporting counters_disabled=True.
         def _uoff_bad(method: str, path: str, _qs: str, _body: bytes):
             if path == "/_admin/status":
                 return 200, {"maintenance": "off", "replay_unfinished": False}
+            if path == "/_admin/ops-snapshot":
+                return 200, {"seeded": True}
             if method == "POST" and path == "/_admin/usage/off":
                 return 200, {"counters": "off"}
             if path == "/_admin/usage/buckets":
@@ -1535,6 +1541,346 @@ class Group2OpsTest(unittest.TestCase):
             rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
             self.assertEqual(rc, 0, rep)
             self.assertTrue(rep["ok"], rep)
+
+    def _start_usage_server(
+        self,
+        *,
+        seeded: bool,
+        total: int,
+        true_total: int = 400,
+        total_rows: int = 16000,
+        drop_on_finish: bool = False,
+        snapshot_fail_after_drop: bool = False,
+        open_comparison: bool = False,
+    ) -> tuple[str, dict]:
+        # Mirrors crates/velmora-bridge/src/sql/usage.rs recount_start / recount_step / ops_snapshot.
+        state: dict = {
+            "seeded": seeded,
+            "total": total,
+            "true_total": true_total,
+            "total_rows": total_rows,
+            "call_count": 0,
+            "restarts": 0,
+            "dropped": False,
+            "now": 1700000000000,
+            "recount": (
+                {"running": True, "started_at": 1699999999000, "rows_seen": 1000, "table": "extents", "adopt": False}
+                if open_comparison
+                else {"running": False, "started_at": 0, "rows_seen": 0, "table": "", "adopt": False}
+            ),
+            "last_recount": None,
+        }
+
+        class UsageH(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _send(self, code: int, body: dict) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/_admin/status":
+                    self._send(200, {"maintenance": "off", "replay_unfinished": False})
+                elif parsed.path == "/_admin/ops-snapshot":
+                    if snapshot_fail_after_drop and state["dropped"]:
+                        self._send(503, {"error": "snapshot_unavailable"})
+                        return
+                    self._send(
+                        200,
+                        {
+                            "seeded": state["seeded"],
+                            "live_objects": state["total"],
+                            "live_bytes": state["total"],
+                            "buckets_counted": 1 if state["seeded"] else 0,
+                            "recount": dict(state["recount"]),
+                            "last_recount": dict(state["last_recount"]) if state["last_recount"] else None,
+                        },
+                    )
+                elif parsed.path == "/_admin/usage/buckets":
+                    self._send(200, {"seeded": state["seeded"], "buckets": []})
+                else:
+                    self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/_admin/usage/off":
+                    state["seeded"] = False
+                    state["total"] = 0
+                    self._send(200, {"counters": "off"})
+                    return
+                if parsed.path != "/_admin/usage/recount":
+                    self._send(404, {"error": "not_found"})
+                    return
+                steps = int(qs.get("steps", ["4"])[0])
+                chunk = int(qs.get("chunk", ["2000"])[0])
+                adopt_q = qs.get("adopt", ["0"])[0] == "1"
+                restart_q = qs.get("restart", ["0"])[0] == "1"
+                state["call_count"] += 1
+                state["now"] += 10
+                started = False
+                if restart_q or not state["recount"]["running"]:
+                    if restart_q and state["recount"]["running"]:
+                        state["restarts"] += 1
+                    started = True
+                    state["recount"] = {
+                        "running": True,
+                        "started_at": state["now"],
+                        "rows_seen": 0,
+                        "table": "extents",
+                        "adopt": adopt_q,
+                    }
+                # Else an open pass already exists: sql/usage.rs ignores adopt=1 and keeps the pass.
+                rows_this_call = 0
+                finished = None
+                for _ in range(steps):
+                    remaining = max(0, state["total_rows"] - state["recount"]["rows_seen"])
+                    step_rows = min(chunk, remaining)
+                    state["recount"]["rows_seen"] += step_rows
+                    rows_this_call += step_rows
+                    if state["recount"]["rows_seen"] >= state["total_rows"]:
+                        adopted = bool(state["recount"]["adopt"]) or (not state["seeded"])
+                        prev_total = state["total"]
+                        if adopted:
+                            state["seeded"] = True
+                            state["total"] = state["true_total"]
+                        finished = {
+                            "started_at": state["recount"]["started_at"],
+                            "finished_at": state["now"] + 1,
+                            "rows": state["total_rows"],
+                            "adopted": adopted,
+                            "drift": abs(prev_total - state["true_total"]),
+                            "detail": None,
+                        }
+                        state["last_recount"] = finished
+                        state["recount"] = {
+                            "running": False,
+                            "started_at": 0,
+                            "rows_seen": 0,
+                            "table": "",
+                            "adopt": False,
+                        }
+                        break
+                if finished is not None and drop_on_finish and not state["dropped"]:
+                    state["dropped"] = True
+                    self.close_connection = True
+                    return
+                self._send(
+                    200,
+                    {
+                        "started": started,
+                        "rows": rows_this_call,
+                        "finished": finished,
+                        "recount": dict(state["recount"]),
+                        "last_recount": dict(state["last_recount"]) if state["last_recount"] else None,
+                    },
+                )
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), UsageH)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}", state
+
+    def test_usage_recount_verdict_583_cases(self) -> None:
+        with self.subTest("1a plain usage-recount with counters already on does not suggest usage-off"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertNotIn("usage-off", rb_cmd, rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 900, st)
+
+        with self.subTest("1b usage-recount --adopt with counters already on does not suggest usage-off"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 0, rep)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertNotIn("usage-off", rb_cmd, rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+
+        with self.subTest("1c control plain usage-recount from seeded=false prints runnable usage-off"):
+            u, st = self._start_usage_server(seeded=False, total=0, true_total=400)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertTrue(rep["rollback"]["automated"], rep)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertIn("usage-off", rb_cmd, rep)
+            rc2, rep2 = _run_cli("ops_observe.py", shlex.split(rb_cmd)[2:])
+            self.assertEqual(rc2, 0, rep2)
+            self.assertFalse(st["seeded"], st)
+
+        with self.subTest("2a --adopt connection drop on finishing call reports replacement via ops-snapshot"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400, total_rows=16000, drop_on_finish=True)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertNotIn("not changed", (rep.get("error") or "").lower(), rep)
+            self.assertNotIn("not changed", rep["rollback"]["command"].lower(), rep)
+            self.assertNotIn("usage-off", rep["rollback"]["command"], rep)
+            combined = ((rep.get("error") or "") + " " + rep["rollback"]["command"]).lower()
+            self.assertIn("ops-snapshot", combined, rep)
+            self.assertIn("adopted=true", combined, rep)
+            self.assertIn("replaced", combined, rep)
+
+        with self.subTest("2b --adopt connection drop with unreadable ops-snapshot reports unknown outcome"):
+            u, st = self._start_usage_server(
+                seeded=True,
+                total=900,
+                true_total=400,
+                total_rows=16000,
+                drop_on_finish=True,
+                snapshot_fail_after_drop=True,
+            )
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertNotIn("not changed", (rep.get("error") or "").lower(), rep)
+            self.assertNotIn("not changed", rep["rollback"]["command"].lower(), rep)
+            self.assertIn("unknown", ((rep.get("error") or "") + " " + rep["rollback"]["command"]).lower(), rep)
+
+        with self.subTest("3 --adopt exceeding default 200 calls prints continuation without --restart"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400, total_rows=2_000_000)
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["recount"]["running"], st)
+            self.assertTrue(st["recount"]["adopt"], st)
+            self.assertEqual(st["recount"]["rows_seen"], 1_600_000, st)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertIn("--adopt", rb_cmd, rep)
+            self.assertNotIn("--restart", rb_cmd, rep)
+            rc2, rep2 = _run_cli("ops_observe.py", shlex.split(rb_cmd)[2:])
+            self.assertEqual(rc2, 0, rep2)
+            self.assertFalse(st["recount"]["running"], st)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertEqual(st["restarts"], 0, st)
+
+        with self.subTest("3 control open comparison pass prints --restart --adopt and runs cleanly"):
+            u, st = self._start_usage_server(
+                seeded=True,
+                total=900,
+                true_total=400,
+                total_rows=2_000_000,
+                open_comparison=True,
+            )
+            rc, rep = _run_cli("ops_observe.py", ["usage-recount", "--base-url", u, "--token-file", str(self.tok), "--adopt"])
+            self.assertEqual(rc, 1, rep)
+            self.assertTrue(st["recount"]["running"], st)
+            self.assertFalse(st["recount"]["adopt"], st)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertIn("--restart --adopt", rb_cmd, rep)
+            st["total_rows"] = 16000
+            rc2, rep2 = _run_cli("ops_observe.py", shlex.split(rb_cmd)[2:])
+            self.assertEqual(rc2, 0, rep2)
+            self.assertFalse(st["recount"]["running"], st)
+            self.assertTrue(st["seeded"], st)
+            self.assertEqual(st["total"], 400, st)
+            self.assertTrue(st["last_recount"]["adopted"], st)
+
+    def test_gc_preflight_skipped_checks_and_other_group2_truthfulness(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+
+        with self.subTest("gc-preflight without --pg-env names skipped checks and does not claim ready"):
+            rc, rep = _run_cli("ops_storage.py", ["gc-preflight", *base, "--bucket-versioning", "off"])
+            self.assertEqual(rc, 0, rep)
+            pre_text = " ".join(f"{c['name']}:{c['detail']}" for c in rep["pre_checks"])
+            self.assertIn("no_bucket_versioning_rows", pre_text, rep)
+            self.assertIn("restore_31d_elapsed", pre_text, rep)
+            self.assertTrue(rep["actions"][0]["data"].get("skipped_checks"), rep)
+            post_and_actions = json.dumps({"post_checks": rep["post_checks"], "actions": rep["actions"]}).lower()
+            self.assertNotIn("ready", post_and_actions, rep)
+
+        with self.subTest("gc-preflight with --pg-env and --last-undone-restore-ms reports ready"):
+            rc, rep = _run_cli(
+                "ops_storage.py",
+                [
+                    "gc-preflight",
+                    *base,
+                    *pg,
+                    "--bucket-versioning",
+                    "off",
+                    "--last-undone-restore-ms",
+                    "1600000000000",
+                    "--now-ms",
+                    "1700000000000",
+                ],
+            )
+            self.assertEqual(rc, 0, rep)
+            self.assertIn("ready for GC_MODE=full deploy", " ".join(c["detail"] for c in rep["post_checks"]), rep)
+
+        with self.subTest("usage-off when seeded=false does not suggest usage-recount"):
+            u, st = self._start_usage_server(seeded=False, total=0)
+            rc, rep = _run_cli("ops_observe.py", ["usage-off", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            self.assertNotIn("usage-recount", rep["rollback"]["command"], rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+            self.assertFalse(st["seeded"], st)
+
+        with self.subTest("usage-off when seeded=true prints runnable usage-recount"):
+            u, st = self._start_usage_server(seeded=True, total=900, true_total=400)
+            rc, rep = _run_cli("ops_observe.py", ["usage-off", "--base-url", u, "--token-file", str(self.tok)])
+            self.assertEqual(rc, 0, rep)
+            self.assertFalse(st["seeded"], st)
+            rb_cmd = rep["rollback"]["command"]
+            self.assertIn("usage-recount", rb_cmd, rep)
+            rc2, rep2 = _run_cli("ops_observe.py", shlex.split(rb_cmd)[2:])
+            self.assertEqual(rc2, 0, rep2)
+            self.assertTrue(st["seeded"], st)
+
+        with self.subTest("put-timing after auto-DELETE does not print DELETE rollback"):
+            s3_creds = _write_0600(self.tmp / "s3_pt.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+            rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", "/probe/pt2", "--s3-creds-file", str(s3_creds)])
+            self.assertEqual(rc, 0, rep)
+            self.assertNotIn("DELETE http://", rep["rollback"]["command"], rep)
+
+        with self.subTest("cx-probe-setup refused in pre_check does not print cx-probe-teardown"):
+            rc, rep = _run_cli("ops_observe.py", ["cx-probe-setup", *base])
+            self.assertEqual(rc, 2, rep)
+            self.assertNotIn("cx-probe-teardown", rep["rollback"]["command"], rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+
+        with self.subTest("cx-probe-teardown refused in pre_check does not print cx-probe-setup"):
+            rc, rep = _run_cli("ops_observe.py", ["cx-probe-teardown", *base, "--ro-key-id", "AKVLfake01"])
+            self.assertEqual(rc, 2, rep)
+            self.assertNotIn("cx-probe-setup", rep["rollback"]["command"], rep)
+            self.assertFalse(rep["rollback"]["automated"], rep)
+
+        with self.subTest("replan-batch arm receiving 409 ReplanRecoveryOff says no rows were changed"):
+            targets = self.tmp / "arm_409.json"
+            targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
+            ver_f = self.tmp / "ver_409.json"
+            ver_f.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+
+            def _reply_409(_path: str, _query: str, body: dict) -> tuple[int, object]:
+                if body.get("action") == "inspect":
+                    return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "ready", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 1}]}
+                return 409, {"error": "ReplanRecoveryOff"}
+
+            u409 = self._start_replan(_reply_409)
+            rc, rep = _run_cli(
+                "ops_scrub.py",
+                ["replan-batch", "--action", "arm", "--base-url", u409, "--token-file", str(self.tok), *pg, "--targets-json", str(targets), "--serving-version-json", str(ver_f), "--retry-delay-s", "0"],
+            )
+            self.assertEqual(rc, 1, rep)
+            detail = rep["actions"][0]["detail"].lower()
+            self.assertIn("no rows were changed", detail, rep)
+            self.assertNotIn("some rows may be done", detail, rep)
 
 
 if __name__ == "__main__":

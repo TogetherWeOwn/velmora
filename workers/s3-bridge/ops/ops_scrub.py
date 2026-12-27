@@ -422,6 +422,8 @@ def _replan_call(
     )
     record.data["http_status"] = resp.status
     if resp.status != 200:
+        if 400 <= resp.status < 500:
+            record.detail = f"server refused with HTTP {resp.status}; no rows were changed"
         raise OpsFailure(f"POST /_admin/replan ({action}) returned HTTP {resp.status}: {resp.text()[:240]}")
     try:
         body = json_object(resp.json(), label=f"POST /_admin/replan ({action})")

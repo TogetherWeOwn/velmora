@@ -78,11 +78,14 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
                 else "BUCKET_VERSIONING unknown (pass --bucket-versioning off|on)",
             )
         ]
+        skipped_checks: list[str] = []
         if args.last_undone_restore_ms is not None:
             age = now_ms - args.last_undone_restore_ms
             checks.append(
                 CheckResult("undone_restore_31d_elapsed", age >= GRACE_31D_MS, f"age_ms={age} need>={GRACE_31D_MS}")
             )
+        else:
+            skipped_checks.append("undone_restore_31d_elapsed")
         if psql is not None:
             bv = psql.query_tsv("SELECT count(*) FROM bucket_versioning;")
             bv_count = int(bv[0][0]) if bv and bv[0][0] else 0
@@ -92,6 +95,16 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
                 st, fin = rs[0][0], int(rs[0][1])
                 ok_rs = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
                 checks.append(CheckResult("restore_31d_elapsed", ok_rs, f"state={st} finished_at={fin}"))
+        else:
+            skipped_checks.extend(["no_bucket_versioning_rows", "restore_31d_elapsed"])
+            checks.append(
+                CheckResult(
+                    "pg_checks_skipped",
+                    True,
+                    "skipped no_bucket_versioning_rows, restore_31d_elapsed (--pg-env omitted)",
+                )
+            )
+        ctx["skipped_checks"] = skipped_checks
         pages = 0
         scanned = 0
         candidates = 0
@@ -123,7 +136,13 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
                 raise OpsFailure("gc-dry-run cursor repeated")
             seen.add(nxt)
             after = nxt
-        ctx["summary"] = {"pages": pages, "scanned": scanned, "candidates": candidates, "held": held}
+        ctx["summary"] = {
+            "pages": pages,
+            "scanned": scanned,
+            "candidates": candidates,
+            "held": held,
+            "skipped_checks": skipped_checks,
+        }
         checks.append(CheckResult("gc_dry_run_unblocked", True, f"pages={pages} scanned={scanned} candidates={candidates} held={held}", data=ctx["summary"]))
         return checks
 
@@ -131,7 +150,14 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
         return [ActionRecord("GET /_admin/gc-dry-run", False, "read-only GC preflight complete", data=ctx.get("summary"))]
 
     def post_check(ctx: dict) -> list[CheckResult]:
-        return [CheckResult("gc_preflight_complete", "summary" in ctx, "ready for GC_MODE=full deploy")]
+        skipped = ctx.get("skipped_checks") or []
+        if psql is None:
+            detail = f"incomplete (not verified against PostgreSQL); skipped: {', '.join(skipped)}"
+        elif skipped:
+            detail = f"PostgreSQL and gc-dry-run passed; skipped: {', '.join(skipped)}"
+        else:
+            detail = "ready for GC_MODE=full deploy"
+        return [CheckResult("gc_preflight_complete", "summary" in ctx, detail)]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         return RollbackPlan(
