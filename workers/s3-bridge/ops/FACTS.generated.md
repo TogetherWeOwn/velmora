@@ -20,6 +20,9 @@ Do not hand-edit. CI checks freshness (`test_generate_facts.py`) and runtime con
 | `GET_FANOUT_BYTES` | `1073741824` | `8388608` |
 | `GRANT_REFUSAL_REASONS` | `on` | unset |
 | `HOT_CAP_BYTES` | `107374182400` | unset |
+| `HOT_CAP_MAX_BYTES` | `107374182400` | unset |
+| `HOT_CAP_MIN_BYTES` | `10737418240` | unset |
+| `HOT_CAP_MODE` | `shadow` | unset |
 | `INFLIGHT_BUDGET_BYTES` | `50331648` | `50331648` |
 | `INTENT_SWEEP` | `off` | `on` |
 | `JOB_BUDGET_BYTES` | `94371840` | unset |
