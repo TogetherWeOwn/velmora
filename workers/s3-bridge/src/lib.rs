@@ -399,6 +399,29 @@ mod queue_export {
     }
 }
 
+// Keep malformed deliveries individually acknowledgeable in a mixed batch.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Delivery {
+    Valid(Job),
+    Malformed(serde::de::IgnoredAny),
+}
+
+#[test]
+fn a_malformed_message_does_not_discard_its_batch() {
+    let batch: Vec<Delivery> = serde_json::from_str(
+        r#"[{"t":"recovery_copy","v":1,"pass":1},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":7},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":""}]"#,
+    )
+    .unwrap();
+    assert!(matches!(batch.as_slice(), [
+        Delivery::Malformed(_),
+        Delivery::Malformed(_),
+        Delivery::Valid(Job::RecoveryCopy { pass: UnixMs(1), cursor, .. }),
+    ] if cursor.is_empty()));
+}
+
 async fn handle_queue(
     event: worker::worker_sys::MessageBatch,
     env: Env,
@@ -425,17 +448,17 @@ async fn handle_queue(
     } else {
         String::new()
     };
-    let batch = MessageBatch::<serde_json::Value>::from(event);
+    let batch = MessageBatch::<Delivery>::from(event);
     log_budget(&bridge);
     for msg in batch.messages()? {
-        let Ok(job) = serde_json::from_value::<Job>(msg.body().clone()) else {
+        let Delivery::Valid(job) = msg.body() else {
             // A job only names an outbox row; the dispatcher re-drives it.
             console_error!("malformed job message dropped");
             msg.ack();
             continue;
         };
         let outcome = bridge
-            .deliver_job(&job, started, |job, wakes| {
+            .deliver_job(job, started, |job, wakes| {
                 run_queue_job(&env, &ctx, &bridge, &queue, sample, job, wakes)
             })
             .await;
