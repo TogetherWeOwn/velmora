@@ -535,6 +535,28 @@ fn replay_read_ahead_requires_explicit_opt_in() {
     );
 }
 
+/// A Worker that may not write records and serves writes would lose them.
+#[test]
+fn a_read_only_safety_bucket_needs_maintenance() {
+    let (prod, dev) = wrangler_vars();
+    for shipped in [&prod, &dev] {
+        assert!(!shipped.contains_key("SAFETY_READ_ONLY"));
+    }
+    let mut vars = with_secrets(prod, &prod_providers());
+    for (maintenance, setting, expected) in [
+        ("off", "", Ok(false)),
+        ("restore", "off", Ok(false)),
+        ("restore", "on", Ok(true)),
+        ("off", "on", Err(())),
+        ("restore", "true", Err(())),
+    ] {
+        vars.insert("MAINTENANCE".into(), maintenance.into());
+        vars.insert("SAFETY_READ_ONLY".into(), setting.into());
+        let loaded = load(&vars).map(|cfg| cfg.safety_read_only);
+        assert_eq!(loaded.map_err(|_| ()), expected, "{maintenance} {setting}");
+    }
+}
+
 #[test]
 fn record_layout_is_flat_unless_tenant_is_asked_for() {
     use velmora_bridge::recovery::Layout;

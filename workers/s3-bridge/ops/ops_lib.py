@@ -119,17 +119,391 @@ def parse_env_file(path: str | Path, *, label: str = "env file") -> dict[str, st
     return env
 
 
-def read_json_file(path: str | Path, *, label: str = "JSON file") -> object:
-    p = Path(path)
+def split_lf(raw: str) -> list[str]:
+    """Split lines on LF only so U+0085 and U+2028 stay intact inside JSON strings."""
+    return [line[:-1] if line.endswith("\r") else line for line in raw.split("\n")]
+
+
+def read_text_file(path: str | Path, *, label: str = "file") -> str:
     try:
-        raw = p.read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
         raise OpsRefusal(f"{label} unreadable: {reason}") from exc
+
+
+def read_lines_file(path: str | Path, *, label: str = "list file", allow_empty: bool = False) -> list[str]:
+    raw = read_text_file(path, label=label)
+    lines = [s.strip() for s in split_lf(raw) if s.strip()]
+    if not allow_empty and not lines:
+        raise OpsRefusal(f"{label} is empty")
+    return lines
+
+
+def read_json_file(path: str | Path, *, label: str = "JSON file") -> object:
+    raw = read_text_file(path, label=label)
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise OpsRefusal(f"{label} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
+
+
+MAX_OBJECT_EXTENTS_LIMIT = 192 * 4_096
+CATALOGUE_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+TENANT_QUOTA_CUTOFF_RE = re.compile(r"^from:([1-9][0-9]*)$")
+
+# Defaults from crates/velmora-bridge/src/config.rs, gate.rs, workers/s3-bridge/src/env.rs, and deploy-production.yml.
+SWITCH_VAR_DEFAULTS: dict[str, str] = {
+    "VERIFY_MODE": "body",
+    "RECORD_LAYOUT": "flat",
+    "RELEASE_AT_VERIFY": "off",
+    "RECOVERY_COPY": "off",
+    "RECOVERY_COPY_PARALLEL_FRESH": "off",
+    "SCRUB": "off",
+    "EVICTION": "on",
+    "SCRUB_REPLAN": "off",
+    "MGMT_ENTRY": "off",
+    "TENANT_QUOTAS": "off",
+    "MGMT_OBJECTS_PRESIGN": "false",
+    "INTENT_SWEEP": "off",
+    "GC_ORPHANS": "off",
+    "DEFER_PART_STAMPS": "off",
+    "PACKED_PLANS": "off",
+    "PARITY": "off",
+    "VERIFY_OVERLAP": "off",
+    "COLD_FILL": "reread",
+    "REPLAY_READ_AHEAD": "off",
+    "MAX_OBJECT_EXTENTS": "10000",
+    "SAFETY_READ_ONLY": "off",
+    "BUCKET_CORS": "off",
+    "BUCKET_VERSIONING": "off",
+    "PERMITS": "d1",
+    "PERMIT_GATES": "account",
+    "PERMIT_SHARDS": "1",
+    "D1_ROLLBACK_RETIRED": "0",
+    "DEV_TRUST_HTTP": "0",
+}
+
+
+def effective_var(vars_map: dict[str, str], name: str) -> str | None:
+    raw = vars_map.get(name)
+    if raw is not None and raw != "":
+        return raw
+    return SWITCH_VAR_DEFAULTS.get(name)
+
+
+def extract_version_vars(version_json: dict) -> dict[str, str]:
+    """Extract Worker vars from a version JSON payload; refuse missing configuration evidence."""
+    if not isinstance(version_json, dict):
+        raise OpsRefusal("version JSON must be a JSON object")
+    if isinstance(version_json.get("vars"), dict):
+        return {str(k): str(v) for k, v in version_json["vars"].items()}
+    resources = version_json.get("resources")
+    bindings = resources.get("bindings") if isinstance(resources, dict) else None
+    if not isinstance(bindings, list):
+        raise OpsRefusal("version JSON must contain a 'vars' object or a 'resources.bindings' list")
+    out: dict[str, str] = {}
+    for b in bindings:
+        if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
+            out[str(b["name"])] = str(b.get("text", ""))
+    return out
+
+
+def read_real_data_ready() -> bool:
+    """Read REAL_DATA_READY from crates/velmora-bridge/src/config.rs (fail closed if unreadable)."""
+    cfg_path = Path(__file__).resolve().parents[3] / "crates" / "velmora-bridge" / "src" / "config.rs"
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    m = re.search(r"(?:pub\s+)?const\s+REAL_DATA_READY\s*:\s*bool\s*=\s*(true|false)\s*;", text)
+    return bool(m and m.group(1) == "true")
+
+
+def check_admin_status(
+    status: dict,
+    *,
+    maintenance: str | None = None,
+    replay_unfinished: bool | None = None,
+    replay_check_name: str = "replay_finished",
+    catalogue_rolled_back: bool | None = None,
+    stamp_check_name: str = "stamp_level",
+    catalogue_id_mismatch: bool | None = None,
+    write_fence_down: bool = False,
+    gc_mode: str | None = None,
+) -> list[CheckResult]:
+    """Fail-closed /_admin/status checks requiring explicit presence and exact type/value."""
+    checks: list[CheckResult] = []
+    if maintenance is not None:
+        reported = "maintenance" in status
+        val = status.get("maintenance")
+        checks.append(
+            CheckResult(
+                f"maintenance_{maintenance}",
+                reported and val == maintenance,
+                f"maintenance={val!r} reported={reported}",
+            )
+        )
+    if replay_unfinished is not None:
+        reported = "replay_unfinished" in status
+        val = status.get("replay_unfinished")
+        checks.append(
+            CheckResult(
+                replay_check_name,
+                reported and val is replay_unfinished,
+                f"replay_unfinished={val!r} reported={reported}",
+            )
+        )
+    if catalogue_rolled_back is not None:
+        reported = "catalogue_rolled_back" in status
+        val = status.get("catalogue_rolled_back")
+        checks.append(
+            CheckResult(
+                stamp_check_name,
+                reported and val is catalogue_rolled_back,
+                f"catalogue_rolled_back={val!r} reported={reported}",
+            )
+        )
+    if catalogue_id_mismatch is not None:
+        reported = "catalogue_id_mismatch" in status
+        val = status.get("catalogue_id_mismatch")
+        checks.append(
+            CheckResult(
+                "catalogue_id_matches",
+                reported and val is catalogue_id_mismatch,
+                f"catalogue_id_mismatch={val!r} reported={reported}",
+            )
+        )
+    if write_fence_down:
+        reported = "write_fence" in status
+        val = status.get("write_fence")
+        checks.append(
+            CheckResult(
+                "write_fence_down",
+                reported and val is None,
+                f"write_fence={val!r} reported={reported}",
+            )
+        )
+    if gc_mode is not None:
+        reported = "gc_mode" in status
+        val = status.get("gc_mode")
+        checks.append(
+            CheckResult(
+                f"gc_mode_{gc_mode}",
+                reported and val == gc_mode,
+                f"gc_mode={val!r} reported={reported}",
+            )
+        )
+    return checks
+
+
+def _parse_bounded_int(raw: str, name: str, lo: int, hi: int | None = None) -> tuple[bool, int | None, str]:
+    try:
+        val = int(raw)
+    except ValueError:
+        return False, None, f"{name}={raw!r} (must be an integer)"
+    if val < lo or (hi is not None and val > hi):
+        bound = f"{lo}..={hi}" if hi is not None else f">={lo}"
+        return False, val, f"{name}={val} (must be {bound})"
+    return True, val, f"{name}={val}"
+
+
+def validate_worker_vars(
+    eff: dict[str, str],
+    secret_names: set[str],
+    *,
+    real_data_ready: bool | None = None,
+    parse_s3_hosts=None,
+) -> list[CheckResult]:
+    """Validate effective Worker vars against config.rs, env.rs, catalog_sql.rs, gate.rs, and deploy-production.yml."""
+    checks: list[CheckResult] = []
+    if real_data_ready is None:
+        real_data_ready = read_real_data_ready()
+
+    def _trimmed(name: str) -> str:
+        val = effective_var(eff, name)
+        return val.strip() if isinstance(val, str) else ""
+
+    def _explicit_trimmed(name: str) -> str | None:
+        raw = eff.get(name)
+        return raw.strip() if isinstance(raw, str) else None
+
+    env_raw = _explicit_trimmed("ENVIRONMENT")
+    if env_raw is not None:
+        checks.append(CheckResult("environment_valid", env_raw in ("dev", "prod"), f"ENVIRONMENT={env_raw!r} (must be 'dev' or 'prod')"))
+    is_dev = env_raw == "dev"
+
+    maint_raw = _explicit_trimmed("MAINTENANCE")
+    if maint_raw is not None:
+        checks.append(CheckResult("maintenance_valid", maint_raw in ("off", "restore"), f"MAINTENANCE={maint_raw!r} (must be 'off' or 'restore')"))
+    maint_eff = maint_raw if maint_raw is not None else ""
+
+    sro_raw = _trimmed("SAFETY_READ_ONLY")
+    checks.append(CheckResult("safety_read_only_valid", sro_raw in ("", "off", "on"), f"SAFETY_READ_ONLY={sro_raw!r} (must be '', 'off', or 'on')"))
+    if sro_raw == "on":
+        checks.append(CheckResult("safety_read_only_requires_restore", maint_eff == "restore", f"SAFETY_READ_ONLY='on' MAINTENANCE={maint_eff!r}"))
+
+    evict_raw = _trimmed("EVICTION")
+    checks.append(CheckResult("eviction_valid", evict_raw in ("", "on", "paused"), f"EVICTION={evict_raw!r} (must be '', 'on', or 'paused')"))
+
+    cold_fill_raw = _trimmed("COLD_FILL")
+    checks.append(CheckResult("cold_fill_valid", cold_fill_raw in ("", "reread", "always"), f"COLD_FILL={cold_fill_raw!r} (must be '', 'reread', or 'always')"))
+
+    gc_raw = _explicit_trimmed("GC_MODE")
+    if gc_raw is not None:
+        checks.append(CheckResult("gc_mode_valid", gc_raw in ("off", "disposable", "full"), f"GC_MODE={gc_raw!r} (must be 'off', 'disposable', or 'full')"))
+    gc_eff = gc_raw if gc_raw is not None else ""
+
+    for sw in (
+        "INTENT_SWEEP",
+        "GC_ORPHANS",
+        "DEFER_PART_STAMPS",
+        "PACKED_PLANS",
+        "PARITY",
+        "REPLAY_READ_AHEAD",
+        "RELEASE_AT_VERIFY",
+        "SCRUB",
+        "SCRUB_REPLAN",
+        "VERIFY_OVERLAP",
+        "BUCKET_CORS",
+        "BUCKET_VERSIONING",
+        "RECOVERY_COPY",
+        "RECOVERY_COPY_PARALLEL_FRESH",
+    ):
+        sw_val = _trimmed(sw)
+        if sw_val not in ("", "off", "on"):
+            checks.append(CheckResult(f"{sw.lower()}_valid", False, f"{sw}={sw_val!r} (must be '', 'off', or 'on')"))
+
+    if gc_eff == "full":
+        if not real_data_ready:
+            checks.append(CheckResult("gc_mode_full_requires_real_data_ready", False, "GC_MODE='full' refused while REAL_DATA_READY=false"))
+        bv_eff = _trimmed("BUCKET_VERSIONING")
+        if bv_eff == "on":
+            checks.append(CheckResult("gc_mode_full_incompatible_with_versioning", False, "GC_MODE='full' refused with BUCKET_VERSIONING='on'"))
+
+    defer_eff = _trimmed("DEFER_PART_STAMPS")
+    intent_eff = _trimmed("INTENT_SWEEP")
+    if defer_eff == "on":
+        defer_ok = gc_eff in ("", "off") and intent_eff != "on"
+        checks.append(CheckResult("defer_part_stamps_conflicts", defer_ok, f"DEFER_PART_STAMPS='on' GC_MODE={gc_eff!r} INTENT_SWEEP={intent_eff!r}"))
+
+    raw_extents = _trimmed("MAX_OBJECT_EXTENTS") or "10000"
+    try:
+        max_extents = int(raw_extents)
+    except ValueError as exc:
+        raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be an integer") from exc
+    if max_extents <= 0:
+        raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be a positive integer")
+    checks.append(
+        CheckResult(
+            "max_object_extents_within_limit",
+            max_extents <= MAX_OBJECT_EXTENTS_LIMIT,
+            f"MAX_OBJECT_EXTENTS={max_extents} limit={MAX_OBJECT_EXTENTS_LIMIT}",
+        )
+    )
+
+    raw_layout = _trimmed("RECORD_LAYOUT")
+    layout = raw_layout or "flat"
+    checks.append(CheckResult("record_layout_valid", layout in ("flat", "tenant"), f"RECORD_LAYOUT={raw_layout!r} (must be '', 'flat', or 'tenant')"))
+    checks.append(CheckResult("segmented_requires_tenant_layout", not (max_extents > 10_000 and layout != "tenant"), f"MAX_OBJECT_EXTENTS={max_extents} RECORD_LAYOUT={layout}"))
+
+    parity_raw = _trimmed("PARITY")
+    packed_raw = _trimmed("PACKED_PLANS")
+    if parity_raw == "on":
+        checks.append(CheckResult("parity_requires_packed_plans", packed_raw == "on", f"PARITY={parity_raw!r} PACKED_PLANS={packed_raw!r}"))
+
+    ssc_raw = _explicit_trimmed("SERVER_SIDE_COPY")
+    if ssc_raw is not None:
+        checks.append(CheckResult("server_side_copy_valid", ssc_raw in ("off", "on"), f"SERVER_SIDE_COPY={ssc_raw!r} (must be 'off' or 'on')"))
+
+    dth_raw = _trimmed("DEV_TRUST_HTTP")
+    checks.append(CheckResult("dev_trust_http_valid", dth_raw in ("", "0", "1"), f"DEV_TRUST_HTTP={dth_raw!r} (must be '', '0', or '1')"))
+    if dth_raw == "1":
+        checks.append(CheckResult("dev_trust_http_dev_only", is_dev, f"DEV_TRUST_HTTP='1' ENVIRONMENT={env_raw!r}"))
+
+    vm_raw = _trimmed("VERIFY_MODE")
+    checks.append(CheckResult("verify_mode_valid", vm_raw in ("", "body", "light"), f"VERIFY_MODE={vm_raw!r} (must be '', 'body', or 'light')"))
+
+    cat_raw = _explicit_trimmed("CATALOG_BACKEND")
+    if cat_raw is not None:
+        checks.append(CheckResult("catalog_backend_valid", cat_raw in ("d1", "d1-frozen", "pg", "pg-frozen"), f"CATALOG_BACKEND={cat_raw!r}"))
+
+    ret_raw = _trimmed("D1_ROLLBACK_RETIRED")
+    checks.append(CheckResult("d1_rollback_retired_valid", ret_raw in ("", "0", "1"), f"D1_ROLLBACK_RETIRED={ret_raw!r} (must be '', '0', or '1')"))
+
+    if _trimmed("SCRUB") == "on":
+        backend_ok = cat_raw in ("pg", "pg-frozen") and ret_raw == "1"
+        checks.append(CheckResult("scrub_requires_pg_and_d1_retired", backend_ok, f"CATALOG_BACKEND={cat_raw!r} D1_ROLLBACK_RETIRED={ret_raw!r}"))
+
+    for pg_feat in ("BUCKET_CORS", "BUCKET_VERSIONING"):
+        if _trimmed(pg_feat) == "on" and cat_raw is not None:
+            checks.append(
+                CheckResult(
+                    f"{pg_feat.lower()}_requires_pg",
+                    cat_raw in ("pg", "pg-frozen"),
+                    f"{pg_feat}='on' CATALOG_BACKEND={cat_raw!r}",
+                )
+            )
+
+    mgmt_raw = _trimmed("MGMT_ENTRY")
+    checks.append(CheckResult("mgmt_entry_valid", mgmt_raw in ("", "off", "on"), f"MGMT_ENTRY={mgmt_raw!r} (must be '', 'off', or 'on')"))
+    if mgmt_raw == "on":
+        required_mgmt_secrets = ("MGMT_TOKEN_SHA256_STANDARD", "MGMT_TOKEN_SHA256_CONFIRMED")
+        missing_mgmt_secrets = [s for s in required_mgmt_secrets if s not in secret_names]
+        checks.append(
+            CheckResult(
+                "mgmt_entry_requires_token_secrets",
+                not missing_mgmt_secrets,
+                "MGMT_TOKEN_SHA256_STANDARD and MGMT_TOKEN_SHA256_CONFIRMED present"
+                if not missing_mgmt_secrets
+                else f"missing Worker secrets: {', '.join(missing_mgmt_secrets)}",
+            )
+        )
+        checks.append(CheckResult("mgmt_entry_requires_pg_catalog", cat_raw == "pg", f"CATALOG_BACKEND={cat_raw!r}"))
+
+    presign_raw = _trimmed("MGMT_OBJECTS_PRESIGN")
+    checks.append(CheckResult("mgmt_objects_presign_valid", presign_raw in ("", "false", "true"), f"MGMT_OBJECTS_PRESIGN={presign_raw!r} (must be '', 'false', or 'true')"))
+    if presign_raw == "true":
+        first_customer = None
+        if parse_s3_hosts is not None:
+            s3_hosts = parse_s3_hosts(effective_var(eff, "S3_HOSTS") or "", effective_var(eff, "S3_HOST") or "s3.example.test")
+            first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
+        has_custom_customer = first_customer is not None and first_customer != "workers.dev" and not first_customer.endswith(".workers.dev")
+        checks.append(CheckResult("presign_requires_mgmt_and_customer_domain", mgmt_raw == "on" and has_custom_customer, f"MGMT_ENTRY={mgmt_raw!r} first_customer={first_customer!r}"))
+
+    tq_raw = _trimmed("TENANT_QUOTAS")
+    tq_ok = tq_raw in ("", "off", "on")
+    if not tq_ok:
+        m_tq = TENANT_QUOTA_CUTOFF_RE.match(tq_raw)
+        if m_tq:
+            cutoff = int(m_tq.group(1))
+            tq_ok = 1_000_000_000_000 <= cutoff <= SAFE_INT_MAX
+    checks.append(CheckResult("tenant_quotas_valid", tq_ok, f"TENANT_QUOTAS={tq_raw!r}"))
+
+    permits_raw = _trimmed("PERMITS")
+    checks.append(CheckResult("permits_valid", permits_raw in ("", "d1", "do"), f"PERMITS={permits_raw!r} (must be '', 'd1', or 'do')"))
+    pgates_raw = _trimmed("PERMIT_GATES")
+    checks.append(CheckResult("permit_gates_valid", pgates_raw in ("", "account", "one"), f"PERMIT_GATES={pgates_raw!r} (must be '', 'account', or 'one')"))
+    pshards_raw = _trimmed("PERMIT_SHARDS")
+    if pshards_raw:
+        ok_ps, _, det_ps = _parse_bounded_int(pshards_raw, "PERMIT_SHARDS", 1, 64)
+        checks.append(CheckResult("permit_shards_valid", ok_ps, det_ps))
+
+    cid_raw = _explicit_trimmed("CATALOGUE_ID")
+    if cid_raw:
+        checks.append(CheckResult("catalogue_id_valid", bool(CATALOGUE_ID_RE.match(cid_raw)), f"CATALOGUE_ID={cid_raw!r}"))
+
+    for name, lo, hi in (
+        ("SCRUB_REPAIRS_PER_RUN", 0, 10_000),
+        ("SCRUB_REPLAN_RECOVERY", 0, 8),
+        ("SAFETY_MIN_AGE_SECS", 0, None),
+    ):
+        raw_num = _explicit_trimmed(name)
+        if raw_num:
+            ok_n, _, det_n = _parse_bounded_int(raw_num, name, lo, hi)
+            checks.append(CheckResult(f"{name.lower()}_valid", ok_n, det_n))
+
+    return checks
 
 
 def write_private_file(path: str | Path, content: str, *, overwrite: bool = False) -> None:
@@ -420,6 +794,8 @@ class AdminClient:
             if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
                 raise OpsFailure("GET /_admin/keys returned unexpected payload")
             for item in payload["keys"]:
+                if not isinstance(item, dict) or not isinstance(item.get("access_key_id"), str) or not item["access_key_id"].strip():
+                    raise OpsFailure("GET /_admin/keys returned key entry missing non-empty string 'access_key_id'")
                 keys.append(item)
             nxt = payload.get("next")
             if not nxt:

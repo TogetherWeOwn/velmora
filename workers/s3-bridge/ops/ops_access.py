@@ -21,6 +21,7 @@ from ops_lib import (  # noqa: E402
     OpsRefusal,
     PsqlRunner,
     RollbackPlan,
+    check_admin_status,
     emit_report,
     read_secret_file,
     run_procedure,
@@ -377,18 +378,14 @@ def _client(args: argparse.Namespace) -> AdminClient:
 
 
 def _check_mutable(status: dict) -> list[CheckResult]:
-    maint = status.get("maintenance")
-    replay = bool(status.get("replay_unfinished"))
-    rolled_back = status.get("catalogue_rolled_back")
-    id_mismatch = status.get("catalogue_id_mismatch")
-    fence = status.get("write_fence")
-    return [
-        CheckResult("maintenance_off", maint == "off", f"maintenance={maint}"),
-        CheckResult("replay_finished", not replay, f"replay_unfinished={replay}"),
-        CheckResult("stamp_level", rolled_back is False, f"catalogue_rolled_back={rolled_back!r}"),
-        CheckResult("catalogue_id_matches", id_mismatch is not True, f"catalogue_id_mismatch={id_mismatch!r}"),
-        CheckResult("write_fence_down", fence is None, f"write_fence={fence!r}"),
-    ]
+    return check_admin_status(
+        status,
+        maintenance="off",
+        replay_unfinished=False,
+        catalogue_rolled_back=False,
+        catalogue_id_mismatch=False,
+        write_fence_down=True,
+    )
 
 
 def cmd_mint_key(args: argparse.Namespace) -> int:
@@ -1253,23 +1250,15 @@ def cmd_assign_tenant(args: argparse.Namespace) -> int:
         client: AdminClient = ctx["client"]
         status = client.get_status()
         resp = ctx.get("response")
+        stamp_checks = check_admin_status(
+            status,
+            catalogue_rolled_back=False,
+            stamp_check_name="stamp_still_level",
+            catalogue_id_mismatch=False,
+        )
         if not isinstance(resp, dict):
-            return [
-                CheckResult("response_is_object", False, f"unexpected response type={type(resp).__name__}"),
-                CheckResult(
-                    "stamp_still_level",
-                    not status.get("catalogue_rolled_back"),
-                    f"catalogue_rolled_back={status.get('catalogue_rolled_back')}",
-                ),
-            ]
-        return [
-            CheckResult("tenant_matched", resp.get("tenant") == args.tenant, f"tenant={resp.get('tenant')}"),
-            CheckResult(
-                "stamp_still_level",
-                not status.get("catalogue_rolled_back"),
-                f"catalogue_rolled_back={status.get('catalogue_rolled_back')}",
-            ),
-        ]
+            return [CheckResult("response_is_object", False, f"unexpected response type={type(resp).__name__}"), *stamp_checks]
+        return [CheckResult("tenant_matched", resp.get("tenant") == args.tenant, f"tenant={resp.get('tenant')}"), *stamp_checks]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         source = ctx.get("previous_owner_source", "unknown")

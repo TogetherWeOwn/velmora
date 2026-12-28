@@ -888,7 +888,13 @@ class Group1OpsTest(unittest.TestCase):
                         out = (
                             {"keys": keys_list, "next": None}
                             if path == "/_admin/keys"
-                            else {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}
+                            else {
+                                "maintenance": "off",
+                                "replay_unfinished": False,
+                                "catalogue_rolled_back": False,
+                                "catalogue_id_mismatch": False,
+                                "write_fence": None,
+                            }
                         )
                         raw = json.dumps(out).encode()
                         self.send_response(200)
@@ -953,7 +959,13 @@ class Group1OpsTest(unittest.TestCase):
                                 "next": None,
                             }
                             if path == "/_admin/keys"
-                            else {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}
+                            else {
+                                "maintenance": "off",
+                                "replay_unfinished": False,
+                                "catalogue_rolled_back": False,
+                                "catalogue_id_mismatch": False,
+                                "write_fence": None,
+                            }
                         )
                         raw = json.dumps(out).encode()
                         self.send_response(200)
@@ -1179,7 +1191,12 @@ class Group1OpsTest(unittest.TestCase):
         # Refused when evidence links records to multiple buckets (ambiguous target).
         ev_multi_bkt = self.tmp / "ev_multi_bkt.json"
         ev_multi_bkt.write_text(
-            json.dumps([{"id": rec1, "bucket": "bkt-stale"}, {"id": rec2, "bucket": "bkt-other"}]),
+            json.dumps(
+                [
+                    {"id": rec1, "bucket": "bkt-stale", "bucket_id": "b_one"},
+                    {"id": rec2, "bucket": "bkt-other", "bucket_id": "b_two"},
+                ]
+            ),
             encoding="utf-8",
         )
         rc, _ = _run_cli(
@@ -2516,10 +2533,13 @@ class Group1OpsTest(unittest.TestCase):
             ver_f = self.tmp / "cr_versions.json"
             ver_f.write_text(json.dumps([{"id": "v1", "annotations": {"workers/message": f"ci 1.1 {c1}"}}]), encoding="utf-8")
             self.state.status.pop("write_fence", None)
-            rc, rep = _run_cli(
-                "ops_deploy.py",
-                ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base],
-            )
+            try:
+                rc, rep = _run_cli(
+                    "ops_deploy.py",
+                    ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base],
+                )
+            finally:
+                self.state.status["write_fence"] = None
             self.assertEqual(rc, 2, rep)
             self.assertIn("write_fence_down", rep["error"])
             self.assertIn("reported=False", rep["error"])
@@ -2702,7 +2722,18 @@ class Group1OpsTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     if self.path == "/_admin/status":
-                        self._send(200, json.dumps({"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False}).encode())
+                        self._send(
+                            200,
+                            json.dumps(
+                                {
+                                    "maintenance": "off",
+                                    "replay_unfinished": False,
+                                    "catalogue_rolled_back": False,
+                                    "catalogue_id_mismatch": False,
+                                    "write_fence": None,
+                                }
+                            ).encode(),
+                        )
                     elif self.path.startswith("/_admin/keys"):
                         self._send(200, json.dumps({"keys": [{"access_key_id": "AKVLg1", "kind": "s3", "grants": [{"bucket": "bkt-a", "perm": "ro"}]}], "next": None}).encode())
                     else:
@@ -2741,7 +2772,16 @@ class Group1OpsTest(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     if self.path == "/_admin/status":
-                        self._send(200, {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False})
+                        self._send(
+                            200,
+                            {
+                                "maintenance": "off",
+                                "replay_unfinished": False,
+                                "catalogue_rolled_back": False,
+                                "catalogue_id_mismatch": False,
+                                "write_fence": None,
+                            },
+                        )
                     elif self.path.startswith("/_admin/keys"):
                         self._send(200, {"keys": [{"access_key_id": "AKVLt1", "kind": "s3", "grants": [{"bucket": "bkt-a", "perm": "ro"}]}], "next": None})
                     else:
@@ -3612,6 +3652,328 @@ class Group1OpsTest(unittest.TestCase):
             self.assertEqual(p_utf.returncode, 2, p_utf.stdout + p_utf.stderr)
             self.assertEqual(p_utf.stderr, "")
             self.assertIn("UnicodeDecodeError", json.loads(p_utf.stdout).get("error") or "")
+
+    def test_verdict_8147347430_and_premise_shared_guards(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        common_ts = [
+            "--main-sha",
+            "abc12345deadbeef",
+            "--push-run-created-at",
+            "2026-12-23T00:00:00Z",
+            "--now-iso",
+            "2026-12-24T00:00:00Z",
+        ]
+        pg_env = _write_0600(self.tmp / "v3_pg.env", "PGHOST=127.0.0.1\nPGPORT=5432\nPGDATABASE=v\nPGUSER=u\n")
+        fail_psql = self.tmp / "v3_fail_psql.py"
+        fail_psql.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+        os.chmod(fail_psql, 0o755)
+        ok_psql = self.tmp / "v3_ok_psql.py"
+        ok_psql.write_text(
+            "#!/usr/bin/env python3\nimport sys\nsql = sys.argv[-1]\nprint('bkt_stale_cat_id' if 'FROM buckets' in sql else '')\n",
+            encoding="utf-8",
+        )
+        os.chmod(ok_psql, 0o755)
+
+        with self.subTest("resolve-other-bucket --help asks for bucket_id"):
+            p_help = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_restore.py"), "resolve-other-bucket", "--help"], capture_output=True, text=True, check=False)
+            self.assertEqual(p_help.returncode, 0)
+            self.assertIn("bucket_id", p_help.stdout)
+
+        with self.subTest("resolve-other-bucket refuses names-only and single missing bucket_id with and without pg-env"):
+            rep3 = self.tmp / "v3_rep3.json"
+            rep3.write_text(json.dumps({"other_bucket_total": 3, "other_bucket": ["r1", "r2", "r3"]}), encoding="utf-8")
+            ev_names = self.tmp / "v3_ev_names.json"
+            ev_names.write_text(json.dumps({"r1": "bkt-stale", "r2": "bkt-stale", "r3": "bkt-stale"}), encoding="utf-8")
+            ev_one_missing = self.tmp / "v3_ev_one_missing.json"
+            ev_one_missing.write_text(
+                json.dumps(
+                    [
+                        {"id": "r1", "bucket": "bkt-stale", "bucket_id": "b1"},
+                        {"id": "r2", "bucket": "bkt-stale", "bucket_id": "b1"},
+                        {"id": "r3", "bucket": "bkt-stale"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            ev_two_owners = self.tmp / "v3_ev_two_owners.json"
+            ev_two_owners.write_text(
+                json.dumps(
+                    [
+                        {"id": "r1", "bucket": "bkt-stale", "bucket_id": "b1"},
+                        {"id": "r2", "bucket": "bkt-stale", "bucket_id": "b1"},
+                        {"id": "r3", "bucket": "bkt-stale", "bucket_id": "b2"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            ev_full_one = self.tmp / "v3_ev_full_one.json"
+            ev_full_one.write_text(
+                json.dumps([{"id": r, "bucket": "bkt-stale", "bucket_id": "b1"} for r in ("r1", "r2", "r3")]),
+                encoding="utf-8",
+            )
+            self.state.status["maintenance"] = "restore"
+            try:
+                for label, ev_f, extra in (
+                    ("names_only_no_pg", ev_names, []),
+                    ("names_only_with_pg", ev_names, ["--pg-env", str(pg_env), "--psql-bin", str(fail_psql)]),
+                    ("one_missing_no_pg", ev_one_missing, []),
+                    ("one_missing_with_pg", ev_one_missing, ["--pg-env", str(pg_env), "--psql-bin", str(fail_psql)]),
+                    ("two_owners", ev_two_owners, []),
+                ):
+                    self.state.buckets["bkt-stale"] = {"empty": True, "owner": "admin"}
+                    rc, rep = _run_cli("ops_restore.py", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep3), "--record-evidence", str(ev_f), *extra])
+                    self.assertEqual(rc, 2, f"{label}: {rep}")
+                    self.assertIn("bkt-stale", self.state.buckets, label)
+
+                # Follow-up replay omitting other_bucket array must fail closed.
+                f_omit = self.tmp / "v3_followup_omit.py"
+                f_omit.write_text("#!/usr/bin/env python3\nprint('{\"other_bucket_total\": 0}')\n", encoding="utf-8")
+                os.chmod(f_omit, 0o755)
+                self.state.buckets["bkt-stale"] = {"empty": True, "owner": "admin"}
+                rc_fo, rep_fo = _run_cli(
+                    "ops_restore.py",
+                    ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep3), "--record-evidence", str(ev_full_one), "--replay-after-cmd", str(f_omit)],
+                )
+                self.assertEqual(rc_fo, 1, rep_fo)
+                self.assertFalse(rep_fo["ok"], rep_fo)
+
+                # Full bucket_ids of one owner succeed (with and without pg-env).
+                for label, extra in (("full_one_no_pg", []), ("full_one_with_pg", ["--pg-env", str(pg_env), "--psql-bin", str(ok_psql)])):
+                    self.state.buckets["bkt-stale"] = {"empty": True, "owner": "admin"}
+                    rc_ok, rep_ok = _run_cli("ops_restore.py", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep3), "--record-evidence", str(ev_full_one), *extra])
+                    self.assertEqual(rc_ok, 0, f"{label}: {rep_ok}")
+                    self.assertNotIn("bkt-stale", self.state.buckets, label)
+            finally:
+                self.state.status["maintenance"] = "off"
+                self.state.buckets["bkt-stale"] = {"empty": True, "owner": "admin"}
+
+        with self.subTest("strict /_admin/status refuses omitted or null fields across all Group 1 commands"):
+            orig_status = dict(self.state.status)
+            repo = self.tmp / "v3_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("1", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            ver_f = self.tmp / "v3_vers.json"
+            ver_f.write_text(json.dumps([{"id": "v1", "annotations": {"workers/message": f"ci 1.1 {c1}"}}]), encoding="utf-8")
+            rep1 = self.tmp / "v3_rep1.json"
+            rep1.write_text(json.dumps({"other_bucket_total": 1, "other_bucket": ["r1"]}), encoding="utf-8")
+            ev1 = self.tmp / "v3_ev1.json"
+            ev1.write_text(json.dumps([{"id": "r1", "bucket": "bkt-stale", "bucket_id": "b1"}]), encoding="utf-8")
+            try:
+                self.state.status = {"maintenance": "off", "catalogue_rolled_back": False}
+                rc_mk, rep_mk = _run_cli("ops_access.py", ["mint-key", *base, "--bucket", "b1", "--perm", "ro", "--dry-run"])
+                self.assertEqual(rc_mk, 2, f"mint-key: {rep_mk}")
+                rc_gk, rep_gk = _run_cli("ops_access.py", ["grant-key", *base, "--key-id", "AKVLexisting", "--bucket", "b2", "--perm", "ro", "--dry-run"])
+                self.assertEqual(rc_gk, 2, f"grant-key: {rep_gk}")
+
+                self.state.status = {}
+                rc_rs, rep_rs = _run_cli("ops_restore.py", ["check-rollback-stamp", *base, "--dry-run"])
+                self.assertEqual(rc_rs, 2, f"check-rollback-stamp: {rep_rs}")
+
+                self.state.status = {"maintenance": "restore"}
+                rc_ob, rep_ob = _run_cli("ops_restore.py", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep1), "--record-evidence", str(ev1), "--dry-run"])
+                self.assertEqual(rc_ob, 2, f"resolve-other-bucket: {rep_ob}")
+
+                self.state.status = {"write_fence": None}
+                rc_rf, rep_rf = _run_cli("ops_deploy.py", ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base])
+                self.assertEqual(rc_rf, 2, f"rollback-floor: {rep_rf}")
+                self.assertNotIn("wrangler rollback", rep_rf["rollback"]["command"])
+
+                # assign-tenant post_check receiving catalogue_rolled_back=None, catalogue_id_mismatch=True.
+                seq = [
+                    {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": False, "catalogue_id_mismatch": False, "write_fence": None},
+                    {"maintenance": "off", "replay_unfinished": False, "catalogue_rolled_back": None, "catalogue_id_mismatch": True, "write_fence": None},
+                ]
+
+                class SeqH(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: object) -> None:
+                        pass
+
+                    def _send(self, code: int, body: dict) -> None:
+                        raw = json.dumps(body).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_GET(self) -> None:
+                        if self.path == "/_admin/status":
+                            self._send(200, seq.pop(0) if seq else {})
+                        elif self.path.startswith("/_admin/keys"):
+                            self._send(200, {"keys": [], "next": None})
+                        else:
+                            self._send(404, {})
+
+                    def do_POST(self) -> None:
+                        ln = int(self.headers.get("Content-Length") or 0)
+                        if ln:
+                            self.rfile.read(ln)
+                        self._send(200, {"ok": True, "tenant": "t_1111111111111111", "buckets": ["bkt-a"], "keys": []})
+
+                seq_srv = ThreadingHTTPServer(("127.0.0.1", 0), SeqH)
+                threading.Thread(target=seq_srv.serve_forever, daemon=True).start()
+                self.addCleanup(seq_srv.server_close)
+                self.addCleanup(seq_srv.shutdown)
+                rc_at, rep_at = _run_cli(
+                    "ops_access.py",
+                    ["assign-tenant", "--base-url", f"http://127.0.0.1:{seq_srv.server_port}", "--token-file", str(self.tok), "--tenant", "t_1111111111111111", "--previous-owner", "admin", "--bucket", "bkt-a"],
+                )
+                self.assertEqual(rc_at, 1, f"assign-tenant post_check: {rep_at}")
+                self.assertFalse(rep_at["ok"], rep_at)
+
+                # Healthy status controls.
+                self.state.status = dict(orig_status)
+                self.assertEqual(_run_cli("ops_access.py", ["mint-key", *base, "--bucket", "b1", "--perm", "ro", "--dry-run"])[0], 0)
+                self.assertEqual(_run_cli("ops_access.py", ["grant-key", *base, "--key-id", "AKVLexisting", "--bucket", "b2", "--perm", "ro", "--dry-run"])[0], 0)
+                self.assertEqual(_run_cli("ops_restore.py", ["check-rollback-stamp", *base, "--dry-run"])[0], 0)
+                self.state.status["maintenance"] = "restore"
+                self.assertEqual(_run_cli("ops_restore.py", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep1), "--record-evidence", str(ev1), "--dry-run"])[0], 0)
+                self.state.status["maintenance"] = "off"
+                rc_rf_ok, rep_rf_ok = _run_cli("ops_deploy.py", ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base])
+                self.assertEqual(rc_rf_ok, 0, rep_rf_ok)
+                self.assertIn("GC_MODE", rep_rf_ok["rollback"]["notes"])
+                self.assertIn("held", rep_rf_ok["rollback"]["notes"].lower())
+                p_rf_help = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_deploy.py"), "rollback-floor", "--help"], capture_output=True, text=True, check=False)
+                self.assertIn("GC_MODE", p_rf_help.stdout)
+            finally:
+                self.state.status = orig_status
+
+        with self.subTest("switch-check enforces all 11 BridgeConfig/env rules and valid controls"):
+            sec_f = self.tmp / "v3_sec.json"
+            sec_f.write_text("[]", encoding="utf-8")
+            bad_configs = [
+                ("MAINTENANCE=on", "MAINTENANCE", "on", {"MAINTENANCE": "off"}, {"MAINTENANCE": "on"}),
+                ("SAFETY_READ_ONLY=on_without_restore", "SAFETY_READ_ONLY", "on", {"MAINTENANCE": "off"}, {"MAINTENANCE": "off", "SAFETY_READ_ONLY": "on"}),
+                ("EVICTION=off", "EVICTION", "off", {"EVICTION": "on"}, {"EVICTION": "off"}),
+                ("DEFER_PART_STAMPS_with_GC_MODE=disposable", "DEFER_PART_STAMPS", "on", {"GC_MODE": "disposable"}, {"GC_MODE": "disposable", "DEFER_PART_STAMPS": "on"}),
+                ("DEFER_PART_STAMPS_with_INTENT_SWEEP=on", "DEFER_PART_STAMPS", "on", {"GC_MODE": "off", "INTENT_SWEEP": "on"}, {"GC_MODE": "off", "INTENT_SWEEP": "on", "DEFER_PART_STAMPS": "on"}),
+                ("GC_MODE=full_with_BUCKET_VERSIONING=on", "GC_MODE", "full", {"GC_MODE": "off", "BUCKET_VERSIONING": "on"}, {"GC_MODE": "full", "BUCKET_VERSIONING": "on"}),
+                ("GC_MODE=bogus", "GC_MODE", "bogus", {"GC_MODE": "off"}, {"GC_MODE": "bogus"}),
+                ("COLD_FILL=bogus", "COLD_FILL", "bogus", {}, {"COLD_FILL": "bogus"}),
+                ("DEV_TRUST_HTTP=1_in_prod", "DEV_TRUST_HTTP", "1", {"ENVIRONMENT": "prod"}, {"ENVIRONMENT": "prod", "DEV_TRUST_HTTP": "1"}),
+                ("MAX_OBJECT_EXTENTS=999999999", "MAX_OBJECT_EXTENTS", "999999999", {"RECORD_LAYOUT": "tenant"}, {"RECORD_LAYOUT": "tenant", "MAX_OBJECT_EXTENTS": "999999999"}),
+                ("REPLAY_READ_AHEAD=bogus", "REPLAY_READ_AHEAD", "bogus", {}, {"REPLAY_READ_AHEAD": "bogus"}),
+            ]
+            for label, var, val, sv_vars, dv_vars in bad_configs:
+                sv = self.tmp / f"v3_sv_{label}.json"
+                dv = self.tmp / f"v3_dv_{label}.json"
+                sv.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": sv_vars}), encoding="utf-8")
+                dv.write_text(json.dumps(dv_vars), encoding="utf-8")
+                rc, rep = _run_cli("ops_deploy.py", ["switch-check", "--switch-var", var, "--target-value", val, "--desired-vars-json", str(dv), "--serving-version-json", str(sv), "--secrets-json", str(sec_f), *common_ts])
+                self.assertEqual(rc, 2, f"{label}: {rep}")
+
+            # GC_MODE=full when REAL_DATA_READY=False.
+            sv_gc = self.tmp / "v3_sv_gc_rdr.json"
+            dv_gc = self.tmp / "v3_dv_gc_rdr.json"
+            sv_gc.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": {"GC_MODE": "off"}}), encoding="utf-8")
+            dv_gc.write_text(json.dumps({"GC_MODE": "full"}), encoding="utf-8")
+            buf = io.StringIO()
+            with (
+                mock.patch.object(ops_lib, "read_real_data_ready", return_value=False) if hasattr(ops_lib, "read_real_data_ready") else mock.patch.dict(os.environ, {}),
+                mock.patch.object(sys, "stdout", buf),
+            ):
+                rc_rdr = ops_deploy.main(["switch-check", "--switch-var", "GC_MODE", "--target-value", "full", "--desired-vars-json", str(dv_gc), "--serving-version-json", str(sv_gc), "--secrets-json", str(sec_f), *common_ts])
+            self.assertEqual(rc_rdr, 2, f"GC_MODE=full with REAL_DATA_READY=False: {buf.getvalue()}")
+
+            # Valid controls.
+            good_configs = [
+                ("SAFETY_READ_ONLY=on_with_restore", "SAFETY_READ_ONLY", "on", {"MAINTENANCE": "restore"}, {"MAINTENANCE": "restore", "SAFETY_READ_ONLY": "on"}),
+                ("GC_MODE=full_with_versioning_off", "GC_MODE", "full", {"GC_MODE": "off", "BUCKET_VERSIONING": "off"}, {"GC_MODE": "full", "BUCKET_VERSIONING": "off"}),
+                ("DEV_TRUST_HTTP=1_in_dev", "DEV_TRUST_HTTP", "1", {"ENVIRONMENT": "dev"}, {"ENVIRONMENT": "dev", "DEV_TRUST_HTTP": "1"}),
+                ("MAX_OBJECT_EXTENTS=786432_tenant", "MAX_OBJECT_EXTENTS", "786432", {"RECORD_LAYOUT": "tenant"}, {"RECORD_LAYOUT": "tenant", "MAX_OBJECT_EXTENTS": "786432"}),
+            ]
+            for label, var, val, sv_vars, dv_vars in good_configs:
+                sv = self.tmp / f"v3_sv_ok_{label}.json"
+                dv = self.tmp / f"v3_dv_ok_{label}.json"
+                sv.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": sv_vars}), encoding="utf-8")
+                dv.write_text(json.dumps(dv_vars), encoding="utf-8")
+                rc, rep = _run_cli("ops_deploy.py", ["switch-check", "--switch-var", var, "--target-value", val, "--desired-vars-json", str(dv), "--serving-version-json", str(sv), "--secrets-json", str(sec_f), *common_ts])
+                self.assertEqual(rc, 0, f"{label}: {rep}")
+
+        with self.subTest("diff-damaged-unpublished refuses unmatched acknowledged=true and verify-restore-post refuses empty lists"):
+            clean_rep = self.tmp / "v3_clean_rep.json"
+            clean_rep.write_text(
+                json.dumps(
+                    {
+                        "held_missing_total": 0,
+                        "damaged_total": 0,
+                        "other_bucket_total": 0,
+                        "unchecked_total": 0,
+                        "held_missing": [],
+                        "damaged": [],
+                        "other_bucket": [],
+                        "unreadable": [],
+                        "unpublishable": [],
+                        "twins": [],
+                        "damaged_unpublished": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_unseen = self.tmp / "v3_res_unseen.jsonl"
+            res_unseen.write_text(json.dumps({"id": "rec-unseen", "acknowledged": True, "resolution": "confirmed lost"}) + "\n", encoding="utf-8")
+            rc_ua, rep_ua = _run_cli("ops_restore.py", ["diff-damaged-unpublished", "--report", str(clean_rep), "--resolutions-file", str(res_unseen), "--replay-exit", "0"])
+            self.assertEqual(rc_ua, 2, rep_ua)
+            self.assertIn("acknowledged_loss=1", rep_ua.get("error") or "", rep_ua)
+
+            empty_list = self.tmp / "v3_empty.txt"
+            empty_list.write_text("\n", encoding="utf-8")
+            for label, extra in (
+                ("empty_revoked", ["--revoked-keys-file", str(empty_list)]),
+                ("empty_tenants", ["--pg-env", str(pg_env), "--psql-bin", str(ok_psql), "--tenants-file", str(empty_list), "--no-post-restore-disabled-tokens"]),
+                ("empty_disabled_tokens", ["--pg-env", str(pg_env), "--psql-bin", str(ok_psql), "--no-post-restore-tenants", "--disabled-tokens-file", str(empty_list)]),
+            ):
+                rc_el, rep_el = _run_cli("ops_restore.py", ["verify-restore-post", *base, *extra])
+                self.assertEqual(rc_el, 2, f"{label}: {rep_el}")
+                self.assertIn("empty", (rep_el.get("error") or "").lower(), label)
+
+        with self.subTest("ops_restore.py converts non-UTF-8 files to exit 2 JSON without traceback"):
+            bad_bin = self.tmp / "v3_bad.bin"
+            bad_bin.write_bytes(b"\xff\xfe\n")
+            os.chmod(bad_bin, 0o600)
+            clean_rep2 = self.tmp / "v3_clean_rep2.json"
+            clean_rep2.write_text(
+                json.dumps(
+                    {
+                        "held_missing_total": 0,
+                        "damaged_total": 0,
+                        "other_bucket_total": 0,
+                        "unchecked_total": 0,
+                        "held_missing": [],
+                        "damaged": [],
+                        "other_bucket": [],
+                        "unreadable": [],
+                        "unpublishable": [],
+                        "twins": [],
+                        "damaged_unpublished": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep2 = self.tmp / "v3_rep2.json"
+            rep2.write_text(json.dumps({"other_bucket_total": 2, "other_bucket": ["r1", "r2"]}), encoding="utf-8")
+            self.state.status["maintenance"] = "restore"
+            try:
+                for label, cli_args in (
+                    ("report", ["diff-damaged-unpublished", "--report", str(bad_bin), "--replay-exit", "0"]),
+                    ("resolutions", ["diff-damaged-unpublished", "--report", str(clean_rep2), "--resolutions-file", str(bad_bin), "--replay-exit", "0"]),
+                    ("record_evidence", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep2), "--record-evidence", str(bad_bin)]),
+                    ("revoked_keys", ["verify-restore-post", *base, "--revoked-keys-file", str(bad_bin)]),
+                ):
+                    proc = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_restore.py"), *cli_args], capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 2, f"{label}: rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}")
+                    self.assertEqual(proc.stderr, "", label)
+                    rep = json.loads(proc.stdout)
+                    self.assertFalse(rep["ok"], label)
+                    self.assertIn("UnicodeDecodeError", rep.get("error") or "", label)
+            finally:
+                self.state.status["maintenance"] = "off"
 
 
 if __name__ == "__main__":
