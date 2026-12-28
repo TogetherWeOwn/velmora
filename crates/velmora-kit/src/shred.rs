@@ -12,7 +12,7 @@ use velmora_bridge::{
     ports::Kek,
     recovery::{
         record_name, record_version, valid_set_id, ExtentRecord, GenerationHead,
-        GenerationManifest, Layout, RecordKind, Segment, Tombstone, MAX_SEGMENTS,
+        GenerationManifest, Layout, RecordKind, Segment, TombstoneRecord, MAX_SEGMENTS,
         SEGMENTED_VERSION,
     },
 };
@@ -204,10 +204,11 @@ pub fn plan(
         let plain =
             open_manifest(kek, name, &read(position)?).map_err(|_| Error::Authentication)?;
         if named.kind == RecordKind::Tombstone {
-            let tombstone: Tombstone = serde_json::from_slice(&plain).map_err(|_| Error::Record)?;
-            if tombstone.v != 1 || tombstone.id != named.id {
-                return Err(Error::Record);
-            }
+            let TombstoneRecord::Applies(tombstone) =
+                TombstoneRecord::parse(name, &plain).map_err(|_| Error::Record)?
+            else {
+                continue;
+            };
             if version.current
                 && tombstone.bucket_id == scope.bucket_id
                 && (0..=cutoff).contains(&tombstone.deleted_at)

@@ -100,6 +100,7 @@ from pg_catalog import Failure, diagnostic_main, pg_settings, require, safe_int
 FORMAT = "velmora-inventory-ledger/1"
 RECORDS_FORMAT = "velmora-recovery-listing/2"
 OFFSITE_FORMAT = "velmora-offsite-names/1"
+GENERATION_ID = re.compile(r"g_[0-9a-f]{29}\Z")
 # m/<id> (flat layout) or m/x/<tenant>/<id> (tenant layout); del/ for a
 # tombstone, seg/<set>/<index> for a segment, art/<extent> for a plan.
 RECORD_NAME = re.compile(r"(m/(?:x/([A-Za-z0-9_-]{1,64})/)?)"
@@ -192,13 +193,16 @@ FROM buckets b LEFT JOIN bucket_versioning v ON v.bucket_id = b.id;
 SELECT json_build_object('kind', 'key', 'id', json_build_array(access_key_id, principal), 'attrs', json_build_object(
     -- crypto.rs wrap_secret: 0x01, a 24-byte nonce, the secret, a 16-byte tag. A minted key's secret is
     -- 40 bytes (admin.rs mint_key); a scoped key's also holds its limits; any other is 1 to 1024 bytes.
-    'status', status, 'wrapped_secret', coalesce(substring(secret_wrapped FOR 1) = '\\x01' AND CASE
-        WHEN access_key_id LIKE 'ASVL%' THEN octet_length(secret_wrapped) BETWEEN 82 AND 1065
+    'status', status, 'wrapped_secret', coalesce(substring(wrap FOR 1) = '\\x01' AND CASE
+        WHEN access_key_id LIKE 'ASVL%' THEN octet_length(wrap) BETWEEN 82 AND 1065
         WHEN access_key_id LIKE 'AKVL%' OR access_key_id LIKE 'AIVL%' OR access_key_id LIKE 'APVL%'
-            THEN octet_length(secret_wrapped) = 81
-        ELSE octet_length(secret_wrapped) BETWEEN 42 AND 1065 END, false),
+            THEN octet_length(wrap) = 81
+        ELSE octet_length(wrap) BETWEEN 42 AND 1065 END, false),
     'kek_version', kek_version, 'at', created_at))
-FROM access_keys;
+-- crypto.rs bind_prefixes: a key with path limits holds 0x02, their JSON map and 0x00 before that wrap.
+FROM access_keys, LATERAL (SELECT CASE WHEN substring(secret_wrapped FOR 3) = '\\x027b22'
+    THEN substring(secret_wrapped FROM position('\\x00'::bytea IN secret_wrapped) + 1)
+    ELSE secret_wrapped END AS wrap) w;
 SELECT json_build_object('kind', 'grant', 'id', json_build_array(g.access_key_id, b.owner, b.name),
     'attrs', json_build_object('perm', g.perm, 'key_status', a.status))
 FROM grants g JOIN access_keys a ON a.access_key_id = g.access_key_id JOIN buckets b ON b.id = g.bucket_id;
@@ -428,6 +432,8 @@ EXTENT_RECORD = {"id": str, "seq": int, "plain_offset": int, "plain_size": int, 
                  "media_header": bytes, "key_mode": int, "wrapped_file_key": bytes, "plain_md5": bytes,
                  "plain_sha256": bytes, "cipher_sha256": bytes, "created_at": int}
 TOMBSTONE_RECORD = {"v": int, "id": str, "bucket_id": str, "key": str, "deleted_at": int}
+# recovery.rs HeldTombstone, version 2: its delete was refused, or is not settled. It deletes nothing.
+HELD_TOMBSTONE_RECORD = {**TOMBSTONE_RECORD, "generation": str, "void": bool}
 HEAD_RECORD = {"v": int, "bucket": dict, "generation": dict, "set": str, "segments": list}
 SEGMENT_ENTRY = {"seq": int, "count": int, "plain_offset": int, "plain_size": int, "sha256": bytes}
 SEGMENT_RECORD = {"v": int, "set": str, "index": int, "extents": list}
@@ -496,10 +502,14 @@ def parse_record(row):
     if plan:
         return "plan", name, parse_plan(record, tenant, plan)
     if tombstone:
-        t = fields(record, TOMBSTONE_RECORD, "tombstone")
-        require(t["v"] == 1, "unsupported tombstone version")
+        held = isinstance(record, dict) and record.get("v") == 2
+        t = fields(record, HELD_TOMBSTONE_RECORD if held else TOMBSTONE_RECORD, "tombstone")
+        require(held or t["v"] == 1, "unsupported tombstone version")
+        if held:
+            # recovery.rs TombstoneRecord::parse: GenerationId::parse runs even when void is true.
+            require(GENERATION_ID.fullmatch(t["generation"]), "held tombstone generation is invalid")
         return "tombstone", name_id, dict(tenant=tenant, id=t["id"], bucket_id=t["bucket_id"], key=t["key"],
-                                          at=t["deleted_at"])
+                                          at=t["deleted_at"], held=held)
     version = record.get("v") if isinstance(record, dict) else None
     if version == 2:
         head = fields(record, HEAD_RECORD, "record head")
@@ -792,6 +802,8 @@ def recovery(actual, records, revoked):
         if name_id != t["id"] or home and named_owner(t["tenant"]) not in (None, home[0]):
             found["recovery_wrong_version"].append(0)
             continue
+        if t["held"]:
+            continue
         if home is None:
             # A bucket made after the snapshot, or one the snapshot lost.
             found["tombstone_unconfirmed"].append(0)
@@ -1023,7 +1035,7 @@ def stored_under(places, records):
     stored = {((*places[r["bucket"]["id"]], r["ident"][2]), gid) for gid, r in records["generation"].items()
               if r["bucket"]["id"] in places}
     return stored | {((*places[t["bucket_id"]], t["key"]), t["id"]) for t in records["tombstone"].values()
-                     if t["bucket_id"] in places}
+                     if t["bucket_id"] in places and not t["held"]}
 
 
 def inventory(facts):
@@ -1182,7 +1194,7 @@ def compare(expected, actual, records, offsite=None):
     want_inv["records_with_wrapped_keys"] = want_inv["generation_records"]
     got_inv["records_with_wrapped_keys"] = [r["summary"]["size"] for r in generations if r["key_covered"]]
     want_inv["tombstone_records"] = [0 for a in ledger_versions if is_deletion(a)]
-    got_inv["tombstone_records"] = [0 for _ in records["tombstone"]]
+    got_inv["tombstone_records"] = [0 for t in records["tombstone"].values() if not t["held"]]
     want_inv["revocation_records"] = [0 for _ in expected["revocation"]]
     if "revocation" in records:
         got_inv["revocation_records"] = [0 for _ in records["revocation"]]

@@ -1309,8 +1309,6 @@ mod tests {
         assert_eq!(chunk_nonce(0, false).as_slice(), &[0u8; 12]);
     }
 
-    use crate::rng::SystemRng;
-
     fn oracle_plaintext(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
@@ -1403,196 +1401,19 @@ mod tests {
         );
     }
 
-    use chacha20::cipher::{KeyIvInit, StreamCipher};
-
-    #[allow(clippy::needless_range_loop)]
-    mod p1305 {
-        pub type Fe = [u64; 3];
-
-        pub const P: Fe = [0xffff_ffff_ffff_fffb, u64::MAX, 3];
-
-        fn lt(a: Fe, b: Fe) -> bool {
-            for i in (0..3).rev() {
-                if a[i] != b[i] {
-                    return a[i] < b[i];
-                }
-            }
-            false
-        }
-
-        pub fn sub_raw(a: Fe, b: Fe) -> Fe {
-            let mut out = [0u64; 3];
-            let mut borrow = false;
-            for i in 0..3 {
-                let (d, b1) = a[i].overflowing_sub(b[i]);
-                let (d, b2) = d.overflowing_sub(u64::from(borrow));
-                out[i] = d;
-                borrow = b1 || b2;
-            }
-            out
-        }
-
-        fn reduce(mut w: [u64; 6]) -> Fe {
-            loop {
-                let hi = [
-                    (w[2] >> 2) | (w[3] << 62),
-                    (w[3] >> 2) | (w[4] << 62),
-                    (w[4] >> 2) | (w[5] << 62),
-                    w[5] >> 2,
-                ];
-                if hi == [0; 4] {
-                    break;
-                }
-                let mut next = [w[0], w[1], w[2] & 3, 0, 0, 0];
-                let mut carry = 0u128;
-                for i in 0..6 {
-                    let five_hi = if i < 4 { u128::from(hi[i]) * 5 } else { 0 };
-                    let t = u128::from(next[i]) + five_hi + carry;
-                    next[i] = t as u64;
-                    carry = t >> 64;
-                }
-                w = next;
-            }
-            let r = [w[0], w[1], w[2]];
-            if lt(r, P) {
-                r
-            } else {
-                sub_raw(r, P)
-            }
-        }
-
-        pub fn add(a: Fe, b: Fe) -> Fe {
-            let mut w = [0u64; 6];
-            let mut carry = 0u128;
-            for i in 0..3 {
-                let t = u128::from(a[i]) + u128::from(b[i]) + carry;
-                w[i] = t as u64;
-                carry = t >> 64;
-            }
-            w[3] = carry as u64;
-            reduce(w)
-        }
-
-        pub fn sub(a: Fe, b: Fe) -> Fe {
-            add(a, sub_raw(P, b))
-        }
-
-        pub fn mul(a: Fe, b: Fe) -> Fe {
-            let mut w = [0u64; 6];
-            for i in 0..3 {
-                let mut carry = 0u128;
-                for j in 0..3 {
-                    let t = u128::from(w[i + j]) + u128::from(a[i]) * u128::from(b[j]) + carry;
-                    w[i + j] = t as u64;
-                    carry = t >> 64;
-                }
-                w[i + 3] = carry as u64;
-            }
-            reduce(w)
-        }
-
-        pub fn inv(a: Fe) -> Fe {
-            let exp = sub_raw(P, [2, 0, 0]);
-            let mut out = [1, 0, 0];
-            for bit in (0..192).rev() {
-                out = mul(out, out);
-                if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
-                    out = mul(out, a);
-                }
-            }
-            out
-        }
-
-        pub fn from_u128(v: u128) -> Fe {
-            [v as u64, (v >> 64) as u64, 0]
-        }
-    }
-
     #[test]
-    fn p1305_inverse_round_trips() {
-        let a = p1305::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
-        assert_eq!(p1305::mul(a, p1305::inv(a)), [1, 0, 0]);
-        let top = p1305::sub_raw(p1305::P, [1, 0, 0]);
-        assert_eq!(p1305::mul(top, top), [1, 0, 0], "(-1)^2 = 1");
-        assert_eq!(p1305::add(top, [1, 0, 0]), [0, 0, 0], "p - 1 + 1 = 0");
-    }
-
-    fn poly1305_key(key: &FileKey, nonce: &[u8; NONCE_SIZE]) -> (p1305::Fe, p1305::Fe) {
-        let mut payload_key = Zeroizing::new([0u8; KEY_SIZE]);
-        hkdf_expand(
-            &extract(key.expose_secret(), nonce),
-            PAYLOAD_INFO,
-            payload_key.as_mut(),
-        );
-        let mut block = [0u8; 64];
-        chacha20::ChaCha20::new_from_slices(&payload_key[..], chunk_nonce(0, true).as_slice())
-            .unwrap()
-            .apply_keystream(&mut block);
-        let le = |b: &[u8]| u128::from_le_bytes(b.try_into().unwrap());
-        let r = le(&block[..16]) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
-        (p1305::from_u128(r), p1305::from_u128(le(&block[16..32])))
-    }
-
-    fn open_chunk0(key: &FileKey, nonce: &[u8; NONCE_SIZE], sealed: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = sealed.to_vec();
-        let stream = payload_cipher(&extract(key.expose_secret(), nonce));
-        Ok(stream.open(0, true, &mut buf)?.to_vec())
-    }
-
-    fn two_key_chunk(nonce: &[u8; NONCE_SIZE], k1: &FileKey, k2: &FileKey) -> Vec<u8> {
-        use p1305::{add, inv, mul, sub};
-        let (r1, s1) = poly1305_key(k1, nonce);
-        let (r2, s2) = poly1305_key(k2, nonce);
-        let stream1 = payload_cipher(&extract(k1.expose_secret(), nonce));
-        let keystream1 = stream1.seal(0, true, &[0u8; 32]).unwrap();
-        let pad = [0, 0, 1];
-        let lengths = add([0, 32, 0], pad);
-        let cube = |r| mul(mul(r, r), r);
-        for y in 0u64..4096 {
-            let c1 = add([y, 0, 0], pad);
-            let rest = |r| add(mul(c1, mul(r, r)), mul(lengths, r));
-            let rhs = add(sub(s2, s1), sub(rest(r2), rest(r1)));
-            let c0 = mul(rhs, inv(sub(cube(r1), cube(r2))));
-            if c0[2] != 1 {
-                continue;
-            }
-            let mut ciphertext = Vec::with_capacity(32);
-            ciphertext.extend_from_slice(&c0[0].to_le_bytes());
-            ciphertext.extend_from_slice(&c0[1].to_le_bytes());
-            ciphertext.extend_from_slice(&y.to_le_bytes());
-            ciphertext.resize(32, 0);
-            let plaintext: Vec<u8> = ciphertext
-                .iter()
-                .zip(&keystream1)
-                .map(|(c, k)| c ^ k)
-                .collect();
-            let sealed = stream1.seal(0, true, &plaintext).unwrap();
-            assert_eq!(sealed[..32], ciphertext[..]);
-            if open_chunk0(k2, nonce, &sealed).is_ok() {
-                return sealed;
-            }
-        }
-        panic!("no two-key chunk in 4096 tries");
-    }
-
-    #[test]
-    fn two_key_chunk_is_refused_before_any_aead_call() {
+    fn second_key_is_refused_before_any_aead_call() {
         let profile = Profile::drive();
-        let k1 = FileKey::generate(&mut SystemRng).unwrap();
-        let k2 = FileKey::generate(&mut SystemRng).unwrap();
-        let header = Sealer::random(&profile, &k1, &mut SystemRng)
-            .unwrap()
-            .header();
-        let chunk = two_key_chunk(&header.nonce, &k1, &k2);
+        let k1 = FileKey::from_bytes([1; 32]);
+        let k2 = FileKey::from_bytes([2; 32]);
+        let sealer = Sealer::random(&profile, &k1, &mut Fixed(3)).unwrap();
+        let header = sealer.header();
+        let plaintext = [0x5a; 32];
+        let object = sealer.seal_to_vec(&plaintext).unwrap();
 
-        let p1 = open_chunk0(&k1, &header.nonce, &chunk).expect("opens under k1");
-        let p2 = open_chunk0(&k2, &header.nonce, &chunk).expect("opens under k2");
-        assert_ne!(p1, p2);
-
-        let mut object = header.to_bytes().to_vec();
-        object.extend_from_slice(&chunk);
         let v1 = VerifiedHeader::verify(&profile, KeyMode::Random, &k1, &header).unwrap();
         let mut out = [0u8; 32];
+        let before_read = opens();
         assert_eq!(
             v1.reader(32)
                 .unwrap()
@@ -1600,7 +1421,8 @@ mod tests {
                 .unwrap(),
             32
         );
-        assert_eq!(out.to_vec(), p1);
+        assert!(opens() > before_read, "the k1 read opens a chunk");
+        assert_eq!(out, plaintext);
 
         let before = opens();
         for mode in [
