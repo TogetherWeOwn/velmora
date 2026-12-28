@@ -5485,6 +5485,47 @@ async fn a_saved_place_in_the_tenant_layout_is_safe() {
     }
 }
 
+#[tokio::test]
+async fn only_a_valid_cursor_can_skip_the_first_plan() {
+    for (cursor, resume) in [
+        (r#"{"p":"a","k":"m/art/x_1"}"#, true),
+        (r#"{"p":"a","k":"m/art/x_1","d":"7","future":1}"#, true),
+        (r#"{"p":"a","k":"m/art/x_1","d":7}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","d":null}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","g":null}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","n":-1}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","t":"0"}"#, false),
+        (r#"{"p":{"a":null},"k":"m/art/x_1"}"#, false),
+        (r#"{"k":"m/art/x_1"}"#, false),
+        (r#"["a","m/art/x_1"]"#, false),
+    ] {
+        for stale in [false, true] {
+            let w = World::new();
+            if stale {
+                w.posted("x_1").await;
+            }
+            let old = w.e2.get("m/art/x_1");
+            assert_eq!(old.is_some(), stale);
+            let first = w.record("m/art/x_1", b"replacement").await;
+            let second = w.record("m/art/x_2", b"second").await;
+            let (outcome, report) = w
+                .copier()
+                .run_job_report(&w.jobs, UnixMs(NOW), cursor)
+                .await;
+            assert_eq!(
+                (outcome, report.error, report.walk_ended),
+                (JobOutcome::Ack, None, true)
+            );
+            assert_eq!(w.e2.get("m/art/x_2"), Some(second));
+            assert_eq!(
+                w.e2.get("m/art/x_1"),
+                if resume { old } else { Some(first) },
+                "{cursor}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn the_cursors_of_a_pass_keep_their_names() {
     let w = World::new();

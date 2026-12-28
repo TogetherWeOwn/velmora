@@ -43,9 +43,9 @@ The last line of `get` and `decrypt` holds what the run measured, under `run`. N
 
 | `run` field | Meaning |
 | --- | --- |
-| `covers_selection` | `true` only if this run restored every selected object and fetched every extent itself. Otherwise the other fields describe a part of the selection: do not scale them up to the whole. |
+| `covers_selection` | `true` only if this run wrote every selected object and fetched every extent itself. It is `false` if a selected object was already in the output directory, even an empty one that needs no article; the line of that object then has `already_restored: true`. When it is `false`, the other fields describe a part of the selection: do not scale them up to the whole. |
 | `elapsed_ms` | Time from opening the output directory to the last object, including checks and disk writes |
-| `attempts`, `retries` | Article requests, and how many of them repeated a request for an article that had just failed. |
+| `attempts`, `retries` | Tries to get an article, and how many of them repeated a try for an article that had just failed. A try counts even when no connection was made, so with a provider that is down this is more than the requests that any server saw. |
 | `article_bytes` | Bytes of the articles that matched their digest, including parity and articles of objects that failed later |
 | `reused_extents` | Extents of the restored objects that were already verified in the output directory. For a measurement of the whole restore, use a new output directory. |
 

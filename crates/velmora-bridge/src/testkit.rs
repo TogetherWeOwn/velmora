@@ -105,6 +105,14 @@ impl TestSql {
     }
 
     #[cfg(feature = "testkit-pg")]
+    pub fn postgres_mut(&mut self) -> Option<&mut TestPostgres> {
+        match self {
+            Self::Sqlite(_) => None,
+            Self::Postgres(pg) => Some(pg),
+        }
+    }
+
+    #[cfg(feature = "testkit-pg")]
     pub fn postgres_lock_key(&self) -> Option<i64> {
         self.postgres().map(TestPostgres::lock_key)
     }
@@ -374,6 +382,8 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_GC_TOMBSTONE_PROOF: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0017_gc_tombstone_proof.sql");
 const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
@@ -597,6 +607,7 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
+        self.apply(MIGRATION_GC_TOMBSTONE_PROOF)?;
         self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
         self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
@@ -734,17 +745,27 @@ pub struct StoredBlob {
 /// stores nothing (an existing blob under the key is left untouched).
 #[derive(Default)]
 pub struct MemBlobStore {
-    blobs: RefCell<BTreeMap<String, StoredBlob>>,
+    blobs: Rc<RefCell<BTreeMap<String, StoredBlob>>>,
     gets: Cell<u64>,
     got: RefCell<Vec<String>>,
     refuse_puts: Cell<bool>,
     read_time: RefCell<Option<(FixedClock, i64)>>,
-    unchecked: RefCell<std::collections::BTreeSet<String>>,
+    unchecked: Rc<RefCell<std::collections::BTreeSet<String>>>,
+    put_pace: RefCell<Option<(FixedClock, BTreeMap<String, i64>)>>,
 }
 
 impl MemBlobStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Another handle on the same blobs: one bucket that two Workers bind.
+    pub fn same_bucket(&self) -> Self {
+        MemBlobStore {
+            blobs: Rc::clone(&self.blobs),
+            unchecked: Rc::clone(&self.unchecked),
+            ..Self::default()
+        }
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -757,6 +778,12 @@ impl MemBlobStore {
 
     pub fn advance_reads_on(&self, clock: &FixedClock, ms: i64) {
         self.read_time.replace(Some((clock.clone(), ms)));
+    }
+
+    /// Refuses a second put of a name within a second on `clock`, as R2 may.
+    pub fn pace_puts_on(&self, clock: &FixedClock) {
+        let paced = (clock.clone(), BTreeMap::new());
+        self.put_pace.replace(Some(paced));
     }
 
     pub fn gets(&self) -> u64 {
@@ -777,6 +804,7 @@ impl MemBlobStore {
     }
 
     pub fn lose(&self, key: &str) -> bool {
+        self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().remove(key).is_some()
     }
 
@@ -844,6 +872,13 @@ impl BlobStore for MemBlobStore {
         }
         if self.refuse_puts.get() {
             return Err(BridgeError::Blob("mem: put refused".into()));
+        }
+        if let Some((clock, last)) = self.put_pace.borrow_mut().as_mut() {
+            let now = clock.now().0;
+            if last.get(key).is_some_and(|at| now - at < 1000) {
+                return Err(BridgeError::Blob("r2: put failed (10058)".into()));
+            }
+            last.insert(key.to_owned(), now);
         }
         self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().insert(
@@ -932,7 +967,9 @@ impl BlobStore for MemBlobStore {
     }
 
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
-        self.blobs.borrow_mut().remove(&refused.key());
+        let key = refused.key();
+        self.blobs.borrow_mut().remove(&key);
+        self.unchecked.borrow_mut().remove(&key);
         Ok(())
     }
 
