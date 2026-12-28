@@ -532,7 +532,7 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
         }
     }
 
-    let probes = cat.sql.probes.borrow();
+    let probes = cat.sql.probes.take();
     assert_eq!(
         probes.len(),
         2,
@@ -632,7 +632,6 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
         g1.shared_buffers
     );
     assert!(g1.exec_ms >= 0.0 && g7.exec_ms >= 0.0);
-    drop(probes);
 
     client
         .batch_execute(
@@ -662,8 +661,8 @@ async fn seven_ten_thousand_part_completes_succeed_with_linear_plans() {
         .unwrap();
     assert!(matches!(outcome, PublishOutcome::Applied));
 
-    let probes = cat.sql.probes.borrow();
-    let probe = probes[2]
+    let probes = cat.sql.probes.take();
+    let probe = probes[0]
         .as_ref()
         .unwrap_or_else(|e| panic!("complete_upload_parts probe failed: {e}"));
     assert_eq!(

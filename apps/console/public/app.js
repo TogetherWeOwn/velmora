@@ -384,7 +384,7 @@ function lifecycle(st) {
   if (!xs.length) return ["empty", "good"];
   if (xs.some((x) => x.stage === "dead")) return ["failed: a job is dead", "warn"];
   if (xs.every((x) => x.safety_state === "released" || x.safety_state === "deleted")) {
-    return ["stored (archived + cached)", "good"];
+    return xs.every((x) => x.cache === "present") ? ["stored (archived + cached)", "good"] : ["stored (archived)", "good"];
   }
   if (xs.some((x) => x.stage === "post")) return ["archiving", "warn"];
   if (xs.some((x) => x.stage === "verify")) return ["archived, verifying", "warn"];
