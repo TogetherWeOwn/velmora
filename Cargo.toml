@@ -12,6 +12,9 @@ opt-level = 3
 [profile.test.package.velmora-s3-proto]
 opt-level = 3
 
+[profile.test.package.velmora-test-nntp]
+opt-level = 3
+
 # Release build of the Worker. It carries a TLS stack for the proxied NNTP
 # route, and every MB of wasm costs about 10.5 ms on a request served by a
 # new isolate (CI reports the size against main and warns on growth; its

@@ -37,7 +37,7 @@ md5 = "0.8"
 md_5 = { package = "md-5", version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
 zeroize = "1"
-rusqlite = { version = "0.42", features = ["bundled", "preupdate_hook"], optional = true }
+rusqlite = { version = "0.42", features = ["backup", "bundled", "preupdate_hook"], optional = true }
 quick-xml = "=0.42.0"
 bytes = { version = "1", optional = true }
 tokio-postgres = { version = "=0.7.18", default-features = false, optional = true }
