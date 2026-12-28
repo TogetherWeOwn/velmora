@@ -1630,7 +1630,8 @@ def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
             "PGUSER": args.pg_user,
             "PGDATABASE": args.pg_database,
         }
-        actions = []
+        actions: list[ActionRecord] = []
+        ctx["_actions"] = actions
         overrides: list[tuple[str, str]] = []
         if args.psql_bin != "psql":
             overrides.append(("psql", ctx["resolved_psql"]))

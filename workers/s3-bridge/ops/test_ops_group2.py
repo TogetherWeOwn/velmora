@@ -2893,6 +2893,151 @@ class Group2OpsTest(unittest.TestCase):
                             break
         _ = pg
 
+    def test_coderabbit_6d825cdbe_six_threads(self) -> None:
+        verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
+
+        with self.subTest("Thread 1: verify_ops launch rolls back partial files when setup fails"):
+            rd1 = self.tmp / "cr6_partial_launch"
+            p_fail = subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import importlib.util, resource, sys; "
+                        "resource.setrlimit(resource.RLIMIT_FSIZE, (100, 100)); "
+                        f"s = importlib.util.spec_from_file_location('vo', {str(verify_script)!r}); "
+                        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                        f"sys.exit(m.main(['launch', '--run-dir', {str(rd1)!r}]))"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_fail.returncode, 0, p_fail.stdout + p_fail.stderr)
+            self.assertTrue(not rd1.exists() or not any(rd1.iterdir()), f"partial files left: {list(rd1.iterdir()) if rd1.exists() else []}")
+            p_ok = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(rd1)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            try:
+                p_cl = subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(rd1)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_cl.returncode, 0, p_cl.stdout + p_cl.stderr)
+            finally:
+                subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(rd1)], capture_output=True, check=False)
+
+        with self.subTest("Thread 2: local-ci-omitted preserves completed checks on later failure"):
+            codes = iter([0, 7])
+
+            def _fake_run(_cmd, **_kwargs):
+                return subprocess.CompletedProcess(_cmd, next(codes), stdout="", stderr="boom")
+
+            buf = io.StringIO()
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(buf):
+                rc = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1"])
+            self.assertEqual(rc, 1, buf.getvalue())
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(len(rep["actions"]), 1, rep)
+            self.assertEqual((rep["actions"][0]["action"], rep["actions"][0]["applied"], rep["actions"][0]["detail"]), ("test_pg_inventory", True, "passed"))
+
+        with self.subTest("Threads 3 & 4: prove-uses emits live_at undo target and scopes rebuilt>0 note"):
+            url_m, _calls_m = self._start_drill(lambda _n, _key: "mismatch")
+            rc_m, rep_m = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_m, ["x_1"], self._uses(1)))
+            self.assertEqual(rc_m, 1, rep_m)
+            data_m = rep_m["actions"][0]["data"]
+            self.assertEqual(data_m["uses"][0]["live_at"], 5)
+            undo_targets = data_m["undo_targets"]
+            self.assertEqual(len(undo_targets), 1, data_m)
+            self.assertEqual(undo_targets[0]["live_at"], 5)
+            self.assertIn('"live_at": 5', rep_m["rollback"]["command"])
+            self.assertIn("digest-matching answer with rebuilt>0", rep_m["rollback"]["notes"])
+            undo_file = self.tmp / "cr6_undo_targets.json"
+            undo_file.write_text(json.dumps(undo_targets), encoding="utf-8")
+            rc_u, rep_u = _run_cli(
+                "ops_scrub.py",
+                [
+                    "replan-batch",
+                    "--action",
+                    "undo",
+                    "--base-url",
+                    url_m,
+                    "--token-file",
+                    str(self.tok),
+                    "--pg-env",
+                    str(self.pg_env),
+                    "--psql-bin",
+                    str(self.tmp / "replan_psql.py"),
+                    "--targets-json",
+                    str(undo_file),
+                    "--dry-run",
+                ],
+            )
+            self.assertEqual(rc_u, 0, rep_u)
+
+        with self.subTest("Thread 5: prove-full stops after the first failed version"):
+            uses5 = [
+                {"extent": "x_1", "bucket": "b1", "key": "k1", "generation": "g_1", "size": 100, "seq": 0, "is_current": True, "first": 0, "last": 99, "plain_sha256": "a" * 64},
+                {"extent": "x_2", "bucket": "b1", "key": "k2", "generation": "g_2", "size": 100, "seq": 0, "is_current": True, "first": 0, "last": 99, "plain_sha256": "a" * 64},
+            ]
+            states5 = {
+                "x_1": {"extent": "x_1", "generation": "g_1", "stage": "release", "plan_rev": 2, "safety_state": "held", "scrub_result": "repairing", "cipher_sha256": "c" * 64},
+                "x_2": {"extent": "x_2", "generation": "g_2", "stage": "release", "plan_rev": 2, "safety_state": "held", "scrub_result": "repairing", "cipher_sha256": "c" * 64},
+            }
+            psql5 = self.tmp / "cr6_t5_psql.py"
+            psql5.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                f"uses = {uses5!r}\nstates = {states5!r}\nsql = sys.argv[-1]\n"
+                "if 'FROM generation_extents' in sql:\n"
+                "    print(json.dumps([u for u in uses if f\"'{u['extent']}'\" in sql]))\n"
+                "else:\n"
+                "    print(json.dumps([v for k, v in states.items() if f\"'{k}'\" in sql]))\n",
+                encoding="utf-8",
+            )
+            os.chmod(psql5, 0o755)
+            targets5 = self.tmp / "cr6_t5_targets.json"
+            targets5.write_text(
+                json.dumps([
+                    {"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64},
+                    {"extent": "x_2", "generation": "g_2", "plan_rev": 1, "cipher_sha256": "c" * 64},
+                ]),
+                encoding="utf-8",
+            )
+            held5 = self.tmp / "cr6_t5_ver.json"
+            held5.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+            drill_paths: list[str] = []
+
+            def _r5(path: str, _query: str, body: dict):
+                if path == "/_admin/replan":
+                    return 200, {"action": "inspect", "rows": [{"extent": e["extent"], "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 5} for e in body["extents"]]}
+                drill_paths.append(path)
+                if path.endswith("/k1"):
+                    return 500, {}
+                return 200, {"source": "nntp", "extents": 1, "generation": "g_2", "size": 100, "range": {"first": 0, "last": 99}, "rebuilt": 0, "plaintext_sha256": "a" * 64, "running": {"bytes": 100}, "match": True}
+
+            u5 = self._start_replan(_r5)
+            rc5, rep5 = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", "--base-url", u5, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(psql5), "--targets-json", str(targets5), "--serving-version-json", str(held5), "--retry-delay-s", "0"])
+            self.assertEqual(rc5, 1, rep5)
+            self.assertFalse(rep5["actions"][0]["data"]["all_proven"])
+            self.assertEqual(len(rep5["actions"][0]["data"]["versions"]), 1, rep5)
+            self.assertFalse(any("/k2" in p for p in drill_paths), drill_paths)
+
+        with self.subTest("Thread 6: check-client-config handles percent signs in AWS INI without traceback"):
+            cfg = self.tmp / "cr6_aws_pct.ini"
+            cfg.write_text(
+                "[default]\n"
+                "s3 =\n"
+                "  addressing_style = 50%\n"
+                "  multipart_threshold = 16MB\n"
+                "  multipart_chunksize = 16MB\n"
+                "  max_concurrent_requests = 16\n"
+                "  preferred_transfer_client = classic\n",
+                encoding="utf-8",
+            )
+            p_pct = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_storage.py"), "check-client-config", "--aws-config", str(cfg)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_pct.returncode, 0, p_pct.stdout + p_pct.stderr)
+            self.assertEqual(p_pct.stderr, "")
+            self.assertTrue(json.loads(p_pct.stdout)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

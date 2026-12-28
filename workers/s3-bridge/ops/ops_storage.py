@@ -639,13 +639,13 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
             )
         if args.aws_config:
             raw_cfg = read_text_file(args.aws_config, label="aws config")
-            cp = configparser.ConfigParser()
+            cp = configparser.ConfigParser(interpolation=None)
+            sec = args.aws_profile
             try:
                 cp.read_string(raw_cfg)
+                s3_block = cp.get(sec, "s3", fallback="") if cp.has_section(sec) else ""
             except configparser.Error as exc:
                 raise OpsRefusal(f"aws config invalid INI: {exc}") from exc
-            sec = args.aws_profile
-            s3_block = cp.get(sec, "s3", fallback="") if cp.has_section(sec) else ""
             s3_vals: dict[str, str] = {}
             for lineno, raw_line in enumerate(split_lf(s3_block), 1):
                 line = raw_line.strip()

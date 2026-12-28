@@ -299,41 +299,52 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+    was_empty = not run_dir.exists() or not any(run_dir.iterdir())
     run_dir.mkdir(parents=True, exist_ok=True)
     tok = run_dir / "admin.tok"
     pg_env = run_dir / "pg.env"
-    _write_0600(tok, "v" * 40)
-    _write_0600(pg_env, "PGHOST=127.0.0.1\nPGDATABASE=velmora_verify\n")
     fake_psql = run_dir / "fake_psql.py"
-    fake_psql.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys\n"
-        "sql = sys.argv[-1]\n"
-        "if 'FROM provider_permits' in sql:\n"
-        "    print('p1\\tdo-gate:permits:account.p1:0\\t2')\n"
-        "elif 'FROM pg_index' in sql:\n"
-        "    pass\n"
-        "elif 'FROM bucket_versioning' in sql or 'FROM articles' in sql:\n"
-        "    print('0')\n"
-        "elif 'FROM restore_state' in sql:\n"
-        "    print('complete\\t1600000000000')\n",
-        encoding="utf-8",
-    )
-    os.chmod(fake_psql, 0o755)
     marker_file = run_dir / RUN_MARKER_NAME
-    _atomic_write_json(marker_file, {"marker": RUN_MARKER_VALUE, "run_dir": str(run_dir)})
     state_file = run_dir / "state.json"
-    _atomic_write_json(
-        state_file,
-        {
-            "marker": RUN_MARKER_VALUE,
-            "run_dir": str(run_dir),
-            "token_file": str(tok),
-            "pg_env": str(pg_env),
-            "psql_bin": str(fake_psql),
-            "ready": False,
-        },
-    )
+    try:
+        _atomic_write_json(marker_file, {"marker": RUN_MARKER_VALUE, "run_dir": str(run_dir)})
+        _atomic_write_json(
+            state_file,
+            {
+                "marker": RUN_MARKER_VALUE,
+                "run_dir": str(run_dir),
+                "token_file": str(tok),
+                "pg_env": str(pg_env),
+                "psql_bin": str(fake_psql),
+                "ready": False,
+            },
+        )
+        _write_0600(tok, "v" * 40)
+        _write_0600(pg_env, "PGHOST=127.0.0.1\nPGDATABASE=velmora_verify\n")
+        fake_psql.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sql = sys.argv[-1]\n"
+            "if 'FROM provider_permits' in sql:\n"
+            "    print('p1\\tdo-gate:permits:account.p1:0\\t2')\n"
+            "elif 'FROM pg_index' in sql:\n"
+            "    pass\n"
+            "elif 'FROM bucket_versioning' in sql or 'FROM articles' in sql:\n"
+            "    print('0')\n"
+            "elif 'FROM restore_state' in sql:\n"
+            "    print('complete\\t1600000000000')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_psql, 0o755)
+    except BaseException:
+        if was_empty:
+            for path in (tok, pg_env, fake_psql, marker_file, state_file, run_dir / "env.sh"):
+                path.unlink(missing_ok=True)
+            try:
+                run_dir.rmdir()
+            except OSError:
+                pass
+        raise
     proc = subprocess.Popen(
         [sys.executable, "-I", str(Path(__file__).resolve()), "serve", "--run-dir", str(run_dir)],
         stdout=subprocess.DEVNULL,

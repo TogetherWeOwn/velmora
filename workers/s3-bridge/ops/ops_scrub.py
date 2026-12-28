@@ -692,12 +692,25 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
         return [CheckResult(f"{action}_ok", True, "completed")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        undo_targets = ctx.get("proof_verdict", {}).get("undo_targets") or []
+        if action == "prove-uses" and undo_targets:
+            command = (
+                f"Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming; write {json.dumps(undo_targets, sort_keys=True)} "
+                "to a single-row JSON file and run ops_scrub.py replan-batch --action undo --targets-json <undo-targets.json>"
+            )
+        else:
+            command = (
+                "Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming; for a confirmed 2nd-attempt mismatch on a new plan only, "
+                "write a single-row targets file including the captured live_at from part 1 and run "
+                "ops_scrub.py replan-batch --action undo --targets-json <undo-targets.json>"
+            )
         return RollbackPlan(
-            command=(
-                f"Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming; for a confirmed 2nd-attempt mismatch on a new plan only, "
-                f"run ops_scrub.py replan-batch --action undo --targets-json {args.targets_json or '<targets.json>'}"
+            command=command,
+            notes=(
+                "Never undo on a digest-matching answer with rebuilt>0, 503/exhausted attempts, overwritten generation, "
+                "healed row, or full-read mismatch. A confirmed 2nd-attempt mismatch on a new plan authorizes undo "
+                "regardless of rebuilt if no attempt matched under this live_at."
             ),
-            notes="Never undo on rebuilt>0, 503/exhausted attempts, overwritten generation, healed row, or full-read mismatch.",
         )
 
     code, report = run_procedure(
@@ -764,7 +777,14 @@ def _run_prove_uses(
     matched_any_under_live_at: dict[tuple[str, int], bool] = {}
     results: list[dict] = []
     all_proven = True
-    record: dict[str, object] = {"all_proven": False, "uses": results, "extents_checked": extent_ids, "transient_mismatches": []}
+    undo_targets: list[dict] = []
+    record: dict[str, object] = {
+        "all_proven": False,
+        "uses": results,
+        "extents_checked": extent_ids,
+        "transient_mismatches": [],
+        "undo_targets": undo_targets,
+    }
     action = ActionRecord("prove-uses 4-part drill", True, f"stopped before all {len(recorded_uses)} use(s) had a verdict", data=record)
     # Filled in as the work goes on, so the report has the finished uses however the command stops.
     ctx["_actions"] = [action]
@@ -783,6 +803,7 @@ def _run_prove_uses(
             "seq": use["seq"],
             "attempts": attempts,
             "mismatches": mismatches,
+            "live_at": None,
             "verdict": verdict,
             "undo_authorized": undo_authorized,
         }
@@ -794,6 +815,7 @@ def _run_prove_uses(
             insp_before = _replan_call(client, "inspect", [target])["rows"][0]
             case, expected_safety = _classify_settled(insp_before, target)
             live_at = insp_before.get("live_at")
+            entry["live_at"] = live_at
             if seen_live_at is not _UNSET and live_at != seen_live_at:
                 verdict = "activation_changed"
                 all_proven = False
@@ -899,6 +921,8 @@ def _run_prove_uses(
             all_proven = False
         entry["verdict"] = verdict
         entry["undo_authorized"] = undo_authorized
+        if undo_authorized:
+            undo_targets.append({**target, "live_at": live_at})
         if verdict == "proven" and mismatches > 0:
             entry["transient_mismatch"] = True
             entry["warning"] = "attempt mismatched before matching; report this case"
@@ -1039,6 +1063,8 @@ def _run_prove_full(
         all_proven = all_proven and ok_ver
         entry["proven"] = ok_ver
         entry["verdict"] = "proven" if ok_ver else verdict
+        if not all_proven:
+            break
     if all_proven:
         final_uses = psql.query_json_rows(_uses_sql([t["extent"] for t in targets]))
         if final_uses != recorded_uses:
