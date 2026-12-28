@@ -2955,7 +2955,7 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 1. Read the deployed settings. Choose among the versions they list, which take traffic already:
    - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
    - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy (of several, the one that also has the recorded age, or if none has it, the one with the longest age: under a shorter age more copies become `released`, and `undo` no longer works for those); the one with the longest age. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
-2. Give it all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
+2. First keep merges and new deploys away as 3 says, and let every "Deploy production" run that is running or waiting finish: one that has read a wrong value can still deploy it once the split has ended. Then read the deployed settings again and choose again by 1, because a run that passed its version check before the split began can deploy and end the split itself. When only one version is left, go on with 3. Otherwise give the chosen version all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
 
    ```sh
    npx wrangler rollback '<version id>' --env=""
