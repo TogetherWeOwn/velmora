@@ -372,7 +372,9 @@ jobs:
           node crates/velmora-cpu-bench/run.mjs "$wasm" --expect-simd off --check-only
           RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release -p velmora-cpu-bench --target wasm32-unknown-unknown
           node crates/velmora-cpu-bench/run.mjs "$wasm" --expect-simd on --mib 2 --reps 1
-      - run: cargo clippy --locked -p velmora-bridge -p velmora-s3-proto --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --locked -p velmora-bridge -p velmora-s3-proto -p velmora-cpu-bench --target wasm32-unknown-unknown -- -D warnings
+      # A workspace of its own, so no `--workspace` command reaches it.
+      - run: cargo clippy --locked --manifest-path workers/nntp-probe/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
   rust-tls-pq-wasm:
     name: rust test (wasm32 post-quantum TLS key exchange)
@@ -551,6 +553,9 @@ jobs:
         run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
       - if: matrix.shard == 1
         run: cargo clippy --locked -p velmora-s3-proto -p velmora-bridge --all-targets --features velmora-bridge/testkit -- -D warnings
+      # testkit-pg turns pg on, which leaves out the code for a build without it.
+      - if: matrix.shard == 1
+        run: cargo clippy --locked -p velmora-bridge --all-targets --features testkit-pg -- -D warnings
 
   bridge-postgres:
     name: bridge PostgreSQL tests (${{ matrix.shard }})

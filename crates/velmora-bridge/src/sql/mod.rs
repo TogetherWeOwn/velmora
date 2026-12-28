@@ -1280,6 +1280,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>> {
         replay::held_extents(self, after, limit).await
     }
+    async fn lost_parts(&self, limit: u32) -> Result<(u32, Vec<ExtentId>)> {
+        replay::lost_parts(self, limit).await
+    }
     async fn restore_begin(
         &self,
         since: UnixMs,
@@ -1950,7 +1953,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 442, "background inventory entry count");
+        assert_eq!(statements.len(), 443, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
