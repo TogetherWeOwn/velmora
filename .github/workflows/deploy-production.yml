@@ -123,7 +123,7 @@ jobs:
     environment:
       name: production
     permissions:
-      actions: read # Find the deploys that started.
+      actions: read # Find the deploys that may have changed production.
       checks: read # Read the Check result of the release commit.
       contents: read
       statuses: read # Find the live release.

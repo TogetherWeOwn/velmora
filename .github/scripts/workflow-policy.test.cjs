@@ -293,25 +293,53 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   const before = commit({ ...scripts, "workers/a.rs": "SELECT id FROM things\n", "workers/s3-bridge/migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
   const reads = commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
-  const stopped = commit({ "workers/a.rs": "SELECT id FROM things\n" });
+  // GitHub names the step that decides whether a deploy goes on, so its name has to be the one the script looks for.
+  const liveCheck = /^check="(.+)"$/m.exec(scripts[".github/scripts/live-release.sh"])?.[1] ?? "Check the migrations against the live release";
+  const named = `      - name: ${liveCheck}\n`;
+  assert.ok(block.includes(named), "the script looks for another step");
+  const stopped = commit({ "workers/a.rs": "SELECT id FROM things\n", ".github/workflows/deploy-production.yml": named });
   const drops = commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
   writeFileSync(
     join(repo, ".git/gh"),
-    '#!/usr/bin/env bash\ncase $2 in\n  */commits/*) sha=${2#*/commits/}; sha=${sha%%/*} ;;\n  */actions/workflows/deploy-production.yml/runs\\?head_sha=*) sha=${2#*head_sha=}; sha=${sha%%&*} ;;\n  *) exit 1 ;;\nesac\n[[ $sha != "$BROKEN" ]] || exit 1\nif [[ $2 == */commits/* ]]; then jq -c --arg sha "$sha" ".[\\$sha] // []" <<<"$STATUSES"; else jq -c --arg sha "$sha" "if . then {total_count: map(select(. == \\$sha)) | length} else {} end" <<<"$STARTED"; fi\n',
+    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
     { mode: 0o755 },
   );
-  const deploy = (states, broken = "", started = []) =>
-    spawnSync("bash", ["-e", "-c", script], {
+  // A started deploy is a commit, or a commit with what its migration check said in each attempt.
+  const answers = (states, started) => {
+    const all = {};
+    for (const [sha, list] of Object.entries(states)) {
+      all[`commits/${sha}/statuses`] = list.map((state) => ({ context: "deploy / production", state }));
+    }
+    for (const [id, run] of (started ?? []).entries()) {
+      const { sha = run, checks = ["success"], status = "completed", listed = checks, unlisted = {} } = run;
+      all[`actions/workflows/deploy-production.yml/runs?head_sha=${sha}`] = {
+        total_count: 1 + (unlisted.runs ?? 0),
+        workflow_runs: [{ id, status, run_attempt: checks.length }],
+      };
+      all[`actions/runs/${id}/jobs?filter=all`] = {
+        total_count: listed.length * 2 + (unlisted.jobs ?? 0),
+        jobs: listed.flatMap((conclusion, attempt) => [
+          { run_attempt: attempt + 1, conclusion: "failure", steps: [{ name: "Checkout", conclusion: "success" }, { name: liveCheck, conclusion }] },
+          { run_attempt: attempt + 1, conclusion: "skipped", steps: [] },
+        ]),
+      };
+    }
+    if (!started) {
+      for (const sha of git("rev-list", "HEAD").split("\n")) {
+        all[`actions/workflows/deploy-production.yml/runs?head_sha=${sha}`] = {};
+      }
+    }
+    return all;
+  };
+  const deploy = (states, broken = "", started = [], run = script) =>
+    spawnSync("bash", ["-e", "-c", run], {
       cwd: repo,
       encoding: "utf8",
       env: {
         PATH: `${join(repo, ".git")}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         BROKEN: broken,
-        STARTED: JSON.stringify(started),
-        STATUSES: JSON.stringify(
-          Object.fromEntries(Object.entries(states).map(([sha, list]) => [sha, list.map((state) => ({ context: "deploy / production", state }))])),
-        ),
+        ANSWERS: JSON.stringify(answers(states, started)),
       },
     });
   const batch = deploy({ [reads]: ["success"] });
@@ -332,6 +360,40 @@ test("a deploy checks its migrations against every release that can be live, not
   }
   assert.equal(deploy({ [stopped]: ["success"] }, "", [reads]).status, 0, "a deploy before the live release counts as live");
   assert.notEqual(deploy({ [before]: ["success"] }, "", null).status, 0, "a deploy goes on when the deploy runs are unreadable");
+
+  // The deploy that ships a revert of the drop.
+  git("rm", "-q", "workers/s3-bridge/migrations/0002_drop.sql");
+  commit({});
+  const undo = deploy;
+
+  // The live check stopped a deploy of the drop before it changed anything. That deploy must not stand in the way of the revert.
+  const live = { [reads]: ["success"] };
+  const after = (checks, more) => undo(live, "", [{ sha: drops, checks, ...more }]);
+  const names = (checks, more, sha = drops) => {
+    const run = deploy(live, "", [{ sha, checks, ...more }], "bash .github/scripts/live-release.sh");
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    return run.stdout.split("\n").includes(sha);
+  };
+  for (const checks of [["failure"], ["skipped"], ["cancelled"], ["failure", "failure"]]) {
+    const refused = after(checks);
+    assert.equal(refused.status, 0, `a deploy that was stopped (${checks}) blocks its revert: ${refused.stdout}${refused.stderr}`);
+    assert.equal(names(checks), false, `a deploy that was stopped (${checks}) counts as live`);
+  }
+  for (const [why, checks, more, sha] of [
+    ["passed the check", ["success"]],
+    ["passed it before a retry was stopped", ["success", "failure"]],
+    ["passed it in a retry", ["failure", "success"]],
+    ["lost its runner", [null]],
+    ["is still running", ["failure"], { status: "in_progress" }],
+    ["has an attempt that GitHub does not list", ["failure", "failure"], { listed: ["failure"] }],
+    ["has a job that GitHub does not list", ["failure"], { unlisted: { jobs: 1 } }],
+    ["has a run that GitHub does not list", ["failure"], { unlisted: { runs: 1 } }],
+    ["had no such check yet", ["failure"], {}, reads],
+  ]) {
+    if (sha) assert.equal(deploy({ [before]: ["success"] }, "", [{ sha, checks, ...more }], "bash .github/scripts/live-release.sh").stdout.split("\n").includes(sha), true, `a deploy that ${why} does not count as live`);
+    else assert.equal(names(checks, more), true, `a deploy that ${why} does not count as live`);
+  }
+  assert.notEqual(deploy(live, "/jobs", [{ sha: drops, checks: ["failure"] }]).status, 0, "a deploy goes on when the jobs of a run are unreadable");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
