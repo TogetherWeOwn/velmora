@@ -338,7 +338,7 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
   // run that deployed it, or by hand, when no run was going on.
-  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier } = {}) => {
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier, lost } = {}) => {
     const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
     const github = {};
     // Each attempt is when it started and when it ended.
@@ -348,7 +348,7 @@ test("a deploy checks its migrations against every release that can be live, not
       for (const [n, [run_started_at, updated_at]] of attempts.entries()) github[`actions/runs/${id}/attempts/${n + 1}`] = { status: "completed", run_started_at, updated_at };
       return { id, run_attempt: attempts.length, head_sha, status: "completed", conclusion, created_at: from, updated_at: to };
     };
-    const runs = live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    const runs = lost ? [] : live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
     if (stuck) runs.push({ id: 1, run_attempt: 1, head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
     // Later runs that fill the first page of GitHub's answer.
     if (busy) runs.push(...Array.from({ length: 100 }, () => ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z")));
@@ -363,14 +363,14 @@ test("a deploy checks its migrations against every release that can be live, not
     const secret = back && by === "secret";
     if (twin) {
       version("twin", 5, back, 1, "upload", false);
-      runs.push(ran(twin, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+      if (lost !== "twin") runs.push(ran(twin, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
     }
     if (other) {
       version("other", 6, other, 1, "upload", false);
       runs.push(ran(other, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
     }
     if (during) runs.push(ran(during, "2026-01-04T00:00:00Z", "2026-01-04T00:15:00Z"));
-    if (secret) version("source", 10, back, 2, "upload", !rerun);
+    if (secret) version("source", 10, back, 2, "upload", !rerun && lost !== "source");
     if (back && !secret) version("back", 20, back, 2, by, !hand && !rerun && !earlier);
     const day = (date) => [`${date}T00:00:00Z`, `${date}T00:15:00Z`];
     const again = (sha, ...days) => runs.push(ran(sha, day(days[0])[0], day(days.at(-1))[1], "failure", days.map(day)));
@@ -463,6 +463,17 @@ test("a deploy checks its migrations against every release that can be live, not
   const unknown = after({ back: stopped, hand: true });
   assert.notEqual(unknown.status, 0, "a version that no deploy uploaded counts as the newest release");
   assert.match(unknown.stderr, /No deploy uploaded the code/);
+  // Another upload of the same code can have a known deploy, but it can have come with another container.
+  for (const [why, hand] of Object.entries({
+    "the older upload": { back: stopped, by: "secret", twin: reads, lost: "twin" },
+    "the newer upload": { back: reads, by: "secret", twin: stopped, lost: "source" },
+    "the upload that serves": { back: reads, twin: stopped, hand: true },
+  })) {
+    const missing = deploy({ [stopped]: ["success"] }, "", [], script, "", hand);
+    assert.notEqual(missing.status, 0, `a deploy goes on when GitHub does not know the run of ${why}`);
+    assert.match(missing.stderr, /not every upload of it has a known deploy/, why);
+  }
+  assert.equal(deploy({ [stopped]: ["success"] }, "", [], script, "", { back: stopped, by: "secret", twin: stopped }).status, 0, "two uploads with known deploys stop a safe drop");
   // A changed secret makes a new version of older code, so the upload of that code tells which releases it can be.
   for (const [why, hand] of Object.entries({
     "after a hundred later runs": { back: reads, by: "secret", busy: true },

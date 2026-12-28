@@ -71,7 +71,8 @@ details() {
   cloudflare "$1/versions/$2" | jq -er '.result
     | "\(.number | numbers) \(.resources.script.etag | strings) \(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"] // "unknown")"'
 }
-# Prints the commit of each deploy that was going on at one of the given times. A run can start again for 30 days after it
+# Prints the commit of each deploy that was going on at one of the given times, or nothing when one of these times has no
+# deploy: what was uploaded then is unknown, whatever the others say. A run can start again for 30 days after it
 # was created, and does nothing between two attempts. GitHub lists at most 1000 runs for one question, so ask for a week
 # at a time.
 deployed_at() {
@@ -102,11 +103,12 @@ deployed_at() {
           then .run_started_at <= $made and (.status != "completed" or .updated_at >= $made) else error("unreadable attempt") end')
       fi
       if [[ $going == true ]]; then
-        echo "$sha"
+        echo "$made $sha"
         break
       fi
     done
-  done <<<"$found" | sort -u
+  done <<<"$found" | sort -u | jq -Rrs '[splits("\n") | select(. != "") | split(" ")]
+    | if (map(.[0]) | unique) == ($ARGS.positional | unique) then map(.[1]) | unique[] else empty end' --args "$@"
 }
 for name in "$@"; do
   worker=${name%%:*}
@@ -115,9 +117,8 @@ for name in "$@"; do
   for version in $versions; do
     serving=$(details "$worker" "$version")
     read -r number code made by <<<"$serving"
-    releases=
-    if [[ $by == upload || $by == version_upload ]]; then releases=$(deployed_at "$made"); fi
-    if [[ -z $releases ]]; then
+    uploads=("$made")
+    if [[ $by != upload && $by != version_upload ]]; then
       # A changed secret makes a new version of code that was uploaded before. The etag tells which code, but not which
       # container came with it, so each upload of that code counts. Cloudflare can serve only the last 100 versions.
       older=$(cloudflare "$worker/versions?per_page=100" | jq -r --argjson number "$number" '.result.items[]
@@ -128,10 +129,10 @@ for name in "$@"; do
         read -r _ same made _ <<<"$upload"
         if [[ $same == "$code" ]]; then uploads+=("$made"); fi
       done
-      releases=$(deployed_at "${uploads[@]}")
     fi
+    releases=$(deployed_at "${uploads[@]}")
     if [[ -z $releases ]]; then
-      echo "::error::No deploy uploaded the code that $worker serves. Roll it back to a version from a deploy, then start again." >&2
+      echo "::error::No deploy uploaded the code that $worker serves, or not every upload of it has a known deploy. Roll it back to a version from a deploy, then start again." >&2
       exit 1
     fi
     for sha in $releases; do

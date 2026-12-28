@@ -976,9 +976,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # Find the releases that can be live.
-      actions: read
-      statuses: read
+      actions: read # Find the deploys that may have changed production.
+      statuses: read # Find the live release.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
