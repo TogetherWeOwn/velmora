@@ -808,10 +808,11 @@ older Worker cannot enforce it on a direct replay call.
    `VELMORA_CHECK_ROUNDS=<n>` changes the 6. If a provider will be away
    for longer, a higher number saves the second download, because a new
    run of the script starts from the first extent and reads everything.
-   Each round reads all of the extents that are left. A replay that is
-   started later ends the check. An extent that is `released` in the
-   catalogue has the evidence of its verification there, and is not read
-   again.
+   Each round reads all of the extents that are left. What the first pass
+   found is printed to stderr before the first wait, so it is not lost if
+   the script is stopped then. A replay that is started later ends the
+   check. An extent that is `released` in the catalogue has the evidence
+   of its verification there, and is not read again.
 
    - If the copy is more than 30 days old, always replay twice.
      `held_missing_total` does not decide this: it can be 0 while parts

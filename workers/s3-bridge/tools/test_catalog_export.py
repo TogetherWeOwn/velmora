@@ -2029,6 +2029,16 @@ class CatalogueReplayScript(unittest.TestCase):
         self.assertEqual((found["whole"], found["unresolved"]), (30, []))
         self.assertNotIn("again", found)
 
+        # Before the first wait the names are out, for a script that is stopped in it.
+        known = dict(unchecked_total=2, lost=extents("b"), unresolved=extents("a"), again=only("a"))
+        result, _, _ = run(known, dict(unchecked_total=2, whole=1))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        before = result.stderr.split("asked for again")[0]
+        early = json.JSONDecoder().raw_decode(before, before.index("{"))[0]
+        self.assertEqual([f["key"] for f in early["lost_files"]], ["b"])
+        self.assertEqual([e["extent"] for e in early["unresolved"]], ["a"])
+        self.assertEqual(json.loads(result.stdout)["unresolved"], [])
+
         one = dict(unchecked_total=2, whole=1, unresolved=extents("a"), again=only("a"))
         still = dict(one, whole=0)
         for answers, code, said in (

@@ -34,6 +34,10 @@ trap 'rm -r -- "$WORK"' EXIT
 echo '{"whole":0,"lost":[],"unresolved":[],"totals":[],"cursor":null,"todo":[],"again":[]}' >"$WORK/total.json"
 TAKE='def take: if .todo == [] then .cursor = null
   else .cursor = {run_ms, only: .todo[:16]} | .todo |= .[16:] end;'
+report() {
+  jq '{whole, lost, unresolved, totals} | .lost_files = ([.lost[].files[]] | unique_by(.id))
+    | .lost_files_unlisted = ([.lost[] | .files_total - (.files | length)] | add // 0)' "$WORK/total.json"
+}
 body='{}'
 calls=0
 round=0
@@ -88,6 +92,8 @@ while :; do
   if [ "$(jq -r '.cursor == null' "$WORK/total.json")" = true ]; then
     again=$(jq -r '.again | length' "$WORK/total.json")
     if [ "$again" = 0 ] || [ "$round" -ge "$ROUNDS" ]; then break; fi
+    # Stopped while it waits, the script would lose what this pass has found.
+    [ "$round" != 0 ] || report >&2
     round=$((round + 1))
     echo "catalog-check: $again extents are asked for again in 35 s ($round of $ROUNDS)" >&2
     sleep 35
@@ -97,8 +103,7 @@ while :; do
   body=$(jq -c '{cursor}' "$WORK/total.json")
 done
 
-jq '{whole, lost, unresolved, totals} | .lost_files = ([.lost[].files[]] | unique_by(.id))
-  | .lost_files_unlisted = ([.lost[] | .files_total - (.files | length)] | add // 0)' "$WORK/total.json"
+report
 if [ "$(jq -r '(.whole + (.lost | length) + (.unresolved | length)) as $n
     | (.totals | length) > 0 and all(.totals[]; . == $n)' "$WORK/total.json")" != true ]; then
   echo "catalog-check: the number of unchecked extents does not match what was read; run it again" >&2
