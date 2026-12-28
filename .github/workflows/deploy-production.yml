@@ -123,6 +123,7 @@ jobs:
     environment:
       name: production
     permissions:
+      actions: read # Find the deploys that started.
       checks: read # Read the Check result of the release commit.
       contents: read
       statuses: read # Find the live release.
@@ -150,8 +151,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          live=$(bash .github/scripts/live-release.sh)
-          node .github/scripts/check-migration-safety.cjs "$live" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
+          releases=$(bash .github/scripts/live-release.sh)
+          for live in $releases; do
+            node .github/scripts/check-migration-safety.cjs "$live" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
+          done
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.deploy-build.outputs.release-id }}

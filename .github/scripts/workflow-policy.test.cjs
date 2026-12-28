@@ -260,9 +260,10 @@ test("each production job checks its commit before it reads a secret", () => {
   }
 });
 
-test("a deploy checks its migrations against the live release, not against the merge before", (t) => {
+test("a deploy checks its migrations against every release that can be live, not against the merge before", (t) => {
   const block = jobs(workflow("deploy-production.yml"))["deploy"];
   assert.match(block, /fetch-depth: 0/, "the live release is not in a shallow checkout");
+  assert.match(block, /^ {6}actions: read\b/m, "the deploy runs are unreadable");
   const all = steps(block);
   const check = all.findIndex((step) => step.includes("live-release.sh"));
   assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
@@ -290,15 +291,16 @@ test("a deploy checks its migrations against the live release, not against the m
   const scripts = Object.fromEntries(
     [".github/scripts/live-release.sh", ".github/scripts/check-migration-safety.cjs"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]),
   );
-  const reads = commit({ ...scripts, "workers/a.rs": "SELECT live_col FROM things\n", "workers/s3-bridge/migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
+  const before = commit({ ...scripts, "workers/a.rs": "SELECT id FROM things\n", "workers/s3-bridge/migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
+  const reads = commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
   const stopped = commit({ "workers/a.rs": "SELECT id FROM things\n" });
   const drops = commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
   writeFileSync(
     join(repo, ".git/gh"),
-    '#!/usr/bin/env bash\nsha=${2#*/commits/}; sha=${sha%%/*}\n[[ $sha != "$BROKEN" ]] || exit 1\njq -c --arg sha "$sha" ".[\\$sha] // []" <<<"$STATUSES"\n',
+    '#!/usr/bin/env bash\ncase $2 in\n  */commits/*) sha=${2#*/commits/}; sha=${sha%%/*} ;;\n  */actions/workflows/deploy-production.yml/runs\\?head_sha=*) sha=${2#*head_sha=}; sha=${sha%%&*} ;;\n  *) exit 1 ;;\nesac\n[[ $sha != "$BROKEN" ]] || exit 1\nif [[ $2 == */commits/* ]]; then jq -c --arg sha "$sha" ".[\\$sha] // []" <<<"$STATUSES"; else jq -c --arg sha "$sha" "if . then {total_count: map(select(. == \\$sha)) | length} else {} end" <<<"$STARTED"; fi\n',
     { mode: 0o755 },
   );
-  const deploy = (states, broken = "") =>
+  const deploy = (states, broken = "", started = []) =>
     spawnSync("bash", ["-e", "-c", script], {
       cwd: repo,
       encoding: "utf8",
@@ -306,6 +308,7 @@ test("a deploy checks its migrations against the live release, not against the m
         PATH: `${join(repo, ".git")}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         BROKEN: broken,
+        STARTED: JSON.stringify(started),
         STATUSES: JSON.stringify(
           Object.fromEntries(Object.entries(states).map(([sha, list]) => [sha, list.map((state) => ({ context: "deploy / production", state }))])),
         ),
@@ -321,6 +324,14 @@ test("a deploy checks its migrations against the live release, not against the m
   assert.equal(deploy({ [drops]: ["success"] }).status, 0, "the live release cannot be deployed again");
   assert.notEqual(deploy({}).status, 0, "a deploy goes on without a known live release");
   assert.notEqual(deploy({ [stopped]: ["success"] }, drops).status, 0, "a deploy goes on when GitHub does not answer");
+  assert.equal(deploy({ [before]: ["success"] }).status, 0, "a merge that was never deployed counts as live");
+  for (const states of [{}, { [reads]: ["failure"] }]) {
+    const lost = deploy({ ...states, [before]: ["success"] }, "", [reads]);
+    assert.notEqual(lost.status, 0, "a column goes while a deploy without a recorded success can still read it");
+    assert.match(lost.stdout + lost.stderr, /live_col/);
+  }
+  assert.equal(deploy({ [stopped]: ["success"] }, "", [reads]).status, 0, "a deploy before the live release counts as live");
+  assert.notEqual(deploy({ [before]: ["success"] }, "", null).status, 0, "a deploy goes on when the deploy runs are unreadable");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {

@@ -138,6 +138,6 @@ A pull request labeled `preview` deploys isolated `*.workers.dev` Workers
 migrations ship only as rollback-safe expand/contract changes: the `diff rules`
 job of CI fails a pull request that drops or renames a table or column the code still
 uses, or adds a NOT NULL column without a default. A deploy ships every merge since the
-live release, so `.github/scripts/live-release.sh` finds that release and the same check runs
-against it before anything migrates. When it stops the deploy, revert the migration that
+live release, so `.github/scripts/live-release.sh` finds that release and every later commit whose deploy started, and the same check runs
+against each before anything migrates. When it stops the deploy, revert the migration that
 drops or renames, deploy, and merge it again.
