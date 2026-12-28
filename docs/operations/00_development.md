@@ -57,7 +57,7 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
 
 ## What CI runs
 
-`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` on every push to `main`):
+`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` when a maintainer [starts it](../internals/01_architecture.md#deploy-path)):
 
 1. The `gitleaks` job scans the full history and maps changed paths to areas.
 2. Per area, it runs:
@@ -70,5 +70,5 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
    - The Worker build and size check.
    - The console and alerts Node tests.
 3. Both Worker end-to-end legs run on `main` and on manual dispatch.
-4. On pull requests, `diff rules` fails a migration that is not rollback-safe (expand/contract) and a new comment block longer than 4 lines.
+4. On pull requests, `diff rules` fails a PostgreSQL migration that is not rollback-safe (expand/contract) and a new comment block longer than 4 lines. For a D1 migration it only warns, and [the deploy](../internals/01_architecture.md#migrations) stops.
 5. `Check` passes only when every job reported the result its area calls for.
