@@ -5,8 +5,8 @@ server, for [#494](https://github.com/TogetherWeOwn/velmora/issues/494). No live
 service, member data or real key was used.
 
 Every file that finished posting came back with the right bytes, given the right
-keys. No interrupted download left a short file that looked complete. One gap
-remains open: #547. Two others, #546 and #548, were fixed afterwards.
+keys. No interrupted download left a short file that looked complete. The three
+gaps found, #546, #547 and #548, were fixed afterwards.
 
 ## Repeat it
 
@@ -14,12 +14,7 @@ remains open: #547. Two others, #546 and #548, were fixed afterwards.
 cargo test -p velmora-recover --features recovery-cli --test interruption_494
 ```
 
-20 tests pass and 1 is ignored. The ignored one asserts the right result for the
-open gap, and fails today:
-
-```sh
-cargo test -p velmora-recover --features recovery-cli --test interruption_494 -- --ignored
-```
+All 25 tests pass and none is ignored.
 
 The tests compare everything a client can see with a written expectation: the
 bytes, content type and metadata of each file, its listed versions, and what an
@@ -41,7 +36,7 @@ owner key, a read-only key and a revoked key may do in each bucket.
 | 3 | Files change before the restore is resumed from a newer kit | Versions are not mixed. See "Left behind" below. |
 | 4. Catalogue and keys apart | Records first, with the wrong encryption key | Nothing returns, and all 9 records are listed as unreadable. A replay with the right key returns the files. |
 | 4 | Encryption keys from before the last rotation | Files return as of the rotation, so an overwritten file is old and a deleted file is back. The replay counts 2 unreadable records. A replay with both keys corrects this. |
-| 4 | Recovery tool without the older key version | Nothing is written. **The error does not name the missing key (#547).** |
+| 4 | Recovery tool without the older key version | Nothing is written, and the error names the missing key. It did not until #547 was fixed. |
 | 4 | Older catalogue copy, then the records and the right key | Everything returns, including older versions and the empty bucket. |
 | 4 | The same, with maintenance ended before the replay | The revoked key stays refused. It could read again until #548 was fixed. |
 

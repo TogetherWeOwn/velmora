@@ -1829,7 +1829,7 @@ class CatalogueReplayScript(unittest.TestCase):
 
     @classmethod
     def answering(cls, answers, whole=None, bodies=None):
-        """Answers each call with the next report; `None` is a 500."""
+        """Answers each call with the next report; `None` is a 500, bytes are a 200 as they are."""
         whole = whole or cls.report
         left = iter(answers)
 
@@ -1842,7 +1842,10 @@ class CatalogueReplayScript(unittest.TestCase):
                 if bodies is not None:
                     bodies.append(json.loads(body))
                 fields = next(left)
-                data = json.dumps({} if fields is None else whole(**fields)).encode()
+                if isinstance(fields, bytes):
+                    data = fields
+                else:
+                    data = json.dumps({} if fields is None else whole(**fields)).encode()
                 self.send_response(500 if fields is None else 200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -1924,6 +1927,8 @@ class CatalogueReplayScript(unittest.TestCase):
             (dict(unchecked_total=0), {}, 0, ""),
             (dict(unchecked_total=3), {}, 4, "3 extents in service have no pinned copy"),
             (dict(unchecked_total=3, damaged_total=1), {}, 2, "finished with damage"),
+            (dict(unchecked_total=3), dict(held_missing_total=3), 2,
+             "3 extents in service have no pinned copy"),
             ({}, {}, 1, "does not say how many"),
             # Never taken from a call before the last one, and never summed.
             ({}, dict(unchecked_total=0), 1, "does not say how many"),
@@ -1934,6 +1939,17 @@ class CatalogueReplayScript(unittest.TestCase):
                 result, slept = self.run_replay(worker)
                 self.assertEqual((result.returncode, slept), (code, []), result.stderr)
                 self.assertIn(said, result.stderr)
+
+        # Earlier damage is still reported when the last answer omits the count.
+        worker = self.answering([
+            dict(unreadable=["r1"], held_missing_total=1, next=held),
+            {},
+        ])
+        result, slept = self.run_replay(worker)
+        self.assertEqual((result.returncode, slept), (1, []), result.stderr)
+        self.assertIn("does not say how many", result.stderr)
+        self.assertIn("older than the release", result.stderr)
+        self.assertIn("finished with damage", result.stderr)
 
         worker = self.answering([None, dict(unchecked_total=3)])
         self.assertEqual(self.run_replay(worker)[0].returncode, 3)
@@ -1957,7 +1973,11 @@ class CatalogueReplayScript(unittest.TestCase):
             ([dict(unchecked_total=2, lost=[extent("a")], unresolved=[extent("b")])], 2, "files are lost"),
             ([first, dict(unchecked_total=3)], 1, "does not match"),
             ([first, dict(unchecked_total=4, whole=1)], 1, "does not match"),
-            ([dict(whole=1)], 1, "does not match"),
+            ([dict(whole=1)], 1, "no whole answer"),
+            ([dict(first, unchecked_total=None), dict(unchecked_total=3, whole=1)], 1, "no whole answer"),
+            ([first, dict(whole=1)], 1, "no whole answer"),
+            ([first, dict(whole=1, next=more), dict(unchecked_total=3)], 0, "read back whole"),
+            ([first, b""], 1, "no whole answer"),
             ([dict(unchecked_total=0, lost=None)], 1, "no whole answer"),
             ([None] * 6, 1, "answered 500"),
         ):

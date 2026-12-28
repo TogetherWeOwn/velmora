@@ -8,7 +8,7 @@
 //! | Blob key | Record | Written |
 //! |---|---|---|
 //! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
-//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch |
+//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch; for a delete of one generation a [`HeldTombstone`] before it, and the tombstone after it |
 //! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST; a plan that replaces another, before its release |
 //! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
 //!
@@ -55,7 +55,10 @@
 //!
 //! - **Record before commit.** The catalogue publishes a generation
 //!   only against a [`Recorded`], and only [`write_generation`] makes
-//!   one, after the record is stored.
+//!   one, after the record is stored. A delete of one generation stores
+//!   a record that deletes nothing ([`hold_tombstone`]). It is made a
+//!   tombstone after the batch, unless a replay came first and made it
+//!   void ([`decide_tombstone`]): then no late request can.
 //! - **No delete removes a record.** [`BlobStore::delete`] refuses every
 //!   key under `m/`, in the store adapter itself. The one way to remove
 //!   a record is [`discard_generation`], and it takes an
@@ -69,16 +72,18 @@
 //!   delete acknowledged after it.
 
 use futures_util::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use velmora::rng::{FillRandom, SystemRng};
 
-use crate::crypto::{open_manifest, seal_manifest};
+use crate::crypto::{open_manifest, seal_manifest_from};
 use crate::plan::StoredPlan;
 use crate::ports::{BlobMeta, BlobStore, Catalog, Kek};
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, Bucket, BucketId, ExtentId, ExtentRow,
-    ExtentState, GenerationId, GenerationRow, GenerationState, Result, SafetyState, UnixMs,
+    ExtentState, GenerationDelete, GenerationId, GenerationRow, GenerationState, Result,
+    SafetyState, UnixMs,
 };
 
 pub const RECORD_PREFIX: &str = "m/";
@@ -104,6 +109,9 @@ const SEGMENT_NAME: &str = "seg/";
 
 const RECORD_VERSION: u32 = 1;
 pub const SEGMENTED_VERSION: u32 = 2;
+/// A Worker that does not know it reports the record as unreadable and
+/// applies nothing.
+const HELD_VERSION: u32 = 2;
 /// Most segments one head names: a head with more is malformed, and a
 /// writer never makes one. Every reader has to get through all the
 /// segments of a head in one go (the recovery copy before it sends the
@@ -116,6 +124,10 @@ pub const SEGMENTED_VERSION: u32 = 2;
 /// segment (the writer does).
 pub const MAX_SEGMENTS: usize = 192;
 pub(crate) const SEGMENT_EXTENTS: usize = 4_096;
+/// Room for the JSON of one [`ExtentRecord`] and its comma, and for the
+/// rest of a generation record without the text a client chose.
+const EXTENT_JSON_BYTES: usize = 576;
+const HEAD_JSON_BYTES: usize = 1024;
 
 const ERR_RECORD: BridgeError = BridgeError::Invalid("recovery record is malformed");
 const ERR_VERSION: BridgeError = BridgeError::Invalid("recovery record version is unknown");
@@ -598,6 +610,27 @@ pub struct Tombstone {
     pub deleted_at: i64,
 }
 
+/// What is under the name of a tombstone while its delete is not decided:
+/// the delete of one generation stores it before its batch. It deletes
+/// nothing. One compare-and-swap ends it, as a [`Tombstone`] or `void`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTombstone {
+    pub v: u32,
+    pub id: String,
+    pub bucket_id: String,
+    pub key: String,
+    pub deleted_at: i64,
+    pub generation: String,
+    pub void: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TombstoneRecord {
+    Applies(Tombstone),
+    Held(HeldTombstone),
+    Void,
+}
+
 /// `m/rk/<access_key_id>`: the key was revoked. A catalogue export made
 /// before that still holds its row; a restore deletes every key named
 /// by such a record before it replays anything.
@@ -689,6 +722,60 @@ impl GenerationManifest {
     }
 }
 
+/// The JSON of a [`GenerationManifest`], written straight from the rows:
+/// one [`ExtentRecord`] is made at a time, so a record of 10,000 extents
+/// is not held a second time next to them.
+#[derive(Serialize)]
+struct GenerationDocument<'a> {
+    v: u32,
+    bucket: BucketRecord,
+    generation: GenerationRecord,
+    #[serde(serialize_with = "extent_records")]
+    extents: &'a [ExtentRow],
+}
+
+fn extent_records<S: Serializer>(
+    rows: &&[ExtentRow],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(rows.len()))?;
+    for row in *rows {
+        let record = ExtentRecord::from_row(row).map_err(serde::ser::Error::custom)?;
+        seq.serialize_element(&record)?;
+    }
+    seq.end()
+}
+
+impl<'a> GenerationDocument<'a> {
+    /// Refuses what [`GenerationManifest::new`] refuses.
+    fn new(bucket: &Bucket, generation: &GenerationRow, extents: &'a [ExtentRow]) -> Result<Self> {
+        if generation.bucket_id != bucket.id
+            || usize::try_from(generation.extent_count).ok() != Some(extents.len())
+            || !extents.iter().all(ExtentRecord::has_row)
+        {
+            return Err(ERR_RECORD);
+        }
+        Ok(Self {
+            v: RECORD_VERSION,
+            bucket: BucketRecord::from_row(bucket),
+            generation: GenerationRecord::from_row(generation),
+            extents,
+        })
+    }
+
+    /// The length of the JSON, or a little more. Text of a client is
+    /// counted twice, for the escapes.
+    fn room(&self) -> usize {
+        let g = &self.generation;
+        let text = [&g.key, &g.etag, &g.content_json, &g.user_meta_json]
+            .into_iter()
+            .chain(&g.checksum_json)
+            .map(String::len)
+            .sum::<usize>();
+        HEAD_JSON_BYTES + 2 * text + self.extents.len() * EXTENT_JSON_BYTES
+    }
+}
+
 impl BucketRecord {
     fn from_row(bucket: &Bucket) -> Self {
         Self {
@@ -763,6 +850,11 @@ impl ExtentRecord {
             cipher_sha256: e.cipher_sha256.to_vec(),
             created_at: e.created_at.0,
         })
+    }
+
+    /// Whether [`ExtentRecord::from_row`] can make a record of `e`.
+    fn has_row(e: &ExtentRow) -> bool {
+        e.seq.is_some() && e.plain_offset.is_some() && e.wrapped_file_key.is_some()
     }
 
     fn has_digests(&self) -> bool {
@@ -975,8 +1067,30 @@ pub(crate) async fn write<B: BlobStore, K: Kek, R: Serialize>(
     subject: &str,
     record: &R,
 ) -> Result<()> {
-    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
-    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
+    let sealed = seal_record(kek, name, record, 0)?;
+    put_sealed(safety, name, bucket, subject, sealed).await
+}
+
+/// `record` as it is stored at `name`: its JSON, sealed in the one buffer
+/// it was written to. `room` is the length of the JSON to expect.
+fn seal_record<K: Kek, R: Serialize>(
+    kek: &K,
+    name: &str,
+    record: &R,
+    room: usize,
+) -> Result<Vec<u8>> {
+    seal_manifest_from(kek, name, room, &mut SystemRng, |out| {
+        serde_json::to_writer(out, record).map_err(|_| ERR_RECORD)
+    })
+}
+
+async fn put_sealed<B: BlobStore>(
+    safety: &B,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    sealed: Vec<u8>,
+) -> Result<()> {
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
@@ -1010,9 +1124,7 @@ async fn store_record<B: BlobStore, K: Kek, R: Serialize>(
     record: &R,
     seen: Option<&str>,
 ) -> Result<Option<[u8; 32]>> {
-    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
-    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
-    drop(plain);
+    let sealed = seal_record(kek, name, record, 0)?;
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
@@ -1082,22 +1194,16 @@ pub async fn write_generation_laps<C: Catalog, B: BlobStore, K: Kek>(
     extents: &[ExtentRow],
     lap: &mut dyn FnMut(&'static str),
 ) -> Result<Recorded> {
-    let record = GenerationManifest::new(bucket, generation, extents)?;
+    let record = GenerationDocument::new(bucket, generation, extents)?;
     catalog
         .raise_floor(&bucket.id, &generation.key, &generation.id, true)
         .await?;
     lap("floor");
     let quota_fence = catalog.capture_quota_replay_fence().await?;
     let name = layout.generation_key(&generation.id);
-    write(
-        safety,
-        kek,
-        &name,
-        &bucket.id,
-        generation.id.as_str(),
-        &record,
-    )
-    .await?;
+    let sealed = seal_record(kek, &name, &record, record.room())?;
+    drop(record);
+    put_sealed(safety, &name, &bucket.id, generation.id.as_str(), sealed).await?;
     lap("record");
     Ok(Recorded {
         generation: generation.id.clone(),
@@ -1285,6 +1391,78 @@ pub async fn write_tombstone<C: Catalog, B: BlobStore, K: Kek>(
     )
     .await?;
     catalog.settle_floor(bucket, key, id).await
+}
+
+/// Stores `held` under the name of its tombstone. Its catalogue batch
+/// runs only after this returned `Ok`.
+pub async fn hold_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    layout: &Layout,
+    delete: &GenerationDelete,
+    id: &GenerationId,
+    now: UnixMs,
+) -> Result<()> {
+    let name = layout.tombstone_key(id);
+    let record = HeldTombstone {
+        v: HELD_VERSION,
+        id: id.as_str().to_owned(),
+        bucket_id: delete.bucket.as_str().to_owned(),
+        key: delete.key.clone(),
+        deleted_at: now.0,
+        generation: delete.generation.as_str().to_owned(),
+        void: false,
+    };
+    let bucket = &delete.bucket;
+    match store_record(safety, kek, &name, bucket, id.as_str(), &record, None).await? {
+        Some(_) => Ok(()),
+        None => Err(ERR_RECORD),
+    }
+}
+
+/// Ends a held tombstone: as one that `applies`, or void. Of all who try,
+/// the store lets one through and the others get its answer, so a late
+/// request cannot revive what a replay made void. `false`: it is void, or
+/// there is none. After an error it is not known: ask again.
+pub async fn decide_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    id: &GenerationId,
+    applies: bool,
+) -> Result<bool> {
+    for layout in Layout::all() {
+        let name = layout.tombstone_key(id);
+        let Some(seen) = safety.tag(&name).await? else {
+            continue;
+        };
+        let held = match read_tombstone_record(safety, kek, &name).await? {
+            Some(TombstoneRecord::Held(held)) => held,
+            Some(TombstoneRecord::Applies(_)) => return Ok(true),
+            Some(TombstoneRecord::Void) | None => return Ok(false),
+        };
+        let bucket = &BucketId::new(held.bucket_id.clone());
+        let (id, seen) = (id.as_str(), Some(seen.as_str()));
+        let stored = if applies {
+            let record = Tombstone {
+                v: RECORD_VERSION,
+                id: held.id,
+                bucket_id: held.bucket_id,
+                key: held.key,
+                deleted_at: held.deleted_at,
+            };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        } else {
+            let record = HeldTombstone { void: true, ..held };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        };
+        if stored.is_some() {
+            return Ok(applies);
+        }
+        // Somebody else ended it, and that is for good.
+        let ended = read_tombstone_record(safety, kek, &name).await?;
+        return Ok(matches!(ended, Some(TombstoneRecord::Applies(_))));
+    }
+    Ok(false)
 }
 
 pub struct NewTombstone<'a> {
@@ -1519,6 +1697,47 @@ pub async fn read_tombstone<B: BlobStore, K: Kek>(
     }
 }
 
+impl TombstoneRecord {
+    pub fn parse(name: &str, plain: &[u8]) -> Result<TombstoneRecord> {
+        let record = match record_version(plain) {
+            Some(RECORD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Applies),
+            Some(HELD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Held),
+            Some(_) => return Err(ERR_VERSION),
+            None => return Err(ERR_RECORD),
+        };
+        let record = record.map_err(|_| ERR_RECORD)?;
+        let id = match &record {
+            TombstoneRecord::Applies(t) => &t.id,
+            TombstoneRecord::Held(t) => {
+                if GenerationId::parse(&t.generation).is_none() {
+                    return Err(ERR_RECORD);
+                }
+                &t.id
+            }
+            TombstoneRecord::Void => return Err(ERR_RECORD),
+        };
+        if !names(name, RecordKind::Tombstone, id) {
+            return Err(ERR_RECORD);
+        }
+        Ok(match record {
+            TombstoneRecord::Held(t) if t.void => TombstoneRecord::Void,
+            other => other,
+        })
+    }
+}
+
+pub async fn read_tombstone_record<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+) -> Result<Option<TombstoneRecord>> {
+    let Some(sealed) = safety.get(name, None).await? else {
+        return Ok(None);
+    };
+    let plain = open_manifest(kek, name, &sealed)?;
+    TombstoneRecord::parse(name, &plain).map(Some)
+}
+
 #[derive(Debug, Default)]
 pub struct PlanRead {
     pub record: Option<ArticleManifest>,
@@ -1551,4 +1770,113 @@ pub async fn read_article_plan<B: BlobStore, K: Kek>(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::sql::SqlCatalog;
+    use crate::testkit::{MemBlobStore, TestKek, TestSql};
+
+    const CREATED: UnixMs = UnixMs(1_700_000_000_000);
+
+    fn extent(seq: u32) -> ExtentRow {
+        ExtentRow {
+            id: ExtentId::new(format!("x_0000018bcfe56800{seq:016x}")),
+            bucket_id: BucketId::new("b_0123456789abcdef"),
+            generation_id: None,
+            state: ExtentState::Staged,
+            seq: Some(seq),
+            plain_offset: Some(u64::from(seq) * 16_777_216),
+            plain_size: 16_777_216,
+            cipher_size: 16_781_312,
+            media_header: vec![seq as u8; 56],
+            key_mode: 1,
+            wrapped_file_key: Some(vec![seq as u8; 73]),
+            plain_md5: [seq as u8; 16],
+            plain_sha256: [seq as u8; 32],
+            cipher_sha256: [seq as u8; 32],
+            safety_state: SafetyState::Held,
+            article_count: None,
+            plan_rev: 0,
+            last_verified_at: None,
+            release_evidence: None,
+            released_at: None,
+            created_at: CREATED,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_record_is_written_from_its_rows_in_one_buffer() {
+        let mut extents: Vec<ExtentRow> = (0..10_000).map(extent).collect();
+        let bucket = Bucket {
+            id: BucketId::new("b_0123456789abcdef"),
+            name: "vault".into(),
+            owner: "o_1".into(),
+            bdk_wrapped: vec![0x42; 73],
+            kek_version: 1,
+            disposable: false,
+            created_at: CREATED,
+        };
+        let generation = GenerationRow {
+            id: GenerationId::new("g_0000018bcfe5680000000000000000ff"),
+            bucket_id: bucket.id.clone(),
+            key: "dir/a \"large\" file.bin".into(),
+            state: GenerationState::Live,
+            size: 10_000 * 16_777_216,
+            etag: "\"0123456789abcdef0123456789abcdef-10000\"".into(),
+            checksum_json: Some("{\"algorithm\":\"SHA256\"}".into()),
+            content_json: "{\"type\":\"application/octet-stream\"}".into(),
+            user_meta_json: format!("{{\"note\":\"{}\"}}", "\\n".repeat(1_000)),
+            extent_count: 10_000,
+            created_at: CREATED,
+            retired_at: None,
+        };
+        let catalog = SqlCatalog::new(TestSql::with_schema().unwrap());
+        catalog.create_bucket(&bucket).await.unwrap();
+        let (safety, kek, layout) = (MemBlobStore::new(), TestKek::new(), Layout::flat());
+
+        let before = heap::mark();
+        write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await
+        .unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        let name = layout.generation_key(&generation.id);
+        let sealed = safety.stored(&name).unwrap().bytes;
+        let manifest = GenerationManifest::new(&bucket, &generation, &extents).unwrap();
+        assert!(
+            *open_manifest(&kek, &name, &sealed).unwrap() == serde_json::to_vec(&manifest).unwrap(),
+            "the record is not the JSON of its manifest"
+        );
+        assert!(
+            grew < sealed.len() * 5 / 4,
+            "a record of {} bytes took {grew} bytes of heap",
+            sealed.len()
+        );
+
+        safety.lose(&name);
+        extents[9_999].wrapped_file_key = None;
+        let refused = write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(safety.keys().is_empty());
+    }
 }

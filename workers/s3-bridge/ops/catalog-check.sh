@@ -62,9 +62,13 @@ while :; do
     esac
     exit 1
   fi
-  if ! jq -c --slurpfile t "$WORK/total.json" "$TAKE"'
-    . as $s
+  # The first and the last answer must have the total. Slurped, so that an
+  # empty answer is refused too.
+  if ! jq -c -s --slurpfile t "$WORK/total.json" --argjson c "$calls" "$TAKE"'
+    (if length == 1 then .[0] else error("not one answer") end) as $s
+    | $s
     | if ([.whole, .lost, .unresolved] | map(type)) == ["number", "array", "array"] and has("next")
+        and ((.unchecked_total | type) == "number" or ($c > 1 and .next != null))
       then $t[0] else error("not an answer of the check") end
     | .whole += $s.whole
     | .lost += $s.lost

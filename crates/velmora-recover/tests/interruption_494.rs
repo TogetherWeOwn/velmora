@@ -843,6 +843,35 @@ async fn a_replay_never_ends_clean_with_an_extent_unchecked() {
     assert_eq!(w.replay(0).await, unchecked(0));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_counts_missing_held_copies_of_live_extents_as_unchecked() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.posts_left(2);
+    w.post().await;
+    let point = w.rig.bridge.clock.now().0 + 1_000;
+    w.lose_protected_copies();
+    w.bridge().cfg.maintenance = Maintenance::Restore;
+
+    let mut req = json!({ "since_ms": point, "margin_ms": 0 });
+    let mut held_missing = 0u64;
+    let unchecked = loop {
+        let resp = w.admin(Method::Post, "/restore", req).await;
+        let step: Value = serde_json::from_slice(&resp.expect(200).body).unwrap();
+        held_missing += step["held_missing_total"].as_u64().unwrap();
+        if step["next"].is_null() {
+            break step["unchecked_total"].as_u64();
+        }
+        req = json!({ "cursor": step["next"] });
+    };
+    assert_eq!((held_missing, unchecked), (3, Some(3)));
+    assert_eq!(
+        w.get("/vault/album.bin").await,
+        "cut off after 1048576 bytes"
+    );
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(3)));
+}
+
 /// Case 1.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_reports_a_file_lost_partway_through_posting() {
@@ -916,6 +945,79 @@ async fn only_bytes_that_were_read_count_as_whole() {
     assert_eq!(w.check().await, found(0, vec![], album()));
 }
 
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_no_provider_could_be_asked_for_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let db = &w.rig.bridge.catalog.sql.inner;
+    db.fixture_script("UPDATE articles SET idx = idx + 100;")
+        .unwrap();
+    let unasked = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unasked);
+}
+
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_posted_file_whose_plan_record_does_not_open_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    let safety = &w.rig.bridge.safety.inner;
+    let plans: Vec<String> = safety.keys();
+    let plans = plans.iter().filter(|key| key.contains("m/art/"));
+    let mut torn = 0;
+    for key in plans {
+        let was = safety.stored(key).unwrap();
+        let garbage = b"not a sealed record".to_vec();
+        let meta = BlobMeta {
+            bucket: &was.bucket,
+            extent: &was.extent,
+            cipher_sha256: &sha256(&garbage),
+        };
+        safety.put(key, garbage.clone(), &meta).await.unwrap();
+        torn += 1;
+    }
+    assert_ne!(torn, 0, "there were plans to tear");
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let unknown = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unknown);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_started_during_a_check_ends_it() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let again = json!({ "since_ms": 0, "margin_ms": 0 });
+    let (check, replay) = tokio::join!(
+        w.admin(Method::Post, "/restore/check", json!({})),
+        w.admin(Method::Post, "/restore", again),
+    );
+    replay.expect(200);
+    let said: Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(check.status, 409, "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("during this check"), "{why}");
+}
+
 /// #642. The other extents would read as lost if they were read again.
 #[tokio::test(flavor = "current_thread")]
 async fn after_an_outage_only_the_unresolved_extents_are_read_again() {
@@ -957,6 +1059,15 @@ async fn after_an_outage_only_the_unresolved_extents_are_read_again() {
     let off = w.check_step(json!({})).await;
     assert_eq!(off["unresolved"].as_array().unwrap().len(), 2);
     assert_eq!(off["again"], Value::Null);
+
+    // Nor for an extent whose plan is not whole.
+    w.bridge().cfg.providers[1].enabled = true;
+    let db = &w.rig.bridge.catalog.sql.inner;
+    db.fixture_script("UPDATE articles SET idx = idx + 100;")
+        .unwrap();
+    let no_plan = w.check_step(json!({})).await;
+    assert_eq!(no_plan["unresolved"].as_array().unwrap().len(), 3);
+    assert_eq!(no_plan["again"], Value::Null);
 
     let many = json!({ "cursor": { "run_ms": again["cursor"]["run_ms"], "only": vec!["x"; 17] } });
     let many = w.admin(Method::Post, "/restore/check", many).await;
@@ -1265,7 +1376,7 @@ revoked: vault refused, shelf refused, empty refused
 "
     );
     let sealed = Offline::beside(&w).seal(&w);
-    assert_eq!(sealed.err(), Some(kit::Error::Authentication));
+    assert_eq!(sealed.err(), Some(kit::Error::MissingKek(2)));
 
     w.hold(&[KEK_1, KEK_2]);
     assert_eq!(w.replay_and_reopen().await, "no damage");
@@ -1310,15 +1421,23 @@ async fn the_tool_restores_nothing_until_it_has_every_key() {
     );
 }
 
+/// Case 4.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fails until #547"]
 async fn the_tool_names_the_key_version_it_lacks() {
     let w = changed_after_key_rotation().await;
     let tool = Offline::beside(&w);
     tool.seal(&w).unwrap();
-    tool.hold(&[KEK_2]);
-    let refused = tool.restore("vault").await;
-    assert!(refused.contains("KEK version 1"), "{refused}");
+    for (keys, why) in [
+        (&[KEK_2][..], "the key file has no KEK version 1"),
+        (&[WRONG_KEK, KEK_2], "bucket data key authentication failed"),
+    ] {
+        tool.hold(keys);
+        assert_eq!(
+            tool.restore("vault").await,
+            format!("/vault/album.bin: {why}\n/vault/plan.txt: {why}\nexit 1 {SOME_FAILED}")
+        );
+        assert_eq!(tool.files(), "");
+    }
 }
 
 async fn world_and_catalogue_from_before_its_files() -> (World, TestSql) {
@@ -1383,9 +1502,8 @@ revoked: vault refused, shelf refused, empty refused
 
     w.hold(&[KEK_1]);
     // Three of the album, one of each other listed version, kept ones too.
-    let ended = ("no damage".to_owned(), Some(7));
-    assert_eq!(w.replay(0).await, ended);
-    assert_eq!(w.replay_and_reopen().await, "no damage");
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(7)));
+    w.bridge().cfg.maintenance = Maintenance::Off;
     assert_eq!(w.view().await, EVERYTHING);
 }
 

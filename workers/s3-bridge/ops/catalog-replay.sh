@@ -144,32 +144,34 @@ done
 
 echo "catalog-replay: complete after $calls calls"
 jq . "$WORK/total.json"
+outcome=0
 unchecked=$(jq -r '.unchecked_total' "$WORK/total.json")
 case "$unchecked" in '' | *[!0-9]*)
   echo "catalog-replay: the last answer does not say how many extents are unchecked: the replay was ended by another call, or the Worker is older than this script" >&2
   echo "catalog-replay: run the same command again, on a current Worker" >&2
-  exit 1
+  outcome=1
+  ;;
+*)
+  if [ "$unchecked" != 0 ]; then
+    echo "catalog-replay: $unchecked extents in service have no pinned copy and were not checked on Usenet" >&2
+    echo "catalog-replay: a file among them may never have finished posting; keep maintenance on" >&2
+    outcome=4
+  fi
   ;;
 esac
-outcome=0
-if [ "$unchecked" != 0 ]; then
-  echo "catalog-replay: $unchecked extents in service have no pinned copy and were not checked on Usenet" >&2
-  echo "catalog-replay: a file among them may never have finished posting; keep maintenance on" >&2
-  outcome=4
-fi
-if [ "$(jq -r '.held_missing_total' "$WORK/total.json")" != 0 ]; then
+if [ "$(jq -r '.held_missing_total // 0' "$WORK/total.json")" != 0 ]; then
   echo "catalog-replay: the catalogue is older than the release of some pinned copies" >&2
   echo "catalog-replay: run it again with restore point 0 before leaving maintenance" >&2
-  outcome=2
+  [ "$outcome" = 1 ] || outcome=2
 fi
-if [ "$(jq -r '(.unpublishable | length) + (.damaged_unpublished | length) + (.unreadable | length) + (.twins | length) + .damaged_total + .other_bucket_total' "$WORK/total.json")" != 0 ]; then
+if [ "$(jq -r '(.unpublishable | length) + (.damaged_unpublished | length) + (.unreadable | length) + (.twins | length) + (.damaged_total // 0) + (.other_bucket_total // 0)' "$WORK/total.json")" != 0 ]; then
   echo "catalog-replay: finished with damage, see the lists above" >&2
-  outcome=2
+  [ "$outcome" = 1 ] || outcome=2
 fi
 # If a response was lost, the retry can see a later state and omit damage
 # that the original attempt reported. Never report a clean replay then.
 if [ "$resent" != 0 ]; then
   echo "catalog-replay: $resent calls were sent again; damage diagnostics may be incomplete" >&2
-  exit 3
+  [ "$outcome" = 1 ] || exit 3
 fi
 exit "$outcome"

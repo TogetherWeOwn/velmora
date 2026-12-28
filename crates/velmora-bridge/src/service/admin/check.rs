@@ -4,6 +4,9 @@
 //! providers, as any read does.
 
 use super::*;
+use crate::articles::article_spans;
+use crate::fetch::plan_covers;
+use crate::recovery::read_article_plan;
 use crate::replay::RecordRef;
 use crate::types::ExtentId;
 use serde::Serialize;
@@ -44,15 +47,24 @@ struct CheckReport {
     unchecked_total: Option<u64>,
     whole: u32,
     /// Every configured provider was asked for what is missing, none had it
-    /// intact, and the parity does not cover it.
+    /// intact, and the parity does not cover it. Or neither the catalogue nor
+    /// the records have an article plan, and the replay found no other copy.
     lost: Vec<Unread>,
     /// Not read, and not known to be lost: a provider is off, posts only, is
-    /// busy or failed.
+    /// busy or failed, or its article plan is not whole or cannot be read.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
-    /// The `unresolved` ones whose read failed. Of the others every
-    /// provider that this Worker may read from has answered.
+    /// The `unresolved` ones whose read failed. Asking again for the others
+    /// gives the same answer until a provider or the article plan is put right.
     again: Option<CheckCursor>,
+}
+
+enum Found {
+    Whole,
+    Missing,
+    NeverPlanned,
+    NoWholePlan,
+    ReadFailed,
 }
 
 pub(super) async fn check<
@@ -106,7 +118,12 @@ pub(super) async fn check<
         let (mut charge, mut articles, mut retries) = (Some(charge), 0, 0);
         let counts = (&mut articles, &mut retries);
         let read = drill_extent(bridge, &mut reader, extent, (&mut charge, bytes), counts);
-        reads.push((&extent.id, read.await.map(|cipher| cipher.is_some())));
+        let found = match read.await {
+            Ok(Some(_)) => Found::Whole,
+            Ok(None) => unread(bridge, extent).await,
+            Err(_) => Found::ReadFailed,
+        };
+        reads.push((&extent.id, found));
         if bridge.clock.now() >= until {
             break;
         }
@@ -120,11 +137,11 @@ pub(super) async fn check<
         (!only.is_empty()).then_some(CheckCursor::Only { run_ms, only })
     };
     let name = |id: &ExtentId| id.as_str().to_owned();
-    let unread = &extents[reads.len()..];
+    let rest = &extents[reads.len()..];
     let next = match cursor {
-        CheckCursor::Only { .. } => only(unread.iter().map(|e| name(&e.id)).collect()),
+        CheckCursor::Only { .. } => only(rest.iter().map(|e| name(&e.id)).collect()),
         CheckCursor::After { run_ms, .. } => {
-            let more = !unread.is_empty() || extents.len() == PAGE as usize;
+            let more = !rest.is_empty() || extents.len() == PAGE as usize;
             let last = reads.last().filter(|_| more);
             last.map(|(id, _)| CheckCursor::After {
                 run_ms,
@@ -132,7 +149,9 @@ pub(super) async fn check<
             })
         }
     };
-    let failed = reads.iter().filter(|(_, read)| read.is_err());
+    let failed = reads
+        .iter()
+        .filter(|(_, found)| matches!(found, Found::ReadFailed));
     let again = only(failed.map(|(id, _)| name(id)).collect());
     let mut report = CheckReport {
         unchecked_total: None,
@@ -142,14 +161,15 @@ pub(super) async fn check<
         next,
         again,
     };
-    for (extent, read) in reads {
-        let list = match read {
-            Ok(true) => {
+    for (extent, found) in reads {
+        let list = match found {
+            Found::Whole => {
                 report.whole += 1;
                 continue;
             }
-            Ok(false) if all_asked => &mut report.lost,
-            Ok(false) | Err(_) => &mut report.unresolved,
+            Found::NeverPlanned => &mut report.lost,
+            Found::Missing if all_asked => &mut report.lost,
+            Found::Missing | Found::NoWholePlan | Found::ReadFailed => &mut report.unresolved,
         };
         let files = bridge.catalog.extent_files(extent, FILES_NAMED);
         let (files_total, files) = files.await.or_internal()?;
@@ -162,5 +182,38 @@ pub(super) async fn check<
     if first || report.next.is_none() {
         report.unchecked_total = Some(bridge.catalog.replay_unchecked().await.or_internal()?);
     }
+    // A replay that began during the reads makes them say nothing about it.
+    if bridge.catalog.replay_ended().await.or_internal()? != Some(run) {
+        return Err(refused(
+            "A replay was started during this check. Start again once it has ended.",
+        ));
+    }
+    still_covers(bridge, run).await?;
     Ok(ok(&json!(report)))
+}
+
+/// Why the drill has no bytes of this extent. Without a whole plan of posted
+/// articles it gives up before it asks any provider.
+async fn unread<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    extent: &ExtentRow,
+) -> Found {
+    let Ok(plan) = bridge.catalog.stored_plan(&extent.id).await else {
+        return Found::ReadFailed;
+    };
+    let posted = plan.rows.iter().all(|a| a.state == ArticleState::Posted);
+    if plan.rows.is_empty() {
+        // A replay restores an extent without its plan when the record does
+        // not open, and its articles may be posted all the same.
+        let record = read_article_plan(&bridge.safety, &bridge.kek, &extent.id).await;
+        match record {
+            Ok(read) if read.record.is_none() && read.unreadable.is_empty() => Found::NeverPlanned,
+            Ok(_) => Found::NoWholePlan,
+            Err(_) => Found::ReadFailed,
+        }
+    } else if posted && plan_covers(&plan.rows, &article_spans(extent.cipher_size)) {
+        Found::Missing
+    } else {
+        Found::NoWholePlan
+    }
 }

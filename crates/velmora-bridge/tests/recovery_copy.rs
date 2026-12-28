@@ -4782,6 +4782,11 @@ async fn the_walk_goes_on_across_passes_then_rests_for_a_day() {
     assert_eq!(time_at(&w, WALKED_KEY).await, ms(ended));
     assert_eq!(time_at(&w, WANT_KEY).await, ms(NOW - 1));
 
+    let key = "m/art/x_0000";
+    let before = w.e2.get(key).unwrap();
+    let after = w.record(key, b"next").await;
+    assert_eq!(before.len(), after.len());
+
     for (at, starts) in [
         (ended + WALK_INTERVAL_MS - PASS_INTERVAL_MS, false),
         (ended + WALK_INTERVAL_MS, true),
@@ -4793,6 +4798,11 @@ async fn the_walk_goes_on_across_passes_then_rests_for_a_day() {
         assert_eq!(why, None);
         assert_eq!(counts.unwrap().same > 0, starts);
         assert_eq!(w.e2.asked.borrow().iter().any(|a| a.is_empty()), starts);
+        assert_eq!(
+            w.e2.get(key).as_ref(),
+            Some(if starts { &after } else { &before }),
+            "at {at}"
+        );
         let began = if starts { at } else { NOW };
         assert_eq!(time_at(&w, BEGAN_KEY).await, ms(began));
         w.jobs.take();
@@ -5472,6 +5482,47 @@ async fn a_saved_place_in_the_tenant_layout_is_safe() {
         assert!(w.jobs.take().is_empty());
         assert_eq!(saved(&w).await.as_deref(), Some(""));
         assert_eq!(time_at(&w, WALKED_KEY).await, ms(NOW));
+    }
+}
+
+#[tokio::test]
+async fn only_a_valid_cursor_can_skip_the_first_plan() {
+    for (cursor, resume) in [
+        (r#"{"p":"a","k":"m/art/x_1"}"#, true),
+        (r#"{"p":"a","k":"m/art/x_1","d":"7","future":1}"#, true),
+        (r#"{"p":"a","k":"m/art/x_1","d":7}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","d":null}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","g":null}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","n":-1}"#, false),
+        (r#"{"p":"a","k":"m/art/x_1","t":"0"}"#, false),
+        (r#"{"p":{"a":null},"k":"m/art/x_1"}"#, false),
+        (r#"{"k":"m/art/x_1"}"#, false),
+        (r#"["a","m/art/x_1"]"#, false),
+    ] {
+        for stale in [false, true] {
+            let w = World::new();
+            if stale {
+                w.posted("x_1").await;
+            }
+            let old = w.e2.get("m/art/x_1");
+            assert_eq!(old.is_some(), stale);
+            let first = w.record("m/art/x_1", b"replacement").await;
+            let second = w.record("m/art/x_2", b"second").await;
+            let (outcome, report) = w
+                .copier()
+                .run_job_report(&w.jobs, UnixMs(NOW), cursor)
+                .await;
+            assert_eq!(
+                (outcome, report.error, report.walk_ended),
+                (JobOutcome::Ack, None, true)
+            );
+            assert_eq!(w.e2.get("m/art/x_2"), Some(second));
+            assert_eq!(
+                w.e2.get("m/art/x_1"),
+                if resume { old } else { Some(first) },
+                "{cursor}"
+            );
+        }
     }
 }
 
