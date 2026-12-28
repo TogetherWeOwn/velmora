@@ -1034,6 +1034,8 @@ def report(**fields):
     out when zero are left out here too)."""
     whole = {k: 0 for k in dr_drill.REPLAY_SUMS if k not in dr_drill.REPLAY_OPTIONAL}
     whole.update({k: [] for k in dr_drill.REPLAY_LISTS}, damaged_total=0, damaged=[])
+    if fields.get("next", ...) is None:
+        whole["unchecked_total"] = 0
     whole.update(fields)
     return whole
 
@@ -1103,6 +1105,36 @@ class ReplayTest(unittest.TestCase):
         held = report(held_missing_total=2, held_missing=[item, item], next=None)
         code, counts, lists = self.run_replay([(200, held, 0)])
         self.assertEqual((code, lists["held_missing"]), (2, 2))
+
+    def test_a_drill_proves_the_catalogue_and_records_what_it_left_unchecked(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = dr_drill.State(work)
+            (Path(work) / "admin.token").write_text("t\n")
+
+            def end(answer):
+                code = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
+                                       step=lambda *a: (200, answer, 0))[0]
+                return code, state.data["facts"]["replay_unchecked"]
+
+            self.assertEqual(end(report(next=None, unchecked_total=3)), (0, 3))
+            unsaid = report(next=None)
+            del unsaid["unchecked_total"]
+            for bad in (unsaid, report(next=None, unchecked_total=None),
+                        report(next=None, unchecked_total=-1)):
+                self.assertEqual(end(bad), (1, None))
+
+            # Multi-page held scan carries held_unchecked across pages.
+            page1 = report(held_checked=2, held_missing_total=3, held_missing=["e1", "e2", "e3"],
+                           next=cursor(phase="held", held_unchecked=3))
+            page2 = report(held_checked=1, next=None, unchecked_total=3)
+            answers = iter([(200, page1, 0), (200, page2, 0)])
+            code = dr_drill.replay(state, "h", Path(work) / "admin.token", 5,
+                                   step=lambda *a: next(answers))[0]
+            self.assertEqual((code, state.data["facts"]["replay_unchecked"]), (2, 3))
+            for bad_cursor in (cursor(phase="held", held_unchecked=-1),
+                               cursor(phase="held", held_unchecked=True),
+                               cursor(phase="held", held_unchecked="3")):
+                self.assertFalse(dr_drill.well_formed_cursor(bad_cursor))
 
     def test_zero_requires_a_complete_pass_for_this_catalogue(self):
         unnumbered = {"since_ms": 0, "catalogue": "drill-current"}

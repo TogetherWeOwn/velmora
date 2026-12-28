@@ -45,7 +45,9 @@ function urlDecode(s, encoded) {
 const cutShort = () => new UpstreamError(502, "IncompleteListing", "The listing stopped before its end.");
 
 function nextPage(top, marker) {
-  if (text(top, "IsTruncated") !== "true") return null;
+  const truncated = text(top, "IsTruncated");
+  if (truncated === "false") return null;
+  if (truncated !== "true") throw cutShort();
   const next = text(top, marker);
   if (!next) throw cutShort();
   return next;
@@ -103,6 +105,13 @@ export function createClient(cfg) {
     return res;
   }
 
+  async function headHeaders(bucket, key, { allowMissing = false } = {}) {
+    const res = await send({ operation: "head", method: "HEAD", bucket, key });
+    if (allowMissing && res.status === 404) return null;
+    if (!res.ok) throw new UpstreamError(res.status, res.status === 404 ? "NoSuchKey" : `HTTP${res.status}`, "");
+    return res.headers;
+  }
+
   async function xmlBody(bodyText) {
     const bytes = new TextEncoder().encode(bodyText);
     return { body: bytes, payloadHash: await sha256Hex(bytes), checksum: await sha256Base64(bytes) };
@@ -144,6 +153,7 @@ export function createClient(cfg) {
       if (delimiter) query.push(["delimiter", delimiter]);
       if (token) query.push(["continuation-token", token]);
       const xml = await (await ok(await send({ operation: "list", method: "GET", bucket, query }))).text();
+      const next = nextPage(strip(strip(xml, "Contents"), "CommonPrefixes"), "NextContinuationToken");
       const encoded = text(xml, "EncodingType") === "url";
       const folders = blocks(xml, "CommonPrefixes").map((b) => urlDecode(text(b, "Prefix"), encoded));
       const files = blocks(xml, "Contents").map((b) => ({
@@ -152,14 +162,13 @@ export function createClient(cfg) {
         modified: text(b, "LastModified"),
         etag: text(b, "ETag"),
       }));
-      const next = nextPage(strip(strip(xml, "Contents"), "CommonPrefixes"), "NextContinuationToken");
       return { folders, files, truncated: next !== null, next };
     },
 
+    headHeaders,
+
     async head(bucket, key) {
-      const res = await send({ operation: "head", method: "HEAD", bucket, key });
-      if (!res.ok) throw new UpstreamError(res.status, res.status === 404 ? "NoSuchKey" : `HTTP${res.status}`, "");
-      const h = res.headers;
+      const h = await headHeaders(bucket, key);
       return {
         size: Number(h.get("content-length") ?? 0),
         etag: h.get("etag"),
@@ -202,10 +211,10 @@ export function createClient(cfg) {
         const query = [["uploadId", uploadId]];
         if (marker) query.push(["part-number-marker", marker]);
         const xml = await (await ok(await send({ operation: "list-parts", method: "GET", bucket, key, query }))).text();
+        marker = nextPage(strip(xml, "Part"), "NextPartNumberMarker");
         for (const b of blocks(xml, "Part")) {
           parts.push({ partNumber: Number(text(b, "PartNumber")), etag: text(b, "ETag"), size: Number(text(b, "Size")) });
         }
-        marker = nextPage(strip(xml, "Part"), "NextPartNumberMarker");
         if (!marker) return parts;
       }
       throw cutShort();
@@ -219,11 +228,11 @@ export function createClient(cfg) {
         const query = [["uploads", ""]];
         if (keyMarker !== undefined) query.push(["key-marker", keyMarker], ["upload-id-marker", idMarker]);
         const xml = await (await ok(await send({ operation: "list-uploads", method: "GET", bucket, query }))).text();
+        const top = strip(xml, "Upload");
+        keyMarker = nextPage(top, "NextKeyMarker");
         for (const b of blocks(xml, "Upload")) {
           uploads.push({ key: text(b, "Key"), uploadId: text(b, "UploadId"), initiated: text(b, "Initiated") });
         }
-        const top = strip(xml, "Upload");
-        keyMarker = nextPage(top, "NextKeyMarker");
         if (!keyMarker) return uploads;
         idMarker = nextPage(top, "NextUploadIdMarker");
       }

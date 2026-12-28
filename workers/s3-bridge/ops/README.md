@@ -109,8 +109,11 @@ Limits to know:
   copy) is assumed posted: the record is written before the first POST,
   so a replay cannot tell an extent that was fully posted from one whose
   posting never finished and whose pinned copy was then lost. Such an
-  extent is counted in `safety_missing`, not in `damaged`; a read of it
-  fails loudly.
+  extent is not in `damaged`; a read of it fails loudly. The last answer
+  of every replay counts all of them in `unchecked_total`, kept versions
+  and those of earlier replays included, and the replay script then ends
+  with status 4, never 0. `safety_missing` counts only the ones whose
+  records one call read: a zero there proves nothing.
 - An article plan record that does not open is listed under
   `unreadable` and its extent is restored without a plan.
 - A packed plan in the catalogue that cannot be read is replaced by the
@@ -289,16 +292,18 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 ```
 
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
-(`rw` or `ro`) on the bucket. A second call may repeat the permission
-or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
+(`rw` or `ro`) on the bucket. A path limit that the key still keeps for
+the bucket applies again ("Restricting a managed S3 grant to a path"
+below). A second call may repeat the permission or widen it from `ro` to
+`rw`. It never narrows it: `rw` to `ro`
 answers `409 GrantNarrowingRefused` and changes nothing. A grant never
 crosses owners: a bucket whose owner is not the key's principal
 answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
 in the statement that stores the grant, so a reassignment that commits
 at the same time cannot leave one behind; minting a key with
 `POST /_admin/keys` answers the same for a bucket of another owner, and
-then leaves the new key without that grant). The only way
-to reduce a key's access is to revoke it (and mint a new one), because
+then leaves the new key without that grant). On the admin interface,
+to reduce a key's access, revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
 client that holds one key and creates buckets uses this to open each
@@ -362,6 +367,60 @@ step 2). Start the replay (`since_ms`) and run it to its end on builds
 with the tenancy catalogue: a build without it begins at the objects
 and restores no tenant state, and it answers `409` to a cursor within
 the tenant state, recording nothing.
+
+### Restricting a managed S3 grant to a path
+
+Prefix writes default off. First verify the catalogue has no restricted
+keys if any serving or automatic rollback version predates prefix support.
+Check the wrapped format across all keys, including disabled ones. Stop
+on unknown formats or an incomplete inventory. Keep all writers that
+could create the new format fenced throughout that transition.
+
+Only set the Worker variable `MGMT_GRANT_PREFIXES = "on"` once every
+reader and rollback target understands the envelope and every writer
+preserves the limits. This includes retries and reconciliation. Turning
+it off blocks new prefix grants and grant changes on keys that hold a
+restricted grant. Existing reads, enforcement, renames and revocation
+continue to work.
+
+Use the private management entrypoint. In the grant list of
+`POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
+`{"bucket_id":"<id>","access":"rw","prefix":"team/reports/"}`.
+Use a relative slash-ended prefix of at most 1,024 UTF-8 bytes, without
+control characters, empty components, `.` or `..`. Omission on a new
+grant gives the whole bucket. Send the full replacement list and current
+`if_seq` on a grant change. A retained restricted grant must include its
+prefix even with a confirmed token. An explicit parent or sibling prefix
+requires confirmation. Read back the management response and check signed
+access. The admin interface shows only bucket permissions.
+
+List objects or multipart uploads with exactly one `prefix` at or below
+the allowed path. Unfiltered inventory requires a separately authorized
+observer. Use single-object deletes. The restricted grant refuses bulk
+delete, copy and bucket operations. One restricted grant also refuses
+ListBuckets for the whole key, whatever its other grants. Read-only and
+temporary key limits still apply. Expiry and IP limits on individual
+grants remain unsupported.
+
+Moving a bucket to another owner or deleting it drops its grants, not
+their path limits. The key keeps such a limit until its next grant
+change, which leaves exactly the limits it names. Until then the
+management response does not show the limit and ListBuckets stays
+refused. Sending the remaining grant list again clears it, also while
+prefix writes are off.
+
+A grant put back through the admin interface in the meantime is held to
+the old limit, although that interface answers only the permission. The
+management response then shows the prefix. To give the whole bucket, send
+a grant list without the bucket, then one that names it without a prefix
+and with a confirmed token.
+
+The prefix map is authenticated with the signing secret in a versioned
+envelope. A Worker that predates this format cannot serve the affected
+key, including its other grants. Never roll back to such a build with
+restricted records present. If compatibility is uncertain, fence affected
+clients and writers, drain work and roll forward with the catalogue intact.
+Check signed reads and sibling denials before reopening.
 
 ## Moving buckets and keys to a tenant
 
@@ -544,6 +603,12 @@ older Worker cannot enforce it on a direct replay call.
 
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
+   Before bringing back an older catalogue, identify every key narrowed
+   since the restore point from independent history covering all writers,
+   including direct management calls. Revoke those keys on the current
+   catalogue with `DELETE /_admin/keys/<id>` under maintenance and verify
+   their independent `SAFETY` records at `m/rk/<id>`. Maintenance serves
+   reads. Keep callers fenced if history or records are incomplete.
 2. Check the age of the copy: the time since its restore point. This
    procedure is for a copy that is at most 30 days old. An older export,
    backup or retained branch can list upload parts that `GC_ORPHANS` has
@@ -639,13 +704,16 @@ older Worker cannot enforce it on a direct replay call.
         a copy more than 30 days old. These rules decide whether to go
         on:
         - The last replay that step 4 asks for must end with exit
-          status 0. For a copy more than 30 days old that is never the
+          status 0, or 4 followed by a successful `catalog-check.sh` (exit 0).
+          For a copy more than 30 days old that is never the
           one from `T`: exit status 0 there, with `held_missing_total`
           0, does not end step 4.
         - `held_missing_total` above 0 gives exit status 2. After the
           first replay that alone is no reason to stop: go on as step 4
           says for the age of the copy. After the last replay it stops
           the procedure with maintenance on.
+        - Exit 4 on the first of two passes also requires readback after
+          the final replay if unchecked extents remain.
         - Anything else stops the procedure with maintenance on, after
           the first replay as after the last: a `409` with
           `tenant_conflicts`, exit status 3, or any other damage.
@@ -656,7 +724,8 @@ older Worker cannot enforce it on a direct replay call.
         `held_missing_total` is 0 too if this is the last replay, and
         the only list that is not empty, apart from `held_missing`, is
         `damaged_unpublished`, go on after resolving
-        every entry as that list's notes say (above): the write was
+        every entry as that list's notes say (above), and every
+        unchecked extent as after status 4: the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
         writes left. Record each entry and its resolution. An entry
@@ -689,7 +758,49 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. For a copy older than 30 days, abort open uploads
+   and replay from `0` as below before readback. Exit status 4 means that no damage was found,
+   but `unchecked_total` extents in service have no pinned copy, and a
+   replay cannot tell whether their articles were ever posted. A file
+   among them may be lost. After most restores of records this is the
+   usual end, because a copy is released once its articles are verified.
+   Running the replay again, also from a later restore point, does not
+   clear it. The same holds after status 2 or 3 while `unchecked_total`
+   is above 0: those statuses take the place of 4, and the script still
+   prints the number. If `held_missing_total` is above 0, first run the
+   replay again from restore point `0`, as said below: until then the
+   check does not see the extents that it counts. Keep maintenance on and run
+   `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-check.sh <base-url>`. It
+   reads each of those extents back from Usenet, so it takes as long as
+   downloading them, and it changes no file. Its exit status:
+   - 0: every one was read back whole. Go on.
+   - 1: the check did not finish. Run it again.
+   - 2: `lost_files` names the files that are lost: every configured
+     provider was asked, and the parity does not cover what is missing,
+     or no record has an article plan for it, so that it was never
+     posted, and it has no other copy (the replay names those among its
+     damage too, except older versions).
+     Settle each one before step 6. Of an extent that more than 100
+     versions share, `lost_files_unlisted` counts the ones not named:
+     while it is above 0, the list is not all that is lost, so do not go
+     on by the list alone. Read `unresolved` too: status 2 takes the
+     place of 4, and what is said there holds for those files.
+   - 4: nothing is known to be lost, but the files under `unresolved`
+     could not be read now, or a configured provider is disabled or only
+     posts and was not asked. This is not a success. Bring the providers
+     back and run it again until `unresolved` is empty. An extent that
+     stays there with every provider up may have an article plan that is
+     not whole or does not open (the replay lists that one under
+     `unreadable`), so that no provider can be asked. Its articles may
+     still be on Usenet, but nothing finds them without a plan. If no
+     readable plan record can be brought back, settle its files as lost
+     ones. `files_total` above the number of `files` means that some
+     are not named.
+
+   The check starts from the first extent each time, and a replay that is
+   started later ends it. An extent that is `released` in the catalogue
+   has the evidence of its verification there, and is not read again.
+
    - If the copy is more than 30 days old, always replay twice.
      `held_missing_total` does not decide this: it can be 0 while parts
      of an open upload are gone. When the first replay, from the copy's
@@ -734,31 +845,18 @@ older Worker cannot enforce it on a direct replay call.
    restore point still answers its former owner's keys until then; in
    M1 every move is from `admin` (the operator's own keys) to a tenant,
    so that former owner is the operator.
-6. Set `MAINTENANCE = "off"` and deploy. Issue access keys again if the
+6. Set `MAINTENANCE = "off"` and deploy, during a hold on the safety
+   copies only as "Deploying another setting during a hold" says, under
+   "Scrub". Issue access keys again if the
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
 
-   Key grant changes and renames made through the management plane
-   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
-   whatever brought the database back (D1 Time Travel, an export, or a
-   PostgreSQL point-in-time restore). They are catalogue rows only, with
-   no recovery record, so each key has its
-   grants and name as of the restore point, and a narrowing made after
-   it is wide again (a revoke is not lost: its `m/rk/` record removes the
-   key in step 4). Before this step, list every key update after the
-   restore point from `kofra-api`'s audit log. Then either:
-   - re-apply them right after this step, before anything else on the
-     management plane: send each key's latest grant list and name again,
-     with the key's current `seq` as `if_seq`. A narrowed key has its old
-     access from this step until its update is sent again; or
-   - for no such window, revoke each key narrowed after the restore point
-     right after step 1, before the database is brought back, with
-     `DELETE /_admin/keys/<id>` (served under maintenance), and have
-     `kofra-api` issue its holder a replacement. Reads are served under
-     maintenance, but its revocation record refuses the key from then on,
-     whatever the restored catalogue holds, and step 4 deletes the key.
-     Revoked any later, a narrowed key can read with its old grants from
-     the moment the Worker serves the restored catalogue until its revoke.
+   Grant edits and renames have no recovery record. Step 4 removes the
+   keys revoked in step 1. Keep external callers fenced while a prefix-aware
+   issuer restores the intended access with replacement keys. Reconcile
+   other changes from independent history using the current `seq` as
+   `if_seq`. Verify revoked IDs, grant readback, permitted bytes and denied
+   sibling access before resuming traffic.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
@@ -1058,7 +1156,7 @@ One operator does all of the steps and keeps the number. Every caller has the sa
 
 A call that got its own `200` or `4xx` from the Worker has ended. For all others nothing shows it: no waiting time, no `complete` from the script, no `"replay_unfinished": false`, and no newer replay, which does not stop the calls of the one before. So do not go on to step 1. Keep the hold, raise the age in time ("Holding every safety copy", 4, under "Scrub"), and report it to Engineering.
 
-1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. `wrangler versions view <id> --json` must show it for every version that takes traffic. No waiting time is a part of the proof, here or later.
+1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. During a hold, compare the age and `EVICTION` before and after this deploy, and stop where "Deploying another setting during a hold" says so, under "Scrub". `wrangler versions view <id> --json` must show `restore` for every version that takes traffic. No waiting time is a part of the proof, here or later.
 2. *Raise the fence.* Send `{"action": "raise"}`:
 
    ```sh
@@ -1093,14 +1191,14 @@ A call that got its own `200` or `4xx` from the Worker has ended. For all others
 
    When a copy is missing or has another digest, do not go on: keep the hold and report it.
 4. *Do what needs the look*, with `MAINTENANCE` still `restore`. To end a hold, first check that `GET /_admin/write-fence` still answers the number. Then deploy the settings that end the hold, check the version that is deployed, and check the number once more. From this deploy on, only `MAINTENANCE` and the fence keep a new job from releasing and deleting copies. Keep `MAINTENANCE` at `restore` until step 5 has answered `200`.
-5. *Lift the fence.* Send `{"action": "lift", "fence": <number>}`. Only the answer `200` with `{"lifted": <number>}` is the proof. The one call that takes the fence down gets it. It says that the fence stood without a break from step 2 to this call, and so that the look was true for all of that time, if nothing happened that the fence does not cover (below). Only then set `MAINTENANCE` to `off`, in a deploy of its own.
+5. *Lift the fence.* Send `{"action": "lift", "fence": <number>}`. Only the answer `200` with `{"lifted": <number>}` is the proof. The one call that takes the fence down gets it. It says that the fence stood without a break from step 2 to this call, and so that the look was true for all of that time, if nothing happened that the fence does not cover (below). Only then set `MAINTENANCE` to `off`, in a deploy of its own, and compare the age and `EVICTION` before and after it as in step 1. They must stay as step 4 left them.
 
    Any other answer is no proof, and neither is an answer that was lost. A second call with the same number gets `409`, also when the first one was your own. The `409` does not say when the fence went down, or by whom. A copy from before step 1 can have committed since, while `MAINTENANCE` still refused every new write. Go on with "When a check fails".
 
 *When a check fails.* That is a `409` `WriteFenceLost` or no answer for `lift`, or `null` or another number from `GET /_admin/write-fence` (`write_fence` in `/_admin/status`). Another call lifted the fence, a replay ran, or the database was brought back to an earlier point. The catalogue does not say which, or when. What was read under the fence proves nothing. The same holds when any step has no proof, whatever the reason. Then:
 
 1. Keep the hold. When step 4 was deployed already, put the hold back at once, and leave `MAINTENANCE` at `restore` until that is deployed and checked: a job that starts under it releases no copy.
-2. Raise `SAFETY_MIN_AGE_SECS` in time ("Holding every safety copy", 4, under "Scrub"). Leave hours before the first `next_at` of the rows that wait, not only the 16 minutes given there: nothing shows that the last job with the shorter age has ended (below).
+2. Raise `SAFETY_MIN_AGE_SECS` in time ("Holding every safety copy", 4, under "Scrub"). Leave hours before the first `next_at` of the rows that wait, as it says there: nothing shows that the last job with the shorter age has ended (below).
 3. When a replay ran, or may have run, do first what is said before step 1. Then begin again with step 1, and with a new look: what the last one said does not count. `raise` gives a higher number than before. It gives the old one only while that fence still stands, as after a `lift` that never arrived. When the new look has another line, that use has to be proven first. The drill answers `503` until the fence is lifted and `MAINTENANCE` is `off`, so begin again after it.
 
 *When `MAINTENANCE` and the fence were both lost after step 4.* Until the hold was put back, nothing kept a job from working by the settings that end it. Jobs can have released copies, deleted them and written plans before `lift` answers `409`. That answer is true, but it comes too late. The settings of the hold bring nothing back, and they do not show that a copy or a plan is still there. A new look and a new `lift` do not show it either: they are about the uses, and both can pass with the copies gone.
@@ -1113,7 +1211,7 @@ Take both as lost whenever the fence was lost after step 4, unless the list of d
 4. Stop when a copy is missing or has another digest, when a row, a plan or a use is not as recorded, when there is no record of step 3, or when any of this cannot be checked. Leave the hold and `MAINTENANCE` as they are and report each such extent to Engineering. Do not send `arm` or `undo`, and do not write a copy back.
 5. When everything is as recorded, that is true for the moment of the check. A job that began while both were lost can still be active and delete a copy after it, and nothing shows that it has ended (below). Report this as well. Begin again with step 1 only when Engineering has agreed to it.
 
-A `409` `WriteFenceRefused` for `raise` means that a replay is not finished or that the catalogue is behind its rollback stamp. Restore first (above). That is a replay, so what is said before step 1 counts before the fence is raised again. When only `MAINTENANCE` was lost and the number is still the same, nothing was lost: deploy `restore` again and go on. To give up without ending the hold, lift the fence, check that `GET /_admin/write-fence` answers `null`, and set `MAINTENANCE` to `off`.
+A `409` `WriteFenceRefused` for `raise` means that a replay is not finished or that the catalogue is behind its rollback stamp. Restore first (above). That is a replay, so what is said before step 1 counts before the fence is raised again. When only `MAINTENANCE` was lost and the number is still the same, nothing was lost: deploy `restore` again and go on. To give up without ending the hold, lift the fence, check that `GET /_admin/write-fence` answers `null`, and set `MAINTENANCE` to `off` with the comparison of step 1.
 
 What the fence does not cover:
 
@@ -1217,7 +1315,9 @@ Above the floor a rollback is still not free:
 
 The CI auto-rollback only ever goes back to the version that served
 before that run's deploy, which is above the floor once the floor has
-been deployed. The floor matters for a rollback by hand.
+been deployed. The floor matters for a rollback by hand. During a hold on
+the safety copies such a rollback can end the hold: first read "Deploying
+another setting during a hold", under "Scrub".
 
 To find the floor (version IDs are per account, so they are not listed
 here):
@@ -2624,15 +2724,29 @@ SELECT k, v FROM scan_cursors WHERE k >= 'scrub-sample:' AND k < 'scrub-sample;'
 
 `v` is JSON: `week`, `taken`, `ok`, `missing`, `oldest_ok_ms` (the oldest posted age read intact this week), `youngest_missing_ms` (the youngest found lacking) and `unknown_age` (reads with no post time on record, left out of the two ages): the retention the backbones keep for this data. At 16 extents of about 8 MiB on two backbones the sample reads about 270 MB a week and writes about 64 small rows a week.
 
-**Turning it off.** Use the durability fence below: pause eviction and repairs, wait, turn `SCRUB` off, then resume eviction. A scrub run that started before the change keeps the old settings until it ends; with repairs on it could re-pin an extent from an R2 copy that an eviction under the new configuration, which no longer reads the scrub's loss records, deletes at the same moment. The additive schema can remain, and the normal verify pipeline continues handling extents already re-pinned. Write-ahead PUT intents (`scan_cursors` keys `scrub-put:<until>:<extent>`) left by a run or an eviction step that stopped are reconciled by later scrub runs, eviction steps and the dispatcher's 30-minute eviction check, with `SCRUB` on or off.
+**Turning it off.** Use the durability fence below: pause eviction and repairs, wait, turn `SCRUB` off, then put back what the fence itself changed, as its step 4 says. During a hold on the safety copies eviction stays paused. A scrub run that started before the change keeps the old settings until it ends; with repairs on it could re-pin an extent from an R2 copy that an eviction under the new configuration, which no longer reads the scrub's loss records, deletes at the same moment. The additive schema can remain, and the normal verify pipeline continues handling extents already re-pinned. Write-ahead PUT intents (`scan_cursors` keys `scrub-put:<until>:<extent>`) left by a run or an eviction step that stopped are reconciled by later scrub runs, eviction steps and the dispatcher's 30-minute eviction check, with `SCRUB` on or off.
 
-**Durability fence (for every `SCRUB` toggle and every change of the release rule).** The release rule's inputs are which backbones count (`release`, `enabled` or `read` on a provider), `REQUIRED_BACKBONES` and `VERIFY_MODE`: eviction and the scrub both apply the rule, so a change of any of them is made through the fence. Switching `VERIFY_MODE` from `light` to `body` keeps every extent released on `STAT`-only evidence until it is re-verified with a full read: count those first. On a production snapshot of 2026-11-25 that was 160,958 extents, about 1.67 TB, or about $25 a month of R2 that eviction would otherwise free, and each of them is a full Usenet read and a safety write at no more than `SCRUB_REPAIRS_PER_RUN` per run. Precondition: no eviction and no scrub run in flight across the change. Steps:
+**Durability fence (for every `SCRUB` toggle and every change of the release rule).** The release rule's inputs are which backbones count (`release`, `enabled` or `read` on a provider), `REQUIRED_BACKBONES` and `VERIFY_MODE`: eviction and the scrub both apply the rule, so a change of any of them is made through the fence. Switching `VERIFY_MODE` from `light` to `body` keeps every extent released on `STAT`-only evidence until it is re-verified with a full read: count those first. On a production snapshot of 2026-11-25 that was 160,958 extents, about 1.67 TB, or about $25 a month of R2 that eviction would otherwise free, and each of them is a full Usenet read and a safety write at no more than `SCRUB_REPAIRS_PER_RUN` per run. Precondition: no eviction and no scrub run in flight across the change.
+
+Before step 1, record `VELMORA_EVICTION` (`on`, `paused`, or unset, which is `on`), `VELMORA_SCRUB_REPAIRS_PER_RUN`, and `EVICTION` as it is deployed ("Reading the deployed settings", below). When the variable and what is deployed do not agree, change nothing and report it. When `EVICTION` is `paused` already, that pause belongs to something else, such as a hold ("Holding every safety copy", below): the fence uses it and does not end it. During a hold, also compare the settings around each deploy of the fence, as "Deploying another setting during a hold" says: only what the step itself changes may differ. A change that can make released extents unreleasable, such as one backbone less that counts, is better made after the hold: step 5 says why.
+
+Steps:
 
 1. Deploy `EVICTION=paused` and `SCRUB_REPAIRS_PER_RUN=0`. No eviction starts, a queued eviction step does nothing, and no scrub run re-pins. A scrub run can still write a lost extent's only cache fill to the safety store (`scrub-protect`). That write deletes nothing and moves the row's eviction sequence, so no eviction claimed under the old configuration can act on that row.
-2. Wait at least 16 minutes (`JOB_MAX_AGE_MS`, the longest a queue invocation lives). Every eviction and every scrub run started under the old configuration has then ended. This wait is the fence: it drains the in-flight invocations.
+2. Wait at least 16 minutes (`JOB_MAX_AGE_MS`). This wait is the fence. It gives the evictions and scrub runs that started under the old configuration the time to end. They are queue jobs, and the fence relies on the platform to end the invocation of a queue job after 15 minutes. The code does not check that, so the wait is no proof that a given copy is safe ("What the 16 minutes prove", below). It does not cover a call to `/_admin/evict`: make none from before step 1 until the wait is over.
 3. Deploy the change, still with `EVICTION=paused` and `SCRUB_REPAIRS_PER_RUN=0`.
-4. Deploy `EVICTION=on` and restore `SCRUB_REPAIRS_PER_RUN`. Every eviction and re-pin from then on is decided under the new configuration, and every Worker still on an older one is paused and makes no re-pins.
-5. Wait for the sweep. The dispatcher's next eviction check (at most 30 minutes) finds that the rule's fingerprint (the backbones that count, `REQUIRED_BACKBONES`, `VERIFY_MODE` and `SCRUB`, which decides whether a loss on record keeps a row from promotion) differs from the one the last sweep covered and logs `evict-sweep-start rule=<fingerprint>`. Promote-only steps then walk the whole eviction order, whatever the cap, and write every kept cache fill to the safety store, including one whose safety count outlived its copy. The fence ends with `evict-sweep-done rule=<fingerprint>`. Drains wait meanwhile. On the 2026-11-25 snapshot a sweep reads about 217,000 rows in about 1,090 steps. Under the current rule it writes nothing. A switch to `VERIFY_MODE=body` would write 504 fills (8.2 GB): about $0.003 of R2 operations once, and $0.12 a month of storage until those extents are re-verified. The first check after this release finds no rule on record and runs a sweep as well, so the release depends on no count made before it. Each step reads one keyset window of at most 200 rows of `extents_evictable`.
+4. Put `SCRUB_REPAIRS_PER_RUN` back as recorded. Put `VELMORA_EVICTION` back to the recorded value only when the fence set the pause itself and no hold needs it now. Ask Engineering whether one began since. Otherwise, or when you cannot tell, leave it `paused`. Deploy. Every eviction and re-pin from then on is decided under the new configuration, and every Worker still on an older one is paused and makes no re-pins.
+
+   When a hold now needs a pause that the fence set, hand it over: write the value from before the fence into the record of the hold, whose step 5 then puts that one back.
+5. Wait for the sweep. It runs only while `EVICTION` is on (for a pause that stays, see below). The dispatcher's next eviction check (at most 30 minutes) finds that the rule's fingerprint (the backbones that count, `REQUIRED_BACKBONES`, `VERIFY_MODE` and `SCRUB`, which decides whether a loss on record keeps a row from promotion) differs from the one the last sweep covered and logs `evict-sweep-start rule=<fingerprint>`. Promote-only steps then walk the whole eviction order, whatever the cap, and write every kept cache fill to the safety store, including one whose safety count outlived its copy. The fence ends with `evict-sweep-done rule=<fingerprint>`. Drains wait meanwhile. On the 2026-11-25 snapshot a sweep reads about 217,000 rows in about 1,090 steps. Under the current rule it writes nothing. A switch to `VERIFY_MODE=body` would write 504 fills (8.2 GB): about $0.003 of R2 operations once, and $0.12 a month of storage until those extents are re-verified. The first check after this release finds no rule on record and runs a sweep as well, so the release depends on no count made before it. Each step reads one keyset window of at most 200 rows of `extents_evictable`.
+
+   *While `EVICTION` stays `paused`* there is no sweep, and the fence is not finished. The check still runs every 30 minutes, but it does not compare the rule and sends no eviction job. So no `evict-sweep-start` and no `evict-sweep-done` is logged, and nothing else says that a sweep is owed. A sweep that was under way when the pause began stays where it is. The new configuration itself is in force from step 3.
+
+   What is missing is the write of the kept cache fills. An extent that the change made unreleasable, and whose only R2 copy is its cache fill, can lose that copy to the cache's 30-day rule before the sweep comes. So report an unfinished fence to Engineering, and write it into the record of the hold with the time of step 3. After the pause ends, the first check starts the sweep. The fence is finished when `evict-sweep-done rule=<fingerprint>` is logged after that, for the configuration that is deployed then. Do not wait for `evict-sweep-start`: it is not logged when the pause had stopped a sweep half way. When the change was taken back during the pause, the rule can be the recorded one again, and then no sweep is owed. This shows the rule that the last finished sweep covered, read-only. It does not change during a pause:
+
+   ```sql
+   SELECT v FROM scan_cursors WHERE k = 'evict-rule';
+   ```
 
 **Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn, a different one first in each run, and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is found by the deadline of the check that saw the loss, never by another check of the same copy, and is not looked at before it. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
 
@@ -2663,7 +2777,7 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 
 **Turning it on again after it was off (known residual).** Precondition: no eviction and no scrub run in flight across a `SCRUB` toggle. With `SCRUB` on, eviction keeps the copies of an extent whose loss the scrub has on record, and the scrub re-pins a loss only once its first sighting is 32 minutes old (two queue invocations). Together they make sure that an eviction which checked the extent before the loss was recorded has deleted before the re-pin. With `SCRUB` off, eviction does not read the scrub's loss records, so that it never needs the scrub tables before they are applied. Loss records from before the toggle stay old. On the first run after `SCRUB` is turned back on, the scrub may therefore re-pin from an R2 copy that an eviction started under the old configuration is still about to delete. That needs that eviction's R2 delete to be stalled across the redeploy. No cheap fence closes this: one would need a new catalogue column recording when the scrub was last switched on. To meet the precondition, turn it back on through the durability fence above. A first enable has no old loss records and needs no such step. The same precondition and the durability fence apply when a backbone is made to count again (`release` back on, or a provider of it enabled). Eviction counts only losses on the backbones that count now, so a Worker still on the old provider list does not see that backbone's aged loss records, while the new configuration may re-pin from them at once.
 
-**Retiring a backbone.** Eviction deletes an extent's last R2 copy only while the extent is releasable under the backbones that count now. The rule is the release rule itself (`verify::release_rule`), applied to the passes its release recorded for its current plan: `REQUIRED_BACKBONES` counting backbones, plus a full (`BODY`) pass on one of them under `VERIFY_MODE=body` or when the release relied on one (a sampled or escalated extent). With `SCRUB` on, the scrub must also have no loss of it on record there. Evidence that cannot be read is no release. A pinned extent's cache fill is deleted only while its safety copy is in place, whatever `SCRUB` says: a blob under its safety key whose size and SHA-256, as R2 checked them at the put, are the ones the catalogue records. A copy written by a streamed put (an upload's own copy) has no checked digest, so a pinned extent's cache fill stays until the extent is released. The check runs after eviction claims the row, and the claim is checked again before the delete; the scrub moves the row's sequence before it deletes a safety object, and never deletes one whose digest R2 checked. A kept fill does not stop the drain. When the scrub finds a safety object whose bytes are not the extent's (`scrub-bad-safety-copy <extent>`), one compare-and-set on the extent's sequence, read before its check, first stops counting it. The object is then deleted only where the scrub holds verified bytes of the extent (a repair, which read them); elsewhere it is kept, as its intact chunks may be the last readable bytes (each chunk is authenticated on its own, so range reads of them still serve verified bytes), until a verified write replaces it. If a cold fill counted the copy it wrote in between, nothing is uncounted or deleted. A fill whose write the delete still takes came from Usenet, which still has the bytes; the next read fills again. Any other safety copy goes only with its extent, by GC, where GC runs (`GC_MODE`). `/_admin/evict` applies the same rule, read for each extent right before its deletes (a fill it keeps is counted in `cache_kept`), and is refused while `EVICTION=paused`. An extent whose evidence names a backbone that stopped counting keeps its R2 copies, so retiring a backbone grows the hot tier until its extents are verified elsewhere. With `SCRUB` on, the scrub re-verifies such an extent when it next looks at it (a passing check, or its own deadline): it is re-pinned from verified bytes (`scrub-reverify <extent> unproven=[...]`), verify reads the counting backbones its evidence does not name in full, posting what one lacks, and the release then records evidence on the backbones that count now. These re-verifies come out of `SCRUB_REPAIRS_PER_RUN`; one past the run's re-pins is looked at again after `SCRUB_CONFIRM_SECS`. An extent eviction keeps for want of a release whose only R2 copy is its cache fill gets that fill written to the safety store at once, from its verified bytes (`evict-promote <extent>`), whatever `SCRUB` says. A step writes at most 8, each after taking its share of the jobs' memory, and moves its cursor past a kept fill only once it is written: the next step goes on from the first one left (a minute later when memory was short). The safety store has no lifecycle rule, so the cache's 30-day rule can no longer take the extent's last R2 copy once eviction has looked at it. Only a released extent's fill is written. An extent whose state is `deleted` (its safety copy was given up: a restore without one, a drill) keeps its fill under the same rule, unwritten. With `SCRUB` on, eviction also gives each extent it keeps for want of a release a scrub deadline at once, so its re-verify is due at the next scrub run instead of at its next scheduled check. Those re-verifies share `SCRUB_REPAIRS_PER_RUN` with repairs, so a backlog of N such extents takes about N / `SCRUB_REPAIRS_PER_RUN` runs; size it from the count of extents the change leaves unreleasable. The safety copy it writes is the durable one. Cache copies still expire after 30 days under the `CACHE` lifecycle rule. That does not reach a kept extent's only R2 copy, whatever the cap. An extent becomes unreleasable only through a change of the rule's inputs, and the sweep (step 5 of the fence) writes its fill then. A loss the scrub records keeps the extent from eviction, and the scrub writes a fill that is its only R2 copy to the safety store at the sighting, and again on every look that does not re-pin it (`scrub-protect <extent>`). A cold GET of an extent that is already unreleasable uses SAFETY as its fill destination (`fill-protect <extent>`). After the confirmed write it reads the requested span from that copy. If safety protection fails (`fill-protect-failed <extent>`), the request stops before serving the extent. On the 2026-11-25 snapshot every released extent (1,098,057) is releasable under the current rule, so today no fill takes that path. With `SCRUB` off nothing re-verifies. What keeps a retired backbone's extents safe is the operator rule. Do not stop counting a backbone, or disable its providers, while extents may hold their only verified copies there. Add the replacement first. Keep the retiring providers readable (`release: false`, still `read` and `enabled`) until the extents are verified on `REQUIRED_BACKBONES` counting backbones. Apply the durability fence above to each change.
+**Retiring a backbone.** Eviction deletes an extent's last R2 copy only while the extent is releasable under the backbones that count now. The rule is the release rule itself (`verify::release_rule`), applied to the passes its release recorded for its current plan: `REQUIRED_BACKBONES` counting backbones, plus a full (`BODY`) pass on one of them under `VERIFY_MODE=body` or when the release relied on one (a sampled or escalated extent). With `SCRUB` on, the scrub must also have no loss of it on record there. Evidence that cannot be read is no release. A pinned extent's cache fill is deleted only while its safety copy is in place, whatever `SCRUB` says: a blob under its safety key whose size and SHA-256, as R2 checked them at the put, are the ones the catalogue records. A copy written by a streamed put (an upload's own copy) has no checked digest, so a pinned extent's cache fill stays until the extent is released. The check runs after eviction claims the row, and the claim is checked again before the delete; the scrub moves the row's sequence before it deletes a safety object, and never deletes one whose digest R2 checked. A kept fill does not stop the drain. When the scrub finds a safety object whose bytes are not the extent's (`scrub-bad-safety-copy <extent>`), one compare-and-set on the extent's sequence, read before its check, first stops counting it. The object is then deleted only where the scrub holds verified bytes of the extent (a repair, which read them); elsewhere it is kept, as its intact chunks may be the last readable bytes (each chunk is authenticated on its own, so range reads of them still serve verified bytes), until a verified write replaces it. If a cold fill counted the copy it wrote in between, nothing is uncounted or deleted. A fill whose write the delete still takes came from Usenet, which still has the bytes; the next read fills again. Any other safety copy goes only with its extent, by GC, where GC runs (`GC_MODE`). `/_admin/evict` applies the same rule, read for each extent right before its deletes (a fill it keeps is counted in `cache_kept`), and is refused while `EVICTION=paused`. An extent whose evidence names a backbone that stopped counting keeps its R2 copies, so retiring a backbone grows the hot tier until its extents are verified elsewhere. With `SCRUB` on, the scrub re-verifies such an extent when it next looks at it (a passing check, or its own deadline): it is re-pinned from verified bytes (`scrub-reverify <extent> unproven=[...]`), verify reads the counting backbones its evidence does not name in full, posting what one lacks, and the release then records evidence on the backbones that count now. These re-verifies come out of `SCRUB_REPAIRS_PER_RUN`; one past the run's re-pins is looked at again after `SCRUB_CONFIRM_SECS`. An extent eviction keeps for want of a release whose only R2 copy is its cache fill gets that fill written to the safety store at once, from its verified bytes (`evict-promote <extent>`), whatever `SCRUB` says. A step writes at most 8, each after taking its share of the jobs' memory, and moves its cursor past a kept fill only once it is written: the next step goes on from the first one left (a minute later when memory was short). The safety store has no lifecycle rule, so the cache's 30-day rule can no longer take the extent's last R2 copy once eviction has looked at it. Only a released extent's fill is written. An extent whose state is `deleted` (its safety copy was given up: a restore without one, a drill) keeps its fill under the same rule, unwritten. With `SCRUB` on, eviction also gives each extent it keeps for want of a release a scrub deadline at once, so its re-verify is due at the next scrub run instead of at its next scheduled check. Those re-verifies share `SCRUB_REPAIRS_PER_RUN` with repairs, so a backlog of N such extents takes about N / `SCRUB_REPAIRS_PER_RUN` runs; size it from the count of extents the change leaves unreleasable. The safety copy it writes is the durable one. Cache copies still expire after 30 days under the `CACHE` lifecycle rule. That does not reach a kept extent's only R2 copy, whatever the cap. An extent becomes unreleasable only through a change of the rule's inputs, and the sweep (step 5 of the fence) writes its fill then, but not while `EVICTION` is `paused`. A loss the scrub records keeps the extent from eviction, and the scrub writes a fill that is its only R2 copy to the safety store at the sighting, and again on every look that does not re-pin it (`scrub-protect <extent>`). A cold GET of an extent that is already unreleasable uses SAFETY as its fill destination (`fill-protect <extent>`). After the confirmed write it reads the requested span from that copy. If safety protection fails (`fill-protect-failed <extent>`), the request stops before serving the extent. On the 2026-11-25 snapshot every released extent (1,098,057) is releasable under the current rule, so today no fill takes that path. With `SCRUB` off nothing re-verifies. What keeps a retired backbone's extents safe is the operator rule. Do not stop counting a backbone, or disable its providers, while extents may hold their only verified copies there. Add the replacement first. Keep the retiring providers readable (`release: false`, still `read` and `enabled`) until the extents are verified on `REQUIRED_BACKBONES` counting backbones. Apply the durability fence above to each change.
 
 **One-time catalogue writes.** Production runs the scrub on PostgreSQL only: the frozen D1 has none of its schema, and the Worker refuses `SCRUB=on` on a D1 catalogue. The counts below come from the tests' write meter, which counts rows written by D1's billing rules on the SQLite catalogue: a sizing of rows touched, not a PostgreSQL measurement. For 500,000 already released extents on two counting backbones, the migration creates about 500,000 pending-index entries. The first enable enrolls those extents: the write meter finds 8 rows per extent (six for the two copies with their due and age index entries and two for the extent's enrollment update), or about 4.0 million rows, excluding run overhead.
 
@@ -2684,9 +2798,9 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
    - *The pause.* Set `VELMORA_EVICTION` to `paused`. If it is `paused` already, leave it: that pause belongs to something else, such as another hold or the durability fence (above).
 
    Deploy what you changed.
-2. Wait 16 minutes (`JOB_MAX_AGE_MS`). A job that started before the deploy can still release or delete a copy. Nothing brings back a copy that was deleted before. Then check that the hold is on. The file and the variable do not prove what is deployed: `wrangler versions view <id> --json` must show both settings for every version that takes traffic.
+2. Check that the hold is on. The file and the variable do not prove what is deployed: every version that takes traffic must show both settings ("Reading the deployed settings", below). From then on wait 16 minutes (`JOB_MAX_AGE_MS`). Then check each copy that the work depends on ("Checking a named copy", below). Nothing brings back a copy that was deleted before the hold, and an older job can still release or delete one after the wait.
 3. Do the work and check its result in full.
-4. When it takes longer, raise the age and deploy at least 16 minutes before the first row is due, and check it as in step 2. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
+4. When it takes longer, raise the age, and deploy it hours before the first row is due, not minutes: a job that started with the shorter age can still release a copy, and nothing shows that the last one has ended. Check it as in step 2. The longer age counts for the rows that wait already. This gives the first date, in milliseconds:
 
    ```sql
    SELECT min(next_at) FROM outbox WHERE stage = 'release';
@@ -2697,9 +2811,69 @@ The rest of the additive schema (`scrub_copies.posted_at`, `scrub_copies_age`) a
 5. To end the hold, put back only what this work changed, and after plans were replaced only as "Ending the hold after a replacement" says, below. First read the settings as in step 1. Put nothing back, keep the hold and report it when the record of step 1 is missing, when the settings are not the ones this work left, or when Engineering has not confirmed that no other work needs the longer age or the pause. Otherwise:
 
    - *The age.* If this work raised it, set it back to the recorded one. The rows that wait are still released on the date they have. No call moves that date, and a shorter age counts only for the rows that come to `release` after it.
-   - *The pause.* If this work set it, set `VELMORA_EVICTION` back to the recorded value, `on` or unset. If it was `paused` before, leave it `paused`.
+   - *The pause.* If this work set it, set `VELMORA_EVICTION` back to the recorded value, `on` or unset. If it was `paused` before, leave it `paused`, unless the durability fence handed that pause over: then the value to put back is the one from before the fence. When a fence waits for its sweep, finish its step 5 after this deploy.
 
    Deploy what you changed, and check what is deployed as in step 1. The 30 days that production ships now are a hold of their own (#559), and this step does not end that one.
+
+*What the 16 minutes prove.* A job works by the settings it started with. The hold counts for the jobs that start after its deploy. One that started before can still release a copy, or delete one. The wait gives these older jobs the time to end:
+
+- It makes it unlikely that an older queue job still runs. Such a job is given up 13 minutes after it began (`JOB_WAIT_MS`), and the platform is expected to end its invocation after 15 minutes.
+- It does not prove that none does. The code does not check that the platform ended it, and what a job has sent is not called back. A run of the cron and a call to `/_admin` have no limit in the code at all.
+
+A longer wait proves no more, and neither does the write fence ("Jobs that were under way when it was raised", under "The write fence").
+
+*Checking a named copy.* **No check shows that a copy stays safe**, because nothing shows that the last older job has ended. There is only a check that it is safe at that moment. Make it for every extent the work depends on, not for a sample:
+
+1. Read the rows, read-only. There must be one line for each extent:
+
+   ```sql
+   SELECT id AS extent, safety_state, encode(cipher_sha256, 'hex') AS cipher_sha256
+     FROM extents WHERE id IN ('<extent>') ORDER BY id;
+   ```
+
+   `safety_state` must be `held`. `released` passes only for a copy that was recorded as released before the hold began, and only for work that does not need `undo`: nothing but `EVICTION=paused` keeps such a copy.
+2. Read each copy from the bucket that is bound as `SAFETY`, and take its digest. It must be the `cipher_sha256` of the row:
+
+   ```sh
+   npx wrangler r2 object get '<safety bucket>/x/<extent>' --file <file> --remote
+   sha256sum <file>
+   ```
+
+Make it after the wait of step 2, again right before each step of the work that cannot be taken back, after a gap in the hold (below), and before you report the result. As it says nothing of the time after it:
+
+- *When every copy passes,* go on only with work that can bear the loss of one of them later. For work that cannot, the hold is not enough, however long you wait: report it to Engineering before you begin, and wait until they have said how a loss is covered, for example by a second copy in another place whose digest was checked in the same way.
+- *When a copy fails, or cannot be checked,* stop the work. Leave the hold as it is, send no `arm` and no `undo`, do not write a copy back, and report each such extent.
+
+*Reading the deployed settings.* In `workers/s3-bridge`, this prints the settings of every version that takes traffic:
+
+```sh
+npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id' |
+  while read -r id; do
+    echo "version $id"
+    npx wrangler versions view "$id" --json --env="" < /dev/null | jq -r '
+      .resources.bindings as $all
+      | ("SAFETY_MIN_AGE_SECS", "EVICTION", "MAINTENANCE", "SCRUB_REPLAN_RECOVERY") as $name
+      | "  \($name): " + ([$all[] | select(.name == $name) | "\(.type) \(.text)"] | first // "not set")'
+  done
+```
+
+`EVICTION: not set` is eviction on, and `SCRUB_REPLAN_RECOVERY: not set` is `0`. A version with fewer than four lines, a type other than `plain_text`, or no version at all was not read.
+
+**Deploying another setting during a hold.** A deploy does not keep what is deployed. It writes all settings anew: `SAFETY_MIN_AGE_SECS` and `MAINTENANCE` from `wrangler.toml` at the tip of `main`, and `EVICTION` and `SCRUB_REPLAN_RECOVERY` from the variables `VELMORA_EVICTION` and `VELMORA_SCRUB_REPLAN_RECOVERY`, as they are when the job runs. So a deploy that is meant only to start or stop writes, or to arm rows, ends the hold when the file or the variable has changed since. Do this for every deploy that changes `MAINTENANCE` or `VELMORA_SCRUB_REPLAN_RECOVERY`, in both directions:
+
+1. *Before.* Read the deployed settings and keep the output. Then compare the age and `EVICTION` in four places: as recorded for the hold, with each later change of it; as deployed, in every version that takes traffic; the age in the `[vars]` of `wrangler.toml` in the commit that will be deployed; and `VELMORA_EVICTION`. **Stop and do not deploy when they are not the same in all four, or when one cannot be read.** When only the file or the variable is wrong, the deployed hold still stands: put it right, or report it, and begin again. When what is deployed is not as recorded, do what 4 says. Look at the other two settings as well: only the one you mean to change may differ from what is deployed.
+2. *Deploy* that one change. Do not change a setting of the hold in the same deploy.
+3. *After.* Read the deployed settings again, whatever the run says. A run that is no longer at the tip of `main` skips its deploy and is still green, and a run that fails can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
+4. **Stop when the age or `EVICTION` is not as before, or cannot be read.** The hold may be off, and jobs that started since work without it. Do not go on with the work, and send no `arm` and no `undo`:
+   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy.
+   - Begin again with step 2 of the hold: check the settings, wait, and check every copy that the work depends on. The jobs from the gap are older jobs now.
+   - Report the gap, also when every copy passes. Go on only when Engineering has agreed.
+
+   When only the setting you changed is not as meant, the hold still stands. Find out why, and begin again with 1.
+
+There is one exception. When writes must stop at once, as for a restore of the database, deploy `MAINTENANCE = "restore"` first. No job that starts under it releases or deletes a copy, so make the comparison after it, and put the hold right before `MAINTENANCE` goes back to `off`.
+
+After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it: deploy the older code with the settings of the hold.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -2716,7 +2890,7 @@ A row has the attempts of any verify row for all of it. It posts one plan at mos
 
 These rows can wait. A `dead` row keeps its copy `held` until it is armed, with both switches off too, and reads are served from that copy. When a full copy of the data to another place is wanted first, finish and check that one before step 1.
 
-1. Set `VELMORA_SCRUB_REPLAN_RECOVERY` to `1` and deploy. This changes no row.
+1. Set `VELMORA_SCRUB_REPLAN_RECOVERY` to `1` and deploy. This changes no row, but the deploy writes the settings of the hold anew. So compare the age and `EVICTION` before and after it, and stop where "Deploying another setting during a hold" says so (above).
 2. List the rows, read-only, and keep the output:
 
    ```sql
@@ -2802,7 +2976,7 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
    - **Anything else:** another status, a field that is missing or not as part 3 asks, or a change that part 1 or 4 found. Stop, report it and take nothing back. When the uses changed for a known reason, such as a copy or a delete by the customer, record them again as in step 2 and prove every line anew.
 
    A proof says that these bytes could be read from Usenet through this plan at that moment. It does not say how many networks have them: the read takes each article from any one provider. A `rebuilt` of `0` says that no parity was used, so it does not say that the parity articles are there. The release checks, which ask each network that counts, stay as they are. A proof says nothing of the rest of the object.
-6. Then set the variable to the size of the next batch, 8 at most, and repeat from step 3. Start a batch only when every use of every extent of the last one is proven, and nothing is stopped. Before each batch, look at the first `next_at` of the rows of this work that wait at `release`. It must leave time for the batches that remain and for the full reads below. When it does not, raise the age first ("Holding every safety copy", 4). Once the longer age is checked as deployed, count that date as later by the time you added, also while `next_at` still shows the old one.
+6. Then set the variable to the size of the next batch, 8 at most, with the comparison of step 1 before and after the deploy, and repeat from step 3. Start a batch only when every use of every extent of the last one is proven, and nothing is stopped. Before each batch, look at the first `next_at` of the rows of this work that wait at `release`. It must leave time for the batches that remain and for the full reads below. When it does not, raise the age first ("Holding every safety copy", 4). Once the longer age is checked as deployed, count that date as later by the time you added, also while `next_at` still shows the old one.
 
    After the last batch, and before that first date, read every version that has a use in full from Usenet. The proofs of single extents do not replace this, and this does not replace them. Take one version at a time:
 
@@ -2820,15 +2994,15 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
 
 After a replay, keep the hold and stop if any call of it could still be active ("After a replay, first", there). Otherwise, with that approval and a time agreed for it (every write answers `503`, and no job runs), one operator does all parts:
 
-1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. `wrangler versions view <id> --json` must show it for every version that takes traffic, and a signed PUT to a test bucket must answer `503`. No replay and no SQL by hand may write either.
+1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. Compare the age and `EVICTION` before and after this deploy, and stop where "Deploying another setting during a hold" says so (above). `wrangler versions view <id> --json` must show `restore` for every version that takes traffic, and a signed PUT to a test bucket must answer `503`. No replay and no SQL by hand may write either.
 2. *Raise the write fence*, and write its number down. From here on no earlier write of a client can commit. Nothing else shows that: a request looks at `MAINTENANCE` once, when it starts, and a CopyObject that started before can commit long after. The 16 minutes are for queue jobs and do not cover it. Neither `0` for `open_writes` in `/_admin/status` nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
 3. *Look for the last time.* Run the query for the uses in the transaction of step 3 there, for all extents of this work. `fence` must be the number. Every line must be one that was proven, in a version that was read in full, and none may be new or changed. Then record the row, the answer of `inspect` and the digest of the copy for each extent, as step 3 there says.
 4. *End the hold* as in "Holding every safety copy", 5, with `MAINTENANCE` still `restore`. Check the number before the deploy, and again after the deployed version was checked.
-5. *Lift the fence* with the number. Only its own `200` completes the proof. After any other answer, or none, put the hold back before anything else, with `MAINTENANCE` at `restore`, and go on with "When a check fails" there. After the `200`, set `MAINTENANCE` to `off`, in a deploy of its own.
+5. *Lift the fence* with the number. Only its own `200` completes the proof. After any other answer, or none, put the hold back before anything else, with `MAINTENANCE` at `restore`, and go on with "When a check fails" there. After the `200`, set `MAINTENANCE` to `off`, in a deploy of its own, with the same comparison: the age and `EVICTION` must stay as part 4 left them.
 
-The drill, `arm` and `undo` answer `503` too while writes are stopped, so nothing can be proven or taken back then. When part 3 finds another line, keep the hold, lift the fence and set `MAINTENANCE` to `off`. If the version is the current one of its key, prove and read it as in steps 5 and 6, and begin again with part 1. If it is not, the drill cannot read it: keep the hold and report it. When only `MAINTENANCE` is lost and the fence still has its number, what part 3 said stays true: deploy `restore` again and go on. When the number is gone or another one, what part 3 said is void: keep the hold, or put it back, and begin again. When both were lost after the deploy of part 4, first do what "When `MAINTENANCE` and the fence were both lost after step 4" says there.
+The drill, `arm` and `undo` answer `503` too while writes are stopped, so nothing can be proven or taken back then. When part 3 finds another line, keep the hold, lift the fence and set `MAINTENANCE` to `off`, with the comparison of part 1. If the version is the current one of its key, prove and read it as in steps 5 and 6, and begin again with part 1. If it is not, the drill cannot read it: keep the hold and report it. When only `MAINTENANCE` is lost and the fence still has its number, what part 3 said stays true: deploy `restore` again and go on. When the number is gone or another one, what part 3 said is void: keep the hold, or put it back, and begin again. When both were lost after the deploy of part 4, first do what "When `MAINTENANCE` and the fence were both lost after step 4" says there.
 
-Stop, and set the variable back to `0`, when a row is `dead` again, a row stays `posted` for more than a day, step 5 or 6 says to stop, or a `scrub-incident` is logged. Keep the hold until it is settled. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
+Stop, and set the variable back to `0` with the comparison of step 1, when a row is `dead` again, a row stays `posted` for more than a day, step 5 or 6 says to stop, or a `scrub-incident` is logged. Keep the hold until it is settled. The row keeps its copy, and its old plan unless `step` is `live`. A row armed again goes on with the articles it has already posted. It does not post others. A `dead` row at `live` is first put back with `undo`, below.
 
 *Taking it back.* With both switches off no plan is replaced from the next job on, and a row that was on its way is read as before. To put a replaced plan back, send `inspect` with the `plan_rev` of the plan that was replaced, add the `live_at` it answers to the row, and send that with `"action": "undo"`:
 
@@ -3694,8 +3868,11 @@ operator-owned directory (`umask 077`).
   replay start with `python3 ops/pg-cutover-disarm.py --f1 f1.json --r1b-census
   census.json`. Pass the returned `since_ms` and `margin_ms` to `catalog-replay.sh`
   (margin 0; the tool already subtracts ten minutes). If `held_missing_total`
-  is nonzero, replay again from zero. Keep maintenance on through clean replay
-  and read verification; do not reopen with unresolved damage or wrong-bucket
+  is nonzero, replay again from zero. Status 4 is the usual end here: go on as
+  "Restore", step 4, says, and run `catalog-check.sh` until it ends with 0, or
+  until every file under `lost_files` and `unresolved` is settled and none is
+  left unnamed. Keep maintenance on through clean replay,
+  that check and read verification; do not reopen with unresolved damage or wrong-bucket
   results. Restore the recorded queue/runner states after rollback and verify
   their progress.
 
@@ -4238,7 +4415,10 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
    again and replays from the restore point: the same calls, sums and
-   exit status as `catalog-replay.sh`. The log and `state.json` hold
+   exit status as `catalog-replay.sh`, except that it never ends with 4.
+   The drill reaches no Usenet provider, so it proves the catalogue only:
+   `replay_unchecked` in `state.json` is the number of extents it says
+   nothing about. The log and `state.json` hold
    counts only; the ids an answer lists (never a bucket or object name)
    go to `replay-evidence.jsonl` (see above). The
    restored branch has the source branch's (rotated) passwords, so the
@@ -4492,8 +4672,11 @@ the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
 (`crypto.rs` `wrap_secret`). The secret of a key the admin or management
 plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
 scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
-1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
-of another form is `missing_wrapped_key`. One the ledger
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A key
+with path limits holds 0x02, the limits and 0x00 before its wrap. A wrap
+of another form is `missing_wrapped_key`. The report does not compare
+the limits themselves: read them back through the management plane
+(`GET /v1/tenants/<t>/keys/<k>`). One the ledger
 never confirmed is `missing_from_ledger.key`. A revocation is
 confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row
