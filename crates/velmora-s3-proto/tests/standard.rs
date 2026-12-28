@@ -1123,6 +1123,8 @@ fn a_refused_header_is_named() {
         ("x-amz-mp-object-size", "0"),
         ("x-amz-mp-object-size", "5497558138880"),
         ("x-amz-sdk-checksum-algorithm", "CRC32"),
+        ("x-amz-checksum-mode", "ENABLED"),
+        ("x-amz-checksum-mode", "enabled"),
         ("x-amz-storage-class", "INTELLIGENT_TIERING"),
         ("x-amz-bucket-object-lock-enabled", "false"),
         ("x-amz-meta-anything", "x"),

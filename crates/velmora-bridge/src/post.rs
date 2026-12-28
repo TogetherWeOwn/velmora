@@ -192,7 +192,7 @@ fn head_names(text: &str, named: &str) -> bool {
 
 fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported> {
     let text = core::str::from_utf8(block).ok()?;
-    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let mut lines = text.lines();
     let number = |v: &str| {
         let v = v.trim();
         (!v.is_empty() && v.len() <= 15 && v.bytes().all(|b| b.is_ascii_digit()))
@@ -201,7 +201,6 @@ fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported
     };
     match how {
         SizeCommand::Hdr => {
-            let mut lines = lines.filter(|l| !l.is_empty());
             let (line, more) = (lines.next()?, lines.next());
             let mut words = line.split_whitespace();
             let (_, value, rest) = (words.next()?, words.next()?, words.next());
@@ -211,7 +210,6 @@ fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported
             }
         }
         SizeCommand::Over => {
-            let mut lines = lines.filter(|l| !l.is_empty());
             let (line, more) = (lines.next()?, lines.next());
             let fields: Vec<&str> = line.split('\t').collect();
             match more.is_none() && fields.get(4).map(|f| f.trim()) == Some(named) {

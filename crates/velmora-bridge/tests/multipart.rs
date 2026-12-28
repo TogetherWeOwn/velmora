@@ -1956,6 +1956,79 @@ async fn sha256_composite_survives_part_replacement_and_completion_retry() {
     assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, b"overwrite");
 }
 
+/// The CRT client, aws-cli's default, sends each part with a checksum
+/// trailer and names that checksum again when it completes the upload.
+#[tokio::test]
+async fn complete_compares_the_part_checksums_the_client_names() {
+    let mut cfg = config("off");
+    cfg.max_put_bytes = 32 * MIB as u64;
+    let rig = Rig::with_config(cfg).await;
+    let created = rig
+        .send(create_req(
+            RW_KEY,
+            "alpha",
+            KEY,
+            &[("x-amz-checksum-algorithm", "CRC32C")],
+        ))
+        .await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    // The first part is above one extent, so it is stored in slices.
+    let first = test_bytes(1, 16 * MIB + 1);
+    let last = test_bytes(2, 1000);
+    let part = |number: &'static str, data: &[u8]| {
+        let (request, _) = chunked_req(
+            &path,
+            &[("partNumber", number), ("uploadId", &id)],
+            UNSIGNED_TRAILER,
+            data.len(),
+            &[("x-amz-trailer", "x-amz-checksum-crc32c")],
+        );
+        let trailer = format!("x-amz-checksum-crc32c:{}", b64(&crc32c(data)));
+        with_body(request, unsigned_chunks(data, 64 * 1024, &trailer), false)
+    };
+    let mut etags = Vec::new();
+    for sent in [
+        part("1", &first),
+        part("2", b"replaced below"),
+        part("2", &last),
+    ] {
+        let resp = rig.send(sent).await;
+        assert_eq!(resp.outcome(), "200", "{}", resp.body);
+        etags.push(resp.header("etag").unwrap().to_owned());
+    }
+    let complete = |name: &str, sum: &[u8]| {
+        let xml = format!(
+            "<CompleteMultipartUpload><Part><ETag>{}</ETag><PartNumber>1</PartNumber>\
+             <ChecksumCRC32C>{}</ChecksumCRC32C></Part><Part><ETag>{}</ETag>\
+             <PartNumber>2</PartNumber><{name}>{}</{name}></Part></CompleteMultipartUpload>",
+            etags[0],
+            b64(&crc32c(&first)),
+            etags[2],
+            b64(sum),
+        );
+        let query = [("uploadId", id.as_str())];
+        sign(RW_KEY, Method::Post, &path, &query, &[], xml.into_bytes())
+    };
+    let sum = crc32c(&last);
+    let other = crc32c(b"replaced below");
+    for (name, sum) in [("ChecksumCRC32C", other), ("ChecksumCRC32", sum)] {
+        let refused = rig.send(complete(name, &sum)).await;
+        assert_eq!(refused.outcome(), "400 InvalidPart", "{name}");
+    }
+    let done = rig.send(complete("ChecksumCRC32C", &sum)).await;
+    assert_eq!(done.outcome(), "200", "{}", done.body);
+    let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
+    assert!(plain == [first.as_slice(), &last].concat());
+    assert_eq!(generation.checksum_json, None);
+
+    let retry = rig.send(complete("ChecksumCRC32C", &sum)).await;
+    assert_eq!((retry.outcome(), retry.body), (done.outcome(), done.body));
+    let changed = rig.send(complete("ChecksumCRC32C", &other)).await;
+    assert_eq!(changed.outcome(), "404 NoSuchUpload");
+}
+
 #[tokio::test]
 async fn sparse_legacy_completion_accepts_sha256_on_an_individual_part() {
     let rig = Rig::new().await;
@@ -2469,6 +2542,36 @@ async fn pg_overload_during_write_preflight_is_consistent() {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(retry, ["1"], "{needle}");
+    }
+}
+
+/// Issue #412: `large` takes the completion that writes a segmented
+/// record and answers after its headers.
+#[tokio::test]
+async fn a_complete_of_a_part_whose_bytes_are_gone_publishes_nothing() {
+    for (large, refusal) in [(false, "400 InvalidPart"), (true, "200 InvalidPart")] {
+        let mut cfg = config("off");
+        cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+        cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+        let rig = Rig::with_config(cfg).await;
+        let id = rig.create("alpha", KEY).await;
+        let first = test_bytes(1, 5 * MIB);
+        let one = rig.part("alpha", KEY, &id, 1, &first).await;
+        let two = rig.part("alpha", KEY, &id, 2, b"two").await;
+        let sql = &rig.bridge.catalog.sql;
+        let lose = "UPDATE extents SET safety_state = 'deleted' WHERE id = \
+                    (SELECT extent_id FROM upload_parts WHERE part_number = 2)";
+        assert_ne!(sql.db.fixture_exec(lose, &[]).await.unwrap(), 0);
+
+        sql.simulate_large_upload.set(large);
+        let both = [(1, one.as_str()), (2, two.as_str())];
+        let refused = rig.complete("alpha", KEY, &id, &both).await;
+        assert_eq!(refused.outcome(), refusal, "{}", refused.body);
+        assert!(rig.object(&rig.alpha, KEY).await.is_none(), "{large}");
+
+        let whole = rig.complete("alpha", KEY, &id, &both[..1]).await;
+        assert_eq!(whole.outcome(), "200", "{}", whole.body);
+        assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == first);
     }
 }
 

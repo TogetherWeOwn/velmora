@@ -8,6 +8,7 @@ use std::{
 use crate::{
     catalogue::{decode_hex, Bucket, Catalogue, CatalogueReader, Object, Reference},
     extent::{Article, Extent, Parity},
+    manifest::{verify_checksum, INVALID, MANIFEST, SHA256_HEX_LEN},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -18,10 +19,7 @@ use velmora_bridge::{
 use velmora_kit::Entry;
 
 const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
-const MANIFEST: &str = "manifest.json";
-const SHA256_HEX_LEN: usize = 64;
 const MAX_MANIFEST_CHECKSUM: u64 = (SHA256_HEX_LEN + 2 + MANIFEST.len() + 1) as u64;
-const INVALID: &str = "invalid recovery kit manifest";
 const CHANGED: &str = "kit file size or SHA-256 mismatch";
 const INDEX: &str = "index.vki";
 
@@ -52,10 +50,7 @@ impl Kit {
         }
         let bytes = read_bounded(open(root, MANIFEST)?, MAX_MANIFEST)?;
         let digest = read_bounded(open(root, "manifest.json.sha256")?, MAX_MANIFEST_CHECKSUM)?;
-        let expected = manifest_checksum(&digest).ok_or(INVALID)?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
-            return Err("kit manifest SHA-256 mismatch");
-        }
+        verify_checksum(&bytes, &digest)?;
         let decoded: Manifest = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         if decoded.format_version != 1
             || decoded.kit_id.is_empty()
@@ -173,25 +168,6 @@ fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, &'static str> 
         return Err(INVALID);
     }
     Ok(bytes)
-}
-
-fn manifest_checksum(input: &[u8]) -> Option<[u8; 32]> {
-    let (hex, suffix) = input.split_at_checked(SHA256_HEX_LEN)?;
-    // A legacy bare digest may end in LF or CRLF. A sha256sum line must
-    // contain the mode marker, the exact manifest basename, and a final LF.
-    if !matches!(suffix, b"" | b"\n" | b"\r\n") {
-        let filename = suffix
-            .strip_prefix(b"  ")
-            .or_else(|| suffix.strip_prefix(b" *"))?
-            .strip_suffix(b"\n")?;
-        if filename != MANIFEST.as_bytes() {
-            return None;
-        }
-    }
-    if hex.iter().any(u8::is_ascii_uppercase) {
-        return None;
-    }
-    decode_hex(hex)
 }
 
 fn record_pack_path(path: &str) -> bool {
