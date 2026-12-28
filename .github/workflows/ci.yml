@@ -1010,8 +1010,8 @@ jobs:
           found=0
           node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/migrations > found.txt || found=$?
           sed 's/^::error/::warning/' found.txt
-          # 1 is a finding. Anything else is a check that did not run.
-          ((found <= 1))
+          # A crash exits with 1 too, but only a finished check ends with its verdict.
+          ((found == 0)) || [[ $found == 1 && $(tail -n 1 found.txt) == "Not rollback-safe." ]]
       - name: Check that new comments are 1-4 lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

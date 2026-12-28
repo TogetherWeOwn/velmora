@@ -130,7 +130,7 @@ jobs:
       deployed: ${{ steps.deployed.outputs.deployed }}
       # The run attempt that deployed S3. A rerun of only the later jobs keeps it.
       attempt: ${{ steps.deployed.outputs.attempt }}
-      # A run that stopped before this changed nothing: the status of a live commit stays.
+      # The run attempt that changed production. Empty when the job stopped before that.
       started: ${{ steps.production.outputs.started }}
     env:
       WRANGLER_SEND_METRICS: "false"
@@ -669,7 +669,7 @@ jobs:
       # From here on production can change, so from here on the commit status says how the deploy ended.
       - id: production
         name: Start changing production
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
+        run: echo "started=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Deploy and verify the private telemetry receiver
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -843,6 +843,7 @@ jobs:
     outputs:
       # true only when the alerts deploy ran and succeeded.
       deployed: ${{ steps.deployed.outputs.deployed }}
+      started: ${{ steps.production.outputs.started }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
@@ -859,6 +860,9 @@ jobs:
       - name: Install pinned Wrangler
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - id: production
+        name: Start changing production
+        run: echo "started=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Deploy and smoke-test the alerts Worker
         working-directory: workers/alerts
         env:
@@ -890,6 +894,7 @@ jobs:
     outputs:
       # true only when the console was promoted and verified.
       deployed: ${{ steps.deployed.outputs.deployed }}
+      started: ${{ steps.production.outputs.started }}
       # Why the console was not promoted: credentials (a required setting is
       # empty, so the job failed). Empty otherwise.
       skipped: ${{ steps.gate.outputs.skipped }}
@@ -928,6 +933,10 @@ jobs:
           echo "run=true" >> "$GITHUB_OUTPUT"
       - run: npm ci --prefix workers/s3-bridge --ignore-scripts --no-audit --no-fund
         if: steps.gate.outputs.run == 'true'
+      - id: production
+        name: Start changing production
+        if: steps.gate.outputs.run == 'true'
+        run: echo "started=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Promote the console
         if: steps.gate.outputs.run == 'true'
         env:
@@ -949,7 +958,9 @@ jobs:
   publish-status:
     name: Publish deploy commit status
     needs: [deploy-build, deploy, deploy-alerts, deploy-console]
-    if: ${{ !cancelled() && needs.deploy.outputs.started == 'true' }}
+    # Only when this attempt changed production. A job that a rerun skips keeps its old outputs, and a rerun that stops
+    # before any change must leave the status of a live commit alone.
+    if: ${{ !cancelled() && (needs.deploy.outputs.started == github.run_attempt || needs.deploy-alerts.outputs.started == github.run_attempt || needs.deploy-console.outputs.started == github.run_attempt) }}
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:

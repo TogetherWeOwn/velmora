@@ -175,13 +175,31 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
 
 test("a run that stops before it deploys leaves the production status of its commit alone", () => {
   const publish = jobs(workflow("deploy-production.yml"));
-  assert.match(header(publish["publish-status"]), /^ {4}if: .*needs\.deploy\.outputs\.started == 'true'/m);
-  assert.match(header(publish.deploy), /^ {6}started: \$\{\{ steps\.production\.outputs\.started \}\}$/m);
   // The mark comes right before the first step that changes production, so a failed install or check before it is no deploy.
-  const all = steps(publish.deploy);
-  const mark = all.findIndex((text) => text.includes('run: echo "started=true" >> "$GITHUB_OUTPUT"') && /id: production$/m.test(text));
-  assert.equal(mark, all.findIndex((text) => text.includes("telemetry/deploy.py deploy")) - 1);
-  assert.doesNotMatch(all[mark], /^ {8}["']?(?:if|continue-on-error)["']?\s*:/m);
+  for (const [job, change] of [["deploy", "telemetry/deploy.py deploy"], ["deploy-alerts", "tools/deploy.sh"], ["deploy-console", "deploy.py production"]]) {
+    assert.match(header(publish[job]), /^ {6}started: \$\{\{ steps\.production\.outputs\.started \}\}$/m, job);
+    const all = steps(publish[job]);
+    const mark = all.findIndex((text) => text.includes('run: echo "started=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"') && /id: production$/m.test(text));
+    const changes = all.findIndex((text) => text.includes(change));
+    assert.ok(mark >= 0 && mark === changes - 1, job);
+    const condition = (step) => /^ {8}["']?(?:if|continue-on-error)["']?\s*:.*$/m.exec(step)?.[0];
+    assert.equal(condition(all[mark]), condition(all[changes]), job);
+  }
+  // A job that is not run again keeps the outputs of its earlier attempt.
+  const text = /^ {4}if: \$\{\{ (.*) \}\}$/m.exec(header(publish["publish-status"]))[1];
+  const publishes = new Function("needs", "github", "cancelled", `return ${text.replace(/needs\.([\w-]+)/g, 'needs["$1"]')}`);
+  const runs = (run_attempt, deploy, alerts, console_, stopped = false) => {
+    const job = (started) => ({ outputs: { started } });
+    return publishes({ deploy: job(deploy), "deploy-alerts": job(alerts), "deploy-console": job(console_) }, { run_attempt }, () => stopped);
+  };
+  assert.equal(runs("1", "1", "1", "1"), true, "a full deploy");
+  assert.equal(runs("1", "1", "", ""), true, "a deploy that failed after S3");
+  assert.equal(runs("2", "1", "1", "2"), true, "a rerun that promotes the console");
+  assert.equal(runs("2", "1", "2", "1"), true, "a rerun that deploys the alerts Worker");
+  assert.equal(runs("2", "1", "1", ""), false, "a console rerun that the release gate stops");
+  assert.equal(runs("2", "1", "", ""), false, "a rerun of both that the release gate stops");
+  assert.equal(runs("1", "", "", ""), false, "a run that stopped before S3");
+  assert.equal(runs("1", "1", "1", "1", true), false, "a cancelled run");
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
@@ -397,13 +415,29 @@ test("ci.yml: an unsafe migration that is applied by hand fails, and one that th
   assert.match(byDeploy, /"\$BASE_SHA" workers\/s3-bridge\/migrations > /);
   const root = mkdtempSync(join(tmpdir(), "d1-warning-"));
   t.after(() => rmSync(root, { recursive: true }));
-  writeFileSync(join(root, "node"), '#!/usr/bin/env bash\necho "::error file=a.sql::drops a"\nexit "$FOUND"\n', { mode: 0o755 });
-  const run = (script, FOUND) => spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a", FOUND } });
-  assert.equal(run(byHand, "1").status, 1);
-  assert.equal(run(byDeploy, "0").status, 0);
-  assert.equal(run(byDeploy, "1").status, 0);
-  assert.equal(run(byDeploy, "1").stdout, "::warning file=a.sql::drops a\n");
-  assert.notEqual(run(byDeploy, "2").status, 0, "a check that did not run passes");
+  writeFileSync(join(root, "node"), '#!/usr/bin/env bash\nprintf "%s" "$SAID"\nexit "$FOUND"\n', { mode: 0o755 });
+  const finding = "::error file=a.sql::drops a\n";
+  const run = (script, FOUND, SAID) => spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a", FOUND, SAID } });
+  assert.equal(run(byHand, "1", finding).status, 1);
+  assert.equal(run(byDeploy, "0", "Checked 0 migration file(s): rollback-safe.\n").status, 0);
+  const warned = run(byDeploy, "1", `${finding}Not rollback-safe.\n`);
+  assert.equal(warned.status, 0);
+  assert.equal(warned.stdout, "::warning file=a.sql::drops a\nNot rollback-safe.\n");
+  // Node also exits with 1 when the check crashes, before or after its first finding.
+  for (const [code, said] of [["1", ""], ["1", finding], ["2", ""], ["137", finding]]) {
+    assert.notEqual(run(byDeploy, code, said).status, 0, `a check that stopped with ${code} passes`);
+  }
+});
+
+test("ci.yml: the migration warning fails when the real check cannot read Git", (t) => {
+  const step = steps(jobs(ci)["diff-rules"]).find((text) => text.includes("workers/s3-bridge/migrations > "));
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "").replace(".github/scripts/", `${__dirname}/`);
+  const root = mkdtempSync(join(tmpdir(), "d1-crash-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  writeFileSync(join(root, "git"), "#!/usr/bin/env bash\nexit 128\n", { mode: 0o755 });
+  const run = spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a".repeat(40) } });
+  assert.match(run.stderr, /Command failed: git diff/);
+  assert.notEqual(run.status, 0);
 });
 
 test("a rerun of only the alerts deploy accepts the S3 version of the attempt that deployed it", (t) => {
