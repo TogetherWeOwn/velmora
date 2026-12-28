@@ -964,12 +964,12 @@ repository (unset, empty or `flat`: flat; `tenant`; any other value
 fails the job before the deploy). Step 2 in production:
 
 1. Let nothing else merge to `main` until step 6 has passed.
-2. Check that the version that serves production was deployed by the
-   push run of the tip of `main`: its message is `ci <run>.<attempt>
+2. Check that the version that serves production was deployed by a
+   run of the tip of `main`: its message is `ci <run>.<attempt>
    <commit>`, and the commit is the tip. If the tip was not deployed
    (its deploy failed or was rolled back), stop: the switch would then
    deploy other code together with the variable.
-3. Check that this push run is younger than 7 days: the job `deploy
+3. Check that this run is younger than 7 days: the job `deploy
    (production)` takes the release artifact the run built, and it is
    kept for 7 days. If it is older, wait for the next deploy.
 4. Check the other variables of the `production` environment that the
@@ -983,7 +983,7 @@ fails the job before the deploy). Step 2 in production:
    any difference right, or confirm it is meant, before going on. Then
    set `VELMORA_RECORD_LAYOUT` to `tenant` in the `production`
    environment.
-5. Run the job `deploy (production)` of that push run again, and that
+5. Run the job `deploy (production)` of that run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
    same commit with the toolchain of that day, which is not the bundle
    that serves. (A `workflow_dispatch` of `Deploy production` deploys the
@@ -1440,9 +1440,8 @@ For either change, follow the switch-only procedure in [Record
 layout](#record-layout): first check the other variables read by the deploy
 config generator (including the `VELMORA_*` variables) against the serving
 version with `wrangler versions view <id> --json`. Use the next normal
-`main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
-push run while its bundle artifact is still available, or run
-`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
+`main` deploy, or rerun only `deploy (production)` of the run for the
+tip of `main` while its bundle artifact is still available. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 
@@ -2485,9 +2484,9 @@ deploy of its own, in this order. Production now declares the class
 | 3 | the `PERMIT_GATE` binding and `[version_metadata]` | to deploy 2 | its deploy job is green and the active version has the binding |
 | 4 | `PERMITS = "do"` (step 2 above) | `PERMITS = "d1"`, or to deploy 3 | n/a |
 
-Merge each one only when the deploy before it is live and green. The
-deploy job ships the tip of main and rolls back to the version it
-replaced, so two of these merged close together go out as one deploy:
+Merge each one only when the deploy before it is live and green, then
+deploy it. The deploy job ships the tip of main and rolls back to the
+version it replaced, so two of these on main go out as one deploy:
 2 with 3 would put the binding into the one deploy that has no
 rollback, and 3 with 4 would
 make the job's rollback target a version without the binding, which
@@ -2829,13 +2828,13 @@ Steps:
 
 **Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn, a different one first in each run, and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is found by the deadline of the check that saw the loss, never by another check of the same copy, and is not looked at before it. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
 
-**Merging this change to `main` deploys it to production at once: no step after the merge waits for a person or checks for the migration.** All of these must hold before the merge:
+**The next production deploy ships this change, and no step in it checks for the migration.** All of these must hold before that deploy:
 
 1. `0020` is applied with `ops/pg-migrate.sh`, and a `--verify` after it passes. It builds two partial indexes concurrently, `scrub_copies_stat_loss_due` and `scrub_copies_full_loss_due`, and `SCRUB` can stay on. If a build fails, drop the INVALID index by its name as described above and run it again. The Worker from before this change does not use them. Without them the new Worker gives the same answers, but every run scans the whole of `scrub_copies` twice for each backbone.
-2. Engineering has cleared the merge.
-3. The merge falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
+2. Engineering has cleared the deploy.
+3. The deploy falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
 
-Take the first snapshot under "Watching it" before the merge, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
+Take the first snapshot under "Watching it" before the deploy, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
 
 Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If fewer due checks are answered than come due over a day ("Watching it" has both in the same unit), the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
 
@@ -2942,7 +2941,7 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 
 1. *Before.* Read the deployed settings and keep the output. Then compare the age and `EVICTION` in four places: as recorded for the hold, with each later change of it; as deployed, in every version that takes traffic; the age in the `[vars]` of `wrangler.toml` in the commit that will be deployed; and `VELMORA_EVICTION`. **Stop and do not deploy when they are not the same in all four, or when one cannot be read.** When only the file or the variable is wrong, the deployed hold still stands: put it right, or report it, and begin again. When what is deployed is not as recorded, do what 4 says. Look at the other two settings as well: only the one you mean to change may differ from what is deployed.
 2. *Deploy* that one change. Do not change a setting of the hold in the same deploy.
-3. *After.* Read the deployed settings again, whatever the run says. A run that is no longer at the tip of `main` skips its deploy and is still green, and a run that fails can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
+3. *After.* Read the deployed settings again, whatever the run says. A run whose commit is no longer at the tip of `main` fails before it deploys, and a run that fails later can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
 4. **Stop when the age or `EVICTION` is not as before, or cannot be read.** The hold may be off, and jobs that started since work without it. Do not go on with the work, and send no `arm` and no `undo`:
    - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy. When more than one version takes traffic, the deploy job refuses to run: first do what "When traffic is split" says, below.
    - Begin again with step 2 of the hold: check the settings, wait, and check every copy that the work depends on. The jobs from the gap are older jobs now.
@@ -2968,7 +2967,7 @@ Then go on with 4: wait, check every copy, and report the gap. Report the split 
 
 There is one exception. When writes must stop at once, as for a restore of the database, deploy `MAINTENANCE = "restore"` first. No job that starts under it releases or deletes a copy, so make the comparison after it, and put the hold right before `MAINTENANCE` goes back to `off`.
 
-After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it, except to end a split (above): deploy the older code with the settings of the hold.
+After the steps that end a hold, the values to compare with are the ones those steps left. Every other production deploy ships the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it, except to end a split (above): deploy the older code with the settings of the hold.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -3977,7 +3976,8 @@ and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests a
 an existing shared or production cluster.
 `tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
 synthetic files at each step, rolls back with R0 and compares every file and key;
-`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps. CI runs both files with all
+of these set and `psycopg` from `tools/requirements-pg.txt`, and fails if a test skips.
 
 ### Rolling back grouped queue notifications
 
@@ -4357,8 +4357,8 @@ PlanetScale backup restored into a new branch, both Hyperdrive pools
 fenced, the recovery records replayed, and every acknowledged write
 checked. It runs on an isolated drill Worker (`velmora-drill-<stamp>`)
 built from the **pre-merge** release modules: the CI artifact
-`s3-bridge-release-<attempt>` of the main push run before the change
-under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
+`s3-bridge-release-<attempt>` of the production deploy run before the
+change under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
 check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
@@ -4961,9 +4961,9 @@ it as a durability fault, not as a drill result.
 
 ### Checks CI omits
 
-CI's worker build runs `python3 -I -m unittest discover` in `tools`,
-`ops` and `ops/canary` with no PostgreSQL and no boundary records. It
-skips every class that needs them: `Catalogue` and `Histories` in
+CI runs `python3 -I tools/run_tests.py` on `tools` and `ops/canary`
+(worker build) and on `ops` (bridge native tests) with no PostgreSQL
+and no boundary records. It skips every class that needs them: `Catalogue` and `Histories` in
 `test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
 `LedgerLinkTest` in `test_dr_drill.py`, and `test_pg_inventory_boundary.py`.
 It never runs `segment_boundary.sh`. Run them before a change to

@@ -408,7 +408,7 @@ function parseShardedFeatures(block, job) {
     const envMatch = /^ {6}FEATURES:\s*(.+)$/m.exec(block);
     if (envMatch) sources.push(envMatch[1]);
   } else {
-    const cmdMatch = /cargo test --locked "\$\{targets\[@\]\}"[^\n]*/.exec(block);
+    const cmdMatch = /cargo (?:test|nextest run) --locked "\$\{targets\[@\]\}"[^\n]*/.exec(block);
     assert.ok(cmdMatch, `${job}: missing sharded cargo test command`);
     sources.push(cmdMatch[0]);
   }
