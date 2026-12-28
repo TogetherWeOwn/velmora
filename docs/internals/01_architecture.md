@@ -140,4 +140,6 @@ job of CI fails a pull request that drops or renames a table or column the code 
 uses, or adds a NOT NULL column without a default. A deploy ships every merge since the
 live release, so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and the same check runs
 against each before anything migrates. When it stops the deploy, revert the migration that
-drops or renames, deploy, and merge it again.
+drops or renames. Then deploy code that no longer uses the name, and merge the migration
+again after that. This works only while no deploy can have applied the migration. One that a
+deploy can have applied stays, and the code has to work without the name.

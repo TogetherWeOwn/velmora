@@ -24,7 +24,8 @@ active_version() {
     | jq -er 'select((.versions | length) == 1 and .versions[0].percentage == 100) | .versions[0].version_id'
 }
 
-expected_s3="ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}"
+# A rerun of only this job has a newer attempt than the one that deployed S3.
+expected_s3="ci ${GITHUB_RUN_ID}.${S3_RUN_ATTEMPT:?Missing the attempt that deployed S3} ${GITHUB_SHA}"
 if ! s3_version=$(active_version --name velmora-s3) ||
   ! s3_message=$(wr versions view "$s3_version" --name velmora-s3 --json 2>"$scratch/wrangler.log" \
     | jq -er '.annotations["workers/message"]') ||

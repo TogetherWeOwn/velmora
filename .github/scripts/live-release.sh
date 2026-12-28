@@ -4,6 +4,7 @@
 # one that may have changed production, this commit, and what the named Workers serve. What it cannot read stops it.
 # Needs the full history, GH_TOKEN (`actions: read`, `statuses: read`), CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 set -euo pipefail
+shopt -s inherit_errexit
 trap 'echo "::error::Could not find out which release is live." >&2' ERR
 api="repos/$GITHUB_REPOSITORY"
 cloudflare() {
@@ -16,8 +17,8 @@ check="Check the migrations against the live release"
 newest=
 for sha in $(git rev-list --first-parent --max-count=300 HEAD); do
   # An earlier success counts: a later run for the same commit can fail and leave it live.
-  live=$(gh api "$api/commits/$sha/statuses?per_page=100" |
-    jq -r 'any(.[]; .context == "deploy / production" and .state == "success")')
+  live=$(gh api "$api/commits/$sha/statuses?per_page=100" --paginate |
+    jq -rs 'any(.[][]; .context == "deploy / production" and .state == "success")')
   case $live in
     true) echo "$sha"; newest=$sha; break ;;
     false) ;;
@@ -65,23 +66,57 @@ after_newest() {
 # The same deploy ships the code of this commit.
 after_newest HEAD
 # A rollback by hand leaves no record on GitHub, so ask Cloudflare which versions serve. A deploy uploads its version while
-# it runs, so the upload time names the run and its commit. Any other version, for example after a secret was changed by
-# hand, can have the code of every earlier release.
+# it runs, so the upload time names the run and its commit, however that run ended.
+details() {
+  cloudflare "$1/versions/$2" | jq -er '.result
+    | "\(.number | numbers) \(.resources.script.etag | strings) \(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"] // "unknown")"'
+}
+# Prints the commit of each deploy that was going on at one of the given times. A run can start again for 30 days after it
+# was created. GitHub lists at most 1000 runs for one question, so ask for a week at a time.
+deployed_at() {
+  if (($# == 0)); then return; fi
+  local from to end runs=
+  from=$(jq -nr '$ARGS.positional | min | fromdate - 32 * 86400 | todate' --args "$@")
+  end=$(jq -nr '$ARGS.positional | max' --args "$@")
+  while [[ $from < $end ]]; do
+    to=$(jq -nr --arg from "$from" --arg end "$end" '[($from | fromdate + 7 * 86400 | todate), $end] | min')
+    runs+=$(gh api "$api/actions/workflows/deploy-production.yml/runs?branch=main&created=$from..$to&per_page=100" --paginate |
+      jq -cs 'if any(.[]; .total_count | type != "number") or (map(.workflow_runs | length) | add) != .[0].total_count
+        then error("GitHub did not list every deploy run") else .[].workflow_runs[] end')$'\n'
+    from=$to
+  done
+  # A run that waits since it was created has done nothing.
+  jq -rs '[.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
+    | [$ARGS.positional[] as $made | $runs[]
+      | select(.created_at <= $made and (.status != "completed" or .updated_at >= $made)) | .head_sha]
+    | unique[]' --args "$@" <<<"$runs"
+}
 for name in "$@"; do
   worker=${name%%:*}
   versions=$(cloudflare "$worker/deployments" |
     jq -er '.result.deployments[0].versions[] | select(.percentage > 0) | .version_id')
   for version in $versions; do
-    upload=$(cloudflare "$worker/versions/$version" |
-      jq -er '.result | "\(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"])"')
-    made=${upload% *}
-    releases=$(gh api "$api/actions/workflows/deploy-production.yml/runs?branch=main&created=%3C%3D$made&per_page=100" |
-      jq -er --arg made "$made" --arg by "${upload#* }" '
-        # A run that waits since it was created has done nothing.
-        [.workflow_runs[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
-        | [$runs[] | select(($by == "upload" or $by == "version_upload") and (.status != "completed" or .updated_at >= $made))]
-        | if . == [] then [$runs[] | select(.conclusion == "success")] else . end
-        | [.[].head_sha] | unique | if . == [] then error("no deploy before \($made)") else .[] end')
+    serving=$(details "$worker" "$version")
+    read -r number code made by <<<"$serving"
+    releases=
+    if [[ $by == upload || $by == version_upload ]]; then releases=$(deployed_at "$made"); fi
+    if [[ -z $releases ]]; then
+      # A changed secret makes a new version of code that was uploaded before. The etag tells which code, but not which
+      # container came with it, so each upload of that code counts. Cloudflare can serve only the last 100 versions.
+      older=$(cloudflare "$worker/versions?per_page=100" | jq -r --argjson number "$number" '.result.items[]
+        | select(.number < $number and (.annotations["workers/triggered_by"] | . == "upload" or . == "version_upload")) | .id')
+      uploads=()
+      for id in $older; do
+        upload=$(details "$worker" "$id")
+        read -r _ same made _ <<<"$upload"
+        if [[ $same == "$code" ]]; then uploads+=("$made"); fi
+      done
+      releases=$(deployed_at "${uploads[@]}")
+    fi
+    if [[ -z $releases ]]; then
+      echo "::error::No deploy uploaded the code that $worker serves. Roll it back to a version from a deploy, then start again." >&2
+      exit 1
+    fi
     for sha in $releases; do
       # The migration check also reads the code of this commit, which covers a Worker with the same source.
       if [[ $name == *:* ]] && git diff --quiet "$sha" HEAD -- "${name#*:}"; then continue; fi

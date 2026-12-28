@@ -171,8 +171,12 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
 test("a run that stops before it deploys leaves the production status of its commit alone", () => {
   const publish = jobs(workflow("deploy-production.yml"));
   assert.match(header(publish["publish-status"]), /^ {4}if: .*needs\.deploy\.outputs\.started == 'true'/m);
-  assert.match(header(publish.deploy), /^ {6}started: \$\{\{ steps\.live\.outcome == 'success' \}\}$/m);
-  assert.ok(steps(publish.deploy).some((text) => text.includes("live-release.sh") && /^ {8}id: live$/m.test(text)));
+  assert.match(header(publish.deploy), /^ {6}started: \$\{\{ steps\.production\.outputs\.started \}\}$/m);
+  // The mark comes right before the first step that changes production, so a failed install or check before it is no deploy.
+  const all = steps(publish.deploy);
+  const mark = all.findIndex((text) => text.includes('run: echo "started=true" >> "$GITHUB_OUTPUT"') && /id: production$/m.test(text));
+  assert.equal(mark, all.findIndex((text) => text.includes("telemetry/deploy.py deploy")) - 1);
+  assert.doesNotMatch(all[mark], /^ {8}(?:if|continue-on-error):/m);
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
@@ -297,7 +301,7 @@ test("a deploy checks its migrations against every release that can be live, not
   const repo = mkdtempSync(join(tmpdir(), "live-release-"));
   t.after(() => rmSync(repo, { recursive: true }));
   const git = (...args) => {
-    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
+    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], { cwd: repo, encoding: "utf8" });
     assert.equal(done.status, 0, done.stderr);
     return done.stdout.trim();
   };
@@ -324,7 +328,7 @@ test("a deploy checks its migrations against every release that can be live, not
   const drops = commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
   writeFileSync(
     join(repo, ".git/gh"),
-    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
+    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == *created=* ]]; then\n  range=${path#*created=} range=${range%%&*} range=${range/"%3C%3D"/0..}\n  jq -c --arg from "${range%..*}" --arg to "${range#*..}" --argjson all "$([[ $* == *--paginate* ]] && echo true || echo false)" "[.runs[] | select(.created_at >= \\$from and .created_at <= \\$to)] | sort_by(.created_at) | reverse | (length + (\\$ENV.UNLISTED | tonumber)) as \\$total | range(0; if \\$all then ([length, 1] | max) else 1 end; 100) as \\$i | {total_count: \\$total, workflow_runs: .[\\$i:\\$i + 100]}" <<<"$ANSWERS"\n  exit\nfi\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
     { mode: 0o755 },
   );
   writeFileSync(
@@ -334,22 +338,40 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
   // run that deployed it, or by hand, when no run was going on.
-  const serving = (states, { back, by = "version_upload", hand = false, stuck } = {}) => {
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck } = {}) => {
     const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
-    const versions = [...(live.length ? [["now", live[0], 3]] : []), ...(back ? [["back", back, 2]] : [])];
-    const list = (names) => ({ result: { deployments: [{ versions: names.map((name) => ({ version_id: name, percentage: 50 })) }] } });
-    const cloudflare = { deployments: list(versions.map(([name]) => name)), unchanged: list(["now"]) };
-    const github = {};
-    for (const [name, sha, day] of versions) {
-      const own = name === "back" && hand ? [] : [{ head_sha: sha, status: "completed", conclusion: "success", updated_at: `2026-01-0${day}T00:15:00Z` }];
-      cloudflare[`versions/${name}`] = {
-        result: { metadata: { created_on: `2026-01-0${day}T00:10:00.123456Z` }, annotations: { "workers/triggered_by": name === "back" ? by : "upload" } },
-      };
-      github[`actions/workflows/deploy-production.yml/runs?branch=main&created=%3C%3D2026-01-0${day}T00:10:00Z`] = {
-        workflow_runs: [...(stuck ? [{ head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }] : []), ...own, ...live.map((head_sha) => ({ head_sha, status: "completed", conclusion: "success", updated_at: "2026-01-01T00:15:00Z" }))],
-      };
+    const ran = (head_sha, from, to, conclusion = "success") => ({ head_sha, status: "completed", conclusion, created_at: from, updated_at: to });
+    const runs = live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    if (stuck) runs.push({ head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
+    // Later runs that fill the first page of GitHub's answer.
+    if (busy) runs.push(...Array.from({ length: 100 }, () => ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z")));
+    const cloudflare = {};
+    const items = [];
+    const version = (id, number, code, day, trigger, run) => {
+      const annotations = { "workers/triggered_by": trigger };
+      items.unshift({ id, number, annotations });
+      cloudflare[`versions/${id}`] = { result: { number, resources: { script: { etag: code } }, metadata: { created_on: `2026-01-0${day}T00:10:00.123456Z` }, annotations } };
+      if (run) runs.push(ran(code, `2026-01-0${day}T00:00:00Z`, `2026-01-0${day}T00:15:00Z`, ended));
+    };
+    const secret = back && by === "secret";
+    if (twin) {
+      version("twin", 5, back, 1, "upload", false);
+      runs.push(ran(twin, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
     }
-    return { cloudflare, github };
+    if (other) {
+      version("other", 6, other, 1, "upload", false);
+      runs.push(ran(other, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    }
+    if (during) runs.push(ran(during, "2026-01-04T00:00:00Z", "2026-01-04T00:15:00Z"));
+    if (secret) version("source", 10, back, 2, "upload", !rerun);
+    if (back && !secret) version("back", 20, back, 2, by, !hand && !rerun);
+    if (back && rerun) runs.push(ran(back, "2025-12-10T00:00:00Z", "2026-01-02T00:15:00Z"));
+    if (live.length) version("now", 30, live[0], 3, "upload", true);
+    if (secret) version("back", 40, back, 4, by, false);
+    const list = (names) => ({ result: { deployments: [{ versions: names.map((name) => ({ version_id: name, percentage: 50 })) }] } });
+    const names = [...(live.length ? ["now"] : []), ...(back ? ["back"] : [])];
+    Object.assign(cloudflare, { deployments: list(names), unchanged: list(["now"]), "versions?per_page=100": { result: { items } } });
+    return { cloudflare, github: { runs } };
   };
   // A started deploy is a commit, or a commit with what its migration check said in each attempt.
   const answers = (states, started) => {
@@ -386,6 +408,7 @@ test("a deploy checks its migrations against every release that can be live, not
         PATH: `${join(repo, ".git")}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         BROKEN: broken,
+        UNLISTED: String(hand.unlisted ?? 0),
         ANSWERS: JSON.stringify({ ...answers(states, started), ...serving(states, hand).github }),
         SERVING: JSON.stringify(serving(states, hand).cloudflare),
         ONLY: hand.only ?? "",
@@ -425,9 +448,24 @@ test("a deploy checks its migrations against every release that can be live, not
     assert.notEqual(rolled.status, 0, `a column goes while a rollback of ${only} still reads it`);
     assert.match(rolled.stdout + rolled.stderr, /live_col/);
   }
-  assert.notEqual(after({ back: stopped, hand: true }).status, 0, "a version that no deploy uploaded counts as the newest release");
-  assert.notEqual(after({ back: stopped, by: "secret" }).status, 0, "a secret changed by hand hides which code serves");
-  for (const broken of ["/deployments", "/versions/", "created="]) {
+  const unknown = after({ back: stopped, hand: true });
+  assert.notEqual(unknown.status, 0, "a version that no deploy uploaded counts as the newest release");
+  assert.match(unknown.stderr, /No deploy uploaded the code/);
+  // A changed secret makes a new version of older code, so the upload of that code tells which releases it can be.
+  for (const [why, hand] of Object.entries({
+    "after a hundred later runs": { back: reads, by: "secret", busy: true },
+    "from a deploy that failed later": { back: reads, by: "secret", ended: "failure" },
+    "that two releases share": { back: stopped, by: "secret", twin: reads },
+    "when the secret changed during another deploy": { back: reads, by: "secret", during: stopped },
+    "from a run that started again after a hundred others": { back: reads, rerun: true, busy: true },
+  })) {
+    const hidden = deploy({ [stopped]: ["success"] }, "", [], script, "", hand);
+    assert.notEqual(hidden.status, 0, `a column goes while Cloudflare serves code ${why}`);
+    assert.match(hidden.stdout + hidden.stderr, /live_col/, why);
+  }
+  assert.equal(after({ back: stopped, by: "secret", other: reads }).status, 0, "a changed secret stops a deploy although its code is known");
+  assert.notEqual(after({ unlisted: 1 }).status, 0, "a deploy goes on when GitHub does not list every run");
+  for (const broken of ["/deployments", "/versions/", "created=", "created=2025-12-02"]) {
     assert.notEqual(after({}, broken).status, 0, `a deploy goes on when ${broken} does not answer`);
   }
   assert.equal(after({ stuck: reads }).status, 0, "a deploy that never started counts as serving");
@@ -480,6 +518,29 @@ test("a deploy checks its migrations against every release that can be live, not
   commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
   commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
   assert.notEqual(deploy({ [before]: ["success"] }).status, 0, "a deploy drops a column that its own code reads");
+});
+
+test("a rerun of only the alerts deploy accepts the S3 version of the attempt that deployed it", (t) => {
+  const job = jobs(workflow("deploy-production.yml"))["deploy-alerts"];
+  assert.match(job, /^ {10}S3_RUN_ATTEMPT: \$\{\{ needs\.deploy\.outputs\.attempt \}\}$/m);
+  const root = mkdtempSync(join(tmpdir(), "alerts-deploy-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const bin = join(root, "s3-bridge/node_modules/.bin");
+  spawnSync("mkdir", ["-p", bin, join(root, "alerts")]);
+  // S3 is live from attempt 1. The alerts Worker is unreadable, which stops the script right after the S3 check.
+  writeFileSync(
+    join(bin, "wrangler"),
+    `#!/usr/bin/env bash\n[[ $* == *velmora-s3* ]] || exit 1\nif [[ $1 == deployments ]]; then echo '{"versions":[{"version_id":"v","percentage":100}]}'; else echo '{"annotations":{"workers/message":"ci 7.1 abc"}}'; fi\n`,
+    { mode: 0o755 },
+  );
+  const rerun = (S3_RUN_ATTEMPT) =>
+    spawnSync("bash", [join(__dirname, "../../workers/alerts/tools/deploy.sh")], {
+      cwd: join(root, "alerts"),
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, ALERTS_INGEST_URL: "https://alerts.invalid", CLOUDFLARE_ACCOUNT_ID: "a", GITHUB_RUN_ID: "7", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "abc", S3_RUN_ATTEMPT },
+    }).stdout;
+  assert.match(rerun("1"), /Could not read the active alerts version/);
+  assert.match(rerun("2"), /S3 production is not on this deployment/, "another attempt's S3 version counts as this one");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
