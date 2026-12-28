@@ -57,11 +57,11 @@ for (const { file, text } of workflows) {
 
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
     const top = text.split(/^jobs:\n/m)[0];
-    assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
+    assert.doesNotMatch(top, readsSecret, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
       if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
       const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
-      assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
+      assert.doesNotMatch(env, readsSecret, `${name} puts a secret in job-level env`);
     }
   });
 
@@ -260,7 +260,7 @@ function ungatedJobs(text) {
       const all = steps(block);
       const secret = all.findIndex((step) => readsSecret.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || readsSecret.test(text.split(/^jobs:/m)[0]) || readsSecret.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
@@ -314,6 +314,12 @@ test("each production job checks its commit before it reads a secret", () => {
     // `deploy-build` reads no secret, so it counts only when the change adds one.
     const ungated = ungatedJobs(text.replaceAll(run, broken)).filter((name) => name !== "deploy-build");
     assert.deepEqual(ungated, ["deploy", ...finishing], broken || "the gate removed");
+  }
+  // A secret of the whole workflow or job reaches the gate too.
+  for (const secret of ["secrets.TOKEN", "secrets['TOKEN']", "toJSON(secrets)"]) {
+    const env = `env:\n  TOKEN: \${{ ${secret} }}\n`;
+    assert.deepEqual(ungatedJobs(text.replace(/^jobs:/m, `${env}$&`)), Object.keys(jobs(text)).filter((name) => name !== "deploy-alert"), `workflow-level ${secret}`);
+    assert.deepEqual(ungatedJobs(text.replace(/^  deploy:\n/m, `$&    ${env.replace("\n  ", "\n      ")}`)), ["deploy"], `job-level ${secret}`);
   }
   const shell = "defaults:\n  run:\n    shell: echo {0}\n";
   for (const broken of [text.replace(/^jobs:/m, `${shell}$&`), text.replace(/^ {4}steps:/gm, `${shell.replace(/^/gm, "    ").trimEnd()}\n$&`)]) {

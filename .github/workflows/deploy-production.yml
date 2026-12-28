@@ -963,8 +963,8 @@ jobs:
   publish-status:
     name: Publish deploy commit status
     needs: [deploy-build, deploy, deploy-alerts, deploy-console]
-    # Only when this attempt changed production. A job that a rerun skips keeps its old outputs, and a rerun that stops
-    # before any change must leave the status of a live commit alone.
+    # Only when this attempt reached a step that changes production. A job that a rerun skips keeps its old outputs, and
+    # a rerun that the release gate or an install stops must leave the status of a live commit alone.
     if: ${{ !cancelled() && (needs.deploy.outputs.started == github.run_attempt || needs.deploy-alerts.outputs.started == github.run_attempt || needs.deploy-console.outputs.started == github.run_attempt) }}
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5

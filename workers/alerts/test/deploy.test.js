@@ -90,5 +90,7 @@ test("no migration runs under a version that the live check did not see", (t) =>
   assert.deepEqual(run.log, []);
   assert.match(run.output, /changed since the migrations were checked/);
   // A rerun after this commit went live is fine: its migrations are applied.
-  assert.equal(deploy(t, { active: "other", tag: COMMIT, live: true }).status, 0);
+  const rerun = deploy(t, { active: "other", tag: COMMIT, live: true });
+  assert.equal(rerun.status, 0, rerun.output);
+  assert.deepEqual(rerun.log, [APPLY]);
 });
