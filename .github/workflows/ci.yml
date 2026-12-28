@@ -587,25 +587,36 @@ jobs:
           prefix-key: v1-bridge-postgres
           shared-key: bridge-postgres
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - name: Run this shard's tests on PostgreSQL
+      - id: run-tests
+        name: Run this shard's tests on PostgreSQL
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
           VELMORA_PG_STATEMENTS_DIR: ${{ runner.temp }}/pg-statements
         run: |
           set -euo pipefail
-          mkdir "$VELMORA_PG_STATEMENTS_DIR"
+          mkdir -p "$VELMORA_PG_STATEMENTS_DIR"
           targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
           echo "$targets"
           read -ra targets <<< "$targets"
           cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast -- --test-threads=4
       - name: List the SQL this shard ran, each statement once
         if: ${{ !cancelled() }}
-        run: awk '!seen[$0]++' "$RUNNER_TEMP"/pg-statements/*.jsonl > "$RUNNER_TEMP/shard-$SHARD.jsonl"
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          TEST_OUTCOME: ${{ steps.run-tests.outcome }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/shard-$SHARD-attempt-$ATTEMPT.jsonl"
+          if [[ "$TEST_OUTCOME" == "success" ]]; then
+            node .github/scripts/test-shards.cjs collect-sql "$RUNNER_TEMP/pg-statements" "$out" --require-non-empty
+          else
+            node .github/scripts/test-shards.cjs collect-sql "$RUNNER_TEMP/pg-statements" "$out"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: pg-statements-${{ matrix.shard }}
-          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.jsonl
+          name: pg-statements-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}.jsonl
           if-no-files-found: error
           # GitHub can rerun the coverage job alone for 30 days, without these shards.
           retention-days: 30
@@ -614,10 +625,11 @@ jobs:
     name: bridge PostgreSQL SQL coverage
     needs: [changes, bridge-postgres]
     # A failed shard does not skip this, so one run reports both results.
-    if: ${{ !cancelled() && needs.changes.outputs.bridge == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.bridge == 'true' && needs.bridge-postgres.result != 'cancelled' && needs.bridge-postgres.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      SHARDS: "5"
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services: *postgres
     steps:
@@ -634,8 +646,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pg-statements-*
-          path: ${{ runner.temp }}/pg-statements
+          path: ${{ runner.temp }}/pg-statements-raw
           merge-multiple: true
+      - name: Select the latest SQL recording from every shard
+        run: node .github/scripts/test-shards.cjs merge-sql "$RUNNER_TEMP/pg-statements-raw" "$RUNNER_TEMP/pg-statements" "$SHARDS"
       - name: Check that the shards together ran every catalogue statement
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
@@ -643,7 +657,7 @@ jobs:
         run: cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record --test pg_statements catalog_statement_coverage -- --ignored --exact --nocapture
 
   bridge-postgres-differential:
-    name: bridge PostgreSQL differential (${{ matrix.part }})
+    name: bridge PostgreSQL differential (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.bridge == 'true'
     runs-on: ubuntu-latest
@@ -651,14 +665,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - part: permits
-            tests: --test gate_permits
-          - part: catalogue
-            tests: >-
-              --test sql_objects --test sql_outbox --test sql_permits --test sql_uploads --test sql_publish
-              --test sql_hot --test multipart --test conditional_writes --test usage
+        shard: [1, 2]
     env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
       postgres:
@@ -687,15 +697,16 @@ jobs:
       - name: Compare PostgreSQL write transports
         env:
           VELMORA_TEST_PG_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/velmora_test?sslmode=disable
-          TESTS: ${{ matrix.tests }}
         run: |
           : "${VELMORA_TEST_PG_URL:?}"
           set -euo pipefail
           VELMORA_PG_STATEMENTS_DIR="$(mktemp -d "${RUNNER_TEMP}/velmora-pg-statements.XXXXXX")"
           export VELMORA_PG_STATEMENTS_DIR
-          read -ra tests <<< "$TESTS"
-          VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked -p velmora-bridge --features testkit-pg,pg-test-record \
-            "${tests[@]}" --no-fail-fast -- --test-threads=4 \
+          targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
+          echo "$targets"
+          read -ra targets <<< "$targets"
+          VELMORA_TEST_PG_DIFFERENTIAL=1 cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record \
+            --no-fail-fast -- --test-threads=4 \
             --skip a_replay_leaves_the_rows_the_per_extent_statements_left \
             --skip complete_leaves_the_rows_the_per_extent_statements_left \
             --skip unread_plans_are_read_in_runs_bounded_by_their_bytes
@@ -735,6 +746,55 @@ jobs:
           PGDATABASE: velmora_test
           VELMORA_TEST_PG_MIGRATE: "1"
         run: python3 -I workers/s3-bridge/tools/test_pg_migrate.py -v
+
+  bridge-postgres-cutover:
+    name: bridge PostgreSQL catalogue copy
+    needs: changes
+    if: needs.changes.outputs.bridge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        volumes:
+          - /tmp/pg-socket:/var/run/postgresql
+        # While it sets the database up, the image answers on the socket only.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned wrangler (npm ci)
+        working-directory: workers/s3-bridge
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install pinned psycopg
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pg-tools"
+          "$RUNNER_TEMP/pg-tools/bin/python" -I -m pip install --disable-pip-version-check --only-binary=:all: \
+            --require-hashes -r workers/s3-bridge/tools/requirements-pg.txt
+      - name: Copy the catalogue, and roll back a copy killed at every step
+        working-directory: workers/s3-bridge
+        env:
+          PGUSER: postgres
+          WP5_TEST_PG_SOCKET: /tmp/pg-socket
+          WP5_TEST_WRANGLER: ${{ github.workspace }}/workers/s3-bridge/node_modules/.bin/wrangler
+          WP5_TEST_EVERY_STEP: "1"
+        run: |
+          set -euo pipefail
+          for test in test_pg_copy test_pg_rollback; do
+            "$RUNNER_TEMP/pg-tools/bin/python" -I "tools/$test.py" -v 2>&1 | tee "$RUNNER_TEMP/$test.log"
+            # unittest passes a skipped test. Only a run without one ends in a bare OK.
+            if ! grep -qx OK "$RUNNER_TEMP/$test.log"; then
+              echo "::error::$test.py skipped a test, so the catalogue copy is not proven"
+              exit 1
+            fi
+          done
 
   worker-build:
     name: worker build (s3-bridge)
@@ -978,7 +1038,7 @@ jobs:
   # Branch protection requires this job by its name, `Check`.
   check:
     name: Check
-    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-coverage, bridge-postgres-differential, bridge-postgres-migrations, worker-build, worker-e2e, console-test, alerts-test, diff-rules]
+    needs: [lint, rust-test, rust-test-features, rust-wasm, rust-tls-pq-wasm, rust-msrv, cargo-deny, public-pr-security, changes, bridge-native, bridge-postgres, bridge-postgres-coverage, bridge-postgres-differential, bridge-postgres-migrations, bridge-postgres-cutover, worker-build, worker-e2e, console-test, alerts-test, diff-rules]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -990,7 +1050,7 @@ jobs:
               engine: ["rust-test-features", "rust-tls-pq-wasm"],
               wasm: ["rust-wasm"],
               msrv: ["rust-msrv"],
-              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-coverage", "bridge-postgres-differential", "bridge-postgres-migrations", "worker-build"],
+              bridge: ["bridge-native", "bridge-postgres", "bridge-postgres-coverage", "bridge-postgres-differential", "bridge-postgres-migrations", "bridge-postgres-cutover", "worker-build"],
               console: ["console-test"],
               alerts: ["alerts-test"],
               bench: []

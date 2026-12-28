@@ -208,7 +208,9 @@ Limits to know:
      still to be read;
   3. run the replay again from the same `since_ms`: it makes the bucket
      of the records and publishes them, and `other_bucket` is empty;
-  4. turn `MAINTENANCE` off, make new access keys for the bucket
+  4. turn `MAINTENANCE` off, during a hold on the safety copies only as
+     "Deploying another setting during a hold" says, under "Scrub". Then
+     make new access keys for the bucket
      (`POST /_admin/keys`, or grant an existing key with
      `POST /_admin/keys/<id>/grants`) and give them to the clients:
      grants are not in the records.
@@ -223,7 +225,10 @@ Limits to know:
   moment still says `held` for the extent, and a replay from the restore
   point does not read records that old. The replay checks every `held`
   row against the store at its end and counts the ones without a copy
-  in `held_missing_total`; a replay from `0` sets them right.
+  in `held_missing_total`; a replay from `0` sets them right. It does
+  not clear the collected parts of an upload that is open in a copy more
+  than 30 days old (Restore step 2): the ones in this total stay in it
+  until the upload is aborted ("After a restore" below).
 - A part that left its upload and whose copy `GC_ORPHANS` took after
   the restore point also still says `held`. Nothing can read it again
   (no object or copy adopted it, no open upload lists it, and no write
@@ -232,7 +237,10 @@ Limits to know:
   that an upload was begun on is), so the replay
   counts it in `held_dropped_total` instead, and it does not stop the
   restore. The collector closes its row once it runs again, 31 days
-  after the replay ended ("After a restore" below).
+  after the replay ended ("After a restore" below). The replay can also
+  mark the row `deleted`, when the record of a failed completion names
+  the part and the key had an older object. Neither total counts such a
+  part once no open upload lists it.
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
@@ -603,7 +611,17 @@ older Worker cannot enforce it on a direct replay call.
    catalogue with `DELETE /_admin/keys/<id>` under maintenance and verify
    their independent `SAFETY` records at `m/rk/<id>`. Maintenance serves
    reads. Keep callers fenced if history or records are incomplete.
-2. Bring the database back, one of:
+2. Check the age of the copy: the time since its restore point. This
+   procedure is for a copy that is at most 30 days old. An older export,
+   backup or retained branch can list upload parts that `GC_ORPHANS` has
+   collected since ("After a restore" below). Step 4 has a separate rule
+   for such an old copy. A new, empty database is not an old copy.
+
+   `GC_ORPHANS = "off"` must be live by now, for a copy of any age
+   (rule 1 of "After a restore"). Turning it off does not make an old
+   copy an ordinary one.
+
+   Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
    - Export: find the newest complete export with
@@ -681,21 +699,42 @@ older Worker cannot enforce it on a direct replay call.
         `CATALOG_PG_R` (reads), at the restored branch, the same branch
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
-        records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0, or with 4 followed by a
-        `catalog-check.sh` that ends with 0: a `409` with
-        `tenant_conflicts`, or any damage, stops the procedure with
-        maintenance on. One exception: when the replay exits with
+        records do not open without it), then step 4 from `T`. Step 4
+        can take two replays. The first is from `T`. The second is from
+        `0`: step 4 asks for it when the first ends with
+        `held_missing_total` above 0, and always, after the abort, for
+        a copy more than 30 days old. These rules decide whether to go
+        on:
+        - The last replay that step 4 asks for must end with exit
+          status 0, or 4 followed by a successful `catalog-check.sh` (exit 0).
+          For a copy more than 30 days old that is never the
+          one from `T`: exit status 0 there, with `held_missing_total`
+          0, does not end step 4.
+        - `held_missing_total` above 0 gives exit status 2. After the
+          first replay that alone is no reason to stop: go on as step 4
+          says for the age of the copy. After the last replay it stops
+          the procedure with maintenance on.
+        - Exit 4 on the first of two passes also requires readback after
+          the final replay if unchecked extents remain.
+        - Anything else stops the procedure with maintenance on, after
+          the first replay as after the last: a `409` with
+          `tenant_conflicts`, exit status 3, or any other damage.
+
+        One exception, for both replays: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
-        `held_missing_total`, `damaged_total` and `other_bucket_total`
-        are 0 and the only list that is not empty is
+        `damaged_total` and `other_bucket_total` are 0,
+        `held_missing_total` is 0 too if this is the last replay, and
+        the only list that is not empty, apart from `held_missing`, is
         `damaged_unpublished`, go on after resolving
         every entry as that list's notes say (above), and every
         unchecked extent as after status 4: the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
         writes left. Record each entry and its resolution. An entry
-        whose write was acknowledged is data loss: stop.
+        whose write was acknowledged is data loss: stop. Resolve the
+        entries of the first replay before the abort and before the
+        second replay. The second can leave them out, so its exit
+        status 0 does not resolve them.
      7. After step 4 and before step 6: for each tenant created after
         `T`, its reference has its row
         (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
@@ -721,7 +760,12 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on. Exit status 4 means that no damage was found,
+   lists before going on. This replay settles deletes that were under way
+   and writes that to the safety bucket. A Worker with
+   `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
+   drills, so remove the variable for a restore. For a copy older than 30
+   days, abort open uploads and replay from `0` as below before readback.
+   Exit status 4 means that no damage was found,
    but `unchecked_total` extents in service have no pinned copy, and a
    replay cannot tell whether their articles were ever posted. A file
    among them may be lost. After most restores of records this is the
@@ -762,8 +806,22 @@ older Worker cannot enforce it on a direct replay call.
    The check starts from the first extent each time, and a replay that is
    started later ends it. An extent that is `released` in the catalogue
    has the evidence of its verification there, and is not read again.
+
+   - If the copy is more than 30 days old, always replay twice.
+     `held_missing_total` does not decide this: it can be 0 while parts
+     of an open upload are gone. When the first replay, from the copy's
+     restore point, has run to its end, always do both, with writes and
+     collection still off:
+     1. Abort every open upload, as "After a restore" below says.
+     2. Run the replay again from restore point `0`. Do not go on to
+        step 5 until this replay ends with `held_missing_total` 0.
+
+     A total above 0 in the first replay is no reason to stop before the
+     abort. All other rules for damage, and the rule for exit status 3,
+     hold for both replays.
    - Replay from the copy's restore point first: its end checks every
-     `held` row against the store. Run it again from restore point `0`
+     `held` row against the store. For a copy at most 30 days old (step
+     2), leave its uploads open, and run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
      record, so it takes longer; it is always correct. A database copy
      older than `SAFETY_MIN_AGE_SECS` is likely to need it. Production
@@ -1095,7 +1153,7 @@ While the fence stands every write answers `503`, and a job that starts then pos
 
 One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
 
-*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
+*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It ends no held record either ("Held records", under Bucket versioning), except one it is writing at that moment. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
 
 - It got no answer or a `5xx`, also when it was sent again and the second one was answered. `ops/catalog-replay.sh` sends such a call again by itself. It prints `sent again` and ends with status `3`, or with `1` when it gives up.
 - The script, or another caller, was stopped before the answer came.
@@ -1248,6 +1306,40 @@ the code real data relies on. Never roll back past the floor:
   good (see the rollback hazard under Bucket versioning). Fix forward,
   or roll back with writes refused. The deploy that turns it on rolls
   back to a release with versioning, which is safe.
+- **Once a delete of a `Generation` has been served** (from then on a
+  held record can exist; see "Held records" under Bucket versioning): to
+  a version from before held records only with `GC_MODE = "off"` in the
+  version that is rolled back to, and never to replay with it.
+  - Its disposable GC does not know that a delete can still lack its
+    tombstone, and takes the bytes in its next run after such a delete. The
+    next replay then brings the object back and every GET of it fails. The CI
+    auto-rollback does not check this. Production has `GC_MODE = "off"`
+    today, so do not turn it on in the deploy that first brings held
+    records, or in any deploy that could roll back past them.
+  - Its replay reports held records as `unreadable` and ends none, so a
+    request that still runs can store its tombstone after that replay.
+    Never run a restore replay with a version from before held records.
+
+  These rows are the deletes that still lack their tombstone:
+
+  ```
+  SELECT count(*) FROM generations g
+  JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
+  WHERE g.state = 'deleted' AND g.deleted_by IS NOT NULL
+    AND f.unpublished <> 0;
+  ```
+
+  The same request sent again settles a row, and so does any later write
+  or delete of its key that is acknowledged. The count can include keys
+  marked by another write that failed. Keep `GC_MODE = "off"` on any
+  rolled-back version from before held records even if this query returns
+  0. `MAINTENANCE` stops new requests, not previously admitted generation
+  deletes that can still commit after the query unless blocked by a
+  standing write fence or active replay, and a standing write fence must
+  be lifted before rolling back to a version that cannot lift it.
+- **While a write fence stands** ("The write fence"): not to a version
+  from before it. That version refuses every write, as it should, but has
+  no call to lift the fence. Lift it first. A lifted fence is no hindrance.
 
 Above the floor a rollback is still not free:
 
@@ -1726,6 +1818,15 @@ npx wrangler d1 execute <db> --remote --command \
   "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
 ```
 
+A delete of a `Generation` (DeleteObjects) that ended after its batch and
+before its tombstone was stored leaves the same mark. The object is
+deleted in the catalogue, its record is only held, and a rebuild brings
+the object back. So its bytes stay while the key is marked:
+`GC_MODE=full` stops at any marked key, and `GC_MODE=disposable` passes
+over the extents of every deleted object of a marked key and looks at
+them again an hour later. The client's same request sent again ends
+this, and so does settling the key as below.
+
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
 has no object). The parts of that key's upload go with the pass after
@@ -1846,18 +1947,28 @@ the rollback check did not report:
 
 A restore from an older export, backup, or retained branch (one more
 than 30 days old, outside the normal procedure while collection is
-on) can list parts that have already been collected. The replay counts
-the ones nothing can need in `held_dropped_total`, and a collected part
-that an open upload lists in `held_missing_total`, but not every such
-part: one that the replay itself marked `deleted` (a lingering record
-of a failed completion named it) is in neither. So after such a
-restore keep writes and collection off, and abort every upload that is
-open in the restored catalogue (`SELECT id FROM uploads WHERE state =
-'open'`, served by `uploads_open`) before reopening writes; clients
-start those uploads again. The
-public AbortMultipartUpload answers `SlowDown` in restore maintenance,
-and a client that completes the upload once writes are open would get
-an object whose bytes are gone. As the migration role, in one
+on) can list parts that have already been collected. How the replay
+counts such a part depends on its row:
+
+- `held`: in `held_missing_total` while an open upload lists it, and in
+  `held_dropped_total` once nothing can need it.
+- `deleted`, which the replay itself sets when the lingering record of a
+  failed completion names the part. If the key had an older object, the
+  part is in `held_missing_total` while an open upload lists it, and in
+  neither total after the abort. If the key had none, the replay takes
+  the part into the object of that record, and neither total counts it
+  while the upload is open.
+
+A completion refuses a part marked `deleted` (`InvalidPart`), but not
+one whose row still says `held`: once writes are open, a client that
+completes such an upload gets an object whose bytes are gone, in place
+of the one the key had. Only the abort prevents that. So after such a
+restore keep writes and collection off. When the first replay of Restore
+step 4 has ended, abort every upload that is open in the restored
+catalogue (`SELECT id FROM uploads WHERE state = 'open'`, served by
+`uploads_open`) before reopening writes, also when `held_missing_total`
+is 0; clients start those uploads again. The public AbortMultipartUpload
+answers `SlowDown` in restore maintenance. As the migration role, in one
 transaction per upload (`<id>` the upload id, `<now>` the time in Unix
 milliseconds), run the batch the abort runs. Each statement acts only
 while the upload is still open, so running it again changes nothing:
@@ -1880,9 +1991,14 @@ UPDATE uploads SET state = 'aborted', revision = revision + 1
 COMMIT;
 ```
 
-Then run the replay again: those parts count in `held_dropped_total`,
-and `held_missing_total` must be 0. A client that completes the upload
-later gets `NoSuchUpload`.
+Then, with writes and collection still off, run the replay again from
+`0`. `held_missing_total` must be 0 before writes reopen; while it is
+not, stay in maintenance and find out what still needs the parts listed
+in `held_missing`. A collected part of an aborted upload now counts in
+`held_dropped_total` if its row says `held`. One that the replay marked
+`deleted` on a key with an older object is in neither total, so a
+`held_dropped_total` of 0 does not mean that the abort failed. A client
+that completes an aborted upload later gets `NoSuchUpload`.
 A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 
@@ -1968,7 +2084,8 @@ batch, as any delete does. A delete with `versionId` stores no record.
 **Refused deletes.** A delete reads the bucket's status before its
 batch. When versioning is configured in between, the unversioned batch
 is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
-key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+key, a conditional DeleteObject `501`, a key of DeleteObjects with an
+`ETag` `NotImplemented`) and deletes nothing. A retry of
 a plain delete leaves a marker; a retry of a conditional delete gets
 `501` again, as every conditional delete on a bucket with versioning
 configured does. Residual: a delete that was refused or lost keeps its
@@ -1981,6 +2098,26 @@ restores the object. While the bucket is `Suspended`, the replay puts
 a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
+A key of DeleteObjects with a `Generation` has no such residual: it is
+answered `NotImplemented`, and what it can leave is a held record.
+
+**Held records.** Under `m/del/` there are also records of version 2, from
+deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
+generation"). They delete nothing. A restore's replay ends each one it
+meets, as a tombstone or as void, so it writes to the safety bucket. Only
+the catalogue that will be in service may decide that. A replay into any
+other catalogue on the same bucket has to run with
+`SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
+records as they are, counts them (`undecided_deletes`) and never opens its
+catalogue for writes. Do not replay with a Worker from before held
+records (see "Rollback floor"). By default replay scans from one hour
+before the restore point (`margin_ms`, default one hour), which is not a
+request-lifetime bound: a held record is stamped before awaited storage
+and catalogue calls, so a request that is still running can hold an older
+record. Where outstanding requests can predate that window, pass a larger
+`margin_ms` or an earlier `since_ms`; `undecided_deletes` counts only
+held records within the scanned window and does not prove that older held
+records were settled.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are
@@ -2460,6 +2597,15 @@ ahead of it (a later phase, a later record, another restore point)
 answers 400, so no part of the records can be left out; a cursor that
 is behind repeats a step, which changes nothing.
 
+It also keeps what the replay was started as. A replay of a drill
+(`read_only`) steps over held records, so nothing but a drill goes on from
+its cursors, and a drill goes on from no cursor of a restore: both answer
+409, whatever the request and the Worker's variables say. In
+`restore_state` such a replay has a `reached_phase` below -50 (100 less
+than the phase it is in). It is never `complete`. Only a new restore,
+begun with `since_ms`, ends that. A Worker from before this rule finds
+every cursor of a drill ahead of the replay and answers 400.
+
 ## A GET above GET_FANOUT_BYTES
 
 One invocation has `cpu_ms` of CPU (300 s), and every byte of a GET is
@@ -2797,15 +2943,31 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 2. *Deploy* that one change. Do not change a setting of the hold in the same deploy.
 3. *After.* Read the deployed settings again, whatever the run says. A run that is no longer at the tip of `main` skips its deploy and is still green, and a run that fails can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
 4. **Stop when the age or `EVICTION` is not as before, or cannot be read.** The hold may be off, and jobs that started since work without it. Do not go on with the work, and send no `arm` and no `undo`:
-   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy.
+   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy. When more than one version takes traffic, the deploy job refuses to run: first do what "When traffic is split" says, below.
    - Begin again with step 2 of the hold: check the settings, wait, and check every copy that the work depends on. The jobs from the gap are older jobs now.
    - Report the gap, also when every copy passes. Go on only when Engineering has agreed.
 
    When only the setting you changed is not as meant, the hold still stands. Find out why, and begin again with 1.
 
+*When traffic is split.* While more than one version takes traffic, the deploy job stops with "active deployment is not a single version at 100%; refusing to deploy" and the settings stay as they are. A version without the hold goes on working without it, however small its share is. So give one version all the traffic by hand:
+
+1. Read the deployed settings. Choose among the versions they list, which take traffic already:
+   - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
+   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy; the one with the longest age. This is no hold. It only lets the deploy job run.
+2. Give it all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
+
+   ```sh
+   npx wrangler rollback '<version id>' --env=""
+   ```
+
+   This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, answer no, take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
+3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, deploy at once: the hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
+
+Then go on with 4: wait, check every copy, and report the gap. Report the split too, because you ended it.
+
 There is one exception. When writes must stop at once, as for a restore of the database, deploy `MAINTENANCE = "restore"` first. No job that starts under it releases or deletes a copy, so make the comparison after it, and put the hold right before `MAINTENANCE` goes back to `off`.
 
-After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it: deploy the older code with the settings of the hold.
+After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it, except to end a split (above): deploy the older code with the settings of the hold.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -3814,7 +3976,8 @@ and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests a
 an existing shared or production cluster.
 `tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
 synthetic files at each step, rolls back with R0 and compares every file and key;
-`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps. CI runs both files with all
+of these set and `psycopg` from `tools/requirements-pg.txt`, and fails if a test skips.
 
 ### Rolling back grouped queue notifications
 
@@ -4200,6 +4363,11 @@ check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
 
+The two modes treat the records differently. A rehearsal owns its buckets
+and runs the restore itself: it settles held records, ends the replay and
+opens the catalogue. A production drill shares `SAFETY` with the running
+production Worker, so it only reads it (`SAFETY_READ_ONLY`, below).
+
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
 and credential file the moment it exists. The run deletes them at its
@@ -4280,10 +4448,11 @@ drill links each one to every version that uses it on the restored
 branch (`generation_extents`, with the version's state and its bucket's
 owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
-ended, and links made before a later pass do not count. Anything else
-stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Linking is optional: if it fails, `replay_links`
-says why (`stopped`), every piece not linked stays unresolved, and the
+ended (a production drill's branch is still `replaying` then), and
+links made before a later pass do not count. Anything else stays
+unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links` says
+why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
 only once the findings are resolved and every open record in
 `state.json` is reconciled (above).
@@ -4407,21 +4576,40 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
    migrations since the backup and runs `pg-restore-arm.sql`.
 3. Deploys the pre-merge drill Worker with both pools on the branch,
    production's SAFETY bucket for the records and the escrowed KEK
-   versions, and `MAINTENANCE = "restore"` from its first deploy to
-   its deletion: it never writes there (the replay only reads records,
-   and every write answers 503, checked before and after the replay).
+   versions, and `MAINTENANCE = "restore"` with
+   `SAFETY_READ_ONLY = "on"` from its first deploy to its deletion. Every
+   request that writes answers 503 (checked before and after the replay),
+   and the Worker's store refuses every put and delete in SAFETY, also
+   those of a replay and of admin routes that maintenance lets through.
 4. Replays as the Restore's step 4 does (again from 0 on
-   `held_missing` only), checks `restore_state` is `complete`, counts
-   the 50 generations on the branch again (point lookups) and checks
-   the fence once more. **t1**, only when every one is there.
+   `held_missing` only), but with `read_only` in each call. A Worker that
+   may write records refuses that before it reads any, and a call that
+   does not confirm the mode fails the drill. The replay ends no held
+   record. A delete that is not decided stays as the backup has it, and
+   the run reports how many there are (`undecided_deletes`). It is no
+   damage: production's own requests decide them. Then the drill counts
+   the 50 generations on the branch again (point lookups) and checks the
+   fence once more. **t1**, only when every one is there.
+
+`restore_state` stays `replaying`, and the drill fails if it does not: no
+Worker takes writes on the branch, so it can never be put in service with
+deletes undecided. The last step of a restore (`complete`, writes open
+again) is what the rehearsal proves, not this drill. To use such a branch
+after all, run a whole restore on it, from the first call (`since_ms`): the
+catalogue refuses a Worker that goes on from the drill's cursor.
+
+The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
+the archived module and stops before it creates anything when it is not
+there. So the first release that can be drilled on production is the one
+that brings the mode. For an older one there is only the rehearsal.
 
 RTO is t1 - t0. RPO is the number of those generations missing (it
 must be 0); the run also reports how many the backup held and how many
 came back through the replay. With no key rows on the copy, the one admin
 route served under maintenance that writes to SAFETY (`DELETE
 /_admin/keys/<id>`, which stores a revocation record) answers 404
-before it writes; the drill's admin token stays in the run directory
-and goes at teardown.
+before it writes, and the store would refuse that write as well; the
+drill's admin token stays in the run directory and goes at teardown.
 
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account

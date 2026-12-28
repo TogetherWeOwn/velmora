@@ -1714,10 +1714,20 @@ impl Catalog for MemCatalog {
     ) -> Result<Vec<velmora_bridge::replay::HeldExtent>> {
         unused()
     }
+    async fn lost_parts(&self, _: u32) -> Result<(u32, Vec<ExtentId>)> {
+        unused()
+    }
     async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
         unused()
     }
     async fn restore_begin(
+        &self,
+        _: UnixMs,
+        _: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        unused()
+    }
+    async fn restore_begin_read_only(
         &self,
         _: UnixMs,
         _: UnixMs,
@@ -1762,6 +1772,7 @@ impl Catalog for MemCatalog {
         &self,
         _: UnixMs,
         _: &velmora_bridge::replay::ReplayMark,
+        _: bool,
     ) -> Result<()> {
         unused()
     }
@@ -2156,6 +2167,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,

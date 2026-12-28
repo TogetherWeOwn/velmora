@@ -14,6 +14,7 @@ mod copy;
 mod cors;
 pub(crate) use cors::{preflight_bucket, ActualRequest};
 mod delete;
+mod generation_delete;
 mod get;
 #[cfg(feature = "testkit")]
 pub(crate) use get::take_hot_counters;
