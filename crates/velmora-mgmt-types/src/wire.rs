@@ -13,7 +13,9 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Map;
+
+type Value = serde_json::Value;
 
 use crate::codes::Code;
 use crate::ids::{
