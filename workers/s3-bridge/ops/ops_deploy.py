@@ -31,6 +31,36 @@ CI_MSG_RE = re.compile(r"^ci\s+(\d+)\.(\d+)\s+([0-9a-f]{7,40})\b")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 MAX_PUSH_AGE_DAYS = 7
 MAX_EXTRA_S3_HOSTS = 8
+# Defaults from crates/velmora-bridge/src/config.rs and .github/workflows/deploy-production.yml.
+SWITCH_VAR_DEFAULTS: dict[str, str] = {
+    "VERIFY_MODE": "body",
+    "RECORD_LAYOUT": "flat",
+    "RELEASE_AT_VERIFY": "off",
+    "RECOVERY_COPY": "off",
+    "RECOVERY_COPY_PARALLEL_FRESH": "off",
+    "SCRUB": "off",
+    "EVICTION": "on",
+    "SCRUB_REPLAN": "off",
+    "MGMT_ENTRY": "off",
+    "TENANT_QUOTAS": "off",
+    "MGMT_OBJECTS_PRESIGN": "false",
+    "INTENT_SWEEP": "off",
+    "GC_ORPHANS": "off",
+    "DEFER_PART_STAMPS": "off",
+    "PACKED_PLANS": "off",
+    "PARITY": "off",
+    "VERIFY_OVERLAP": "off",
+    "COLD_FILL": "reread",
+    "REPLAY_READ_AHEAD": "off",
+    "MAX_OBJECT_EXTENTS": "10000",
+}
+
+
+def _effective_var(vars_map: dict[str, str], name: str) -> str | None:
+    raw = vars_map.get(name)
+    if raw is not None and raw != "":
+        return raw
+    return SWITCH_VAR_DEFAULTS.get(name)
 
 
 def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
@@ -110,7 +140,7 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         serving_vars = _extract_version_vars(serving)
         ctx["serving_vars"] = serving_vars
         ctx["desired_vars"] = desired
-        ctx["prior_value"] = serving_vars.get(args.switch_var)
+        ctx["prior_value"] = _effective_var(serving_vars, args.switch_var)
 
         checks: list[CheckResult] = []
         ann = serving.get("annotations")
@@ -178,8 +208,10 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         for k in sorted(all_keys):
             if k == args.switch_var:
                 continue
-            if serving_vars.get(k) != desired.get(k):
-                drift[k] = {"serving": serving_vars.get(k), "desired": desired.get(k)}
+            sv_eff = _effective_var(serving_vars, k)
+            dv_eff = _effective_var(desired, k)
+            if sv_eff != dv_eff:
+                drift[k] = {"serving": sv_eff, "desired": dv_eff}
         checks.append(
             CheckResult(
                 "no_unrelated_var_drift",
@@ -191,8 +223,8 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         # Cross-variable safety invariants from config.rs and deploy-production.yml.
         eff = dict(desired)
         eff[args.switch_var] = args.target_value
-        max_extents = int(eff.get("MAX_OBJECT_EXTENTS", "10000"))
-        layout = eff.get("RECORD_LAYOUT", "flat")
+        max_extents = int(_effective_var(eff, "MAX_OBJECT_EXTENTS") or "10000")
+        layout = _effective_var(eff, "RECORD_LAYOUT") or "flat"
         checks.append(
             CheckResult(
                 "segmented_requires_tenant_layout",
@@ -200,17 +232,37 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 f"MAX_OBJECT_EXTENTS={max_extents} RECORD_LAYOUT={layout}",
             )
         )
-        if eff.get("SCRUB") == "on":
-            backend_ok = eff.get("CATALOG_BACKEND") in ("pg", "pg-frozen") and eff.get("D1_ROLLBACK_RETIRED") == "1"
+        if _effective_var(eff, "SCRUB") == "on":
+            backend_ok = _effective_var(eff, "CATALOG_BACKEND") in ("pg", "pg-frozen") and _effective_var(eff, "D1_ROLLBACK_RETIRED") == "1"
             checks.append(
                 CheckResult(
                     "scrub_requires_pg_and_d1_retired",
                     backend_ok,
-                    f"CATALOG_BACKEND={eff.get('CATALOG_BACKEND')} D1_ROLLBACK_RETIRED={eff.get('D1_ROLLBACK_RETIRED')}",
+                    f"CATALOG_BACKEND={_effective_var(eff, 'CATALOG_BACKEND')} D1_ROLLBACK_RETIRED={_effective_var(eff, 'D1_ROLLBACK_RETIRED')}",
                 )
             )
-        if eff.get("MGMT_OBJECTS_PRESIGN") == "true":
-            s3_hosts = _parse_s3_hosts(eff.get("S3_HOSTS", ""), eff.get("S3_HOST", "s3.example.test"))
+        if _effective_var(eff, "MGMT_ENTRY") == "on":
+            required_mgmt_secrets = ("MGMT_TOKEN_SHA256_STANDARD", "MGMT_TOKEN_SHA256_CONFIRMED")
+            missing_mgmt_secrets = [s for s in required_mgmt_secrets if s not in secret_names]
+            checks.append(
+                CheckResult(
+                    "mgmt_entry_requires_token_secrets",
+                    not missing_mgmt_secrets,
+                    "MGMT_TOKEN_SHA256_STANDARD and MGMT_TOKEN_SHA256_CONFIRMED present"
+                    if not missing_mgmt_secrets
+                    else f"missing Worker secrets: {', '.join(missing_mgmt_secrets)}",
+                )
+            )
+            cat_backend = _effective_var(eff, "CATALOG_BACKEND")
+            checks.append(
+                CheckResult(
+                    "mgmt_entry_requires_pg_catalog",
+                    cat_backend == "pg",
+                    f"CATALOG_BACKEND={cat_backend!r}",
+                )
+            )
+        if _effective_var(eff, "MGMT_OBJECTS_PRESIGN") == "true":
+            s3_hosts = _parse_s3_hosts(_effective_var(eff, "S3_HOSTS") or "", _effective_var(eff, "S3_HOST") or "s3.example.test")
             # Match deploy-production.yml: first customer host must not be workers.dev or *.workers.dev.
             first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
             has_custom_customer = (
@@ -218,12 +270,12 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 and first_customer != "workers.dev"
                 and not first_customer.endswith(".workers.dev")
             )
-            presign_ok = eff.get("MGMT_ENTRY") == "on" and has_custom_customer
+            presign_ok = _effective_var(eff, "MGMT_ENTRY") == "on" and has_custom_customer
             checks.append(
                 CheckResult(
                     "presign_requires_mgmt_and_customer_domain",
                     presign_ok,
-                    f"MGMT_ENTRY={eff.get('MGMT_ENTRY')} first_customer={first_customer!r}",
+                    f"MGMT_ENTRY={_effective_var(eff, 'MGMT_ENTRY')} first_customer={first_customer!r}",
                 )
             )
         ctx["expected_vars"] = eff
@@ -250,11 +302,13 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             and HEX_SHA_RE.fullmatch(args.main_sha)
             and (args.main_sha.lower().startswith(after_m.group(3).lower()) or after_m.group(3).lower().startswith(args.main_sha.lower()))
         )
-        ok_target = after_vars.get(args.switch_var) == args.target_value
+        got_target = _effective_var(after_vars, args.switch_var)
+        want_target = args.target_value if args.target_value != "" else SWITCH_VAR_DEFAULTS.get(args.switch_var)
+        ok_target = got_target == want_target
         after_drift = {
-            k: {"expected": expected.get(k), "after": after_vars.get(k)}
+            k: {"expected": _effective_var(expected, k), "after": _effective_var(after_vars, k)}
             for k in sorted(set(expected) | set(after_vars))
-            if k != args.switch_var and expected.get(k) != after_vars.get(k)
+            if k != args.switch_var and _effective_var(expected, k) != _effective_var(after_vars, k)
         }
         return [
             CheckResult(
@@ -265,7 +319,7 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             CheckResult(
                 "target_var_live",
                 ok_target,
-                f"serving {args.switch_var}={after_vars.get(args.switch_var)!r} expected={args.target_value!r}",
+                f"serving {args.switch_var}={got_target!r} expected={want_target!r}",
             ),
             CheckResult(
                 "after_no_unrelated_drift",
@@ -475,6 +529,14 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
         ctx["hosts"] = hosts
         checks = [CheckResult("s3_hosts_syntax", True, f"hosts={len(hosts)}")]
         customer_count = sum(1 for _, cls in hosts if cls == "customer")
+        if (args.sandbox_probe_url or args.sandbox_probe_path) and customer_count == 0:
+            checks.append(
+                CheckResult(
+                    "sandbox_probe_customer_host_configured",
+                    False,
+                    "cannot run sandbox probe without a customer host in --s3-hosts",
+                )
+            )
         if args.sandbox_probe_url and not args.sandbox_probe_path and customer_count > 1:
             checks.append(
                 CheckResult(
@@ -490,11 +552,20 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
             ok = resp.status == 403 and "AccessDenied" in resp.text()
             checks.append(CheckResult(f"host_{idx}_{cls}", ok, f"{host} -> HTTP {resp.status}"))
             if cls == "customer" and (args.sandbox_probe_path or args.sandbox_probe_url):
-                sandbox_url = (
-                    f"{args.scheme}://{host}{args.sandbox_probe_path}"
-                    if args.sandbox_probe_path
-                    else args.sandbox_probe_url
-                )
+                if args.sandbox_probe_path:
+                    sandbox_url = f"{args.scheme}://{host}{args.sandbox_probe_path}"
+                else:
+                    parsed_sb = urllib.parse.urlsplit(args.sandbox_probe_url)
+                    if parsed_sb.scheme.lower() != args.scheme.lower() or parsed_sb.netloc.lower() != host.lower():
+                        checks.append(
+                            CheckResult(
+                                f"sandbox_probe_url_host_{idx}",
+                                False,
+                                f"--sandbox-probe-url {args.sandbox_probe_url!r} does not match customer host {args.scheme}://{host}",
+                            )
+                        )
+                        continue
+                    sandbox_url = args.sandbox_probe_url
                 sresp = client.request("GET", sandbox_url)
                 status_ok = sresp.status == 200
                 nosniff = sresp.headers.get("x-content-type-options", "").lower() == "nosniff"
