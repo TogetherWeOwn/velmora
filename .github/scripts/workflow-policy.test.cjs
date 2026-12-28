@@ -564,6 +564,7 @@ test("a deploy checks its migrations against every release that can be live, not
     ["adds an index that the code relies on", index, reader("INSERT INTO things (id) VALUES (1) ON CONFLICT (id) DO NOTHING")],
     ["drops one column and adds another", `ALTER TABLE things DROP COLUMN live_col;\n${column}`, reader("SELECT generation FROM things")],
     ["hides an addition behind a comment", `-- '\n${column}-- '\n`, reader("SELECT generation FROM things")],
+    ["adds a column that no code names", column, more],
     ["writes rows", "INSERT INTO things (id) VALUES ('a');\n", more],
   ]) {
     const partial = takeOut(sql, stays);
@@ -572,7 +573,6 @@ test("a deploy checks its migrations against every release that can be live, not
   }
   for (const [why, sql, stays] of [
     ["only drops a column", "-- Unused.\nALTER TABLE things DROP COLUMN live_col;\n", more],
-    ["adds a column that no code names", column, more],
     ["adds an index, with all code as in the live release", index, {}],
   ]) {
     const whole = takeOut(sql, stays);
@@ -592,6 +592,7 @@ test("a deploy checks its migrations against every release that can be live, not
     put(to);
     return deploy({ [stopped]: ["success"] }, "", [], `node .github/scripts/removed-migrations.cjs ${both} ${stopped} workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations`);
   };
+  const fill = "UPDATE things SET generation = 1;\nUPDATE things SET generation = 2;\n";
   const dropped = "ALTER TABLE things DROP COLUMN generation;\n";
   for (const [why, from, to] of [
     ["leaves a copy in the docs", single, { "/docs/design/schema.sql": column }],
@@ -599,6 +600,7 @@ test("a deploy checks its migrations against every release that can be live, not
     ["leaves a copy for another database", single, { "/workers/s3-bridge/pg/0002_next.sql": column }],
     ["has an older twin that was dropped again", { ...single, "0003_drop.sql": dropped, "0004_again.sql": column }, { ...single, "0003_drop.sql": dropped }],
     ["now comes before the drop", { "0002_drop.sql": dropped, "0003_next.sql": column }, { "0002_next.sql": column, "0003_drop.sql": dropped }],
+    ["is used after the drop now", { ...single, "0003_fill.sql": fill, "0004_drop.sql": dropped }, { ...single, "0003_drop.sql": dropped, "0004_fill.sql": fill }],
     ["was replaced in its file", single, { "0002_next.sql": index }],
   ]) {
     const moved = swap(why, from, to);
@@ -608,11 +610,41 @@ test("a deploy checks its migrations against every release that can be live, not
   for (const [why, from, to] of [
     ["has another name", single, { "0003_next.sql": column }],
     ["has a new comment", single, { "0002_next.sql": `-- For the counter.\n${column}` }],
+    ["loses a drop with a time limit", { "0002_drop.sql": "SET lock_timeout = '5s';\nALTER TABLE things DROP COLUMN live_col;\n" }, {}],
     ["is split", { "0002_next.sql": `BEGIN;\n${column}${index}COMMIT;\n` }, { "0002_next.sql": column, "0003_index.sql": index }],
   ]) {
     const same = swap(why, from, to);
     assert.equal(same.status, 0, `a migration is refused although it only ${why}: ${same.stdout}${same.stderr}`);
   }
+  // SQL that stays can need it too, also when the code is that of the live release.
+  const trigger = "CREATE TRIGGER note AFTER INSERT ON things BEGIN INSERT INTO history (id) VALUES (NEW.id); END;\n";
+  const history = "CREATE TABLE history (id TEXT);\n";
+  const unused = "ALTER TABLE things DROP COLUMN live_col;\n";
+  const pending = (from, keep, code, how = ci) => {
+    git("reset", "-q", "--hard", clean);
+    const files = Object.keys(from);
+    commit({ ...Object.fromEntries(files.map((file) => [`workers/s3-bridge/migrations/${file}`, from[file]])), ...code });
+    const both = commit(listed("0001_things.sql", ...files));
+    for (const file of files) if (!keep.includes(file)) git("rm", "-q", `workers/s3-bridge/migrations/${file}`);
+    commit(listed("0001_things.sql", ...keep));
+    return deploy({ [stopped]: ["success"] }, "", [], how.replace("BOTH", both), both);
+  };
+  for (const code of [{}, more]) {
+    const because = `with ${code === more ? "other" : "the live"} code`;
+    for (const [why, from, keep] of [
+      ["makes the table that a trigger writes to", { "0002_history.sql": history, "0003_note.sql": trigger }, ["0003_note.sql"]],
+      ["drops what a later one adds again", { "0002_drop.sql": unused, "0003_again.sql": "ALTER TABLE things ADD COLUMN live_col TEXT;\n" }, ["0003_again.sql"]],
+      ["drops the table that a later one makes again", { "0002_drop.sql": "DROP TABLE IF EXISTS history;\n", "0003_history.sql": history }, ["0003_history.sql"]],
+    ]) {
+      const partial = pending(from, keep, code);
+      assert.notEqual(partial.status, 0, `a migration goes that ${why}, ${because}`);
+      assert.match(partial.stdout, /Keep this migration/, `${why}, ${because}: ${partial.stdout}${partial.stderr}`);
+    }
+    const apart = pending({ "0002_drop.sql": unused, "0003_history.sql": history }, ["0003_history.sql"], code, `node .github/scripts/removed-migrations.cjs BOTH ${stopped} workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations`);
+    assert.equal(apart.status, 0, `a drop has to stay that no later migration builds on, ${because}: ${apart.stdout}${apart.stderr}`);
+  }
+  const whole = pending({ "0002_history.sql": history, "0003_note.sql": trigger }, [], {});
+  assert.equal(whole.status, 0, `a full revert is refused: ${whole.stdout}${whole.stderr}`);
   // CI asks this for a file that is edited in place too.
   git("reset", "-q", "--hard", clean);
   commit({ "workers/s3-bridge/migrations/0002_next.sql": column, ...reader("SELECT generation FROM things") });

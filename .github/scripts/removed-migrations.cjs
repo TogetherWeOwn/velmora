@@ -1,7 +1,7 @@
 // Usage: removed-migrations.cjs BASE RELEASES PATHSPEC... Main can be ahead of production, so a merged migration may go
-// or change when no deploy applied it. The incoming code can still need what it adds, and no later check misses it. So a
-// statement that a database no longer gets may go only when it adds nothing the code names, or when the code is that of a
-// release that can be live.
+// or change when no deploy applied it. What stays, code or SQL, can still need it, and no search can rule that out. So
+// only a plain drop may go that no later migration builds on, or everything: code and migrations of a release that can
+// be live.
 const { spawnSync } = require("node:child_process");
 
 const [base, releases, ...paths] = process.argv.slice(2);
@@ -24,26 +24,19 @@ const statements = (sql) =>
 
 const NAME = '["`]?(\\w+)["`]?';
 const TABLE = '(?:["`]?\\w+["`]?\\.)?' + NAME;
-const ALTER = `ALTER TABLE (?:IF EXISTS )?(?:ONLY )?${TABLE}`;
 const like = (pattern) => new RegExp(`^(?:${pattern})$`, "i");
-const nothing = [
-  like("SET (?:LOCAL )?\\w+ ?(?:=|TO) ?[^;]*"),
+const drops = [
   like(`DROP TABLE (?:IF EXISTS )?${TABLE}(?: CASCADE| RESTRICT)?`),
-  like(`${ALTER} DROP COLUMN (?:IF EXISTS )?${NAME}(?: CASCADE| RESTRICT)?`),
+  like(`ALTER TABLE (?:IF EXISTS )?(?:ONLY )?${TABLE} DROP COLUMN (?:IF EXISTS )?${NAME}(?: CASCADE| RESTRICT)?`),
 ];
-const names = [
-  like(`CREATE TABLE (?:IF NOT EXISTS )?${TABLE} ?\\(.*\\)[^()]*`),
-  like(`${ALTER} ADD COLUMN (?:IF NOT EXISTS )?${NAME} [^,]*`),
-  like(`${ALTER} RENAME TO ${NAME}`),
-  like(`${ALTER} RENAME COLUMN ${NAME} TO ${NAME}`),
-];
+const timeout = like("SET (?:LOCAL )?(?:lock|statement)_timeout ?(?:=|TO) ?[^;]*");
 
-// What the code can need from this statement, or null when there is nothing.
-function needed(statement) {
-  if (nothing.some((pattern) => pattern.test(statement))) return null;
-  const match = names.map((pattern) => pattern.exec(statement)).find(Boolean);
-  if (!match) return statement;
-  return succeeds("grep", "-qwiF", "-e", match.at(-1), "HEAD", "--", ...code) ? match.at(-1) : null;
+// Whether what stays works without this statement. A later one that names the table was written for the state after it.
+function free({ text, moved, later }) {
+  if (moved) return false;
+  if (timeout.test(text)) return true;
+  const table = drops.map((pattern) => pattern.exec(text)?.[1]).find(Boolean);
+  return Boolean(table) && !later.some((statement) => new RegExp(`\\b${table}\\b`, "i").test(statement.text));
 }
 
 if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("no commit to compare with");
@@ -91,23 +84,31 @@ function missing(before, after) {
   let [i, j] = [0, 0];
   while (i < a.length || j < b.length) {
     if (i < a.length && j < b.length && a[i].text === b[j].text) i++, j++;
-    else if (j === b.length || (i < a.length && shared[i + 1][j] >= shared[i][j + 1])) gone.push(a[i++]);
+    else if (j === b.length || (i < a.length && shared[i + 1][j] >= shared[i][j + 1])) gone.push({ ...a[i++], later: b.slice(j) });
     else added.add(b[j++].text);
   }
   return gone.map((statement) => ({ ...statement, moved: added.has(statement.text) }));
 }
 
+const now = applied("HEAD");
+const same = (other) => {
+  const texts = (databases) => JSON.stringify([...databases].map(([name, list]) => [name, list.map(({ text }) => text)]).sort());
+  return texts(other) === texts(now);
+};
 // This script also gets releases with other code on top of the live one. Those are no commits on main.
 const live = releases
   .split(/\s+/)
   .filter(Boolean)
-  .some((sha) => succeeds("merge-base", "--is-ancestor", sha, "HEAD^") && succeeds("diff", "--quiet", sha, "HEAD", "--", ...code));
-const now = applied("HEAD");
+  .some(
+    (sha) =>
+      succeeds("merge-base", "--is-ancestor", sha, "HEAD^") && succeeds("diff", "--quiet", sha, "HEAD", "--", ...code) && same(applied(sha)),
+  );
 for (const [database, before] of live ? [] : applied(base)) {
-  for (const { file, text, moved } of missing(before, now.get(database) ?? [])) {
-    const reason = moved ? text : needed(text);
-    if (reason === null) continue;
-    console.log(`::error file=${file}::Keep this migration, or bring all code back to the live release. The code can need: ${reason.slice(0, 100)}`);
+  for (const statement of missing(before, now.get(database) ?? [])) {
+    if (free(statement)) continue;
+    console.log(
+      `::error file=${statement.file}::Keep this migration. Only a plain drop may go that no later migration builds on, or bring all code and migrations back to the live release. Missing: ${statement.text.slice(0, 100)}`,
+    );
     process.exitCode = 1;
   }
 }
