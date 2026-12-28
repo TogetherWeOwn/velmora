@@ -104,7 +104,7 @@ class Step:
     and not in the tests, so there is none.
     """
 
-    def __init__(self, ci_text):
+    def __init__(self, ci_text, older=False):
         lines = ci_text.split("\n")
         at = [i for i, line in enumerate(lines) if line.strip() == STEP]
         if len(at) != 1:
@@ -126,6 +126,9 @@ class Step:
             if i and line.startswith(key_pad) and not line[len(key_pad):].startswith((" ", "#"))
         ]
         self.keys = [name for _, name in keys]
+        # Only a baseline: before deploys started by hand, the step had an `if:` first.
+        if older and self.keys[:1] == ["if"]:
+            self.keys = self.keys[1:]
         if self.keys != STEP_KEYS:
             raise AssertionError(f"the step has the keys {self.keys}, expected {STEP_KEYS}")
         where = dict((name, i) for i, name in keys)
@@ -529,6 +532,7 @@ class RecordLayoutTest(GeneratorCase):
             "the script moved right of the call": "\n".join(
                 lines[:call] + [pad + "{"] + ["  " + line if line.strip() else line for line in lines[call:end + 1]]
                 + [pad + "} || true"] + lines[end + 1:]),
+            "a condition": put(step.line + 1, key_pad + "if: always()"),
             "continue-on-error": put(run, key_pad + "continue-on-error: true"),
             "another shell": put(run, key_pad + "shell: bash {0}"),
             "a literal in env": put(run, key_pad + f"  {SWITCH}_DEFAULT: tenant"),
@@ -538,6 +542,7 @@ class RecordLayoutTest(GeneratorCase):
             self.assertNotEqual(text, self.ci, name)
             with self.assertRaises(AssertionError, msg=name):
                 Step(text)
+        Step(put(step.line + 1, key_pad + "if: always()"), older=True)
 
 
 class LargeObjectProfileTest(GeneratorCase):
@@ -1199,7 +1204,7 @@ class BaselineTest(GeneratorCase):
     log line apart from the release-at-verify summary suffix."""
 
     def test_same_bytes_as_the_baseline_when_the_layout_is_not_asked_for(self):
-        baseline = Step(read(os.environ["DEPLOY_CONFIG_BASELINE"]))
+        baseline = Step(read(os.environ["DEPLOY_CONFIG_BASELINE"]), older=True)
         self.assertNotEqual(baseline.script, self.step.script, "the baseline is this very generator")
         compared = 0
         suffix = ", release-at-verify off"

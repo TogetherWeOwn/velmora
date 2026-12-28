@@ -150,8 +150,10 @@ jobs:
         id: live
         env:
           GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          releases=$(bash .github/scripts/live-release.sh)
+          releases=$(bash .github/scripts/live-release.sh velmora-s3 velmora-console velmora-alerts:workers/alerts)
           for live in $releases; do
             node .github/scripts/check-migration-safety.cjs "$live" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
           done

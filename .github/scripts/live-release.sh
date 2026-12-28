@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
-# Prints every commit on main that can be the live release: the newest one whose production deploy succeeded, and each
-# later one whose deploy may have changed production. Such a run can leave its code live when a smoke test fails or its
-# status is lost. A deploy ships every merge since then, so its migrations have to work with all of that code.
-# Needs the full history and GH_TOKEN with `actions: read` and `statuses: read`. Anything it cannot read stops the release.
+# Usage: live-release.sh [WORKER[:SOURCE] ...]. Prints every commit that can be the live release, because a deploy ships
+# every merge since then and its migrations have to work with all of that code: the newest successful deploy, each later
+# one that may have changed production, and what the named Workers serve. Anything it cannot read stops the release.
+# Needs the full history, GH_TOKEN (`actions: read`, `statuses: read`), CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 set -euo pipefail
+trap 'echo "::error::Could not find out which release is live." >&2' ERR
 api="repos/$GITHUB_REPOSITORY"
+cloudflare() {
+  curl --fail --silent --show-error --max-time 20 --retry 2 \
+    --header @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") \
+    "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$1"
+}
 # This step comes before anything that changes production.
 check="Check the migrations against the live release"
+newest=
 for sha in $(git rev-list --first-parent --max-count=300 HEAD); do
   # An earlier success counts: a later run for the same commit can fail and leave it live.
   live=$(gh api "$api/commits/$sha/statuses?per_page=100" |
     jq -r 'any(.[]; .context == "deploy / production" and .state == "success")')
   case $live in
-    true) echo "$sha"; exit 0 ;;
+    true) echo "$sha"; newest=$sha; break ;;
     false) ;;
     *) echo "::error::The deploy status of $sha is unreadable." >&2; exit 1 ;;
   esac
@@ -46,5 +53,39 @@ for sha in $(git rev-list --first-parent --max-count=300 HEAD); do
   done
   if [[ $changed == true ]]; then echo "$sha"; fi
 done
-echo "::error::None of the last 300 commits on main has a successful production deploy." >&2
-exit 1
+if [[ -z $newest ]]; then
+  echo "::error::None of the last 300 commits on main has a successful production deploy." >&2
+  exit 1
+fi
+# A rollback by hand leaves no record on GitHub, so ask Cloudflare which versions serve. A deploy uploads its version while
+# it runs, so the upload time names the run and its commit. Any other version, for example after a secret was changed by
+# hand, can have the code of every earlier release.
+for name in "$@"; do
+  worker=${name%%:*}
+  versions=$(cloudflare "$worker/deployments" |
+    jq -er '.result.deployments[0].versions[] | select(.percentage > 0) | .version_id')
+  for version in $versions; do
+    upload=$(cloudflare "$worker/versions/$version" |
+      jq -er '.result | "\(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"])"')
+    made=${upload% *}
+    releases=$(gh api "$api/actions/workflows/deploy-production.yml/runs?branch=main&created=%3C%3D$made&per_page=100" |
+      jq -er --arg made "$made" --arg by "${upload#* }" '
+        # A run that waits since it was created has done nothing.
+        [.workflow_runs[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
+        | [$runs[] | select(($by == "upload" or $by == "version_upload") and (.status != "completed" or .updated_at >= $made))]
+        | if . == [] then [$runs[] | select(.conclusion == "success")] else . end
+        | [.[].head_sha] | unique | if . == [] then error("no deploy before \($made)") else .[] end')
+    for sha in $releases; do
+      # The migration check also reads the code of this commit, which covers a Worker with the same source.
+      if [[ $name == *:* ]] && git diff --quiet "$sha" HEAD -- "${name#*:}"; then continue; fi
+      if [[ $sha == "$newest" ]]; then continue; fi
+      if ! git merge-base --is-ancestor "$sha" "$newest"; then
+        echo "$sha"
+        continue
+      fi
+      # The migrations of the newest release are applied already, and only later ones can still break this older code. So
+      # print a commit that has the older code and follows the newest release.
+      git -c user.name=live-release -c user.email=none commit-tree -p "$newest" -m "The code of $sha serves" "$sha^{tree}"
+    done
+  done
+done
