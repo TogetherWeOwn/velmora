@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require("node:fs");
+const { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
@@ -77,23 +77,147 @@ for (const { file, text } of workflows) {
   }
 }
 
-// Rust commands that can run a compiler rust-toolchain.toml does not name. `rustup default` is one:
-// the file outranks it, so a minimum-version job that used it would test the pinned release.
-function unpinnedRust(text) {
-  const allowed =
-    /^rustup (?:toolchain install(?: (?:1\.89|1\.91|"\$version"))?|override set (?:1\.89|1\.91))(?= --| <|$)/;
-  const moving = /\b(?:stable|beta|nightly)\b/;
+// Decodes YAML with PyYAML, because Node has no YAML reader. Every scalar stays a string.
+function parseYaml(texts) {
+  const script = "import json, sys, yaml\njson.dump([yaml.load(t, yaml.BaseLoader) for t in json.load(sys.stdin)], sys.stdout)";
+  const run = spawnSync("python3", ["-I", "-c", script], { input: JSON.stringify(texts), encoding: "utf8" });
+  assert.equal(run.status, 0, `python3 with PyYAML must read the file: ${run.stderr}`);
+  return JSON.parse(run.stdout);
+}
+
+// Every key and value, since a command can also come from `env`, `with` or a matrix.
+function strings(node) {
+  if (typeof node === "string") return [node];
+  if (Array.isArray(node)) return node.flatMap(strings);
+  return Object.entries(node ?? {}).flatMap(([key, value]) => [key, ...strings(value)]);
+}
+
+// A `#` starts a comment only if its line alone agrees. An apostrophe in a heredoc can put the
+// quotes of the whole script out of step, and text must not be skipped then.
+function startsComment(text, at) {
+  const line = text.slice(text.lastIndexOf("\n", at - 1) + 1, at);
+  const rest = line.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, "_");
+  return /(?:^|[\s;&|()])$/.test(line) && !/['"]|\$\{[^}]*$/.test(rest);
+}
+
+// The simple commands of a script as unquoted words. Quoted text with a space or an operator is
+// read as a script too, for `bash -c '...'`. `open` marks a command cut by `(` or a backtick.
+function shellCommands(script, quoted = false) {
+  const text = script.replace(/\\\r?\n/g, "");
   const found = [];
-  for (const line of text.replace(/\\\n\s*/g, "").split("\n")) {
-    for (const [command] of line.matchAll(/\brustup\s[^;&|]*/g)) {
-      const words = command.trim().replace(/\s+/g, " ");
-      if (!allowed.test(words) || moving.test(words)) found.push(words);
+  let words = [];
+  let word = null;
+  let redirect = false;
+  const endWord = () => {
+    if (word === null) return;
+    if (/[\s;&|()`]/.test(word)) found.push(...shellCommands(word, true));
+    if (!redirect) words.push(word);
+    redirect = false;
+    word = null;
+  };
+  const endCommand = (open) => {
+    endWord();
+    if (words.length > 0) found.push({ words, open });
+    words = [];
+    redirect = false;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const operator = /^&?[<>]+[&|-]?/.exec(text.slice(i, i + 5))?.[0];
+    if (c === "'" || c === '"') {
+      word ??= "";
+      for (i++; i < text.length && text[i] !== c; i++) {
+        if (c === '"' && text[i] === "\\" && /["\\$`]/.test(text[i + 1] ?? "")) i++;
+        word += text[i];
+      }
+    } else if (c === "\\") {
+      word = (word ?? "") + (text[++i] ?? "");
+    } else if (c === "#" && word === null && !quoted && startsComment(text, i)) {
+      i = (text.indexOf("\n", i) + 1 || text.length + 1) - 2;
+    } else if (operator) {
+      if (/^\d+$/.test(word ?? "")) word = null;
+      endWord();
+      redirect = true;
+      i += operator.length - 1;
+    } else if (/[\n;&|()`]/.test(c)) {
+      endCommand(c === "(" || c === "`");
+    } else if (/\s/.test(c)) {
+      endWord();
+    } else {
+      word = (word ?? "") + c;
     }
-    const selector = /\+(?:stable|beta|nightly)\b|RUSTUP_TOOLCHAIN.*|uses:.*rust-toolchain.*/.exec(line);
-    if (selector) found.push(selector[0]);
+  }
+  endCommand(false);
+  return found;
+}
+
+// `rustup default` is not here: rust-toolchain.toml outranks it, so a minimum-version job that
+// used it would test the pinned release.
+function allowedRustup([noun, verb, ...args], minimum) {
+  if (noun === "override" && verb === "set") return args.length === 1 && /^1\.(?:89|91)$/.test(args[0]);
+  if (noun !== "toolchain" || verb !== "install") return false;
+  const releases = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--no-self-update" || /^--(?:profile|component|target)=/.test(args[i])) continue;
+    if (/^--(?:profile|component|target)$/.test(args[i])) i++;
+    else releases.push(args[i]);
+  }
+  return releases.length === 0 || (releases.length === 1 && minimum.test(releases[0]));
+}
+
+// What a parsed workflow or action has that can select a release rust-toolchain.toml does not name.
+function unpinnedRust(node) {
+  const found = usesOf(node).filter((ref) => ref.includes("rust-toolchain"));
+  for (const text of strings(node)) {
+    // `$version` counts only in the loop that reads each package's rust-version.
+    const minimum = text.includes(".rust_version") ? /^(?:1\.89|1\.91|\$version)$/ : /^1\.(?:89|91)$/;
+    for (const { words, open } of shellCommands(text)) {
+      const bad = words.some((word, i) => {
+        const [tool, next] = [word.replace(/^.*[^\w-]/s, ""), words[i + 1]];
+        if (/RUSTUP_TOOLCHAIN|\+(?:stable|beta|nightly)\b/.test(word)) return true;
+        if (/\brustup$/.test(tool)) {
+          return open || (next === undefined ? words.includes("xargs") : !allowedRustup(words.slice(i + 1), minimum));
+        }
+        return /^(?:cargo|clippy-driver|rust(?:c|doc|fmt))$/.test(tool) && /^\+/.test(next) && !minimum.test(next.slice(1));
+      });
+      if (bad) found.push(words.join(" "));
+    }
   }
   return found;
 }
+
+function usesOf(node) {
+  if (Array.isArray(node)) return node.flatMap(usesOf);
+  if (node === null || typeof node !== "object") return [];
+  return Object.entries(node).flatMap(([key, value]) => (key === "uses" && typeof value === "string" ? [value] : usesOf(value)));
+}
+
+// Every workflow, every action in .github/actions, and each action elsewhere in the repository that one of them uses.
+function rustSources(root) {
+  const files = ["workflows", "actions"].flatMap((folder) =>
+    readdirSync(join(root, ".github", folder), { recursive: true })
+      .filter((f) => (folder === "workflows" ? /\.ya?ml$/ : /(?:^|\/)action\.ya?ml$/).test(f))
+      .map((f) => `.github/${folder}/${f}`),
+  );
+  const sources = new Map();
+  for (let next = files; next.length > 0; ) {
+    const docs = parseYaml(next.map((file) => readFileSync(join(root, file), "utf8")));
+    next.forEach((file, n) => sources.set(file, docs[n]));
+    const local = docs.flatMap(usesOf).filter((ref) => /^(?:\.|\$)\//.test(ref) && !/\.ya?ml$/.test(ref));
+    const actions = local.map((ref) => {
+      const names = ["action.yml", "action.yaml"].map((name) => join(ref.slice(2), name));
+      const file = names.find((name) => existsSync(join(root, name)));
+      assert.ok(file, `${ref} has no action.yml to check`);
+      return file;
+    });
+    next = [...new Set(actions)].filter((file) => !sources.has(file));
+  }
+  return sources;
+}
+
+const step = (run) => `jobs:\n  a:\n    steps:\n      - run: ${run}\n`;
+const block = (script) => step(`|\n${script.replace(/^/gm, "          ")}`);
+const PIN = "rustup toolchain install --no-self-update";
 
 test("Rust: rust-toolchain.toml names one exact release", () => {
   const pin = readFileSync(join(__dirname, "..", "..", "rust-toolchain.toml"), "utf8");
@@ -101,43 +225,75 @@ test("Rust: rust-toolchain.toml names one exact release", () => {
 });
 
 test("Rust: workflows and actions install only that release or a minimum version", () => {
-  const actionsDir = join(__dirname, "..", "actions");
-  const actions = readdirSync(actionsDir, { recursive: true })
-    .filter((f) => /action\.ya?ml$/.test(f))
-    .map((f) => ({
-      file: f,
-      text: readFileSync(join(actionsDir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
-    }));
-  assert.ok(actions.length > 0);
-  for (const { file, text } of [...workflows, ...actions]) {
-    assert.deepEqual(unpinnedRust(text), [], `${file} selects Rust outside rust-toolchain.toml`);
+  const sources = rustSources(join(__dirname, "..", ".."));
+  assert.ok(sources.has(".github/actions/setup-ci-deps/action.yml"));
+  for (const [file, node] of sources) {
+    assert.deepEqual(unpinnedRust(node), [], `${file} selects Rust outside rust-toolchain.toml`);
   }
 });
 
-test("Rust: the check finds each way to a release that moves", () => {
-  for (const bad of [
-    "rustup toolchain install stable --profile minimal",
-    "rustup toolchain install --profile minimal stable",
-    "rustup toolchain install \\\n            stable",
-    "rustup install nightly",
-    "rustup toolchain install 1.100.1",
-    "rustup default 1.91",
-    "rustup update",
-    "true && rustup override set stable",
-    "cargo +stable build",
-    "RUSTUP_TOOLCHAIN: stable",
-    "uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789",
-  ]) {
-    assert.equal(unpinnedRust(`        run: ${bad}\n`).length, 1, bad);
-  }
-  for (const good of [
-    "rustup toolchain install --no-self-update",
-    "rustup toolchain install 1.91 --profile minimal --component clippy",
-    'rustup toolchain install "$version" --profile minimal < /dev/null',
-    "rustup override set 1.89",
-  ]) {
-    assert.deepEqual(unpinnedRust(`          ${good}\n`), [], good);
-  }
+test("Rust: the check finds each way to another release", () => {
+  const bad = [
+    step(`>-\n          ${PIN}\n          stable`),
+    step(">-\n          rustup\n          override set stable"),
+    step(`"${PIN}\\\n          \\ 1.100.1"`),
+    step(`${PIN} 1.100.1`),
+    step(`${PIN} 1.91 stable`),
+    step("rustup toolchain install 1.91 --override"),
+    step("rustup override set 1.91 --path elsewhere"),
+    block("rustup toolchain install --profile minimal \\\n  stable"),
+    step("rustup install nightly"),
+    step("rustup default 1.91"),
+    step("rustup update"),
+    step(`${PIN} > /dev/null stable`),
+    step(`${PIN} $(cat release)`),
+    step("rustup `cat command`"),
+    step("xargs rustup < command"),
+    block('version=stable\nrustup toolchain install "$version"\ncargo "+$version" build'),
+    step("true && $HOME/.cargo/bin/rustup override set stable"),
+    step("bash -c 'rustup update stable'"),
+    step('echo "$(rustup default "stable")"'),
+    block("echo \"it's # quoted\"; rustup default stable"),
+    block("cat <<EOF\nit's\nEOF\necho \"don't # x\"; rustup default stable"),
+    block("echo ${x/ #/}; rustup default stable"),
+    step("cargo +stable build"),
+    step("cargo +1.100.1 build"),
+    step('cargo "+$channel" build'),
+    step("export RUSTUP_TOOLCHAIN=1.89"),
+    "env:\n  RUSTUP_TOOLCHAIN: 1.101.0\n",
+    "x: &x rustup default stable\njobs:\n  a:\n    steps:\n      - run: *x\n",
+    "jobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789012345678901234567890123456789\n",
+  ];
+  parseYaml(bad).forEach((node, n) => assert.notDeepEqual(unpinnedRust(node), [], bad[n]));
+});
+
+test("Rust: the check accepts the pin, a minimum version and comments", () => {
+  const good = [
+    step(PIN),
+    step(`${PIN} # stable pin`),
+    block(`${PIN} # not \`rustup default stable\`, it's pinned\n# cargo +nightly build`),
+    step(`>-\n          ${PIN}\n          --component clippy --target=wasm32-unknown-unknown`),
+    block("if ! rustup toolchain install 1.91 --profile minimal >log 2>&1; then exit 1; fi\nrustup override set 1.91"),
+    block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone'),
+    step("command -v rustup && date +%s && echo stable"),
+  ];
+  parseYaml(good).forEach((node, n) => assert.deepEqual(unpinnedRust(node), [], good[n]));
+});
+
+test("Rust: the check follows a workflow to a local action outside .github", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rust-sources-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (file, text) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  const composite = (steps) => `runs:\n  using: composite\n  steps:\n${steps}`;
+  write(".github/workflows/a.yml", "jobs:\n  a:\n    steps:\n      - uses: ./tools/one\n");
+  write(".github/actions/x/y/action.yaml", composite("    - run: cargo +beta build\n"));
+  write("tools/one/action.yml", composite("    - uses: $/tools/two\n"));
+  write("tools/two/action.yaml", composite("    - run: >-\n        rustup default\n        stable\n"));
+  const refused = [...rustSources(root)].filter(([, node]) => unpinnedRust(node).length > 0);
+  assert.deepEqual(refused.map(([file]) => file).sort(), [".github/actions/x/y/action.yaml", "tools/two/action.yaml"]);
 });
 
 const ci = workflows.find(({ file }) => file === "ci.yml").text;

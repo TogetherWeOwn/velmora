@@ -54,12 +54,20 @@ features need Rust 1.91, because the locked Worker SDK 0.8.7 needs that toolchai
 which outranks `rust-toolchain.toml`.
 
 `rust-toolchain.toml` names the one release that CI, previews and the production deploy
-build with, and rustup uses it in every checkout. Move to a new release in a pull request
-that changes that line and fixes what the new Clippy finds. `workflow-policy.test.cjs`
-fails a workflow or action that has a `rustup` command other than the pinned install or
-one for a minimum version, a `+stable`, `+beta` or `+nightly` argument,
-`RUSTUP_TOOLCHAIN`, or a `rust-toolchain` action. It misses other ways to select a
-release, such as `cargo +1.100.1` or a container image.
+build with. rustup uses it in every checkout, except where a `+release` argument, a
+`RUSTUP_TOOLCHAIN` variable or a `rustup override` outranks it. Move to a new release in a
+pull request that changes that line and fixes what the new Clippy finds.
+
+`workflow-policy.test.cjs` decodes every workflow and local action and fails one that has:
+
+- a `rustup` command other than the pinned install, or an install or `override set` of 1.89 or 1.91
+- a `+release` argument to `cargo`, `rustc`, `rustdoc`, `rustfmt` or `clippy-driver` other than those two
+- `RUSTUP_TOOLCHAIN`
+- a `rust-toolchain` action
+
+The loop over each package's `rust-version` may also use `$version`. The test does not read
+scripts that a step runs from a file, other setup actions, container images or a
+downloaded installer.
 
 ## Production
 
