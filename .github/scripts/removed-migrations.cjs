@@ -32,14 +32,21 @@ const drops = [
 ];
 const timeout = like("SET (?:LOCAL )?(?:lock|statement)_timeout ?(?:=|TO) ?[^;]*");
 
-// Whether what stays works without this statement. A later one that names the table was written for the state after it. A
-// drop that a deploy may have applied stays, and so does one with CASCADE, which also changes tables it does not name.
-function free({ text, moved, later }, shipped) {
+// Whether what stays works without this statement. A later one that names the table, or something that goes with the table,
+// was written for the state after it. A drop that a deploy may have applied stays, and so does one with CASCADE, which also
+// changes tables it does not name.
+function free({ text, moved, earlier, later }, shipped, beside) {
   if (moved) return false;
   if (timeout.test(text)) return true;
   if (shipped.has(text)) return false;
   const table = drops.map((pattern) => pattern.exec(text)?.[1]).find(Boolean);
-  return Boolean(table) && !later.some((statement) => new RegExp(`\\b${table}\\b`, "i").test(statement.text));
+  if (!table) return false;
+  const names = (name, statement) => new RegExp(`\\b${name}`, "i").test(statement);
+  const parts = earlier
+    .filter((statement) => names(table, statement.text))
+    .flatMap((statement) => [...statement.text.matchAll(/\b(?:INDEX|TRIGGER|CONSTRAINT) (?:CONCURRENTLY )?(?:IF NOT EXISTS )?["`]?(\w+)/gi)])
+    .map((match) => match[1]);
+  return ![...later, ...beside].some((statement) => [table, ...parts].some((name) => names(name, statement.text)));
 }
 
 if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("no commit to compare with");
@@ -87,7 +94,7 @@ function missing(before, after) {
   let [i, j] = [0, 0];
   while (i < a.length || j < b.length) {
     if (i < a.length && j < b.length && a[i].text === b[j].text) i++, j++;
-    else if (j === b.length || (i < a.length && shared[i + 1][j] >= shared[i][j + 1])) gone.push({ ...a[i++], later: b.slice(j) });
+    else if (j === b.length || (i < a.length && shared[i + 1][j] >= shared[i][j + 1])) gone.push({ ...a[i], earlier: before.slice(0, start + i++), later: b.slice(j) });
     else added.add(b[j++].text);
   }
   return gone.map((statement) => ({ ...statement, moved: added.has(statement.text) }));
@@ -103,10 +110,13 @@ const candidates = releases.split(/\s+/).filter(Boolean);
 const live = candidates.some(
   (sha) => succeeds("merge-base", "--is-ancestor", sha, "HEAD^") && succeeds("diff", "--quiet", sha, "HEAD", "--", ...code) && same(applied(sha)),
 );
+// A directory inside another one holds more migrations for the same database.
+const root = (database) => [...now.keys(), database].filter((name) => `${database}/`.startsWith(`${name}/`)).sort((a, b) => a.length - b.length)[0];
 for (const [database, before] of live ? [] : applied(base)) {
   const shipped = new Set(candidates.flatMap((sha) => (applied(sha).get(database) ?? []).map(({ text }) => text)));
+  const beside = [...now].filter(([name]) => name !== database && root(name) === root(database)).flatMap(([, list]) => list);
   for (const statement of missing(before, now.get(database) ?? [])) {
-    if (free(statement, shipped)) continue;
+    if (free(statement, shipped, beside)) continue;
     console.log(
       `::error file=${statement.file}::Keep this migration. Only a plain drop may go that no later migration builds on, or bring all code and migrations back to the live release. Missing: ${statement.text.slice(0, 100)}`,
     );

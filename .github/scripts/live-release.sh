@@ -84,12 +84,13 @@ deployed_at() {
   while [[ $from < $end ]]; do
     to=$(jq -nr --arg from "$from" --arg end "$end" '[($from | fromdate + 7 * 86400 | todate), $end] | min')
     runs+=$(gh api "$api/actions/workflows/deploy-production.yml/runs?branch=main&created=$from..$to&per_page=100" --paginate |
-      jq -cs 'if any(.[]; .total_count | type != "number") or (map(.workflow_runs | length) | add) != .[0].total_count
+      jq -cs 'if length == 0 or any(.[]; .total_count | type != "number") or (map(.workflow_runs | length) | add) != .[0].total_count
         then error("GitHub did not list every deploy run") else .[].workflow_runs[] end')$'\n'
     from=$to
   done
   # A run that waits since it was created has done nothing.
-  found=$(jq -rs '[.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
+  found=$(jq -rs 'if any(.[]; [.status, .created_at, .updated_at] | all(type == "string") | not) then error("unreadable run") else . end
+    | [.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
     | [$ARGS.positional[] as $made | $runs[]
       | select(.created_at <= $made and (.status != "completed" or .updated_at >= $made))
       | if [.head_sha, .id, .run_attempt | type] == ["string", "number", "number"]
@@ -97,12 +98,9 @@ deployed_at() {
   while read -r sha id attempts made; do
     if [[ -z $sha ]]; then continue; fi
     for ((attempt = 1; attempt <= attempts; attempt++)); do
-      going=true
-      if ((attempts > 1)); then
-        going=$(gh api "$api/actions/runs/$id/attempts/$attempt" | jq -r --arg made "$made" '
-          if [.status, .run_started_at, .updated_at] | all(type == "string")
-          then .run_started_at <= $made and (.status != "completed" or .updated_at >= $made) else error("unreadable attempt") end')
-      fi
+      going=$(gh api "$api/actions/runs/$id/attempts/$attempt" | jq -r --arg made "$made" '
+        if [.status, .run_started_at, .updated_at] | all(type == "string")
+        then .run_started_at <= $made and (.status != "completed" or .updated_at >= $made) else error("unreadable attempt") end')
       if [[ $going == true ]]; then
         echo "$made $sha"
         break

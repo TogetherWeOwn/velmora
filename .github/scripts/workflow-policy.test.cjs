@@ -24,6 +24,8 @@ function jobs(text) {
 }
 
 const workflow = (file) => workflows.find((w) => w.file === file).text;
+// A shell other than bash can skip a script and still succeed.
+const otherShell = (text) => /^ *["']?shell["']?\s*:(?! *bash *$)/m.test(text);
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
 const canWrite = (block) =>
@@ -232,12 +234,12 @@ function ungatedJobs(text) {
       if (name === "deploy-alert") return false;
       const gateStep = (step) => {
         const always = finishing.includes(name) ? step.replace("        if: needs.deploy.outputs.attempt != github.run_attempt\n", "") : step;
-        return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(always);
+        return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !otherShell(always) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(always);
       };
       const all = steps(block);
       const secret = all.findIndex((step) => /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
@@ -279,6 +281,7 @@ test("each production job checks its commit before it reads a secret", () => {
     "",
     `        if: false\n${run}`,
     `        continue-on-error: true\n${run}`,
+    `        shell: echo {0}\n${run}`,
     `        "continue-on-error": true\n${run}`,
     `        'if': false\n${run}`,
     `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
@@ -288,6 +291,10 @@ test("each production job checks its commit before it reads a secret", () => {
     // `deploy-build` reads no secret, so it counts only when the change adds one.
     const ungated = ungatedJobs(text.replaceAll(run, broken)).filter((name) => name !== "deploy-build");
     assert.deepEqual(ungated, ["deploy", ...finishing], broken || "the gate removed");
+  }
+  const shell = "defaults:\n  run:\n    shell: echo {0}\n";
+  for (const broken of [text.replace(/^jobs:/m, `${shell}$&`), text.replace(/^ {4}steps:/gm, `${shell.replace(/^/gm, "    ").trimEnd()}\n$&`)]) {
+    assert.notDeepEqual(ungatedJobs(broken), [], "a shell that does not run the gate");
   }
 });
 
@@ -332,7 +339,7 @@ test("a deploy checks its migrations against every release that can be live, not
   const drops = commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
   writeFileSync(
     join(repo, ".git/gh"),
-    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == *created=* ]]; then\n  range=${path#*created=} range=${range%%&*} range=${range/"%3C%3D"/0..}\n  jq -c --arg from "${range%..*}" --arg to "${range#*..}" --argjson all "$([[ $* == *--paginate* ]] && echo true || echo false)" "[.runs[] | select(.created_at >= \\$from and .created_at <= \\$to)] | sort_by(.created_at) | reverse | (length + (\\$ENV.UNLISTED | tonumber)) as \\$total | range(0; if \\$all then ([length, 1] | max) else 1 end; 100) as \\$i | {total_count: \\$total, workflow_runs: .[\\$i:\\$i + 100]}" <<<"$ANSWERS"\n  exit\nfi\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
+    '#!/usr/bin/env bash\n[[ -z $BROKEN || $2 != *"$BROKEN"* ]] || exit 1\npath=${2#repos/o/r/}\nif [[ $path == *created=* ]]; then\n  [[ -z $EMPTY ]] || exit 0\n  range=${path#*created=} range=${range%%&*} range=${range/"%3C%3D"/0..}\n  jq -c --arg from "${range%..*}" --arg to "${range#*..}" --argjson all "$([[ $* == *--paginate* ]] && echo true || echo false)" "[.runs[] | select(.created_at >= \\$from and .created_at <= \\$to)] | sort_by(.created_at) | reverse | (length + (\\$ENV.UNLISTED | tonumber)) as \\$total | range(0; if \\$all then ([length, 1] | max) else 1 end; 100) as \\$i | {total_count: \\$total, workflow_runs: .[\\$i:\\$i + 100]}" <<<"$ANSWERS"\n  exit\nfi\nif [[ $path == */statuses* ]]; then none="[]"; else none="{\\"total_count\\": 0, \\"workflow_runs\\": []}"; fi\njq -c --arg path "${path%[?&]per_page=*}" --argjson none "$none" ".[\\$path] // \\$none" <<<"$ANSWERS"\n',
     { mode: 0o755 },
   );
   writeFileSync(
@@ -342,7 +349,7 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
   // run that deployed it, or by hand, when no run was going on.
-  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier, lost } = {}) => {
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier, lost, late, blank } = {}) => {
     const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
     const github = {};
     // Each attempt is when it started and when it ended.
@@ -353,6 +360,8 @@ test("a deploy checks its migrations against every release that can be live, not
       return { id, run_attempt: attempts.length, head_sha, status: "completed", conclusion, created_at: from, updated_at: to };
     };
     const runs = lost ? [] : live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
+    if (late) runs.push({ ...ran(late, "2026-01-02T00:12:00Z", "2026-01-02T00:15:00Z"), created_at: "2026-01-02T00:00:00Z" });
+    if (blank) runs.push({ ...ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z"), [blank]: undefined });
     if (stuck) runs.push({ id: 1, run_attempt: 1, head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
     // Later runs that fill the first page of GitHub's answer.
     if (busy) runs.push(...Array.from({ length: 100 }, () => ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z")));
@@ -423,6 +432,7 @@ test("a deploy checks its migrations against every release that can be live, not
         PATH: `${join(repo, ".git")}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         BROKEN: broken,
+        EMPTY: hand.empty ? "1" : "",
         UNLISTED: String(hand.unlisted ?? 0),
         BASE_SHA: base,
         ANSWERS: JSON.stringify({ ...answers(states, started), ...serving(states, hand).github }),
@@ -500,6 +510,10 @@ test("a deploy checks its migrations against every release that can be live, not
   }
   assert.equal(after({ gap: reads }).status, 0, "a run counts as serving although the upload came between its attempts");
   assert.notEqual(after({ gap: reads }, "/attempts/").status, 0, "a deploy goes on when the attempts of a run are unreadable");
+  const early = deploy({ [stopped]: ["success"] }, "", [], script, "", { back: stopped, hand: true, late: stopped });
+  assert.match(early.stderr, /No deploy uploaded the code/, "an upload counts for a run that had not started yet");
+  for (const bad of ["updated_at", "status"]) assert.notEqual(after({ blank: bad }).status, 0, `a deploy goes on when a run has no ${bad}`);
+  assert.match(after({ empty: true }).stderr, /Could not find out which release is live/, "a deploy goes on when GitHub answers nothing");
   assert.equal(after({ stuck: reads }).status, 0, "a deploy that never started counts as serving");
   // A drop that is applied already must not stop the deploy that brings newer code back.
   for (const hand of [{ back: reads }, { back: reads, by: "secret" }]) {
@@ -643,6 +657,7 @@ test("a deploy checks its migrations against every release that can be live, not
     for (const [why, from, keep] of [
       ["makes the table that a trigger writes to", { "0002_history.sql": history, "0003_note.sql": trigger }, ["0003_note.sql"]],
       ["drops what a later one adds again", { "0002_drop.sql": unused, "0003_again.sql": "ALTER TABLE things ADD COLUMN live_col TEXT;\n" }, ["0003_again.sql"]],
+      ["drops a table whose index name a later one uses", { "0002_a.sql": "CREATE TABLE history (id TEXT);\nCREATE INDEX by_id ON history (id);\n", "0003_drop.sql": "DROP TABLE history;\n", "0004_b.sql": "CREATE INDEX by_id ON things (id);\n" }, ["0002_a.sql", "0004_b.sql"]],
       ["drops what other tables hold on to", { "0002_drop.sql": "DROP TABLE history CASCADE;\n", "0003_other.sql": "CREATE TABLE other (id TEXT);\n" }, ["0003_other.sql"]],
       ["drops the table that a later one makes again", { "0002_drop.sql": "DROP TABLE IF EXISTS history;\n", "0003_history.sql": history }, ["0003_history.sql"]],
     ]) {
