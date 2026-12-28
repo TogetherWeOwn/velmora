@@ -50,7 +50,24 @@ velmora = { git = "https://github.com/TogetherWeOwn/velmora", rev = "<full 40-ch
 
 The default native-TLS and no-default-feature core keep Rust 1.89 support. Worker
 features need Rust 1.91, because the locked Worker SDK 0.8.7 needs that toolchain. The
-`rust check (msrv)` CI job checks both, so the repo pins no `rust-toolchain.toml`.
+`rust check (msrv)` CI job checks both. It selects them with `rustup override set`,
+which outranks `rust-toolchain.toml`.
+
+`rust-toolchain.toml` names the one release that CI, previews and the production deploy
+build with. rustup uses it in every checkout, except where a `+release` argument, a
+`RUSTUP_TOOLCHAIN` variable or a `rustup override` outranks it. Move to a new release in a
+pull request that changes that line and fixes what the new Clippy finds.
+
+`workflow-policy.test.cjs` decodes every workflow and local action and fails one that has:
+
+- a `rustup` command other than the pinned install, or an install or `override set` of 1.89 or 1.91
+- a `+release` argument to `cargo`, `rustc`, `rustdoc`, `rustfmt` or `clippy-driver` other than those two
+- `RUSTUP_TOOLCHAIN`
+- a `rust-toolchain` action
+
+The loop over each package's `rust-version` may also use `$version`. The test does not read
+scripts that a step runs from a file, other setup actions, container images or a
+downloaded installer.
 
 ## Production
 
