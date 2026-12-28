@@ -167,8 +167,8 @@ jobs:
           trap - ERR
           echo "alerts_version=$version" >> "$GITHUB_OUTPUT"
           scripts/shared-check live-base --worker velmora-s3 --worker velmora-console --worker velmora-alerts \
-            --known 46422396-8e14-4549-a109-14af31971b11=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
-            --known 2e2d2002-99d7-419b-901f-789c4b10a4dc=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
+            --known eee67557-1653-42c4-82a5-745a4b662988=92f54f29df5210a5765d4beaac503b9a217ae198 \
+            --known bd55e765-1794-4546-9372-d172360b9ace=92f54f29df5210a5765d4beaac503b9a217ae198 \
             --known ec3f99f1-97c5-448d-bf2a-f1222014b8ed=722c4eeebbd371a590588874d85066464e1b6768 \
             --d1 "workers/s3-bridge/migrations/=$CATALOG_ID" --d1 "workers/alerts/migrations/=$STATE_ID" \
             -- node .github/scripts/check-migration-safety.cjs {base} workers/s3-bridge/migrations/ workers/alerts/migrations/
