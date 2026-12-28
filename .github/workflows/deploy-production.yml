@@ -163,8 +163,8 @@ jobs:
           STATE_ID=$(alerts "versions/$version" | jq -er '.result.resources.bindings[] | select(.type == "d1" and .name == "STATE") | .id')
           trap - ERR
           scripts/shared-check live-base --worker velmora-s3 --worker velmora-console --worker velmora-alerts \
-            --known 115b81a6-db2c-4f37-a754-6edad5e3363e=2784c5b58c71ffc5244619aee05d2987443f9d06 \
-            --known ec715919-9acb-4684-ab0c-f87b2be35233=2784c5b58c71ffc5244619aee05d2987443f9d06 \
+            --known 46422396-8e14-4549-a109-14af31971b11=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
+            --known 2e2d2002-99d7-419b-901f-789c4b10a4dc=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
             --known ec3f99f1-97c5-448d-bf2a-f1222014b8ed=722c4eeebbd371a590588874d85066464e1b6768 \
             --d1 "workers/s3-bridge/migrations/=$CATALOG_ID" --d1 "workers/alerts/migrations/=$STATE_ID" \
             -- node .github/scripts/check-migration-safety.cjs {base} workers/s3-bridge/migrations/ workers/alerts/migrations/
