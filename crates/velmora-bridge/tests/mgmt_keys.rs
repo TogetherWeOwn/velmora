@@ -162,6 +162,7 @@ async fn serve_on<S: Sql, B: BlobStore>(cat: &SqlCatalog<S>, safety: &B, req: S3
             catalog: cat,
             safety,
             maintenance: Maintenance::Off,
+            grant_prefix_writes: false,
             presign: None,
             meter: None,
         },
@@ -545,6 +546,16 @@ async fn updates_follow_the_contract_order_and_classes() {
     let rows = || async { written(&cat).await };
 
     let before = rows().await;
+    let limited = patch(
+        &cat,
+        CONF,
+        &id,
+        "prefix-off",
+        json!({"grants":[{"bucket_id":B1,"access":"rw","prefix":"reports/"}],"if_seq":1}),
+    )
+    .await;
+    assert_eq!(limited.answer.code, "grant_limits_not_served");
+    assert_eq!(rows().await, before);
     let renamed = patch(
         &cat,
         STD,
