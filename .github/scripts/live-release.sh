@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: live-release.sh [WORKER[:SOURCE] ...]. Prints every commit that can be the live release, because a deploy ships
 # every merge since then and its migrations have to work with all of that code: the newest successful deploy, each later
-# one that may have changed production, and what the named Workers serve. Anything it cannot read stops the release.
+# one that may have changed production, this commit, and what the named Workers serve. What it cannot read stops it.
 # Needs the full history, GH_TOKEN (`actions: read`, `statuses: read`), CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 set -euo pipefail
 trap 'echo "::error::Could not find out which release is live." >&2' ERR
@@ -57,6 +57,13 @@ if [[ -z $newest ]]; then
   echo "::error::None of the last 300 commits on main has a successful production deploy." >&2
   exit 1
 fi
+# A commit that has the code of $1 and follows the newest release. The migrations of that release are applied already, so
+# only later ones can still break this code.
+after_newest() {
+  git -c user.name=live-release -c user.email=none commit-tree -p "$newest" -m "The code of $1" "$1^{tree}"
+}
+# The same deploy ships the code of this commit.
+after_newest HEAD
 # A rollback by hand leaves no record on GitHub, so ask Cloudflare which versions serve. A deploy uploads its version while
 # it runs, so the upload time names the run and its commit. Any other version, for example after a secret was changed by
 # hand, can have the code of every earlier release.
@@ -83,9 +90,7 @@ for name in "$@"; do
         echo "$sha"
         continue
       fi
-      # The migrations of the newest release are applied already, and only later ones can still break this older code. So
-      # print a commit that has the older code and follows the newest release.
-      git -c user.name=live-release -c user.email=none commit-tree -p "$newest" -m "The code of $sha serves" "$sha^{tree}"
+      after_newest "$sha"
     done
   done
 done

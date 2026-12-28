@@ -107,10 +107,11 @@ function triggers(text) {
 }
 
 // A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
+// A workflow that names a production deploy counts, however it would start one. A message about it does not.
 const reachesProduction = (text) =>
   Object.values(jobs(text)).some((block) =>
     /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
-  ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text);
+  ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "[^"$`]*(?:\$\{?\w+[^"$`]*)*"(?: >&2)?$/gm, ""));
 
 // These hold a production credential and run on a schedule. None of them publishes code.
 const scheduled = {
@@ -124,6 +125,28 @@ test("only a manual run starts a workflow that can reach production", () => {
   for (const { file, text } of reaching) {
     assert.deepEqual(triggers(text), scheduled[file] ?? ["workflow_dispatch"], `${file} can reach production without a manual run`);
   }
+});
+
+test("the manual-run rule sees every way to name a production deploy", () => {
+  for (const command of [
+    "gh workflow run deploy-production.yml --ref main",
+    "gh workflow run \\\n            deploy-production.yml",
+    "gh workflow run --ref main deploy-production.yml",
+    "gh workflow run -R o/r 'Deploy production'",
+    "gh api -X POST repos/o/r/actions/workflows/deploy-production.yml/dispatches",
+    'echo "$(gh workflow run --ref main deploy-production.yml)"',
+  ]) {
+    assert.equal(reachesProduction(`on: push\njobs:\n  a:\n    steps:\n      - run: |\n            ${command}\n`), true, command);
+  }
+  assert.equal(reachesProduction('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n'), false);
+});
+
+test("no automatic workflow has a token that can start another workflow", () => {
+  const starts = (text) => /actions["']?: *["']?write|write-all/.test(text) || !/^permissions:/m.test(text);
+  // Closes issues without an answer; it needs the permission for its own saved state.
+  const allowed = ["stale-needs-more-info.yml"];
+  const found = workflows.filter(({ file, text }) => starts(text) && triggers(text).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
+  assert.deepEqual(found.map(({ file }) => file), []);
 });
 
 test("the manual-run rule sees an automatic trigger in every form", () => {
@@ -414,7 +437,7 @@ test("a deploy checks its migrations against every release that can be live, not
     assert.equal(past.status, 0, `a rollback past an applied drop stops every deploy: ${past.stdout}${past.stderr}`);
   }
   // The check also reads the code of this commit, so a Worker whose source did not change since needs no older release.
-  const asks = (worker) => deploy(releases, "", [], `bash .github/scripts/live-release.sh ${worker}`, "", { back: reads }).stdout.trim().split("\n").length === 2;
+  const asks = (worker) => deploy(releases, "", [], `bash .github/scripts/live-release.sh ${worker}`, "", { back: reads }).stdout.trim().split("\n").length === 3;
   assert.equal(asks("one"), true, "the release that serves again is missing");
   assert.equal(asks("one:workers"), true, "a Worker with other source than this commit is left out");
   assert.equal(asks("one:docs"), false, "a Worker with the source of this commit still counts as older");
@@ -452,6 +475,11 @@ test("a deploy checks its migrations against every release that can be live, not
     else assert.equal(names(checks, more), true, `a deploy that ${why} does not count as live`);
   }
   assert.notEqual(deploy(live, "/jobs", [{ sha: drops, checks: ["failure"] }]).status, 0, "a deploy goes on when the jobs of a run are unreadable");
+
+  // Main reads the column again and nothing is deployed yet. A drop now breaks the code that the same deploy ships.
+  commit({ "workers/a.rs": "SELECT live_col FROM things\n" });
+  commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
+  assert.notEqual(deploy({ [before]: ["success"] }).status, 0, "a deploy drops a column that its own code reads");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
