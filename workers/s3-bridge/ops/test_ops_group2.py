@@ -2030,6 +2030,47 @@ class Group2OpsTest(unittest.TestCase):
                     self.assertFalse(rep["ok"], label)
                     self.assertIn("0600", rep.get("error") or "", label)
 
+    def test_group2_object_paths_require_bucket_and_key(self) -> None:
+        creds = _write_0600(self.tmp / "obj_s3.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+        ledger_f = self.tmp / "obj_ledger.json"
+        ledger_f.write_text(
+            json.dumps({"b1": {"object_count": 2, "stored_bytes": 4096}, "b2": {"object_count": 1, "stored_bytes": 1024}}),
+            encoding="utf-8",
+        )
+        for bad_path in ("/probe", "/probe/", "/probe/k?x=1", "/probe/k#frag"):
+            with self.subTest(f"put-timing {bad_path}"):
+                self.state.object_calls.clear()
+                rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", bad_path, "--s3-creds-file", str(creds)])
+                self.assertEqual(rc, 2, rep)
+                self.assertEqual(self.state.object_calls, [], bad_path)
+        for bad_url in (f"{self.url}/bucket", f"{self.url}/bucket/"):
+            with self.subTest(f"recovery-site-storage {bad_url}"):
+                self.state.object_calls.clear()
+                rc, rep = _run_cli(
+                    "ops_observe.py",
+                    [
+                        "recovery-site-storage",
+                        "--mgmt-base-url",
+                        self.url,
+                        "--mgmt-token-file",
+                        str(self.tok),
+                        "--admin-base-url",
+                        self.url,
+                        "--admin-token-file",
+                        str(self.tok),
+                        "--tenant",
+                        "t_1111111111111111",
+                        "--ledger-json",
+                        str(ledger_f),
+                        "--over-quota-put-url",
+                        bad_url,
+                        "--s3-creds-file",
+                        str(creds),
+                    ],
+                )
+                self.assertEqual(rc, 2, rep)
+                self.assertEqual(self.state.object_calls, [], bad_url)
+
 
 if __name__ == "__main__":
     unittest.main()

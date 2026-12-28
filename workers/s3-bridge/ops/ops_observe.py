@@ -762,6 +762,13 @@ def cmd_request_lookup(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _valid_object_path(path: str) -> bool:
+    if not path.startswith("/") or "?" in path or "#" in path:
+        return False
+    bucket, sep, key = path[1:].partition("/")
+    return bool(bucket and sep and key)
+
+
 def _key_unused(url: str, key_id: str, secret: str) -> CheckResult:
     """A probe PUT must not replace an object, so anything but a 404 refuses the key."""
     head = AdminClient(url).request("HEAD", url, headers=sign_s3_headers("HEAD", url, b"", key_id, secret))
@@ -777,7 +784,11 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
 
     def pre_check(ctx: dict) -> list[CheckResult]:
         checks = [
-            CheckResult("target_path_valid", args.object_path.startswith("/"), f"path={args.object_path}"),
+            CheckResult(
+                "target_path_valid",
+                _valid_object_path(args.object_path),
+                f"path={args.object_path} (must be /<bucket>/<key> without query or fragment)",
+            ),
             CheckResult("payload_within_extent", 0 <= args.bytes <= 16 * 1024 * 1024, f"bytes={args.bytes}"),
         ]
         if not args.dry_run:
@@ -1349,20 +1360,35 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
             CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
             CheckResult("bucket_totals_match_ledger", observed == expected, f"observed={observed} expected={expected}"),
         ]
-        if args.over_quota_put_url and not args.dry_run:
-            if not args.s3_creds_file:
-                checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
-            else:
-                kid, sec = read_s3_creds(args.s3_creds_file)
-                unused = _key_unused(args.over_quota_put_url, kid, sec)
-                checks.append(unused)
-                if unused.ok:
-                    payload = b"over-quota"
-                    sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec)
-                    r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
-                    ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
-                    stored = "; the PUT was accepted, so delete the test object" if r.status == 200 else ""
-                    checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
+        if args.over_quota_put_url:
+            parsed_oq = urllib.parse.urlsplit(args.over_quota_put_url)
+            valid_oq = (
+                "?" not in args.over_quota_put_url
+                and "#" not in args.over_quota_put_url
+                and _valid_object_path(parsed_oq.path)
+            )
+            if not valid_oq:
+                checks.append(
+                    CheckResult(
+                        "over_quota_put_url_valid",
+                        False,
+                        f"url={args.over_quota_put_url} (must include non-empty /<bucket>/<key> without query or fragment)",
+                    )
+                )
+            elif not args.dry_run:
+                if not args.s3_creds_file:
+                    checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
+                else:
+                    kid, sec = read_s3_creds(args.s3_creds_file)
+                    unused = _key_unused(args.over_quota_put_url, kid, sec)
+                    checks.append(unused)
+                    if unused.ok:
+                        payload = b"over-quota"
+                        sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec)
+                        r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
+                        ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
+                        stored = "; the PUT was accepted, so delete the test object" if r.status == 200 else ""
+                        checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
