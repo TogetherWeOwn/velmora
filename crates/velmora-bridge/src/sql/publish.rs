@@ -91,12 +91,16 @@ macro_rules! adopt_pg {
 
 const ADOPT_RECORD_PG: &str = adopt_pg!(placed_pg!(), "");
 const ADOPT_UPLOAD_PG: &str = concat!(
-    adopt_pg!(
-        placed_pg!(),
-        " AND EXISTS (SELECT 1 FROM (SELECT upload_id FROM upload_parts WHERE extent_id = m.extent_id \
-           UNION ALL SELECT upload_id FROM upload_part_extents WHERE extent_id = m.extent_id \
-           OFFSET 0) o WHERE o.upload_id = ?4)"
-    ),
+    placed_pg!(),
+    ", owned(extent_id) AS (SELECT extent_id FROM upload_parts WHERE upload_id = ?4 \
+      UNION SELECT extent_id FROM upload_part_extents WHERE upload_id = ?4), \
+      staged AS MATERIALIZED (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      JOIN owned o ON o.extent_id = m.extent_id \
+      CROSS JOIN LATERAL (SELECT ctid, bucket_id, state, generation_id FROM extents \
+        WHERE id = m.extent_id OFFSET 0) e \
+      WHERE e.bucket_id = ?3 AND e.state = 'staged' AND e.generation_id IS NULL) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id",
     has_copy!()
 );
 
