@@ -136,6 +136,7 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.twins.extend(step.twins);
     total.damaged_total = step.damaged_total;
     total.damaged = step.damaged;
+    total.unchecked_total = step.unchecked_total;
 }
 
 async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport, u32) {
@@ -1936,6 +1937,7 @@ async fn restore_route_runs_only_in_maintenance() {
     }
 
     let mut body = json!({ "since_ms": 0 });
+    let mut passed = Value::Null;
     let (mut published, mut deleted, mut calls) = (0, 0, 0);
     loop {
         calls += 1;
@@ -1947,13 +1949,23 @@ async fn restore_route_runs_only_in_maintenance() {
         assert!(!r.text().contains("\"key\""));
         if report["next"].is_null() {
             assert_eq!(report["damaged_total"], 0);
+            assert_eq!(report["unchecked_total"], 0);
             break;
         }
+        assert_eq!(report.get("unchecked_total"), None);
         assert_eq!(restore_state(&restoring), ["replaying"]);
         body = json!({ "cursor": report["next"] });
+        if passed.is_null() {
+            passed = body.clone();
+        }
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!((published, deleted, calls), (2, 1, 3));
+
+    let late = admin(&restoring, "/restore", passed).await;
+    let late: Value = serde_json::from_slice(&late.expect(200).body).unwrap();
+    assert_eq!(late["next"], Value::Null);
+    assert_eq!(late.get("unchecked_total"), None, "it counted nothing");
 
     let first = admin(&restoring, "/restore", json!({ "since_ms": 0 })).await;
     first.expect(200);
@@ -2857,6 +2869,7 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     assert_eq!(report.held_checked, 2, "{report:?}");
     assert_eq!(report.held_missing_total, 1, "{report:?}");
     assert_eq!(report.held_missing, [extents[0].id.as_str()]);
+    assert_eq!(report.unchecked_total, Some(1), "{report:?}");
 
     let (report, _) = replay(
         &rig,
@@ -2870,6 +2883,7 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     assert_eq!(report.held_checked, 1, "{report:?}");
     assert_eq!(report.held_missing_total, 0, "{report:?}");
     assert_eq!(report.safety_missing, 1, "{report:?}");
+    assert_eq!(report.unchecked_total, Some(1), "{report:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2973,7 +2987,61 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
         assert_eq!(report.held_checked, 12, "{extents}: {report:?}");
         assert_eq!(report.held_missing_total, 1, "{extents}: {report:?}");
         assert_eq!(report.held_missing, [lost.as_str()], "{extents}");
+        assert_eq!(report.unchecked_total, Some(1), "{extents}: {report:?}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn missing_held_copies_count_live_extents_only_across_pages() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    for key in ["deleted-unpinned", "live-a", "live-b", "retired", "intact"] {
+        rig.put(&signer, BUCKET, key, key.as_bytes())
+            .await
+            .expect(200);
+        tick(&rig);
+    }
+    let ext = |key: &'static str| {
+        let rig = &rig;
+        let bucket = &bucket;
+        async move { rig.live(bucket, key).await.unwrap().1[0].id.clone() }
+    };
+    let deleted_unpinned = ext("deleted-unpinned").await;
+    let live_a = ext("live-a").await;
+    let live_b = ext("live-b").await;
+    let retired = ext("retired").await;
+    // Retire one object before losing its copy: held_missing counts it, unchecked_total does not.
+    delete(&rig, &signer, "retired").await.expect(204);
+    tick(&rig);
+    rig.bridge
+        .safety
+        .inner
+        .delete(&deleted_unpinned.safety_key())
+        .await
+        .unwrap();
+    // Replay from 0 marks deleted-unpinned as safety_state='deleted'.
+    let (before, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    assert_eq!(before.unchecked_total, Some(1), "{before:?}");
+
+    tick(&rig);
+    let point = rig.now();
+    tick(&rig);
+    for id in [&live_a, &live_b, &retired] {
+        rig.bridge
+            .safety
+            .inner
+            .delete(&id.safety_key())
+            .await
+            .unwrap();
+    }
+    let limits = ReplayLimits {
+        records: 10,
+        extents: 1,
+    };
+    let (report, _) = replay(&rig, point, limits).await;
+    assert_eq!(report.held_checked, 4, "{report:?}");
+    assert_eq!(report.held_missing_total, 3, "{report:?}");
+    assert_eq!(report.unchecked_total, Some(3), "{report:?}");
 }
 
 struct Dice(u64);

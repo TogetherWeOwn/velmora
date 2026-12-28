@@ -412,6 +412,10 @@ impl TestPostgres {
         self.lock_key
     }
 
+    pub fn disable_lock_timeout_for_test(&mut self) {
+        self.sql.disable_lock_timeout_for_test();
+    }
+
     pub async fn compare_transports(
         &self,
         stmts: &[(&str, Vec<SqlValue>)],

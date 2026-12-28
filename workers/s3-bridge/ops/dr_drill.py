@@ -1131,10 +1131,10 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
 REPLAY_PHASES = frozenset({"disables", "tenants", "manifests", "tombstones", "held"})
 # ReplayCursor fields (deny_unknown_fields there) and their JSON types.
 CURSOR_FIELDS = {"since_ms": int, "phase": str, "after": str, "extent": int, "name": str,
-                 "run_ms": int}
+                 "run_ms": int, "held_unchecked": int}
 CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent", "run_ms"})
 CURSOR_RANGE = {"since_ms": (-(1 << 63), 1 << 63), "run_ms": (-(1 << 63), 1 << 63),
-                "extent": (0, 1 << 32)}
+                "extent": (0, 1 << 32), "held_unchecked": (0, 1 << 63)}
 REPLAY_FIRST_IDS = {"other_bucket": "other_bucket_total", "held_missing": "held_missing_total",
                     "damaged": "damaged_total"}
 COUNT_MAX = 1 << 63
@@ -1242,7 +1242,8 @@ class Evidence:
 def well_formed(answer):
     """A whole replay report: `next` present (null or a cursor object), every
     field the Worker always writes present (it leaves out only
-    REPLAY_OPTIONAL when zero or empty), every count a non-negative 63-bit
+    REPLAY_OPTIONAL when zero or empty, and `unchecked_total` before the
+    last answer), every count a non-negative 63-bit
     integer, every list a list and no longer than the total it lists the
     first ids of, and `next` a ReplayCursor. Anything else (a cut-off or
     foreign body) is refused with a fixed message, so no field
@@ -1253,7 +1254,8 @@ def well_formed(answer):
         return False
     if answer["next"] is not None and not well_formed_cursor(answer["next"]):
         return False
-    for k in (*REPLAY_SUMS, "damaged_total"):
+    ending = ("unchecked_total",) if answer["next"] is None else ()
+    for k in (*REPLAY_SUMS, "damaged_total", *ending):
         if k not in answer and k not in REPLAY_OPTIONAL:
             return False
         v = answer.get(k, 0)
@@ -1271,13 +1273,17 @@ def well_formed(answer):
 def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, limit_s=6 * 3600,
            deadline=None, read_only=False):
     """The Restore runbook's replay (the calls of ops/catalog-replay.sh, the
-    same sums and exit status) driven from here. Its answers can name
+    same sums and exit status) driven from here. The one difference: where
+    the script ends with 4, this ends with 0 and `replay_unchecked` above 0.
+    A drill reaches no Usenet provider, so it proves the catalogue only and
+    says nothing about those extents. The answers can name
     buckets and objects, so only counts and list lengths leave, and the
     ids they list go to the private `Evidence` alone, never the bucket or
     object names. A pass that has not ended shows no exit status.
     `read_only`: every call asks for it, which a Worker that writes records
     refuses before it reads any, and every answer has to confirm it."""
-    state.fact(replay_exit=None, replay_counts=None, replay_list_lengths=None, replay_links=None)
+    state.fact(replay_exit=None, replay_unchecked=None, replay_counts=None, replay_list_lengths=None,
+               replay_links=None)
     token = Path(token_file).read_text().strip()
     evidence = Evidence(state.work)
     run = evidence.passes + 1
@@ -1290,7 +1296,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
     capped = set()
     lengths = {k: 0 for k in REPLAY_LISTS}
     calls = resent = 0
-    code = None
+    code = unchecked = None
     try:
         evidence.write({"pass": run, "since_ms": since_ms, "catalogue": catalogue_of(state)})
     except OSError:
@@ -1352,6 +1358,7 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
         log("replay_call", call=calls, extents=counts["extents"],
             phase=answer["next"]["phase"] if answer["next"] is not None else None)
         if answer.get("next") is None:
+            unchecked = answer["unchecked_total"]
             code = 0
         elif body.get("cursor") == answer["next"]:
             log("replay_cursor_stuck", call=calls)
@@ -1371,10 +1378,12 @@ def replay(state, host, token_file, since_ms, margin_ms=None, step=replay_step, 
         log("replay_evidence_unwritten", call=calls)
         code = 1
     runs = state.data["facts"].get("replays", []) + [
-        {"since_ms": since_ms, "exit": code, "calls": calls, "resent": resent, "counts": counts,
+        {"since_ms": since_ms, "exit": code, "unchecked": unchecked, "calls": calls, "resent": resent,
+         "counts": counts,
          "lists": lengths, **({"lists_capped": sorted(capped)} if capped else {})}]
-    state.fact(replays=runs, replay_exit=code, replay_counts=counts, replay_list_lengths=lengths)
-    log("replay", exit=code, counts=counts, lists=lengths)
+    state.fact(replays=runs, replay_exit=code, replay_unchecked=unchecked, replay_counts=counts,
+               replay_list_lengths=lengths)
+    log("replay", exit=code, unchecked=unchecked, counts=counts, lists=lengths)
     return code, counts, lengths
 
 

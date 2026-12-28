@@ -146,6 +146,12 @@ pub struct ReplayExtent {
     pub safety_present: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldExtent {
+    pub id: ExtentId,
+    pub live: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReplayPhase {
@@ -169,6 +175,9 @@ pub struct ReplayCursor {
     /// it when the replay started. Only that replay is ended by it.
     #[serde(default)]
     pub run_ms: i64,
+    /// Live held extents whose pinned copy was missing on earlier pages.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub held_unchecked: u64,
 }
 
 /// A place in a replay, in the order the replay goes through the
@@ -249,6 +258,7 @@ impl ReplayCursor {
             extent: 0,
             name: String::new(),
             run_ms: 0,
+            held_unchecked: 0,
         }
     }
 }
@@ -265,6 +275,10 @@ fn tenant_phase_supported(phase: ReplayPhase, tenancy: bool) -> Result<()> {
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -321,6 +335,12 @@ pub struct ReplayReport {
     pub held_dropped_total: u32,
     pub damaged_total: u64,
     pub damaged: Vec<String>,
+    /// Extents of the versions in service with no pinned copy, whenever
+    /// their records were replayed. A plan record is written before the
+    /// first POST, so it does not show that their articles exist. Only
+    /// the last call counts them; no other may read as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked_total: Option<u64>,
     pub twins: Vec<String>,
     pub unreadable: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -1009,7 +1029,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 }
             }
             let applies = match opened {
-                Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id)),
+                Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id, t.deleted_at)),
                 // Whose catalogue holds the delete is the one that ends it.
                 Some(TombstoneRecord::Held(_)) if self.cfg.safety_read_only => {
                     report.undecided_deletes += 1;
@@ -1018,14 +1038,14 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 Some(TombstoneRecord::Held(t)) => self
                     .end_held_tombstone(cursor.run(), &t)
                     .await?
-                    .then_some((t.bucket_id, t.key, t.id)),
+                    .then_some((t.bucket_id, t.key, t.id, t.deleted_at)),
                 Some(TombstoneRecord::Void) | None => None,
             };
-            if let Some((bucket, key, id)) = applies {
+            if let Some((bucket, key, id, deleted_at)) = applies {
                 let (bucket, id) = (BucketId::new(bucket), GenerationId::new(id));
                 let deleted = self
                     .catalog
-                    .replay_tombstone(cursor.run(), &bucket, &key, &id, now)
+                    .replay_tombstone(cursor.run(), &bucket, &key, &id, UnixMs(deleted_at), now)
                     .await?;
                 report.tombstones += 1;
                 report.deleted += u32::from(deleted);
@@ -1116,6 +1136,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             phase: ReplayPhase::Held,
             after: String::new(),
             extent: 0,
+            held_unchecked: 0,
             ..cursor
         }))
     }
@@ -1188,7 +1209,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         report: &mut ReplayReport,
     ) -> Result<Option<ReplayCursor>> {
         let limit = u32::try_from(limits.extents).unwrap_or(u32::MAX);
-        let ids = self.catalog.held_extents(&cursor.after, limit).await?;
+        let page = self.catalog.held_extents(&cursor.after, limit).await?;
         // The pinned copies are listed over the span of the ids, in the
         // order of both: one call of the store for a thousand of them.
         // A copy the listing names is there. One it does not name is
@@ -1197,10 +1218,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         // copies of extents the catalogue does not hold lie in between,
         // costs time and changes nothing.
         let mut listed: HashSet<String> = HashSet::new();
-        if let Some(last) = ids
+        if let Some(last) = page
             .last()
             .filter(|_| self.cfg.replay_read_ahead)
-            .map(ExtentId::safety_key)
+            .map(|h| h.id.safety_key())
         {
             let mut at = ExtentId::new(cursor.after.clone()).safety_key();
             for _ in 0..HELD_PAGES {
@@ -1223,18 +1244,18 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         } else {
             1
         };
-        let present: Vec<bool> = stream::iter(ids.iter().map(|id| async move {
-            let key = id.safety_key();
+        let present: Vec<bool> = stream::iter(page.iter().map(|h| async move {
+            let key = h.id.safety_key();
             Ok::<_, BridgeError>(listed.contains(&key) || self.safety.head(&key).await?.is_some())
         }))
         .buffered(reads_at_once)
         .try_collect()
         .await?;
-        let gone: Vec<ExtentId> = ids
+        let gone: Vec<ExtentId> = page
             .iter()
             .zip(&present)
             .filter(|(_, present)| !**present)
-            .map(|(id, _)| id.clone())
+            .map(|(h, _)| h.id.clone())
             .collect();
         let dropped: HashSet<ExtentId> = self
             .catalog
@@ -1242,24 +1263,29 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             .await?
             .into_iter()
             .collect();
-        for (id, present) in ids.iter().zip(present) {
+        for (held, present) in page.iter().zip(present) {
             report.held_checked += 1;
-            if !present && dropped.contains(id) {
+            if !present && dropped.contains(&held.id) {
                 report.held_dropped_total += 1;
             } else if !present {
                 report.held_missing_total += 1;
                 if report.held_missing.len() < HELD_MISSING_LISTED {
-                    report.held_missing.push(id.as_str().to_owned());
+                    report.held_missing.push(held.id.as_str().to_owned());
+                }
+                if held.live {
+                    cursor.held_unchecked = cursor.held_unchecked.saturating_add(1);
                 }
             }
-            cursor.after = id.as_str().to_owned();
+            cursor.after = held.id.as_str().to_owned();
         }
-        if ids.len() as u64 == u64::from(limit) {
+        if page.len() as u64 == u64::from(limit) {
             return Ok(Some(cursor));
         }
         let (total, ids) = self.catalog.replay_damaged(DAMAGED_LISTED).await?;
         report.damaged_total = total;
         report.damaged = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let deleted = self.catalog.replay_unchecked().await?;
+        report.unchecked_total = Some(deleted.saturating_add(cursor.held_unchecked));
         Ok(None)
     }
 }
@@ -1631,7 +1657,7 @@ mod segment_reads {
 }
 
 #[cfg(test)]
-mod heap {
+pub(crate) mod heap {
 
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;

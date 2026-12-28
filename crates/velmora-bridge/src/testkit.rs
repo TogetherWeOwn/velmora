@@ -105,6 +105,14 @@ impl TestSql {
     }
 
     #[cfg(feature = "testkit-pg")]
+    pub fn postgres_mut(&mut self) -> Option<&mut TestPostgres> {
+        match self {
+            Self::Sqlite(_) => None,
+            Self::Postgres(pg) => Some(pg),
+        }
+    }
+
+    #[cfg(feature = "testkit-pg")]
     pub fn postgres_lock_key(&self) -> Option<i64> {
         self.postgres().map(TestPostgres::lock_key)
     }

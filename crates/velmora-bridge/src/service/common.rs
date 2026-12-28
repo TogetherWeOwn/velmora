@@ -13,7 +13,7 @@ use velmora::rng::SystemRng;
 use velmora_s3_proto::UploadValidator;
 
 use crate::config::{BridgeConfig, Maintenance, REAL_DATA_READY};
-use crate::crypto::{unwrap_secret, DataKey, ExtentSealer};
+use crate::crypto::{open_key, DataKey, ExtentSealer};
 use crate::entry::Entry;
 use crate::ingress::{
     seal_upload, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -403,10 +403,11 @@ const VERIFIED_KEYS: usize = 1024;
 /// A key whose signature this isolate verified: its wrapped secret, as
 /// the catalogue held it then, and its principal. The secret stays
 /// wrapped; it is unwrapped per request, like the catalogue's.
+#[derive(Clone)]
 struct VerifiedKey {
-    principal: String,
-    secret_wrapped: Vec<u8>,
-    kek_version: u32,
+    row: AccessKeyRow,
+    // Prefixes are keyed by id. Only speculate for the last known binding.
+    restricted_bucket: Option<(String, BucketId)>,
     until: i64,
 }
 
@@ -419,7 +420,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
+fn remember_verified(row: &AccessKeyRow, restricted: Option<&Bucket>, now: UnixMs) {
     VERIFIED.with(|keys| {
         let mut keys = keys.borrow_mut();
         if keys.len() >= VERIFIED_KEYS && !keys.contains_key(&row.access_key_id) {
@@ -428,9 +429,8 @@ fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
         keys.insert(
             row.access_key_id.clone(),
             VerifiedKey {
-                principal: row.principal.clone(),
-                secret_wrapped: row.secret_wrapped.clone(),
-                kek_version: row.kek_version,
+                row: row.clone(),
+                restricted_bucket: restricted.map(|b| (b.name.clone(), b.id.clone())),
                 until: now.0.saturating_add(VERIFIED_KEY_MS),
             },
         );
@@ -469,6 +469,7 @@ impl Authority for SignedBy<'_> {
 fn signed_by_verified<K: Kek>(
     kek: &K,
     akid: &str,
+    target: &Target,
     now: UnixMs,
     check: impl FnOnce(&SignedBy<'_>) -> bool,
 ) -> bool {
@@ -476,24 +477,31 @@ fn signed_by_verified<K: Kek>(
         keys.borrow()
             .get(akid)
             .filter(|key| now.0 < key.until)
-            .map(|key| {
-                (
-                    key.principal.clone(),
-                    key.secret_wrapped.clone(),
-                    key.kek_version,
-                )
-            })
+            .cloned()
     });
-    let Some((principal, wrapped, kek_version)) = known else {
+    let Some(known) = known else {
         return false;
     };
-    let Ok(secret) = unwrap_secret(kek, kek_version, akid, &wrapped) else {
+    let Ok(opened) = open_key(kek, &known.row) else {
         return false;
     };
+    if !opened.prefixes.is_empty() {
+        let Some((name, id)) = known.restricted_bucket else {
+            return false;
+        };
+        if target.bucket != name
+            || opened
+                .prefixes
+                .get(id.as_str())
+                .is_some_and(|p| target.key.as_deref().is_none_or(|key| !key.starts_with(p)))
+        {
+            return false;
+        }
+    }
     check(&SignedBy {
         akid,
-        principal: &principal,
-        secret: &secret,
+        principal: &known.row.principal,
+        secret: &opened.secret,
     })
 }
 
@@ -739,6 +747,7 @@ where
     };
     let mut bucket = None;
     let mut verified_row = None;
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut replaying = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
@@ -790,32 +799,38 @@ where
             let key = target.key.as_deref().filter(|key| !key.is_empty());
             let signed = key.is_some()
                 && read.is_some()
-                && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
-                    // Do not fetch a peer object's metadata even speculatively.
-                    // Check the fresh row and bucket id again after the lookup.
-                    if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
-                        && super::scope::allowed_bucket(
-                            by.secret,
-                            req,
+                && signed_by_verified(
+                    &bridge.kek,
+                    &authority.akid,
+                    &target,
+                    bridge.clock.now(),
+                    |by| {
+                        // Do not fetch a peer object's metadata even speculatively.
+                        // Check the fresh row and bucket id again after the lookup.
+                        if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
+                            && super::scope::allowed_bucket(
+                                by.secret,
+                                req,
+                                &target,
+                                &headers,
+                                bridge.clock.now(),
+                            )
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        verify(
+                            req.method.as_str(),
                             &target,
                             &headers,
-                            bridge.clock.now(),
+                            true,
+                            bridge.clock.now().secs().0,
+                            &policy,
+                            by,
                         )
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    verify(
-                        req.method.as_str(),
-                        &target,
-                        &headers,
-                        true,
-                        bridge.clock.now().secs().0,
-                        &policy,
-                        by,
-                    )
-                    .is_ok()
-                });
+                        .is_ok()
+                    },
+                );
             let mut found = match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
@@ -853,15 +868,10 @@ where
             .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
             verified_row = Some(row.clone());
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .map_err(|e| noted_internal(fault, &e))?;
+            let opened = open_key(&bridge.kek, &row).map_err(|e| noted_internal(fault, &e))?;
             authority.principal = row.principal;
-            authority.secret = Some(secret);
+            authority.secret = Some(opened.secret);
+            prefixes = opened.prefixes;
             if !target.bucket.is_empty() {
                 bucket = found.bucket.filter(|b| b.name == target.bucket);
             }
@@ -896,6 +906,8 @@ where
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)
+        .map_err(s3_error)?;
     if authority.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX) {
         super::scope::check(
             authority.secret.as_deref().ok_or_else(internal)?,
@@ -909,7 +921,11 @@ where
     }
     // Only the row the signature verified under is remembered.
     if let Some(row) = &verified_row {
-        remember_verified(row, bridge.clock.now());
+        remember_verified(
+            row,
+            bucket.as_ref().filter(|_| !prefixes.is_empty()),
+            bridge.clock.now(),
+        );
     }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));

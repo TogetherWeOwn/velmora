@@ -1400,6 +1400,7 @@ pub struct HotShape {
 pub enum EvictCursor {
     Start,
     After(i64, String),
+    AfterUnread(String),
     /// Kept fills from this cursor on are still to be written to the
     /// safety store: the next step does that first, even when the tier is
     /// no longer over its cap.
@@ -1417,7 +1418,9 @@ impl EvictCursor {
         if let Some(rest) = v.strip_prefix("sweep:") {
             return match rest.split_once(':') {
                 Some((fp, inner)) if !fp.is_empty() => match EvictCursor::parse(inner) {
-                    inner @ (EvictCursor::Start | EvictCursor::After(..)) => {
+                    inner @ (EvictCursor::Start
+                    | EvictCursor::After(..)
+                    | EvictCursor::AfterUnread(_)) => {
                         EvictCursor::Sweep(fp.to_owned(), Box::new(inner))
                     }
                     _ => EvictCursor::Start,
@@ -1433,12 +1436,13 @@ impl EvictCursor {
             };
         }
         match v.split_once(':') {
+            Some(("unread", id)) if !id.is_empty() => EvictCursor::AfterUnread(id.to_owned()),
             Some(("after", rest)) => match rest.split_once(':') {
-                Some((read, id)) => read
+                Some((read, id)) if !id.is_empty() => read
                     .parse()
                     .map(|read| EvictCursor::After(read, id.to_owned()))
                     .unwrap_or(EvictCursor::Start),
-                None => EvictCursor::Start,
+                _ => EvictCursor::Start,
             },
             _ => EvictCursor::Start,
         }
@@ -1447,6 +1451,7 @@ impl EvictCursor {
     pub fn encode(&self) -> String {
         match self {
             EvictCursor::Start => "start".to_owned(),
+            EvictCursor::AfterUnread(id) => format!("unread:{id}"),
             EvictCursor::After(read, id) => format!("after:{read}:{id}"),
             EvictCursor::Promote(inner) => format!("promote:{}", inner.encode()),
             EvictCursor::Sweep(fp, inner) => format!("sweep:{fp}:{}", inner.encode()),
@@ -1717,8 +1722,7 @@ impl Job {
 
 impl Job {
     pub fn to_json(&self) -> String {
-        // Serializing plain strings and integers cannot fail.
-        serde_json::to_string(self).unwrap_or_default()
+        serde_json::to_string(self).expect("jobs contain only strings and integers")
     }
 
     pub fn from_json(s: &str) -> Result<Job> {

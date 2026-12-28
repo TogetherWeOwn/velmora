@@ -134,7 +134,9 @@ use crate::ports::{
 };
 use crate::recovery::Recorded;
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
     CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
@@ -858,6 +860,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
+        deleted_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool> {
         let floor = vec![
@@ -868,7 +871,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         // On a bucket with versioning configured (a restored branch) the
         // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
-            return versioning::replay_marker(self, run, bucket, key, id, now).await;
+            return versioning::replay_marker(self, run, bucket, key, (id, deleted_at), now).await;
         }
         recovery::delete_object_before(self, bucket, key, id, None, now, Some(run)).await
     }
@@ -1301,7 +1304,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     ) -> Result<Vec<ExtentId>> {
         replay::replay_extents(self, run, bucket, extents, now).await
     }
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>> {
         replay::held_extents(self, after, limit).await
     }
     async fn restore_begin(
@@ -1402,6 +1405,22 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)> {
         replay::replay_damaged(self, limit).await
+    }
+    async fn replay_unchecked(&self) -> Result<u64> {
+        replay::replay_unchecked(self).await
+    }
+    async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>> {
+        replay::replay_unchecked_page(self, after, limit).await
+    }
+    async fn extent_files(
+        &self,
+        extent: &ExtentId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::replay::RecordRef>)> {
+        replay::extent_files(self, extent, limit).await
+    }
+    async fn replay_ended(&self) -> Result<Option<UnixMs>> {
+        replay::replay_ended(self).await
     }
     async fn replay_publish(
         &self,
@@ -1966,7 +1985,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 437, "background inventory entry count");
+        assert_eq!(statements.len(), 442, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
