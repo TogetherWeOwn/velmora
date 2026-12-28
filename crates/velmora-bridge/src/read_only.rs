@@ -65,6 +65,10 @@ impl<B: BlobStore> BlobStore for Guarded<B> {
         self.inner.get(key, span).await
     }
 
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        self.inner.get_stream(key, span).await
+    }
+
     async fn get_for_read_ahead(
         &self,
         key: &str,

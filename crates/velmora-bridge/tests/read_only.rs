@@ -67,11 +67,71 @@ async fn a_read_only_store_refuses_every_change_and_serves_every_read() {
         assert_eq!(mem.keys(), keys);
         assert_eq!(store.list("x/", "", 9).await.unwrap(), keys);
         assert_eq!(store.get("x/a", None).await.unwrap().unwrap(), held);
+        for (span, expected) in [
+            (ByteSpan { start: 0, len: 3 }, &held[..]),
+            (ByteSpan { start: 1, len: 2 }, &held[1..3]),
+        ] {
+            let mut stream = store.get_stream("x/a", span).await.unwrap().unwrap();
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, expected);
+        }
+        assert!(store
+            .get_stream("x/missing", ByteSpan { start: 0, len: 1 })
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(store.head("x/a").await.unwrap(), Some(3));
         assert!(store.head_identity("x/a").await.unwrap().is_some());
         let entries = store.list_entries("x/", "", 9).await.unwrap();
         assert_eq!(entries.len(), keys.len());
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn same_bucket_handles_share_digest_validity_with_separate_counters() {
+    let bucket = BucketId::new("b_0123456789abcdef");
+    let extent = ExtentId::new("e_00112233445566778899aabbccddeeff");
+    let good: [u8; 32] = Sha256::digest(b"good").into();
+    let meta = BlobMeta {
+        bucket: &bucket,
+        extent: &extent,
+        cipher_sha256: &good,
+    };
+    let a = MemBlobStore::new();
+    let b = a.same_bucket();
+    let guarded = Guarded::new(a.same_bucket(), true);
+    a.put("x/k", b"good".to_vec(), &meta).await.unwrap();
+    let checked = Some(BlobIdentity {
+        size: 4,
+        sha256: Some(good),
+    });
+    assert_eq!(a.head_identity("x/k").await.unwrap(), checked);
+    assert_eq!(b.head_identity("x/k").await.unwrap(), checked);
+    assert_eq!(guarded.head_identity("x/k").await.unwrap(), checked);
+
+    assert!(a.corrupt("x/k", |bytes| bytes[0] ^= 1));
+    let unchecked = Some(BlobIdentity {
+        size: 4,
+        sha256: None,
+    });
+    assert_eq!(a.head_identity("x/k").await.unwrap(), unchecked);
+    assert_eq!(b.head_identity("x/k").await.unwrap(), unchecked);
+    assert_eq!(guarded.head_identity("x/k").await.unwrap(), unchecked);
+
+    b.put("x/k", b"good".to_vec(), &meta).await.unwrap();
+    assert_eq!(a.head_identity("x/k").await.unwrap(), checked);
+    assert_eq!(b.head_identity("x/k").await.unwrap(), checked);
+
+    assert!(a.forget_digest("x/k"));
+    assert_eq!(a.head_identity("x/k").await.unwrap(), unchecked);
+    assert_eq!(b.head_identity("x/k").await.unwrap(), unchecked);
+
+    b.get("x/k", None).await.unwrap().unwrap();
+    assert_eq!(b.gets(), 1);
+    assert_eq!(a.gets(), 0);
 }
 
 async fn replay(rig: &Rig, read_only: bool) -> (u16, u64, Value) {

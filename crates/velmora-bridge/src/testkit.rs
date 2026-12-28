@@ -750,7 +750,7 @@ pub struct MemBlobStore {
     got: RefCell<Vec<String>>,
     refuse_puts: Cell<bool>,
     read_time: RefCell<Option<(FixedClock, i64)>>,
-    unchecked: RefCell<std::collections::BTreeSet<String>>,
+    unchecked: Rc<RefCell<std::collections::BTreeSet<String>>>,
     put_pace: RefCell<Option<(FixedClock, BTreeMap<String, i64>)>>,
 }
 
@@ -763,6 +763,7 @@ impl MemBlobStore {
     pub fn same_bucket(&self) -> Self {
         MemBlobStore {
             blobs: Rc::clone(&self.blobs),
+            unchecked: Rc::clone(&self.unchecked),
             ..Self::default()
         }
     }
@@ -803,6 +804,7 @@ impl MemBlobStore {
     }
 
     pub fn lose(&self, key: &str) -> bool {
+        self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().remove(key).is_some()
     }
 
@@ -965,7 +967,9 @@ impl BlobStore for MemBlobStore {
     }
 
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
-        self.blobs.borrow_mut().remove(&refused.key());
+        let key = refused.key();
+        self.blobs.borrow_mut().remove(&key);
+        self.unchecked.borrow_mut().remove(&key);
         Ok(())
     }
 

@@ -227,11 +227,16 @@ one stores a *held* record first, under the name of the tombstone
 The replay of a restore ends each held record it meets before it goes on,
 by the same kind of swap: as a tombstone if the catalogue it fills holds
 that very delete, otherwise as *void*. Only one of two swaps can succeed, and a
-record that is a tombstone or void never changes again. So a request that
-was overtaken by a rebuild cannot delete what the rebuild brought back,
-however late it goes on and wherever it ends: there is nothing to clean
-up. Deletes that ended before their batch, or were refused by it, leave
-a held record that never applies.
+record that is a tombstone or void never changes again. So a voided held
+record never deletes what a rebuild brought back, and a `WhileCopied` move
+cannot delete the restored source even when its batch runs after the rebuild
+(the catalogue no longer knows the upload, so it answers
+`DestinationChanged`). A generation-only delete without `WhileCopied` is
+different. It cannot store a tombstone through a voided record if it was
+already past its batch, but if its batch runs after the rebuild while that
+generation is still live, it deletes the restored generation and stores a
+fresh tombstone in place of the voided record. Deletes that ended before
+their batch, or were refused by it, leave a held record that never applies.
 
 Only the catalogue that will be in service may end a held record. A
 recovery drill replays production's records into a catalogue of its own
@@ -255,7 +260,9 @@ answer), the source is in one of these states:
   promise: see "Rollback floor" in `workers/s3-bridge/ops/README.md`.
 - *Back, after such a rebuild.* A rebuild does not know the uploads of
   before it. A move sent again is answered `DestinationChanged` and
-  the source stays, although the copy may be there as well.
+  the source stays, although the copy may be there as well. A
+  generation-only delete sent again finds the restored generation live and
+  deletes it.
 
 **`DestinationChanged` on a request sent again proves nothing about the
 delete sent before it.** It says that this request deleted nothing, and

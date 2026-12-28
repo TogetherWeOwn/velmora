@@ -1317,6 +1317,7 @@ the code real data relies on. Never roll back past the floor:
     records, or in any deploy that could roll back past them.
   - Its replay reports held records as `unreadable` and ends none, so a
     request that still runs can store its tombstone after that replay.
+    Never run a restore replay with a version from before held records.
 
   These rows are the deletes that still lack their tombstone:
 
@@ -1329,9 +1330,12 @@ the code real data relies on. Never roll back past the floor:
 
   The same request sent again settles a row, and so does any later write
   or delete of its key that is acknowledged. The count can include keys
-  marked by another write that failed. Only at 0, with writes refused
-  since before the count, can the older version run with
-  `GC_MODE = "disposable"`.
+  marked by another write that failed. Keep `GC_MODE = "off"` on any
+  rolled-back version from before held records even if this query returns
+  0. `MAINTENANCE` stops new requests, not previously admitted generation
+  deletes that can still commit after the query unless blocked by a
+  standing write fence or active replay, and a standing write fence must
+  be lifted before rolling back to a version that cannot lift it.
 - **While a write fence stands** ("The write fence"): not to a version
   from before it. That version refuses every write, as it should, but has
   no call to lift the fence. Lift it first. A lifted fence is no hindrance.
