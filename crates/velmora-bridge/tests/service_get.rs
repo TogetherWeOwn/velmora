@@ -3207,18 +3207,25 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
 async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_reader() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let slot_looks = Rc::new(Cell::new(0u32));
+        let charge_polls = Rc::new(tokio::sync::Notify::new());
+        let end_backoff = Rc::new(tokio::sync::Notify::new());
+        let backoffs = Rc::new(Cell::new(0u32));
         let real = real_sleeper();
-        let n = Rc::clone(&slot_looks);
-        let sleeper: Sleeper = Rc::new(move |ms| {
-            if is_watch(ms) {
-                return real(ms);
-            }
-            if ms != CHARGE_POLL_MS {
-                n.set(n.get() + 1);
-            }
-            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(100)))
-        });
+        let sleeper: Sleeper = {
+            let (charge_polls, end_backoff) = (Rc::clone(&charge_polls), Rc::clone(&end_backoff));
+            let backoffs = Rc::clone(&backoffs);
+            Rc::new(move |ms| {
+                let wake = if ms == CHARGE_POLL_MS {
+                    Rc::clone(&charge_polls)
+                } else if cold_get_backoff(ms) {
+                    backoffs.set(backoffs.get() + 1);
+                    Rc::clone(&end_backoff)
+                } else {
+                    return real(ms);
+                };
+                Box::pin(async move { wake.notified().await })
+            })
+        };
         let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
         let rig = &cold.rig;
         let parts: Vec<Vec<u8>> = (0..32u8).map(|n| pattern(160 + n, 100_000)).collect();
@@ -3256,9 +3263,8 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
             budget.in_use() == other.bytes() + 200_000
         })
         .await;
-        let read: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
-        let (bridge, slot, req) = (Rc::clone(&rig.bridge), Rc::clone(&read), sign("cold.bin"));
-        tokio::task::spawn_local(async move {
+        let (bridge, req) = (Rc::clone(&rig.bridge), sign("cold.bin"));
+        let read = tokio::task::spawn_local(async move {
             let resp = bridge.handle(req.into_request()).await;
             assert_eq!(resp.status, 200);
             let RespBody::Stream(mut body) = resp.body else {
@@ -3268,34 +3274,54 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
             while let Some(chunk) = body.next().await {
                 all.extend_from_slice(&chunk.unwrap());
             }
-            *slot.borrow_mut() = Some(all);
+            all
         });
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let mut held = Some(held);
-        let mut taken = 0;
-        for part in &parts[..20] {
-            if read.borrow().is_some() {
-                break;
-            }
-            if slot_looks.get() > 0 {
-                for permit in held.take().into_iter().flatten() {
-                    rig.bridge.catalog.release_permit(&permit).await.unwrap();
-                }
-            }
+
+        eventually("the cold read waits for room", || budget.waiting() == 1).await;
+        for part in &parts[..2] {
             assert!(body.next().await.unwrap().unwrap() == *part);
-            taken += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(slot_looks.get() > 0, "the cold read found a slot at once");
-        assert!(
-            read.borrow().as_deref() == Some(&lone[..]),
-            "not served while the body ran ({taken} pieces taken)"
-        );
-        for part in &parts[taken..] {
+        eventually("the warm body queues behind the cold read", || {
+            budget.waiting() == 2 && budget.in_use() == other.bytes()
+        })
+        .await;
+        charge_polls.notify_waiters();
+        eventually("the cold read waits for a slot", || backoffs.get() == 1).await;
+        for permit in held {
+            rig.bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+
+        charge_polls.notify_waiters();
+        assert!(body.next().await.unwrap().unwrap() == parts[2]);
+        eventually("the fourth warm piece holds room", || {
+            budget.in_use() == other.bytes() + 100_000
+        })
+        .await;
+        end_backoff.notify_one();
+        eventually("the cold read queues behind the fourth piece", || {
+            backoffs.get() == 2 && budget.waiting() == 1
+        })
+        .await;
+        assert_eq!(budget.in_use(), other.bytes() + 100_000);
+        assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        eventually("the next warm piece yields to the cold read", || {
+            budget.waiting() == 2 && budget.in_use() == other.bytes()
+        })
+        .await;
+
+        end_backoff.notify_one();
+        eventually("the cold read finishes after four pieces", || {
+            read.is_finished()
+        })
+        .await;
+        assert!(read.await.unwrap() == lone);
+        charge_polls.notify_waiters();
+        for part in &parts[4..] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         assert!(body.next().await.is_none());
         assert_eq!(budget.in_use(), other.bytes());
+        assert_eq!(budget.waiting(), 0);
     };
     local.run_until(test).await;
 }
