@@ -1,5 +1,7 @@
 pub mod articles;
 pub mod audit;
+#[cfg(test)]
+mod bug_cb074345;
 pub mod config;
 pub mod copy;
 pub mod crypto;
