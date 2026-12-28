@@ -1,15 +1,25 @@
 #![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 
-use velmora_bridge::pg::{is_postgres_read_only, ProbeOutcome};
+use velmora_bridge::pg::{is_postgres_read_only, ErrorPosition, ProbeOutcome};
 use velmora_bridge::sql::{pg_background_statements, pg_datapath_statements};
 use velmora_bridge::testkit::TestSql;
-use velmora_bridge::{SqlValue, MAX_SQL_INT};
+use velmora_bridge::{BridgeError, SqlValue, MAX_SQL_INT};
 
 const WORKERS: usize = 4;
 
 const NASTY: &str = "it's a \\ back\\\\slash; -- $1 ?1 /* $$ E'x' \"q\" é 中 😀 \u{1}\t\n\u{7f}";
 
-fn variants(params: &[SqlValue]) -> Vec<(String, Vec<SqlValue>)> {
+/// The largest integer to bind. The statements that seed a provider's slots write
+/// that many rows, so MAX_SQL_INT would only compare two statement timeouts.
+fn upper_edge(sql: &str) -> i64 {
+    if sql.contains("WITH RECURSIVE s(n)") {
+        1_000
+    } else {
+        MAX_SQL_INT
+    }
+}
+
+fn variants(sql: &str, params: &[SqlValue]) -> Vec<(String, Vec<SqlValue>)> {
     let map = |int: i64, text: &str, blob: &[u8]| {
         params
             .iter()
@@ -27,7 +37,7 @@ fn variants(params: &[SqlValue]) -> Vec<(String, Vec<SqlValue>)> {
         ("NULL in every position".to_owned(), nulls),
         (
             "upper edges".to_owned(),
-            map(MAX_SQL_INT, NASTY, &[0, 0x27, 0x5c, 0xff]),
+            map(upper_edge(sql), NASTY, &[0, 0x27, 0x5c, 0xff]),
         ),
         (
             "lower edges".to_owned(),
@@ -101,7 +111,7 @@ async fn compare<'a>(
     let mut runs = 0;
     for (sql, params) in statements {
         let write = !is_postgres_read_only(sql);
-        for (variant, values) in variants(params) {
+        for (variant, values) in variants(sql, params) {
             for (shape, collect_rows) in [
                 ("alone", false),
                 ("alone", true),
@@ -164,4 +174,31 @@ fn both_transports_return_the_same_for_every_manifest_statement() {
         differences.len(),
         differences.join("\n")
     );
+}
+
+#[tokio::test]
+async fn both_transports_report_a_statement_timeout_as_overload() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let pg = db.postgres().unwrap();
+    let slow = [
+        (
+            "SELECT set_config('statement_timeout', '200ms', true)",
+            vec![],
+        ),
+        ("SELECT pg_sleep(5)", vec![]),
+    ];
+    let (pipelined, single_sync) = pg.compare_transports(&slow, false).await;
+    for outcome in [pipelined, single_sync.unwrap()] {
+        assert!(
+            matches!(
+                &outcome,
+                Err((Some(ErrorPosition::Statement(1)), BridgeError::Sql(e))) if e == "pg: overloaded"
+            ),
+            "{}",
+            class(&outcome)
+        );
+    }
 }

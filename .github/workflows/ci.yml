@@ -253,6 +253,7 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
       FEATURES: --features velmora-recover/recovery-cli
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -270,8 +271,9 @@ jobs:
           prefix-key: v1-rust
           # Shard 1 builds the library tests of every crate, so it has every dependency.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
-      - if: matrix.shard == 1
-        run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
+          # A new stable Rust brings new lints. Clippy runs last, so that when it
+          # fails on main the cache is still whole and pull requests get it.
+          cache-on-failure: true
       - name: Install reference par2 binary for creator interop test
         run: sudo apt-get update && sudo apt-get install -y par2
       - &restore-nextest
@@ -304,6 +306,8 @@ jobs:
       - name: Test benchmark and drill fixtures
         if: matrix.shard == 1 && needs.changes.outputs.bench == 'true'
         run: bash bench/test-ci.sh
+      - if: matrix.shard == 1
+        run: cargo clippy --locked --workspace --all-targets --features velmora-recover/recovery-cli -- -D warnings
 
   rust-test-features:
     name: rust test (native, engine feature sets)
@@ -398,6 +402,9 @@ jobs:
           clang-18 --version
           llvm-ar-18 --version
           wasm-ld-18 --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fetch --locked
       - run: cargo check --locked -p velmora-ssrf-guard --target wasm32-unknown-unknown
       # Check default native-tls alone before Worker features can mask missing
@@ -517,6 +524,7 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -533,6 +541,7 @@ jobs:
           # were built before. Change the prefix again with that profile.
           prefix-key: v1-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          cache-on-failure: true # As in rust-test.
       - *restore-nextest
       - *install-nextest
       - *save-nextest
@@ -541,6 +550,10 @@ jobs:
         run: cargo nextest run --locked -p velmora-bridge --features pg-test-record --lib --no-tests=fail -E 'test(pg_manifest_tests)'
       - if: matrix.shard == 1
         run: cargo test --locked -p velmora-s3-proto -p velmora-bridge --doc
+      # test_pg_inventory.py has a test of velmora-bridge write its records.
+      - name: Test the ops scripts
+        if: matrix.shard == 1
+        run: python3 -I workers/s3-bridge/tools/run_tests.py workers/s3-bridge/ops
       - if: matrix.shard == 1
         run: cargo clippy --locked -p velmora-s3-proto -p velmora-bridge --all-targets --features velmora-bridge/testkit -- -D warnings
       # testkit-pg turns pg on, which leaves out the code for a build without it.
@@ -561,15 +574,22 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      VELMORA_TEST_PG_SOCKET_URL: postgresql://postgres@%2Ftmp%2Fvelmora-pg/velmora_test?sslmode=disable
     services: &postgres
       postgres:
         image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: velmora_test
+          # The tests never crash the server, so nothing waits for a disk.
+          POSTGRES_INITDB_ARGS: -c fsync=off -c full_page_writes=off -c synchronous_commit=off
         ports:
           - 5432/tcp
+        # The socket skips Docker's port proxy, which each statement crosses twice.
+        volumes:
+          - /tmp/velmora-pg:/var/run/postgresql
         options: >-
+          --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U postgres -d velmora_test"
           --health-interval 2s
           --health-timeout 5s
@@ -578,6 +598,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *restore-nextest
+      - *install-nextest
       - name: Check D1 baseline migration coverage
         run: workers/s3-bridge/ops/pg-migrate.sh --check-migrations
       - name: Install Rust (rust-toolchain.toml)
@@ -598,7 +620,7 @@ jobs:
           targets=$(node .github/scripts/test-shards.cjs "$GITHUB_JOB" "$SHARD" "$SHARDS")
           echo "$targets"
           read -ra targets <<< "$targets"
-          cargo test --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast -- --test-threads=4
+          cargo nextest run --locked "${targets[@]}" --features testkit-pg,pg-test-record --no-fail-fast --no-tests=fail
       - name: List the SQL this shard ran, each statement once
         if: ${{ !cancelled() }}
         env:
@@ -670,19 +692,8 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ strategy.job-total }}
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    services:
-      postgres:
-        image: postgres:18@sha256:eece53c7c4410fb9c6556a19b8e0f2d61708a5893e2aa0a1e3c716661374ab18
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: velmora_test
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd "pg_isready -U postgres -d velmora_test"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
+      VELMORA_TEST_PG_SOCKET_URL: postgresql://postgres@%2Ftmp%2Fvelmora-pg/velmora_test?sslmode=disable
+    services: *postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -815,20 +826,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
+          cache-on-failure: true # As in rust-test.
       - name: Test the entry module (entry.mjs)
         working-directory: workers/s3-bridge
         run: node --test test/*.test.mjs
       - name: Install pinned wrangler (npm ci)
         working-directory: workers/s3-bridge
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test the tools and ops scripts
-        working-directory: workers/s3-bridge
-        run: |
-          set -euo pipefail
-          for dir in tools ops ops/canary; do
-            python3 -I -m unittest discover -s "$dir" -p 'test_*.py'
-          done
       - name: Build the Worker bundle
         working-directory: workers/s3-bridge
         run: bash bundle.sh
@@ -902,6 +906,12 @@ jobs:
           path: ${{ runner.temp }}/size.json
           if-no-files-found: error
           retention-days: 90
+      - name: Test the tools and the canary's sample check
+        working-directory: workers/s3-bridge
+        run: |
+          python3 -I tools/run_tests.py tools
+          python3 -I tools/run_tests.py ops/canary
+      - run: cargo clippy --locked -p velmora-s3-bridge --target wasm32-unknown-unknown -- -D warnings
 
   worker-e2e:
     name: worker e2e (wrangler dev, ${{ matrix.leg }})
@@ -1026,10 +1036,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check that the migrations are rollback-safe
+      # Somebody applies these by hand, before any deploy can check them, so this stops an unsafe one. Main can be ahead of
+      # production, but ops/pg-migrate.sh itself refuses to drop, rename or tighten anything, whatever serves.
+      - name: Check that the PostgreSQL migrations are rollback-safe
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
+        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about D1 migrations that are not rollback-safe
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          found=0
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/migrations workers/alerts/migrations > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # A crash exits with 1 too, but only a finished check ends with its verdict.
+          ((found == 0)) || [[ $found == 1 && $(tail -n 1 found.txt) == "Not rollback-safe." ]]
       - name: Check that new comments are 1-4 lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

@@ -1,9 +1,11 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{params_from_iter, Connection, StatementStatus};
+use rusqlite::{params_from_iter, Connection, Statement, StatementStatus};
 use sha2::{Digest, Sha256};
 
 use crate::meter::Meter;
@@ -476,15 +478,46 @@ fn check_params(params: &[SqlValue]) -> Result<()> {
     Ok(())
 }
 
+/// More statements than the catalogue has, so no test evicts one it runs again.
+const CACHED_STATEMENTS: usize = 1024;
+
+/// Runs `f` on `sql`, prepared once per connection. A metered connection
+/// prepares it each time: the meter reads what the authorizer reports then.
+fn with_statement<R>(
+    conn: &Connection,
+    metered: bool,
+    sql: &str,
+    f: impl FnOnce(&mut Statement<'_>) -> Result<R>,
+) -> Result<R> {
+    if metered {
+        return f(&mut conn.prepare(sql).map_err(map_err)?);
+    }
+    let mut stmt = conn.prepare_cached(sql).map_err(map_err)?;
+    // A cached statement still has the count of its last run.
+    stmt.reset_status(StatementStatus::VmStep);
+    f(&mut stmt)
+}
+
+fn steps_of(stmt: &Statement<'_>) -> u64 {
+    u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0)
+}
+
 fn run_to_completion(
     conn: &Connection,
+    metered: bool,
     sql: &str,
     params: &[SqlValue],
     steps: &Cell<u64>,
 ) -> Result<u64> {
     check_params(params)?;
     let before = conn.total_changes();
-    let mut stmt = conn.prepare(sql).map_err(map_err)?;
+    with_statement(conn, metered, sql, |stmt| {
+        run_statement(stmt, params, steps)
+    })?;
+    Ok(conn.total_changes().saturating_sub(before))
+}
+
+fn run_statement(stmt: &mut Statement<'_>, params: &[SqlValue], steps: &Cell<u64>) -> Result<()> {
     let mut rows = stmt
         .query(params_from_iter(params.iter().map(to_value)))
         .map_err(map_err)?;
@@ -497,10 +530,8 @@ fn run_to_completion(
         }
     }
     drop(rows);
-    let spent = u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
-    steps.set(steps.get() + spent);
-    done?;
-    Ok(conn.total_changes().saturating_sub(before))
+    steps.set(steps.get() + steps_of(stmt));
+    done
 }
 
 impl RusqliteSql {
@@ -508,6 +539,10 @@ impl RusqliteSql {
         let conn = Connection::open_in_memory().map_err(map_err)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(map_err)?;
+        // Without this, a cached statement is prepared again for each new value.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+            .map_err(map_err)?;
+        conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         Ok(RusqliteSql {
             conn: RefCell::new(conn),
             meter: RefCell::new(None),
@@ -558,10 +593,25 @@ impl RusqliteSql {
         Ok(db)
     }
 
+    /// A copy of a database that ran every migration once on this thread.
     pub fn with_schema_unarmed() -> Result<Self> {
-        let db = Self::with_frozen_schema()?;
-        db.apply_local_migrations()?;
-        Ok(db)
+        thread_local! {
+            static MIGRATED: OnceCell<RusqliteSql> = const { OnceCell::new() };
+        }
+        MIGRATED.with(|cell| {
+            if cell.get().is_none() {
+                let db = Self::with_frozen_schema()?;
+                db.apply_local_migrations()?;
+                let _ = cell.set(db);
+            }
+            let from = cell.get().expect("just set").conn.borrow();
+            let db = Self::open_in_memory()?;
+            let copied = Backup::new(&from, &mut db.conn.borrow_mut())
+                .and_then(|copy| copy.step(-1))
+                .map_err(map_err)?;
+            assert_eq!(copied, StepResult::Done);
+            Ok(db)
+        })
     }
 
     pub fn with_frozen_schema() -> Result<Self> {
@@ -644,26 +694,28 @@ impl RusqliteSql {
         if let Some(m) = self.meter.borrow_mut().as_mut() {
             m.discard();
         }
-        let mut stmt = conn.prepare(sql).map_err(map_err)?;
-        let cols = stmt.column_count();
-        let mut rows = stmt
-            .query(params_from_iter(params.iter().map(to_value)))
-            .map_err(map_err)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(map_err)? {
-            let mut r = Vec::with_capacity(cols);
-            for i in 0..cols {
-                r.push(from_ref(row.get_ref(i).map_err(map_err)?)?);
+        let metered = self.meter.borrow().is_some();
+        let (out, steps) = with_statement(&conn, metered, sql, |stmt| {
+            let mut rows = stmt
+                .query(params_from_iter(params.iter().map(to_value)))
+                .map_err(map_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(map_err)? {
+                let cols = row.as_ref().column_count();
+                let mut r = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    r.push(from_ref(row.get_ref(i).map_err(map_err)?)?);
+                }
+                out.push(r);
             }
-            out.push(r);
-        }
-        drop(rows);
+            drop(rows);
+            Ok((out, steps_of(stmt)))
+        })?;
         let mut reads = self.reads.get();
         reads.queries += 1;
         reads.rows += out.len() as u64;
-        reads.vm_steps += u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
+        reads.vm_steps += steps;
         self.reads.set(reads);
-        drop(stmt);
         if let Some(m) = self.meter.borrow_mut().as_mut() {
             let priced = m.price(&conn).map_err(map_err)?;
             m.commit(sql, priced);
@@ -683,15 +735,16 @@ impl Sql for RusqliteSql {
         if let Some(m) = meter.as_mut() {
             m.discard();
         }
-        let changed = match run_to_completion(&conn, sql, params, &self.write_steps) {
-            Ok(n) => n,
-            Err(e) => {
-                if let Some(m) = meter.as_mut() {
-                    m.discard();
+        let changed =
+            match run_to_completion(&conn, meter.is_some(), sql, params, &self.write_steps) {
+                Ok(n) => n,
+                Err(e) => {
+                    if let Some(m) = meter.as_mut() {
+                        m.discard();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         if let Some(m) = meter.as_mut() {
             let priced = m.price(&conn).map_err(map_err)?;
             m.commit(sql, priced);
@@ -709,7 +762,7 @@ impl Sql for RusqliteSql {
         let mut changed = Vec::with_capacity(stmts.len());
         let mut priced = Vec::new();
         for (sql, params) in &stmts {
-            match run_to_completion(&tx, sql, params, &self.write_steps) {
+            match run_to_completion(&tx, meter.is_some(), sql, params, &self.write_steps) {
                 Ok(n) => changed.push(n),
                 Err(e) => {
                     if let Some(m) = meter.as_mut() {
@@ -1346,6 +1399,8 @@ pub fn post_jobs(
 
 #[cfg(test)]
 mod tests {
+    use super::{RusqliteSql, Sql, SqlValue};
+
     #[test]
     fn the_worker_build_never_enables_the_testkit() {
         let manifest = include_str!("../../../workers/s3-bridge/Cargo.toml");
@@ -1353,5 +1408,54 @@ mod tests {
             .split_once("[dev-dependencies]")
             .map_or(manifest, |(build, _)| build);
         assert!(!build.contains("testkit"));
+    }
+
+    #[tokio::test]
+    async fn repeated_select_star_reflects_columns_after_schema_change() {
+        let db = RusqliteSql::with_frozen_schema().unwrap();
+        db.apply(
+            "INSERT INTO buckets VALUES (1, 2, 3, zeroblob(73), 1, 0, 0);
+             INSERT INTO generations(
+                 id, bucket_id, key, state, size, etag,
+                 content_json, user_meta_json, extent_count, created_at
+             ) VALUES (4, 1, 5, 'live', 4, 6, 7, 8, 0, 0);",
+        )
+        .unwrap();
+
+        let q = "SELECT * FROM generations";
+        let before = db.query(q, &[]).await.unwrap();
+        db.apply_local_migrations().unwrap();
+        let after = db.query(q, &[]).await.unwrap();
+        let fresh = db
+            .query("SELECT * FROM generations AS g", &[])
+            .await
+            .unwrap();
+
+        assert!(after[0].len() > before[0].len());
+        assert_eq!(after, fresh);
+
+        let scratch = RusqliteSql::open_in_memory().unwrap();
+        scratch
+            .apply("CREATE TABLE items (a INTEGER NOT NULL); INSERT INTO items VALUES (1);")
+            .unwrap();
+        let select_all = "SELECT * FROM items";
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
+
+        scratch
+            .apply("ALTER TABLE items ADD COLUMN b INTEGER NOT NULL DEFAULT 2;")
+            .unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1), SqlValue::Int(2)]]
+        );
+
+        scratch.apply("ALTER TABLE items DROP COLUMN b;").unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
     }
 }
