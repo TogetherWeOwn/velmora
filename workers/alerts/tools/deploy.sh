@@ -136,7 +136,8 @@ check_deploy() {
 }
 
 trap 'rollback || echo "::error::Could not restore the previous alerts version"; exit 1' INT TERM
-if ! wr deploy --message "$message" >"$scratch/wrangler.log" 2>&1 || ! check_deploy; then
+# The next production deploy reads RELEASE_SHA and the tag to know which commit serves.
+if ! wr deploy --message "$message" --var "RELEASE_SHA:$GITHUB_SHA" --tag "$GITHUB_SHA" >"$scratch/wrangler.log" 2>&1 || ! check_deploy; then
   echo "Alerts deployment or smoke check failed"
   rollback || echo "::error::Could not restore the previous alerts version"
   exit 1

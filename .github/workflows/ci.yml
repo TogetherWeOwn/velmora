@@ -992,24 +992,26 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read # Find the deploys that may have changed production.
-      statuses: read # Find the live release.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check that the migrations are rollback-safe
+      # No deploy touches PostgreSQL or checks its migrations, so this stops an unsafe one.
+      - name: Check that the PostgreSQL migrations are rollback-safe
         env:
-          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about D1 migrations that are not rollback-safe
+        env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          migrations=(workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations)
-          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" "${migrations[@]}"
-          if ! git diff --quiet --no-renames --diff-filter=a "$BASE_SHA" -- "${migrations[@]}"; then
-            releases=$(bash .github/scripts/live-release.sh)
-            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" "${migrations[@]}"
-          fi
+          found=0
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/migrations workers/alerts/migrations > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # 1 is a finding. Anything else is a check that did not run.
+          ((found <= 1))
       - name: Check that new comments are 1-4 lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

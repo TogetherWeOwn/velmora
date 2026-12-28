@@ -4,13 +4,13 @@ name: Deploy production
 # S3 Worker, the alerts Worker and the console.
 # There is no staging stage. A pull request
 # gets a preview with the `preview` label (preview.yml). Rollback-safe
-# (expand/contract) database migrations are enforced on the pull request by the
-# `migration safety` job of CI, so a deploy never needs the previous commit's
-# schema back.
+# (expand/contract) database migrations are enforced for PostgreSQL by the `diff
+# rules` job of CI and for D1 by this deploy, which asks production first. So a
+# deploy never needs the previous commit's schema back.
 #
 # Steps that must not see secrets (deploy-build) run in their own job beside the
 # protected `production` environment, which admits only main. The Cloudflare
-# token and account id reach only the wrangler steps that call the API, through
+# token and account id reach only the steps that call the API, through
 # env, never argv.
 on:
   workflow_dispatch:
@@ -123,10 +123,8 @@ jobs:
     environment:
       name: production
     permissions:
-      actions: read # Find the deploys that may have changed production.
       checks: read # Read the Check result of the release commit.
       contents: read
-      statuses: read # Find the live release.
     outputs:
       # true only when the deploy steps ran and all succeeded.
       deployed: ${{ steps.deployed.outputs.deployed }}
@@ -146,17 +144,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
-      - name: Check the migrations against the live release
-        id: live
+      # No variable holds the id of the alerts database. The serving Worker names it, as in workers/alerts/tools/deploy.sh.
+      # The three known versions are from before a deploy marked its versions.
+      - name: Check the pending migrations against production
         env:
-          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CATALOG_ID: ${{ vars.VELMORA_D1_DATABASE_ID }}
         run: |
-          releases=$(bash .github/scripts/live-release.sh velmora-s3 velmora-console velmora-alerts:workers/alerts)
-          for live in $releases; do
-            node .github/scripts/check-migration-safety.cjs "$live" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
-          done
+          set -Eeuo pipefail
+          trap 'echo "::error::Could not read the id of the alerts database from the serving Worker."' ERR
+          alerts() {
+            curl --silent --show-error --fail --max-time 20 \
+              --header @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/velmora-alerts/$1"
+          }
+          version=$(alerts deployments | jq -er '.result.deployments[0].versions | select(length == 1) | .[0].version_id')
+          STATE_ID=$(alerts "versions/$version" | jq -er '.result.resources.bindings[] | select(.type == "d1" and .name == "STATE") | .id')
+          trap - ERR
+          scripts/shared-check live-base --worker velmora-s3 --worker velmora-console --worker velmora-alerts \
+            --known 115b81a6-db2c-4f37-a754-6edad5e3363e=2784c5b58c71ffc5244619aee05d2987443f9d06 \
+            --known ec715919-9acb-4684-ab0c-f87b2be35233=2784c5b58c71ffc5244619aee05d2987443f9d06 \
+            --known ec3f99f1-97c5-448d-bf2a-f1222014b8ed=722c4eeebbd371a590588874d85066464e1b6768 \
+            --d1 "workers/s3-bridge/migrations/=$CATALOG_ID" --d1 "workers/alerts/migrations/=$STATE_ID" \
+            -- node .github/scripts/check-migration-safety.cjs {base} workers/s3-bridge/migrations/ workers/alerts/migrations/
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.deploy-build.outputs.release-id }}
@@ -707,8 +718,9 @@ jobs:
           # Structured (ND-JSON) output, read below for the version id.
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.ndjson
         # The version message identifies this run's version even when
-        # wrangler fails before writing its deploy output entry.
-        run: ./node_modules/.bin/wrangler deploy -c wrangler.deploy.toml --env="" --message "ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}" --no-bundle release/entry.js
+        # wrangler fails before writing its deploy output entry. The next
+        # deploy reads RELEASE_SHA and the tag to know which commit serves.
+        run: ./node_modules/.bin/wrangler deploy -c wrangler.deploy.toml --env="" --message "ci ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT} ${GITHUB_SHA}" --var "RELEASE_SHA:${GITHUB_SHA}" --tag "${GITHUB_SHA}" --no-bundle release/entry.js
       # An unsigned GET must be refused with 403 and an S3 AccessDenied
       # body. Retries cover the propagation window right after deploy.
       - id: smoke

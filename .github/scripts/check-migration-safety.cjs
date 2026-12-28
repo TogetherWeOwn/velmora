@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Fails a pull request whose SQL migration is not rollback-safe.
+// Finds SQL migrations that are not rollback-safe.
 //
 // A deploy ships everything on main, and a database change cannot be taken back
 // by redeploying the previous commit. So a migration may only expand the schema
