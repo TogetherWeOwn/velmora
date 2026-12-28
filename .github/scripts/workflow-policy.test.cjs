@@ -100,8 +100,8 @@ test("ci.yml: the secret scan reads the whole history", () => {
 // The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
 function triggers(text) {
   const [, inline, block] = /^["']?on["']?:(.*)\n((?:(?: .*)?\n)*)/m.exec(text);
-  const names = inline.replace(/#.*/, "").match(/\w+/g);
-  if (names) return names;
+  const flow = inline.replace(/#.*/, "").trim();
+  if (flow) return `${flow}\n${block.replace(/#.*/g, "")}`.match(/\w+/g) ?? [];
   const indent = /^ +/.exec(block)[0];
   return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
 }
@@ -133,6 +133,8 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
     "on:\n  workflow_run: # after CI\n    workflows: [CI]\n",
     "on:\n  - workflow_dispatch\n  - push\n",
     "on: [push, workflow_dispatch]\n",
+    "on: [workflow_dispatch,\n  push]\n",
+    "on: [\n  workflow_dispatch, push]\n",
     "on: push\n",
     "on: { push: { branches: [main] } }\n",
   ]) {
@@ -141,6 +143,13 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
   assert.deepEqual(triggers("on:\n  workflow_dispatch:\n    inputs:\n      push:\n        type: string\n\njobs:\n"), [
     "workflow_dispatch",
   ]);
+});
+
+test("a run that stops before it deploys leaves the production status of its commit alone", () => {
+  const publish = jobs(workflow("deploy-production.yml"));
+  assert.match(header(publish["publish-status"]), /^ {4}if: .*needs\.deploy\.outputs\.started == 'true'/m);
+  assert.match(header(publish.deploy), /^ {6}started: \$\{\{ steps\.live\.outcome == 'success' \}\}$/m);
+  assert.ok(steps(publish.deploy).some((text) => text.includes("live-release.sh") && /^ {8}id: live$/m.test(text)));
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
@@ -249,6 +258,69 @@ test("each production job checks its commit before it reads a secret", () => {
     const ungated = ungatedJobs(text.replaceAll(run, broken)).filter((name) => name !== "deploy-build");
     assert.deepEqual(ungated, ["deploy", ...finishing], broken || "the gate removed");
   }
+});
+
+test("a deploy checks its migrations against the live release, not against the merge before", (t) => {
+  const block = jobs(workflow("deploy-production.yml"))["deploy"];
+  assert.match(block, /fetch-depth: 0/, "the live release is not in a shallow checkout");
+  const all = steps(block);
+  const check = all.findIndex((step) => step.includes("live-release.sh"));
+  assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
+  assert.doesNotMatch(all[check], /^(?: {8})?(?:if|continue-on-error):/m);
+  assert.ok(all.slice(0, check).every((step) => !/secrets\./.test(step)), "a step before the check reads a secret");
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(all[check])[1].replace(/^ {10}/gm, "");
+
+  const repo = mkdtempSync(join(tmpdir(), "live-release-"));
+  t.after(() => rmSync(repo, { recursive: true }));
+  const git = (...args) => {
+    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null", ...args], { cwd: repo, encoding: "utf8" });
+    assert.equal(done.status, 0, done.stderr);
+    return done.stdout.trim();
+  };
+  const commit = (files) => {
+    for (const [file, text] of Object.entries(files)) {
+      spawnSync("mkdir", ["-p", join(repo, file, "..")]);
+      writeFileSync(join(repo, file), text);
+    }
+    git("add", "-A");
+    git("commit", "-qm", "x");
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q");
+  const scripts = Object.fromEntries(
+    [".github/scripts/live-release.sh", ".github/scripts/check-migration-safety.cjs"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]),
+  );
+  const reads = commit({ ...scripts, "workers/a.rs": "SELECT live_col FROM things\n", "workers/s3-bridge/migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
+  const stopped = commit({ "workers/a.rs": "SELECT id FROM things\n" });
+  const drops = commit({ "workers/s3-bridge/migrations/0002_drop.sql": "ALTER TABLE things DROP COLUMN live_col;\n" });
+  writeFileSync(
+    join(repo, ".git/gh"),
+    '#!/usr/bin/env bash\nsha=${2#*/commits/}; sha=${sha%%/*}\n[[ $sha != "$BROKEN" ]] || exit 1\njq -c --arg sha "$sha" ".[\\$sha] // []" <<<"$STATUSES"\n',
+    { mode: 0o755 },
+  );
+  const deploy = (states, broken = "") =>
+    spawnSync("bash", ["-e", "-c", script], {
+      cwd: repo,
+      encoding: "utf8",
+      env: {
+        PATH: `${join(repo, ".git")}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: "o/r",
+        BROKEN: broken,
+        STATUSES: JSON.stringify(
+          Object.fromEntries(Object.entries(states).map(([sha, list]) => [sha, list.map((state) => ({ context: "deploy / production", state }))])),
+        ),
+      },
+    });
+  const batch = deploy({ [reads]: ["success"] });
+  assert.notEqual(batch.status, 0, "a column goes while the live release still reads it");
+  assert.match(batch.stdout + batch.stderr, /live_col/);
+  assert.notEqual(deploy({ [stopped]: ["failure"], [reads]: ["success"] }).status, 0, "a failed deploy counts as live");
+  const next = deploy({ [stopped]: ["success"], [reads]: ["success"] });
+  assert.equal(next.status, 0, next.stdout + next.stderr);
+  assert.equal(deploy({ [stopped]: ["failure", "success"] }).status, 0, "a later failed run hides the live release");
+  assert.equal(deploy({ [drops]: ["success"] }).status, 0, "the live release cannot be deployed again");
+  assert.notEqual(deploy({}).status, 0, "a deploy goes on without a known live release");
+  assert.notEqual(deploy({ [stopped]: ["success"] }, drops).status, 0, "a deploy goes on when GitHub does not answer");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {

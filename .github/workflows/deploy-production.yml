@@ -125,22 +125,33 @@ jobs:
     permissions:
       checks: read # Read the Check result of the release commit.
       contents: read
+      statuses: read # Find the live release.
     outputs:
       # true only when the deploy steps ran and all succeeded.
       deployed: ${{ steps.deployed.outputs.deployed }}
       # The run attempt that deployed S3. A rerun of only the later jobs keeps it.
       attempt: ${{ steps.deployed.outputs.attempt }}
+      # A run that stopped before this changed nothing: the status of a live commit stays.
+      started: ${{ steps.live.outcome == 'success' }}
     env:
       WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       # Again after the build: nothing has changed in production yet.
       - name: Check the release commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
+      - name: Check the migrations against the live release
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          live=$(bash .github/scripts/live-release.sh)
+          node .github/scripts/check-migration-safety.cjs "$live" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.deploy-build.outputs.release-id }}
@@ -916,7 +927,7 @@ jobs:
   publish-status:
     name: Publish deploy commit status
     needs: [deploy-build, deploy, deploy-alerts, deploy-console]
-    if: ${{ !cancelled() && needs.deploy-build.result == 'success' }}
+    if: ${{ !cancelled() && needs.deploy.outputs.started == 'true' }}
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
