@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -170,6 +169,7 @@ fn prepare_config(config: &Config) -> Result<Config> {
             [Host::Tcp(host)] => host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()),
+            #[cfg(unix)]
             [Host::Unix(_)] => true,
             _ => false,
         };
@@ -332,27 +332,7 @@ pub struct TestPostgres {
     catalog_pool: Arc<SessionPool>,
     lock_key: i64,
     pub(super) sql: PgSql<NativePgConnect>,
-    fixture_sql: PgSql<NativePgConnect>,
-    pooled_fixture_sql: PgSql<NativePgConnect>,
-    /// The test may have functions of its own: no fixture shares a session.
-    own_functions: Cell<bool>,
-}
-
-/// Whether `sql` is a plain read or write that sets nothing by name.
-/// [`RESET_SESSION`] undoes the rest of what one leaves in its session.
-fn resets_cleanly(sql: &str) -> bool {
-    let sql = sql.trim_start().to_ascii_lowercase();
-    ["select ", "insert ", "update ", "delete ", "with "]
-        .iter()
-        .any(|verb| sql.starts_with(verb))
-        && !sql.contains("set_config")
-}
-
-/// Whether `sql` can define a function, which can set anything out of sight
-/// of [`resets_cleanly`].
-fn may_define_function(sql: &str) -> bool {
-    let sql = sql.to_ascii_lowercase();
-    sql.contains("function") || sql.contains("procedure")
+    pub(super) fixture_sql: PgSql<NativePgConnect>,
 }
 
 impl TestPostgres {
@@ -398,10 +378,6 @@ impl TestPostgres {
             config: scoped,
             pool: None,
         };
-        let pooled = NativePgConnect {
-            config: connector.config.clone(),
-            pool: Some(Arc::default()),
-        };
         let sql = |connector: NativePgConnect, write_tx| {
             PgSql::new(
                 connector.clone(),
@@ -442,8 +418,6 @@ impl TestPostgres {
             lock_key,
             sql: catalog,
             fixture_sql: sql(connector.clone(), fixture_write_tx),
-            pooled_fixture_sql: sql(pooled, fixture_write_tx),
-            own_functions: Cell::new(false),
             connector,
             catalog_pool,
         })
@@ -451,24 +425,6 @@ impl TestPostgres {
 
     pub fn lock_key(&self) -> i64 {
         self.lock_key
-    }
-
-    fn may_share_session(&self, sql: &str) -> bool {
-        if may_define_function(sql) {
-            self.own_functions.set(true);
-        }
-        !self.own_functions.get() && resets_cleanly(sql)
-    }
-
-    pub(super) fn fixture<'a>(
-        &self,
-        mut stmts: impl Iterator<Item = &'a str>,
-    ) -> &PgSql<NativePgConnect> {
-        if stmts.all(|sql| self.may_share_session(sql)) {
-            &self.pooled_fixture_sql
-        } else {
-            &self.fixture_sql
-        }
     }
 
     pub fn disable_lock_timeout_for_test(&mut self) {
@@ -530,7 +486,6 @@ impl TestPostgres {
     }
 
     pub async fn client(&self) -> Result<Client> {
-        self.own_functions.set(true);
         connect(&self.connector.config)
             .await
             .map(|(client, _)| client)
@@ -561,9 +516,6 @@ impl TestPostgres {
     }
 
     pub(super) fn fixture_script(&self, script: &str) -> Result<()> {
-        if may_define_function(script) {
-            self.own_functions.set(true);
-        }
         let config = self.connector.config.clone();
         let script = script.to_owned();
         management(move || async move {
@@ -634,30 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_read_or_write_resets_cleanly() {
-        for sql in [
-            "SELECT 1",
-            " \n WITH a AS (SELECT 1) UPDATE t SET x = 1",
-            "insert into t values (1)",
-        ] {
-            assert!(resets_cleanly(sql), "{sql}");
-        }
-        for sql in [
-            "SET velmora.x = 'y'",
-            "SELECT set_config('velmora.x', 'y', false)",
-            "DO $$ BEGIN PERFORM Set_Config('velmora.x', 'y', false); END $$",
-            "CREATE TABLE t (x int)",
-            "BEGIN",
-        ] {
-            assert!(!resets_cleanly(sql), "{sql}");
-        }
-        assert!(may_define_function(
-            "create or replace function f() RETURNS void"
-        ));
-        assert!(!may_define_function("CREATE TABLE t (x int)"));
-    }
-
-    #[test]
     fn stages_are_every_shipped_postgres_stage_in_order() {
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/s3-bridge/pg");
@@ -699,10 +627,21 @@ mod tests {
         }
         for input in [
             "host=127.0.0.1 sslmode=disable",
+            #[cfg(unix)]
             "host=/run/postgresql sslmode=disable",
         ] {
             let config = input.parse::<Config>().unwrap();
             assert!(prepare_config(&config).is_ok(), "refused {input}");
+        }
+        #[cfg(not(unix))]
+        {
+            let config = "host=/run/postgresql sslmode=disable"
+                .parse::<Config>()
+                .unwrap();
+            assert!(
+                prepare_config(&config).is_err(),
+                "accepted Unix socket on non-Unix target"
+            );
         }
     }
 

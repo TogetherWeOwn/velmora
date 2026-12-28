@@ -131,7 +131,7 @@ impl TestSql {
         match self {
             Self::Sqlite(db) => db.query(sql, params).await,
             #[cfg(feature = "testkit-pg")]
-            Self::Postgres(db) => db.fixture([sql].into_iter()).query(sql, params).await,
+            Self::Postgres(db) => db.fixture_sql.query(sql, params).await,
         }
     }
 
@@ -139,7 +139,7 @@ impl TestSql {
         match self {
             Self::Sqlite(db) => db.exec(sql, params).await,
             #[cfg(feature = "testkit-pg")]
-            Self::Postgres(db) => db.fixture([sql].into_iter()).exec(sql, params).await,
+            Self::Postgres(db) => db.fixture_sql.exec(sql, params).await,
         }
     }
 
@@ -150,10 +150,7 @@ impl TestSql {
         match self {
             Self::Sqlite(db) => db.batch(stmts).await,
             #[cfg(feature = "testkit-pg")]
-            Self::Postgres(db) => {
-                let fixture = db.fixture(stmts.iter().map(|(sql, _)| *sql));
-                fixture.batch(stmts).await
-            }
+            Self::Postgres(db) => db.fixture_sql.batch(stmts).await,
         }
     }
 
