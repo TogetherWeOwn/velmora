@@ -438,8 +438,7 @@ impl T {
             let limits = ReplayLimits::default();
             let mut step = self
                 .rig
-                .bridge
-                .replay_step_within(at, limits)
+                .in_replay(self.rig.bridge.replay_step_within(at, limits))
                 .await
                 .unwrap();
             cursor = step.next.take();
@@ -1007,7 +1006,7 @@ async fn a_cursor_of_an_ended_replay_publishes_nothing() {
     t.rig
         .bridge
         .safety
-        .delete(&held[0].safety_key())
+        .delete(&held[0].id.safety_key())
         .await
         .unwrap();
     let id = t.create("k").await;
@@ -1033,6 +1032,7 @@ async fn a_cursor_of_an_ended_replay_publishes_nothing() {
     let (status, report) = t.restore_call(&json!({ "cursor": last })).await;
     assert_eq!(status, 200, "{report}");
     assert_eq!(report["held_missing_total"], 1, "{report}");
+    assert_eq!(report["unchecked_total"], 1, "{report}");
     assert_eq!(
         t.count("SELECT COUNT(*) FROM restore_state WHERE state <> 'complete'"),
         0

@@ -1,7 +1,8 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { readdirSync, readFileSync } = require("node:fs");
-const { join } = require("node:path");
+const { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { dirname, join } = require("node:path");
 const { test } = require("node:test");
 
 const dir = join(__dirname, "..", "workflows");
@@ -171,32 +172,149 @@ test("every job that checks out code does not keep the token unless it pushes", 
   }
 });
 
+const CURRENT = ".github/scripts/deploy-current.sh";
+const DEPLOY = ".github/workflows/deploy-production.yml";
+
+// A real main with one deployed commit, and a shallow checkout of that commit as the deploy jobs have it.
+// `merges` change main after it: each maps a path to its new text, to null (deleted) or to { from } (moved).
+function deployHistory(t, merges = [], workflow = readFileSync(join(dir, "deploy-production.yml"), "utf8")) {
+  const root = mkdtempSync(join(tmpdir(), "deploy-current-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const [origin, checkout] = [join(root, "origin"), join(root, "checkout")];
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.file://${origin}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/owner/repo",
+    GITHUB_REPOSITORY: "owner/repo",
+    GITHUB_STEP_SUMMARY: "/dev/null",
+  };
+  const git = (cwd, ...args) => {
+    const run = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd, env, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  const commit = (files) => {
+    for (const [path, change] of Object.entries(files)) {
+      const file = join(origin, path);
+      mkdirSync(dirname(file), { recursive: true });
+      if (change === null) rmSync(file);
+      else if (change.from) renameSync(join(origin, change.from), file);
+      else writeFileSync(file, change);
+    }
+    git(origin, "add", "-A");
+    git(origin, "commit", "-qm", "merge");
+    return git(origin, "rev-parse", "HEAD");
+  };
+  mkdirSync(join(origin, dirname(CURRENT)), { recursive: true });
+  git(origin, "init", "-qb", "main");
+  cpSync(join(__dirname, "deploy-current.sh"), join(origin, CURRENT));
+  const sha = commit({
+    [DEPLOY]: workflow,
+    "crates/a/src/lib.rs": "pub fn shipped() {}\n",
+    "crates/a/src/helper.rs": "pub fn helper() {}\n",
+    "crates/a/tests/it.rs": "#[test] fn works() {}\n",
+  });
+  git(root, "clone", "-q", "--depth=1", `file://${origin}`, checkout);
+  const shas = merges.map(commit);
+  return { checkout, env: { ...env, GITHUB_SHA: sha }, origin, shas };
+}
+
+const current = ({ checkout, env }) => {
+  const run = spawnSync("bash", [CURRENT], { cwd: checkout, env, encoding: "utf8" });
+  return run.status === 0 ? run.stdout.trim() : `failed: ${run.stderr.trim()}`;
+};
+
+const workflow = readFileSync(join(dir, "deploy-production.yml"), "utf8");
+const ignoring = (path) => workflow.replace("    paths-ignore:\n", `    paths-ignore:\n      - ${path}\n`);
+
+test("a deploy stays current while main gains only files that start no run", (t) => {
+  for (const [name, ...merges] of [
+    ["nothing merged"],
+    ["a changed and a new test", { "crates/a/tests/it.rs": "// changed\n", "crates/a/tests/data/new.json": "{}" }],
+    ["several merges", { "crates/a/tests/it.rs": null }, { "workers/pg-load/tests/new.rs": "" }],
+    ["the files that steer a deploy", { [DEPLOY]: `${workflow}# changed\n`, [CURRENT]: "exit 1\n", "docs/internals/01_architecture.md": "" }],
+    ["a file that the same merge starts to ignore", { [DEPLOY]: ignoring("docs/new.md"), "docs/new.md": "" }],
+  ]) {
+    assert.equal(current(deployHistory(t, merges)), "true", name);
+  }
+});
+
+test("a deploy is superseded once main gains any other file", (t) => {
+  const tests = { "crates/a/tests/it.rs": "// changed\n" };
+  const source = { "crates/a/src/lib.rs": "pub fn newer() {}\n" };
+  for (const [name, ...merges] of [
+    ["source", source],
+    ["tests and source in one merge", { ...tests, ...source }],
+    ["source, then tests", source, tests],
+    ["tests, then source", tests, source],
+    ["source moved into tests", { "crates/a/tests/helper.rs": { from: "crates/a/src/helper.rs" } }],
+    ["a test moved into source", { "crates/a/src/it.rs": { from: "crates/a/tests/it.rs" } }],
+    ["a unit test file", { "crates/a/src/lib_tests.rs": "" }],
+    ["a deeper tests folder", { "crates/a/src/tests/mod.rs": "" }],
+    ["another workflow", { ".github/workflows/ci.yml": "" }],
+    ["another script", { ".github/scripts/build.sh": "" }],
+    ["a test that the same merge stops ignoring", { [DEPLOY]: workflow.replace("      - crates/*/tests/**\n", ""), ...tests }],
+  ]) {
+    assert.equal(current(deployHistory(t, merges)), "false", name);
+  }
+});
+
+test("a deploy that cannot be compared with main fails instead of deploying or skipping", (t) => {
+  const offline = deployHistory(t);
+  rmSync(offline.origin, { recursive: true });
+  assert.match(current(offline), /^failed: /);
+  const unknown = deployHistory(t);
+  unknown.env.GITHUB_SHA = "0".repeat(40);
+  assert.match(current(unknown), /^failed: .*could not compare/s);
+  assert.match(current(deployHistory(t, [], "on:\n  push:\n")), /^failed: .*no paths-ignore/s);
+});
+
+test("a push that changes only tests deploys nothing, and a manual run always can", () => {
+  const { text } = workflows.find(({ file }) => file === "deploy-production.yml");
+  assert.match(
+    text,
+    /^on:\n {2}push:\n {4}branches:\n {6}- main\n {4}paths-ignore:\n {6}- crates\/\*\/tests\/\*\*\n {6}- workers\/\*\/tests\/\*\*\n {6}- \.github\/workflows\/deploy-production\.yml\n {6}- \.github\/scripts\/deploy-current\.sh\n {6}- \.github\/scripts\/workflow-policy\.test\.cjs\n {6}- docs\/internals\/01_architecture\.md\n {2}workflow_dispatch:\n/m,
+  );
+  for (const name of ["deploy-build", "deploy", "deploy-alerts", "deploy-console"]) {
+    assert.ok(jobs(text)[name].includes(`fresh=$(${CURRENT})\n`), `${name} does not check for a newer run`);
+  }
+});
+
 // Runs the real console gate and commit-status scripts, as if S3 and alerts had deployed.
-async function consoleRelease({ missing, superseded = false, promotion = "success" }) {
+async function consoleRelease(t, { missing, merges = [], runs = merges.map(() => true), promotion = "success" }) {
   const deploy = jobs(workflows.find(({ file }) => file === "deploy-production.yml").text);
   const gate = steps(deploy["deploy-console"]).find((step) => step.startsWith("id: gate\n"));
   const [gateEnv, gateScript] = gate.split("        run: |\n");
   const statusScript = deploy["publish-status"].split("          script: |\n")[1];
-  const tip = superseded ? "newer" : "this";
+  const { checkout, env, shas } = deployHistory(t, merges);
 
-  const env = { PATH: process.env.PATH, GITHUB_SHA: "this", GITHUB_REPOSITORY: "owner/repo" };
   for (const [, name, checks] of gateEnv.matchAll(/^ {10}(\w+): \$\{\{ (.+) \}\}$/gm)) {
     env[name] = String(!checks.split(" && ").includes(`secrets.${missing} != ''`));
   }
-  const harness = `git() { printf '${tip}\\trefs/heads/main\\n'; }
-    GITHUB_STEP_SUMMARY=/dev/null GITHUB_OUTPUT=$(mktemp)
-    trap 'cat "$GITHUB_OUTPUT" >&2; rm "$GITHUB_OUTPUT"' EXIT\n`;
-  const run = spawnSync("bash", ["-c", harness + gateScript], { encoding: "utf8", env });
-  const outputs = Object.fromEntries(run.stderr.trim().split("\n").map((line) => line.split("=")));
+  env.GITHUB_OUTPUT = join(checkout, "..", "output");
+  writeFileSync(env.GITHUB_OUTPUT, "");
+  const run = spawnSync("bash", ["-c", gateScript], { cwd: checkout, encoding: "utf8", env });
+  const written = readFileSync(env.GITHUB_OUTPUT, "utf8").trim().split("\n");
+  const outputs = Object.fromEntries(written.map((line) => line.split("=")));
   const job = run.status !== 0 ? "failure" : outputs.run ? promotion : "success";
 
   let status;
   const rest = {
     repos: {
-      getBranch: async () => ({ data: { commit: { sha: tip } } }),
+      compareCommitsWithBasehead: async ({ basehead }) => {
+        assert.equal(basehead, `${env.GITHUB_SHA}...main`);
+        return { data: { commits: shas.map((sha) => ({ sha })) } };
+      },
       createCommitStatus: async (sent) => (status = sent),
     },
-    actions: { listWorkflowRuns: async () => ({ data: { total_count: 1 } }) },
+    actions: {
+      listWorkflowRuns: async () => ({
+        data: { workflow_runs: [...shas.filter((_, n) => runs[n]), env.GITHUB_SHA].map((head_sha) => ({ head_sha })) },
+      }),
+    },
   };
   const needs = {
     DEPLOY_RESULT: "success",
@@ -211,30 +329,42 @@ async function consoleRelease({ missing, superseded = false, promotion = "succes
   await new AsyncFunction("process", "github", "context", statusScript)(
     { env: needs },
     { rest },
-    { repo: { owner: "owner", repo: "repo" }, sha: "this" },
+    { repo: { owner: "owner", repo: "repo" }, sha: env.GITHUB_SHA },
   );
   return { job, log: run.stdout, state: status.state, description: status.description };
 }
 
-test("deploy-production.yml: a missing console setting fails the release", async () => {
+test("deploy-production.yml: a missing console setting fails the release", async (t) => {
+  const newer = { "crates/a/src/lib.rs": "pub fn newer() {}\n" };
   const settings = [
     "CONSOLE_SMOKE_ACCESS_CLIENT_ID",
     "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET",
     "VELMORA_WEB_ANALYTICS_TOKEN",
   ];
   for (const missing of settings) {
-    const release = await consoleRelease({ missing });
+    const release = await consoleRelease(t, { missing });
     assert.deepEqual([release.job, release.state], ["failure", "failure"], missing);
     assert.match(release.description, /console not promoted \(required setting missing\)/);
     assert.deepEqual(settings.filter((name) => release.log.includes(name)), [missing]);
 
-    const superseded = await consoleRelease({ missing, superseded: true });
+    const superseded = await consoleRelease(t, { missing, merges: [newer] });
     assert.deepEqual([superseded.job, superseded.state], ["success", "success"], missing);
     assert.match(superseded.description, /^Superseded/);
   }
-  const promoted = await consoleRelease({});
+  const promoted = await consoleRelease(t, {});
   assert.deepEqual([promoted.job, promoted.state], ["success", "success"]);
-  const failed = await consoleRelease({ promotion: "failure" });
+  const failed = await consoleRelease(t, { promotion: "failure" });
   assert.deepEqual([failed.job, failed.state], ["failure", "failure"]);
   assert.doesNotMatch(failed.description, /setting missing/);
+});
+
+test("deploy-production.yml: merges that change only tests neither stop a release nor hide the newer one", async (t) => {
+  const newer = { "crates/a/src/lib.rs": "pub fn newer() {}\n" };
+  const tests = { "crates/a/tests/it.rs": "// changed\n" };
+  const promoted = await consoleRelease(t, { merges: [tests], runs: [false] });
+  assert.equal(promoted.description, "Production deploy completed.");
+  const superseded = await consoleRelease(t, { merges: [newer, tests], runs: [true, false] });
+  assert.deepEqual([superseded.state, superseded.description], ["success", "Superseded by a newer main deploy."]);
+  const lost = await consoleRelease(t, { merges: [newer, tests], runs: [false, false] });
+  assert.deepEqual([lost.state, lost.description], ["failure", "Production deploy did not complete."]);
 });

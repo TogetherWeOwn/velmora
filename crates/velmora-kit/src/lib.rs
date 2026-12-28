@@ -23,6 +23,7 @@ pub enum Error {
     Io,
     Format,
     Authentication,
+    MissingKek(u32),
     Compression,
     Record,
     Coverage,
@@ -34,6 +35,10 @@ impl std::fmt::Display for Error {
             Self::Io => "recovery kit I/O failed",
             Self::Format => "invalid recovery kit format",
             Self::Authentication => "recovery kit authentication failed",
+            Self::MissingKek(version) => {
+                let or = "or the active version given is lower";
+                return write!(out, "the key input has no KEK version {version}, {or}");
+            }
             Self::Compression => "invalid recovery kit compression",
             Self::Record => "invalid or missing recovery record",
             Self::Coverage => "recovery record coverage check failed",

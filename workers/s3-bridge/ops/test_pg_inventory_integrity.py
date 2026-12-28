@@ -806,14 +806,15 @@ class Integrity(inventory.Catalogue):
     def test_each_key_holds_the_wrap_its_writer_makes(self):
         """crypto.rs wrap_secret: 0x01, a 24-byte nonce, the secret, a 16-byte tag. admin.rs mint_key
         wraps a 40-byte secret, and a scoped key's limits after it (mgmt keys.rs); an older key's secret
-        is 1 to 1024 bytes. The tool sees only that shape, never whether the wrap opens."""
+        is 1 to 1024 bytes. crypto.rs bind_prefixes puts a key's path limits before its wrap. The tool
+        sees only that shape, never whether the wrap opens."""
         def key(prefix, wrapped):
             def make():
                 w = scenario()
                 w.access_key(w.buckets[w.handles["alpha"]][1], prefix=prefix, wrapped=wrapped)
                 return w
             return make
-        wrap = inventory.wrap
+        wrap, limits = inventory.wrap, b'\x02{"b_1":"reports/"}'
         bad = {"wrong": {"changed.key": {"count": 1, "expected_bytes": 0, "actual_bytes": 0,
                                          "fields": {"wrapped_secret": 1}},
                          "missing_wrapped_key.catalogue": {"count": 1, "bytes": 0}}}
@@ -823,6 +824,8 @@ class Integrity(inventory.Catalogue):
             "an app password": (key("APVL", wrap(40)), {}),
             "a scoped key with its limits": (key("ASVL", wrap(40 + 107)), {}),
             "a scoped key at the most a secret holds": (key("ASVL", wrap(1024)), {}),
+            "a minted key with path limits": (key("AKVL", limits + b"\0" + wrap(40)), {}),
+            "a scoped key with path limits": (key("ASVL", limits + b"\0" + wrap(40 + 107)), {}),
             "an older key of one byte": (key("AKID", wrap(1)), {}),
             "an older key of 1024 bytes": (key("AKID", wrap(1024)), {}),
             "a minted key of 73 bytes, the size of a wrapped file key": (key("AKVL", wrap(32)), bad),
@@ -832,6 +835,9 @@ class Integrity(inventory.Catalogue):
             "an older key with no secret": (key("AKID", wrap(0)), bad),
             "an older key over the most a secret holds": (key("AKID", wrap(1025)), bad),
             "a minted key of another wrap version": (key("AKVL", b"\x02" + wrap(40)[1:]), bad),
+            "path limits before a wrap one byte longer": (key("AKVL", limits + b"\0" + wrap(41)), bad),
+            "path limits that never end": (key("AKVL", limits), bad),
+            "path limits without a wrap": (key("AKVL", limits + b"\0"), bad),
             "an empty secret": (key("AKVL", b""), bad),
         })
 
