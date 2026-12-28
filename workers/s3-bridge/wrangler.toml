@@ -223,6 +223,8 @@ PERMITS = "do"
 #     restore and keep it off for 31 days after one ("After a restore").
 GC_ORPHANS = "on"
 #   CATALOGUE_ID (main): names this catalogue in its rollback stamp keys in SAFETY (rs/<id>/<counter>). Never change it for a catalogue in use.
+#   SAFETY_READ_ONLY (off): off | on. On: this Worker never writes to SAFETY, for a recovery drill on production's bucket.
+#     It needs MAINTENANCE on restore, and its replay leaves the catalogue closed. Never set it here, nor for a restore.
 #   POST_SOCKETS (4): connections one post job opens, 1 to 8, each on its own provider permit.
 #     A job is one source address to a provider, however many connections it holds there.
 #   COLD_SOCKETS (4; production sets 8 above): connections one GET reads from Usenet over, 1 to 8, each on its own
