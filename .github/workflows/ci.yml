@@ -990,7 +990,7 @@ jobs:
         run: |
           migrations=(workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations)
           node .github/scripts/check-migration-safety.cjs "$BASE_SHA" "${migrations[@]}"
-          if ! git diff --quiet --no-renames --diff-filter=D "$BASE_SHA" -- "${migrations[@]}"; then
+          if ! git diff --quiet --no-renames --diff-filter=a "$BASE_SHA" -- "${migrations[@]}"; then
             releases=$(bash .github/scripts/live-release.sh)
             node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" "${migrations[@]}"
           fi

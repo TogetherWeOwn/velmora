@@ -578,6 +578,48 @@ test("a deploy checks its migrations against every release that can be live, not
     const whole = takeOut(sql, stays);
     assert.equal(whole.status, 0, `a migration has to stay that ${why}: ${whole.stdout}${whole.stderr}`);
   }
+  // Only what the same database still gets in the same order is kept. Both sides are what follows the first migration.
+  const single = { "0002_next.sql": column };
+  const swap = (why, from, to) => {
+    git("reset", "-q", "--hard", clean);
+    const put = (files) => {
+      commit(Object.fromEntries(Object.entries(files).map(([file, sql]) => [file.startsWith("/") ? file.slice(1) : `workers/s3-bridge/migrations/${file}`, sql])));
+      return git("rev-parse", "HEAD");
+    };
+    commit(reader("SELECT generation FROM things"));
+    const both = put(from);
+    for (const file of Object.keys(from)) if (!to[file]) git("rm", "-q", `workers/s3-bridge/migrations/${file}`);
+    put(to);
+    return deploy({ [stopped]: ["success"] }, "", [], `node .github/scripts/removed-migrations.cjs ${both} ${stopped} workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations`);
+  };
+  const dropped = "ALTER TABLE things DROP COLUMN generation;\n";
+  for (const [why, from, to] of [
+    ["leaves a copy in the docs", single, { "/docs/design/schema.sql": column }],
+    ["leaves a copy without a number", single, { "next.sql": column }],
+    ["leaves a copy for another database", single, { "/workers/s3-bridge/pg/0002_next.sql": column }],
+    ["has an older twin that was dropped again", { ...single, "0003_drop.sql": dropped, "0004_again.sql": column }, { ...single, "0003_drop.sql": dropped }],
+    ["now comes before the drop", { "0002_drop.sql": dropped, "0003_next.sql": column }, { "0002_next.sql": column, "0003_drop.sql": dropped }],
+    ["was replaced in its file", single, { "0002_next.sql": index }],
+  ]) {
+    const moved = swap(why, from, to);
+    assert.notEqual(moved.status, 0, `the code loses a column when its migration ${why}`);
+    assert.match(moved.stdout, /Keep this migration/, `${why}: ${moved.stderr}`);
+  }
+  for (const [why, from, to] of [
+    ["has another name", single, { "0003_next.sql": column }],
+    ["has a new comment", single, { "0002_next.sql": `-- For the counter.\n${column}` }],
+    ["is split", { "0002_next.sql": `BEGIN;\n${column}${index}COMMIT;\n` }, { "0002_next.sql": column, "0003_index.sql": index }],
+  ]) {
+    const same = swap(why, from, to);
+    assert.equal(same.status, 0, `a migration is refused although it only ${why}: ${same.stdout}${same.stderr}`);
+  }
+  // CI asks this for a file that is edited in place too.
+  git("reset", "-q", "--hard", clean);
+  commit({ "workers/s3-bridge/migrations/0002_next.sql": column, ...reader("SELECT generation FROM things") });
+  const added = commit(listed("0001_things.sql", "0002_next.sql"));
+  commit({ "workers/s3-bridge/migrations/0002_next.sql": index });
+  commit(listed("0001_things.sql", "0002_next.sql"));
+  assert.notEqual(deploy({ [stopped]: ["success"] }, "", [], ci, added).status, 0, "CI lets an edit take out what the code needs");
   assert.notEqual(takeOut(column, more, "/statuses").status, 0, "a migration goes when the live release is unknown");
   git("reset", "-q", "--hard", clean);
 
