@@ -290,7 +290,10 @@ def cmd_check_rollback_stamp(args: argparse.Namespace) -> int:
         since_ms = ctx.get("recommended_since_ms", 0)
         margin_ms = ctx.get("recommended_margin_ms", 3_600_000)
         return RollbackPlan(
-            command=f"ops/catalog-replay.sh {args.base_url} {since_ms} {margin_ms}",
+            command=(
+                f"VELMORA_ADMIN_TOKEN_FILE={shlex.quote(args.token_file)} "
+                f"ops/catalog-replay.sh {shlex.quote(args.base_url)} {since_ms} {margin_ms}"
+            ),
             notes="Forward-only recovery via replay under MAINTENANCE=restore; never edit rollback_stamp directly.",
         )
 
@@ -573,7 +576,9 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
         if any(not isinstance(e, dict) for e in entries):
             raise OpsRefusal("damaged_unpublished entries must be JSON objects")
         prior_resolved: dict[str, str] = {}
+        prior_resolved_entries: dict[str, dict] = {}
         prior_seen_ids: set[str] = set()
+        prior_raw_entries: list[dict] = []
         if args.prior_report:
             prior = _load_replay_report(args.prior_report, label="prior replay report")
             if prior.get("command") == "ops_restore.py diff-damaged-unpublished":
@@ -594,13 +599,17 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
                         if rid in prior_resolved and prior_resolved[rid] != res_text:
                             raise OpsRefusal(f"prior classification report contains conflicting entries for record {rid!r}")
                         prior_resolved[rid] = res_text
+                        prior_resolved_entries[rid] = rec
                         prior_seen_ids.add(rid)
             else:
                 prior_issues = _validate_replay_report_shape(prior)
                 if prior_issues:
                     raise OpsRefusal(f"incomplete prior replay report: {', '.join(prior_issues)}")
-                # Raw replay entries carry no resolution or acknowledgement evidence; track for diffing only.
-                prior_seen_ids = {str(e.get("id")) for e in prior["damaged_unpublished"] if isinstance(e, dict) and e.get("id")}
+                raw_prior = prior["damaged_unpublished"]
+                if any(not isinstance(e, dict) for e in raw_prior):
+                    raise OpsRefusal("prior replay report damaged_unpublished entries must be JSON objects")
+                prior_raw_entries = list(raw_prior)
+                prior_seen_ids = {str(e.get("id")) for e in prior_raw_entries if e.get("id")}
         ack_keys: set[tuple[str, str]] = set()
         ack_ids: set[str] = set()
         if args.ack_log:
@@ -624,8 +633,11 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
         known: list[dict] = []
         resolved_new: list[dict] = []
         unresolved: list[dict] = []
+        cur_ids: set[str] = set()
         for e in entries:
             eid = str(e.get("id"))
+            if e.get("id"):
+                cur_ids.add(eid)
             res = res_by_id.get(eid)
             is_acked = (
                 (str(e.get("bucket")), str(e.get("key"))) in ack_keys
@@ -640,8 +652,38 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
                 known.append({**e, "resolution": prior_resolved[eid]})
             else:
                 unresolved.append({**e, "in_prior_report": eid in prior_seen_ids})
+        # Classify first-pass raw replay entries omitted by a later replay so unresolved/acked damage cannot vanish.
+        for pe in prior_raw_entries:
+            peid = str(pe.get("id"))
+            if pe.get("id") and peid in cur_ids:
+                continue
+            res = res_by_id.get(peid) if pe.get("id") else None
+            is_acked = (
+                (str(pe.get("bucket")), str(pe.get("key"))) in ack_keys
+                or (bool(pe.get("id")) and peid in ack_ids)
+                or (res is not None and res.get("acknowledged") is True)
+            )
+            base_pe = {**pe, "in_prior_report": True, "in_current_report": False}
+            if is_acked:
+                acked.append(base_pe)
+            elif res is not None and res.get("acknowledged") is False and str(res.get("resolution") or "").strip():
+                resolved_new.append({**base_pe, "resolution": str(res["resolution"]).strip()})
+            else:
+                unresolved.append(base_pe)
+        # Also catch new acknowledgment evidence contradicting an omitted entry from a prior classification report.
+        for rid, rec in prior_resolved_entries.items():
+            if rid in cur_ids:
+                continue
+            res = res_by_id.get(rid)
+            is_acked = (
+                (str(rec.get("bucket")), str(rec.get("key"))) in ack_keys
+                or rid in ack_ids
+                or (res is not None and res.get("acknowledged") is True)
+            )
+            if is_acked:
+                acked.append({**rec, "in_prior_report": True, "in_current_report": False})
         ctx["summary"] = {
-            "total": len(entries),
+            "total": len(acked) + len(known) + len(resolved_new) + len(unresolved),
             "acknowledged_data_loss": acked,
             "known_unacknowledged": known,
             "resolved_unacknowledged": resolved_new,
@@ -701,7 +743,7 @@ def _probe_object(args: argparse.Namespace) -> CheckResult:
     key_id, secret = read_s3_creds(args.s3_creds_file)
     client = AdminClient(args.base_url)
     url = client.base_url + urllib.parse.quote(path, safe="/%-_.~")
-    resp = client.request("GET", url, headers=sign_s3_headers("GET", url, b"", key_id, secret))
+    resp = client.request("GET", url, headers=sign_s3_headers("GET", url, b"", key_id, secret), discard_body=True)
     detail = f"GET {path} as {key_id} -> HTTP {resp.status}"
     if resp.status != 200:
         code = re.search(r"<Code>([A-Za-z]+)</Code>", resp.text())

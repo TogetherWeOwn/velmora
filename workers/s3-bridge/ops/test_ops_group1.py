@@ -3146,6 +3146,473 @@ class Group1OpsTest(unittest.TestCase):
                 if forbidden_substr:
                     self.assertFalse(any(forbidden_substr in u for u in seen_urls), f"{label}: requested {seen_urls}")
 
+    def test_coderabbit_159d653_fixes(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        common_ts = [
+            "--main-sha",
+            "abc12345deadbeef",
+            "--push-run-created-at",
+            "2026-12-23T00:00:00Z",
+            "--now-iso",
+            "2026-12-24T00:00:00Z",
+        ]
+        clean_replay = {
+            "held_missing_total": 0,
+            "damaged_total": 0,
+            "other_bucket_total": 0,
+            "unchecked_total": 0,
+            "held_missing": [],
+            "damaged": [],
+            "other_bucket": [],
+            "unreadable": [],
+            "unpublishable": [],
+            "twins": [],
+            "damaged_unpublished": [],
+        }
+
+        with self.subTest("diff-damaged-unpublished classifies raw prior entries omitted by later replay"):
+            prior_raw = self.tmp / "cr2_prior_raw.json"
+            prior_raw.write_text(
+                json.dumps({**clean_replay, "damaged_unpublished": [{"id": "rec-p1", "bucket": "bkt-a", "key": "k1"}]}),
+                encoding="utf-8",
+            )
+            cur_empty = self.tmp / "cr2_cur_empty.json"
+            cur_empty.write_text(json.dumps(clean_replay), encoding="utf-8")
+            ack_f = self.tmp / "cr2_ack.jsonl"
+            ack_f.write_text(json.dumps({"id": "rec-p1"}) + "\n", encoding="utf-8")
+            res_f = self.tmp / "cr2_res.jsonl"
+            res_f.write_text(
+                json.dumps({"id": "rec-p1", "acknowledged": False, "resolution": "aborted upload verified"}) + "\n",
+                encoding="utf-8",
+            )
+
+            rc_un, rep_un = _run_cli(
+                "ops_restore.py",
+                ["diff-damaged-unpublished", "--report", str(cur_empty), "--prior-report", str(prior_raw), "--replay-exit", "0"],
+            )
+            self.assertEqual(rc_un, 2, rep_un)
+            un_summary = next(c["data"] for c in rep_un["pre_checks"] if c["name"] == "no_acknowledged_loss")
+            unresolved = un_summary["unresolved"]
+            self.assertEqual(len(unresolved), 1, rep_un)
+            self.assertTrue(unresolved[0]["in_prior_report"])
+            self.assertFalse(unresolved[0]["in_current_report"])
+
+            rc_ack, rep_ack = _run_cli(
+                "ops_restore.py",
+                [
+                    "diff-damaged-unpublished",
+                    "--report",
+                    str(cur_empty),
+                    "--prior-report",
+                    str(prior_raw),
+                    "--ack-log",
+                    str(ack_f),
+                    "--replay-exit",
+                    "0",
+                ],
+            )
+            self.assertEqual(rc_ack, 2, rep_ack)
+            ack_summary = next(c["data"] for c in rep_ack["pre_checks"] if c["name"] == "no_acknowledged_loss")
+            self.assertEqual(len(ack_summary["acknowledged_data_loss"]), 1, rep_ack)
+
+            rc_res, rep_res = _run_cli(
+                "ops_restore.py",
+                [
+                    "diff-damaged-unpublished",
+                    "--report",
+                    str(cur_empty),
+                    "--prior-report",
+                    str(prior_raw),
+                    "--resolutions-file",
+                    str(res_f),
+                    "--replay-exit",
+                    "0",
+                ],
+            )
+            self.assertEqual(rc_res, 0, rep_res)
+            self.assertEqual(len(rep_res["actions"][0]["data"]["resolved_unacknowledged"]), 1, rep_res)
+
+            # Prior classification report resolving rec-p1 allows empty follow-up unless newly acknowledged.
+            prior_cls = self.tmp / "cr2_prior_cls.json"
+            prior_cls.write_text(json.dumps(rep_res), encoding="utf-8")
+            rc_cls_ok, rep_cls_ok = _run_cli(
+                "ops_restore.py",
+                ["diff-damaged-unpublished", "--report", str(cur_empty), "--prior-report", str(prior_cls), "--replay-exit", "0"],
+            )
+            self.assertEqual(rc_cls_ok, 0, rep_cls_ok)
+            rc_cls_ack, rep_cls_ack = _run_cli(
+                "ops_restore.py",
+                [
+                    "diff-damaged-unpublished",
+                    "--report",
+                    str(cur_empty),
+                    "--prior-report",
+                    str(prior_cls),
+                    "--ack-log",
+                    str(ack_f),
+                    "--replay-exit",
+                    "0",
+                ],
+            )
+            self.assertEqual(rc_cls_ack, 2, rep_cls_ack)
+            cls_ack_summary = next(c["data"] for c in rep_cls_ack["pre_checks"] if c["name"] == "no_acknowledged_loss")
+            self.assertEqual(len(cls_ack_summary["acknowledged_data_loss"]), 1, rep_cls_ack)
+
+        sec_ok = self.tmp / "cr2_sec_ok.json"
+        sec_ok.write_text("[]", encoding="utf-8")
+        sv_ok = self.tmp / "cr2_sv_ok.json"
+        sv_ok.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": {}}), encoding="utf-8")
+        dv_ok = self.tmp / "cr2_dv_ok.json"
+        dv_ok.write_text(json.dumps({"RECORD_LAYOUT": "flat"}), encoding="utf-8")
+
+        with self.subTest("switch-check refuses version payloads without vars or bindings"):
+            ann_only = self.tmp / "cr2_ann_only.json"
+            ann_only.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}}), encoding="utf-8")
+            rc_s, rep_s = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "flat",
+                    "--desired-vars-json",
+                    str(dv_ok),
+                    "--serving-version-json",
+                    str(ann_only),
+                    "--secrets-json",
+                    str(sec_ok),
+                    *common_ts,
+                ],
+            )
+            self.assertEqual(rc_s, 2, rep_s)
+            self.assertIn("vars", rep_s.get("error") or "")
+
+            rc_a, rep_a = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "flat",
+                    "--desired-vars-json",
+                    str(dv_ok),
+                    "--serving-version-json",
+                    str(sv_ok),
+                    "--after-version-json",
+                    str(ann_only),
+                    "--secrets-json",
+                    str(sec_ok),
+                    *common_ts,
+                ],
+            )
+            self.assertEqual(rc_a, 2, rep_a)
+            self.assertIn("vars", rep_a.get("error") or "")
+
+            empty_bindings = self.tmp / "cr2_empty_bindings.json"
+            empty_bindings.write_text(
+                json.dumps({"annotations": {"workers/message": "ci 100.2 abc12345"}, "resources": {"bindings": []}}),
+                encoding="utf-8",
+            )
+            for label, payload_f in (("vars_empty", sv_ok), ("bindings_empty", empty_bindings)):
+                rc_c, rep_c = _run_cli(
+                    "ops_deploy.py",
+                    [
+                        "switch-check",
+                        "--switch-var",
+                        "RECORD_LAYOUT",
+                        "--target-value",
+                        "flat",
+                        "--desired-vars-json",
+                        str(dv_ok),
+                        "--serving-version-json",
+                        str(payload_f),
+                        "--secrets-json",
+                        str(sec_ok),
+                        *common_ts,
+                    ],
+                )
+                self.assertEqual(rc_c, 0, f"{label}: {rep_c}")
+
+        with self.subTest("switch-check refuses missing serving version source without calling wrangler"):
+            wrangler_spy = self.tmp / "cr2_wrangler_called"
+            fake_wr = self.tmp / "cr2_fake_wrangler.py"
+            fake_wr.write_text(
+                f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(wrangler_spy)!r}).write_text('called')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_wr, 0o755)
+            rc_ms, rep_ms = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "flat",
+                    "--desired-vars-json",
+                    str(dv_ok),
+                    "--secrets-json",
+                    str(sec_ok),
+                    "--wrangler-bin",
+                    str(fake_wr),
+                    *common_ts,
+                ],
+            )
+            self.assertEqual(rc_ms, 2, rep_ms)
+            self.assertFalse(wrangler_spy.exists())
+
+        with self.subTest("switch-check rejects malformed secrets JSON and keeps empty array valid"):
+            for label, raw, want_rc in (
+                ("object", "{}", 2),
+                ("missing_name", json.dumps([{"bad": 1}]), 2),
+                ("empty_array", "[]", 0),
+            ):
+                sf = self.tmp / f"cr2_sec_{label}.json"
+                sf.write_text(raw, encoding="utf-8")
+                rc_sc, rep_sc = _run_cli(
+                    "ops_deploy.py",
+                    [
+                        "switch-check",
+                        "--switch-var",
+                        "RECORD_LAYOUT",
+                        "--target-value",
+                        "flat",
+                        "--desired-vars-json",
+                        str(dv_ok),
+                        "--serving-version-json",
+                        str(sv_ok),
+                        "--secrets-json",
+                        str(sf),
+                        *common_ts,
+                    ],
+                )
+                self.assertEqual(rc_sc, want_rc, f"{label}: {rep_sc}")
+
+        with self.subTest("switch-check rejects invalid MAX_OBJECT_EXTENTS as exit 2 JSON"):
+            for label, val in (("non_int", "not-an-integer"), ("zero", "0")):
+                dv_e = self.tmp / f"cr2_dv_ext_{label}.json"
+                dv_e.write_text(json.dumps({"MAX_OBJECT_EXTENTS": val}), encoding="utf-8")
+                p_ext = subprocess.run(
+                    [
+                        PYTHON,
+                        "-I",
+                        str(OPS_DIR / "ops_deploy.py"),
+                        "switch-check",
+                        "--switch-var",
+                        "MAX_OBJECT_EXTENTS",
+                        "--target-value",
+                        val,
+                        "--desired-vars-json",
+                        str(dv_e),
+                        "--serving-version-json",
+                        str(sv_ok),
+                        "--secrets-json",
+                        str(sec_ok),
+                        *common_ts,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_ext.returncode, 2, f"{label}: {p_ext.stdout} {p_ext.stderr}")
+                self.assertEqual(p_ext.stderr, "", label)
+                self.assertIn("MAX_OBJECT_EXTENTS", json.loads(p_ext.stdout).get("error") or "")
+
+        with self.subTest("switch-check rejects unsupported RECORD_LAYOUT values"):
+            dv_l = self.tmp / "cr2_dv_layout_bad.json"
+            dv_l.write_text(json.dumps({"RECORD_LAYOUT": "invalid"}), encoding="utf-8")
+            rc_l, rep_l = _run_cli(
+                "ops_deploy.py",
+                [
+                    "switch-check",
+                    "--switch-var",
+                    "RECORD_LAYOUT",
+                    "--target-value",
+                    "invalid",
+                    "--desired-vars-json",
+                    str(dv_l),
+                    "--serving-version-json",
+                    str(sv_ok),
+                    "--secrets-json",
+                    str(sec_ok),
+                    *common_ts,
+                ],
+            )
+            self.assertEqual(rc_l, 2, rep_l)
+            self.assertIn("record_layout_valid", rep_l.get("error") or "")
+
+        with self.subTest("switch-check enforces PARITY requires PACKED_PLANS=on"):
+            for label, sv_vars, dv_vars, target_v, want_rc in (
+                ("parity_absent_packed", {}, {"PARITY": "on"}, "on", 2),
+                ("parity_off_packed", {"PACKED_PLANS": "off"}, {"PARITY": "on", "PACKED_PLANS": "off"}, "on", 2),
+                ("parity_on_packed", {"PACKED_PLANS": "on"}, {"PARITY": "on", "PACKED_PLANS": "on"}, "on", 0),
+                ("parity_trimmed_packed", {"PACKED_PLANS": " on "}, {"PARITY": " on ", "PACKED_PLANS": " on "}, " on ", 0),
+            ):
+                sv_p = self.tmp / f"cr2_sv_p_{label}.json"
+                sv_p.write_text(json.dumps({"annotations": {"workers/message": "ci 100.1 abc12345"}, "vars": sv_vars}), encoding="utf-8")
+                dv_p = self.tmp / f"cr2_dv_p_{label}.json"
+                dv_p.write_text(json.dumps(dv_vars), encoding="utf-8")
+                rc_p, rep_p = _run_cli(
+                    "ops_deploy.py",
+                    [
+                        "switch-check",
+                        "--switch-var",
+                        "PARITY",
+                        "--target-value",
+                        target_v,
+                        "--desired-vars-json",
+                        str(dv_p),
+                        "--serving-version-json",
+                        str(sv_p),
+                        "--secrets-json",
+                        str(sec_ok),
+                        *common_ts,
+                    ],
+                )
+                self.assertEqual(rc_p, want_rc, f"{label}: {rep_p}")
+
+        with self.subTest("probe-s3-hosts redacts signed queries in match and mismatch details"):
+            def _fake_sbx_req(_self, _method, url, **_kw):
+                if "/sandbox.html" in url:
+                    return ops_lib.HttpResponse(200, {"x-content-type-options": "nosniff", "content-security-policy": "sandbox"}, b"ok")
+                return ops_lib.HttpResponse(403, {}, b"<Error><Code>AccessDenied</Code></Error>")
+
+            for label, sb_url, want_rc in (
+                ("match", "https://cust.example.test/sandbox.html?X-Amz-Signature=secret999&X-Amz-Credential=cred999", 0),
+                ("mismatch", "https://other.example.test/sandbox.html?X-Amz-Signature=secret999&X-Amz-Credential=cred999", 2),
+            ):
+                buf = io.StringIO()
+                with mock.patch.object(ops_lib.AdminClient, "request", _fake_sbx_req), mock.patch.object(sys, "stdout", buf):
+                    rc_sb = ops_deploy.main(
+                        [
+                            "probe-s3-hosts",
+                            "--scheme",
+                            "https",
+                            "--primary-host",
+                            "s3.example.test",
+                            "--s3-hosts",
+                            "cust.example.test=customer",
+                            "--sandbox-probe-url",
+                            sb_url,
+                        ]
+                    )
+                raw_out = buf.getvalue()
+                self.assertEqual(rc_sb, want_rc, f"{label}: {raw_out}")
+                self.assertNotIn("secret999", raw_out, label)
+                self.assertNotIn("cred999", raw_out, label)
+                self.assertIn("?<redacted>", raw_out, label)
+
+        with self.subTest("probe-mgmt and AdminClient refuse non-HTTPS presigned URLs off loopback"):
+            bad_pre = "http://dl.example.test/obj?X-Amz-Signature=sig123"
+            with self.assertRaises(ops_lib.OpsRefusal):
+                ops_lib.AdminClient("http://dl.example.test").request("GET", bad_pre)
+            buf = io.StringIO()
+            with mock.patch.object(ops_lib._NO_REDIRECT_OPENER, "open", side_effect=AssertionError("must not connect")), mock.patch.object(sys, "stdout", buf):
+                rc_np = ops_deploy.main(["probe-mgmt", "--presign-url", bad_pre])
+            rep_np = json.loads(buf.getvalue())
+            self.assertEqual(rc_np, 2, rep_np)
+            self.assertIn("presign_url_https", rep_np.get("error") or "")
+            self.assertNotIn("sig123", buf.getvalue())
+            rc_lp, rep_lp = _run_cli(
+                "ops_deploy.py",
+                ["probe-mgmt", "--mgmt-base-url", self.url, "--presign-url", f"{self.url}/presign/test.txt?X-Amz-Signature=loopok"],
+            )
+            self.assertEqual(rc_lp, 0, rep_lp)
+
+        with self.subTest("AdminClient discard_body streams large response and _probe_object parses 404 XML"):
+            big_payload = b"x" * (140 * 1024)
+
+            class BigHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    pass
+
+                def do_GET(self) -> None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(big_payload)))
+                    self.end_headers()
+                    self.wfile.write(big_payload)
+
+            big_srv = ThreadingHTTPServer(("127.0.0.1", 0), BigHandler)
+            threading.Thread(target=big_srv.serve_forever, daemon=True).start()
+            self.addCleanup(big_srv.server_close)
+            self.addCleanup(big_srv.shutdown)
+            resp_big = ops_lib.AdminClient(f"http://127.0.0.1:{big_srv.server_port}").request("GET", "/big", discard_body=True)
+            self.assertEqual(resp_big.status, 200)
+            self.assertEqual(resp_big.body, b"")
+            self.assertEqual(resp_big.bytes_read, len(big_payload))
+
+            good_creds = _write_0600(self.tmp / "cr2_good.env", f"ACCESS_KEY_ID=AKVLexisting\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+            rc_gone, rep_gone = _run_cli(
+                "ops_restore.py",
+                ["verify-restore-post", *base, "--probe-object-path", "/recent/gone.txt", "--s3-creds-file", str(good_creds)],
+            )
+            self.assertEqual(rc_gone, 2, rep_gone)
+            self.assertIn("NoSuchKey", rep_gone.get("error") or "")
+
+        with self.subTest("check-rollback-stamp includes quoted VELMORA_ADMIN_TOKEN_FILE"):
+            pg_env = _write_0600(self.tmp / "cr2_pg.env", "PGHOST=127.0.0.1\nPGPORT=5432\nPGDATABASE=v\nPGUSER=u\n")
+            tok_sp = self.tmp / "token with space.tok"
+            tok_sp.write_text(self.tok.read_text(encoding="utf-8"), encoding="utf-8")
+            os.chmod(tok_sp, 0o600)
+            fake_psql = self.tmp / "cr2_fake_psql.py"
+            fake_psql.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sql = sys.argv[-1]\n"
+                "if 'restore_state' in sql:\n"
+                "    print('replaying\\t-1')\n"
+                "elif 'rollback_stamp' in sql:\n"
+                "    print('42\\tother')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_psql, 0o755)
+            rc_rs, rep_rs = _run_cli(
+                "ops_restore.py",
+                [
+                    "check-rollback-stamp",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(tok_sp),
+                    "--pg-env",
+                    str(pg_env),
+                    "--psql-bin",
+                    str(fake_psql),
+                    "--stamp-body-ms",
+                    "1700000500000",
+                ],
+            )
+            self.assertEqual(rc_rs, 0, rep_rs)
+            rb_cmd = rep_rs["rollback"]["command"]
+            self.assertIn(f"VELMORA_ADMIN_TOKEN_FILE={shlex.quote(str(tok_sp))} ops/catalog-replay.sh", rb_cmd)
+
+        with self.subTest("read_secret_file converts invalid UTF-8 to exit 2 JSON refusal"):
+            bad_utf8 = self.tmp / "cr2_bad_utf8.tok"
+            bad_utf8.write_bytes(b"\xff\xfe")
+            os.chmod(bad_utf8, 0o600)
+            p_utf = subprocess.run(
+                [
+                    PYTHON,
+                    "-I",
+                    str(OPS_DIR / "ops_access.py"),
+                    "revoke-key",
+                    "--base-url",
+                    self.url,
+                    "--token-file",
+                    str(bad_utf8),
+                    "--key-id",
+                    "AKVLbadutf8",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_utf.returncode, 2, p_utf.stdout + p_utf.stderr)
+            self.assertEqual(p_utf.stderr, "")
+            self.assertIn("UnicodeDecodeError", json.loads(p_utf.stdout).get("error") or "")
+
 
 if __name__ == "__main__":
     unittest.main()

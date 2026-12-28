@@ -15,6 +15,7 @@ import urllib.parse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ops_lib import (  # noqa: E402
     HOST_RE,
+    LOOPBACK_HOSTS,
     ActionRecord,
     AdminClient,
     CheckResult,
@@ -111,7 +112,7 @@ def _extract_version_vars(version_json: dict) -> dict[str, str]:
     resources = version_json.get("resources")
     bindings = resources.get("bindings") if isinstance(resources, dict) else None
     if not isinstance(bindings, list):
-        bindings = []
+        raise OpsRefusal("version JSON must contain a 'vars' object or a 'resources.bindings' list")
     out: dict[str, str] = {}
     for b in bindings:
         if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
@@ -121,6 +122,8 @@ def _extract_version_vars(version_json: dict) -> dict[str, str]:
 
 def cmd_switch_check(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
+        if not args.serving_version_json and not args.version_id:
+            raise OpsRefusal("--serving-version-json or --version-id is required to read the serving version")
         serving = _load_json_or_cmd(
             args.serving_version_json,
             [args.wrangler_bin, "versions", "view", args.version_id or "", "--json"],
@@ -131,9 +134,12 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             args.secrets_json,
             [args.wrangler_bin, "secret", "list", "--format", "json"],
         )
-        secret_names = {
-            item["name"] for item in (secrets_raw if isinstance(secrets_raw, list) else []) if isinstance(item, dict)
-        }
+        if not isinstance(secrets_raw, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip()
+            for item in secrets_raw
+        ):
+            raise OpsRefusal("secrets JSON must be an array of objects with non-empty string 'name' fields")
+        secret_names = {item["name"] for item in secrets_raw}
         desired = read_json_file(args.desired_vars_json, label="desired vars JSON")
         if not isinstance(desired, dict):
             raise OpsRefusal("desired vars JSON must be an object")
@@ -223,8 +229,22 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         # Cross-variable safety invariants from config.rs and deploy-production.yml.
         eff = dict(desired)
         eff[args.switch_var] = args.target_value
-        max_extents = int(_effective_var(eff, "MAX_OBJECT_EXTENTS") or "10000")
-        layout = _effective_var(eff, "RECORD_LAYOUT") or "flat"
+        raw_extents = (_effective_var(eff, "MAX_OBJECT_EXTENTS") or "").strip() or "10000"
+        try:
+            max_extents = int(raw_extents)
+        except ValueError as exc:
+            raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be an integer") from exc
+        if max_extents <= 0:
+            raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be a positive integer")
+        raw_layout = (_effective_var(eff, "RECORD_LAYOUT") or "").strip()
+        layout = raw_layout or "flat"
+        checks.append(
+            CheckResult(
+                "record_layout_valid",
+                layout in ("flat", "tenant"),
+                f"RECORD_LAYOUT={raw_layout!r} (must be '', 'flat', or 'tenant')",
+            )
+        )
         checks.append(
             CheckResult(
                 "segmented_requires_tenant_layout",
@@ -232,6 +252,20 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 f"MAX_OBJECT_EXTENTS={max_extents} RECORD_LAYOUT={layout}",
             )
         )
+        parity_raw = (_effective_var(eff, "PARITY") or "").strip()
+        packed_raw = (_effective_var(eff, "PACKED_PLANS") or "").strip()
+        if parity_raw not in ("", "off", "on"):
+            checks.append(CheckResult("parity_valid", False, f"PARITY={parity_raw!r} (must be '', 'off', or 'on')"))
+        if packed_raw not in ("", "off", "on"):
+            checks.append(CheckResult("packed_plans_valid", False, f"PACKED_PLANS={packed_raw!r} (must be '', 'off', or 'on')"))
+        if parity_raw == "on":
+            checks.append(
+                CheckResult(
+                    "parity_requires_packed_plans",
+                    packed_raw == "on",
+                    f"PARITY={parity_raw!r} PACKED_PLANS={packed_raw!r}",
+                )
+            )
         if _effective_var(eff, "SCRUB") == "on":
             backend_ok = _effective_var(eff, "CATALOG_BACKEND") in ("pg", "pg-frozen") and _effective_var(eff, "D1_ROLLBACK_RETIRED") == "1"
             checks.append(
@@ -557,11 +591,12 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
                 else:
                     parsed_sb = urllib.parse.urlsplit(args.sandbox_probe_url)
                     if parsed_sb.scheme.lower() != args.scheme.lower() or parsed_sb.netloc.lower() != host.lower():
+                        safe_sb = AdminClient._redact_url_query(args.sandbox_probe_url)
                         checks.append(
                             CheckResult(
                                 f"sandbox_probe_url_host_{idx}",
                                 False,
-                                f"--sandbox-probe-url {args.sandbox_probe_url!r} does not match customer host {args.scheme}://{host}",
+                                f"--sandbox-probe-url {safe_sb!r} does not match customer host {args.scheme}://{host}",
                             )
                         )
                         continue
@@ -575,11 +610,12 @@ def cmd_probe_s3_hosts(args: argparse.Namespace) -> int:
                     if (parts := directive.strip().lower().split())
                 ]
                 csp = "sandbox" in csp_directives
+                safe_sandbox_url = AdminClient._redact_url_query(sandbox_url)
                 checks.append(
                     CheckResult(
                         f"customer_sandbox_headers_{idx}",
                         status_ok and nosniff and csp,
-                        f"{sandbox_url} status={sresp.status} nosniff={nosniff} sandbox_csp={csp}",
+                        f"{safe_sandbox_url} status={sresp.status} nosniff={nosniff} sandbox_csp={csp}",
                     )
                 )
         return checks
@@ -649,9 +685,24 @@ def cmd_probe_mgmt(args: argparse.Namespace) -> int:
                 ok_cnf = isinstance(cnf_body, dict) and cnf_body.get("status") == "ready"
                 checks.append(CheckResult("readiness_confirmed_200", ok_cnf, f"HTTP {r_cnf.status}"))
         if args.presign_url:
-            pre_client = AdminClient(args.mgmt_base_url or args.presign_url)
-            r_pre = pre_client.request("GET", args.presign_url)
-            checks.append(CheckResult("presign_download_200", r_pre.status == 200, f"HTTP {r_pre.status}"))
+            parsed_pre = urllib.parse.urlsplit(args.presign_url)
+            safe_pre = AdminClient._redact_url_query(args.presign_url)
+            pre_host = (parsed_pre.hostname or "").lower()
+            pre_https_ok = (
+                parsed_pre.scheme.lower() == "https" and bool(parsed_pre.netloc)
+            ) or (parsed_pre.scheme.lower() == "http" and pre_host in LOOPBACK_HOSTS)
+            if not pre_https_ok:
+                checks.append(
+                    CheckResult(
+                        "presign_url_https",
+                        False,
+                        f"--presign-url must use https (got {safe_pre})",
+                    )
+                )
+            else:
+                pre_client = AdminClient(args.mgmt_base_url or args.presign_url)
+                r_pre = pre_client.request("GET", args.presign_url, discard_body=True)
+                checks.append(CheckResult("presign_download_200", r_pre.status == 200, f"HTTP {r_pre.status}"))
         if args.retire_presign_key:
             checks.append(
                 CheckResult(
