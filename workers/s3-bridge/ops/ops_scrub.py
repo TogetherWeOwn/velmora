@@ -23,10 +23,14 @@ from ops_lib import (  # noqa: E402
     PsqlRunner,
     RollbackPlan,
     emit_report,
+    extract_version_vars,
     json_object,
+    read_json_file,
     read_secret_file,
+    read_text_file,
     require_list,
     run_procedure,
+    split_lf,
     sql_literal,
 )
 
@@ -47,16 +51,6 @@ ALLOWED_SCRUB_INDEXES = {
     "scrub_copies_age",
     "scrub_copies_unkeyed",
 }
-
-
-def _extract_vars(version_json: dict) -> dict[str, str]:
-    if isinstance(version_json.get("vars"), dict):
-        return {str(k): str(v) for k, v in version_json["vars"].items()}
-    out: dict[str, str] = {}
-    for b in version_json.get("resources", {}).get("bindings") or []:
-        if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
-            out[str(b["name"])] = str(b.get("text", ""))
-    return out
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -100,24 +94,36 @@ def cmd_watch(args: argparse.Namespace) -> int:
         flows: dict[str, dict] = {}
         answered_map: dict[str, dict[str, int]] = {}
         if args.log_file:
-            for line in Path(args.log_file).read_text(encoding="utf-8").splitlines():
+            for line in split_lf(read_text_file(args.log_file, label="scrub log file")):
                 if "ended=stopped" in line:
                     pause_triggers.append("run ended=stopped")
                 if "scrub-incident" in line:
                     pause_triggers.append("scrub-incident logged")
                 m = re.search(r"due_answered_by_backbone=(\{[^}]*\})", line)
                 if m:
-                    parsed = json.loads(m.group(1))
+                    try:
+                        parsed = json.loads(m.group(1))
+                    except json.JSONDecodeError as exc:
+                        raise OpsRefusal(f"scrub log file contains invalid due_answered_by_backbone JSON: {exc.msg}") from exc
+                    if not isinstance(parsed, dict):
+                        raise OpsRefusal("scrub log file due_answered_by_backbone must be a JSON object")
                     for bb, counts in parsed.items():
                         acc = answered_map.setdefault(bb, {"stat": 0, "full": 0})
-                        if isinstance(counts, list) and len(counts) == 2:
-                            acc["stat"] += int(counts[0])
-                            acc["full"] += int(counts[1])
-                        elif isinstance(counts, dict):
-                            acc["stat"] += int(counts.get("stat", 0))
-                            acc["full"] += int(counts.get("full", 0))
+                        try:
+                            if isinstance(counts, list) and len(counts) == 2:
+                                acc["stat"] += int(counts[0])
+                                acc["full"] += int(counts[1])
+                            elif isinstance(counts, dict):
+                                acc["stat"] += int(counts.get("stat", 0))
+                                acc["full"] += int(counts.get("full", 0))
+                            else:
+                                raise OpsRefusal(f"scrub log file invalid counts for backbone {bb!r}")
+                        except (ValueError, TypeError) as exc:
+                            raise OpsRefusal(f"scrub log file invalid numeric counts for backbone {bb!r}") from exc
         if args.prev_snapshot:
-            prev = json.loads(Path(args.prev_snapshot).read_text(encoding="utf-8"))
+            prev = read_json_file(args.prev_snapshot, label="previous snapshot")
+            if not isinstance(prev, dict):
+                raise OpsRefusal("previous snapshot must be a JSON object")
             if int(state.get("incidents", 0)) > int(prev.get("state", {}).get("incidents", 0)):
                 pause_triggers.append("scrub-incident count rose")
             if int(state.get("unrecoverable", 0)) > int(prev.get("state", {}).get("unrecoverable", 0)):
@@ -179,14 +185,22 @@ def cmd_hold_status(args: argparse.Namespace) -> int:
         psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         ctx["psql"] = psql
         checks: list[CheckResult] = []
-        versions = json.loads(Path(args.serving_versions_json).read_text(encoding="utf-8"))
+        versions = read_json_file(args.serving_versions_json, label="serving versions JSON")
         if isinstance(versions, dict):
             versions = [versions]
+        if not isinstance(versions, list):
+            raise OpsRefusal("serving versions JSON must be a JSON object or array")
         checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
         all_held = True
         for idx, v in enumerate(versions, 1):
-            vvars = _extract_vars(v)
-            age = int(vvars.get("SAFETY_MIN_AGE_SECS", "0"))
+            if not isinstance(v, dict):
+                raise OpsRefusal(f"serving versions JSON entry {idx} must be a JSON object")
+            vvars = extract_version_vars(v)
+            raw_age = vvars.get("SAFETY_MIN_AGE_SECS", "0")
+            try:
+                age = int(raw_age)
+            except ValueError as exc:
+                raise OpsRefusal(f"version {idx} invalid SAFETY_MIN_AGE_SECS {raw_age!r}: must be an integer") from exc
             evict = vvars.get("EVICTION", "on")
             ok_v = age > 0 and evict == "paused"
             all_held = all_held and ok_v
@@ -204,7 +218,9 @@ def cmd_hold_status(args: argparse.Namespace) -> int:
                 lits = ", ".join(sql_literal(e) for e in args.extent_id)
                 where += f" AND extent_id IN ({lits})"
             rows = psql.query_tsv(f"SELECT COALESCE(min(next_at), 0) FROM outbox {where};")
-            min_next = int(rows[0][0]) if rows and rows[0][0] else 0
+            if not rows or not rows[0] or not rows[0][0].isdigit():
+                raise OpsFailure(f"outbox min(next_at) query returned malformed result: {rows!r}")
+            min_next = int(rows[0][0])
             headroom_h = (min_next - now_ms) / 3_600_000.0 if min_next else None
             ctx["min_next_at"] = min_next or None
             ctx["headroom_hours"] = headroom_h
@@ -254,8 +270,8 @@ def cmd_hold_status(args: argparse.Namespace) -> int:
 
 def cmd_fence_check(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
-        v = json.loads(Path(args.serving_version_json).read_text(encoding="utf-8"))
-        vvars = _extract_vars(v)
+        v = read_json_file(args.serving_version_json, label="serving version JSON")
+        vvars = extract_version_vars(v)
         step = args.step
         checks: list[CheckResult] = []
         if step in (2, 3):
@@ -276,8 +292,16 @@ def cmd_fence_check(args: argparse.Namespace) -> int:
             )
         elif step == 4:
             checks.append(CheckResult("eviction_restored", vvars.get("EVICTION", "on") == "on", f"EVICTION={vvars.get('EVICTION', 'on')}"))
-            if args.log_file and args.expected_rule_fingerprint:
-                logs = Path(args.log_file).read_text(encoding="utf-8")
+            if bool(args.log_file) != bool(args.expected_rule_fingerprint):
+                checks.append(
+                    CheckResult(
+                        "evict_sweep_inputs_paired",
+                        False,
+                        "pass both --log-file and --expected-rule-fingerprint together for step 4 verification",
+                    )
+                )
+            elif args.log_file and args.expected_rule_fingerprint:
+                logs = read_text_file(args.log_file, label="evict sweep log file")
                 done = f"evict-sweep-done rule={args.expected_rule_fingerprint}" in logs
                 checks.append(CheckResult("evict_sweep_done", done, f"rule={args.expected_rule_fingerprint}"))
         else:
@@ -502,15 +526,20 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
                     "SELECT count(*) FROM outbox o JOIN extents e ON e.id = o.extent_id "
                     "WHERE o.stage = 'post' AND e.plan_rev > 1;"
                 )
-                cnt = int(rows[0][0]) if rows and rows[0][0] else 0
+                if not rows or not rows[0] or not rows[0][0].isdigit():
+                    raise OpsFailure(f"outbox rollback count query returned malformed result: {rows!r}")
+                cnt = int(rows[0][0])
                 checks.append(CheckResult("no_post_stage_plan_rev_gt_1", cnt == 0, f"count={cnt}"))
             return checks
 
         if client is None or psql is None:
             return [CheckResult("client_and_pg_required", False, "--base-url, --token-file, and --pg-env required")]
-        targets = json.loads(Path(args.targets_json).read_text(encoding="utf-8"))
+        targets = read_json_file(args.targets_json, label="targets JSON")
         if not isinstance(targets, list) or not (1 <= len(targets) <= MAX_REPLAN_BATCH):
             raise OpsRefusal(f"targets_json must hold 1..={MAX_REPLAN_BATCH} extent targets")
+        for idx, t in enumerate(targets, 1):
+            if not isinstance(t, dict) or not isinstance(t.get("extent"), str) or not t["extent"].strip():
+                raise OpsRefusal(f"targets_json entry {idx} must be a JSON object with non-empty string 'extent'")
         ctx["targets"] = targets
         extent_ids = [t["extent"] for t in targets]
         checks = [
@@ -545,9 +574,14 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
             CheckResult("uses_provable", not bad_uses, "all uses current and provable" if not bad_uses else f"issues={bad_uses}")
         )
         if args.serving_version_json:
-            v = json.loads(Path(args.serving_version_json).read_text(encoding="utf-8"))
-            vvars = _extract_vars(v)
-            hold_ok = int(vvars.get("SAFETY_MIN_AGE_SECS", "0")) > 0 and vvars.get("EVICTION") == "paused"
+            v = read_json_file(args.serving_version_json, label="serving version JSON")
+            vvars = extract_version_vars(v)
+            raw_age = vvars.get("SAFETY_MIN_AGE_SECS", "0")
+            try:
+                age = int(raw_age)
+            except ValueError as exc:
+                raise OpsRefusal(f"invalid SAFETY_MIN_AGE_SECS {raw_age!r}: must be an integer") from exc
+            hold_ok = age > 0 and vvars.get("EVICTION") == "paused"
             checks.append(CheckResult("safety_hold_active", hold_ok, f"SAFETY_MIN_AGE_SECS={vvars.get('SAFETY_MIN_AGE_SECS')} EVICTION={vvars.get('EVICTION')}"))
         elif action == "arm":
             checks.append(

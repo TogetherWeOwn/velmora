@@ -12,6 +12,7 @@ from ops_lib import (  # noqa: E402
     ActionRecord,
     AdminClient,
     CheckResult,
+    OpsFailure,
     PsqlRunner,
     RollbackPlan,
     emit_report,
@@ -30,8 +31,13 @@ def _query_holders(psql: PsqlRunner) -> list[dict]:
     )
     out = []
     for r in rows:
-        if len(r) >= 3:
-            out.append({"provider_id": r[0], "holder": r[1], "count": int(r[2])})
+        if len(r) < 3:
+            raise OpsFailure(f"malformed provider_permits row returned by PostgreSQL: {r!r}")
+        try:
+            cnt = int(r[2])
+        except ValueError as exc:
+            raise OpsFailure(f"malformed count in provider_permits row: {r!r}") from exc
+        out.append({"provider_id": r[0], "holder": r[1], "count": cnt})
     return out
 
 
@@ -58,7 +64,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         if args.base_url and args.token_file:
             client = AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"))
             st = client.get_status()
-            checks.append(CheckResult("admin_status_readable", "providers" in st, f"providers={len(st.get('providers', []))}"))
+            if "providers" not in st or not isinstance(st["providers"], list):
+                raise OpsFailure("GET /_admin/status missing array field 'providers'")
+            checks.append(CheckResult("admin_status_readable", True, f"providers={len(st['providers'])}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:

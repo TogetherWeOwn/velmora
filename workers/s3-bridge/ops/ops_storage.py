@@ -19,10 +19,12 @@ from ops_lib import (  # noqa: E402
     OpsRefusal,
     PsqlRunner,
     RollbackPlan,
+    check_admin_status,
     emit_report,
     json_object,
     read_json_file,
     read_secret_file,
+    read_text_file,
     require_bool,
     require_list,
     require_nonneg_int,
@@ -89,10 +91,14 @@ def cmd_gc_preflight(args: argparse.Namespace) -> int:
             skipped_checks.append("undone_restore_31d_elapsed")
         if psql is not None:
             bv = psql.query_tsv("SELECT count(*) FROM bucket_versioning;")
-            bv_count = int(bv[0][0]) if bv and bv[0][0] else 0
+            if not bv or not bv[0] or not bv[0][0].isdigit():
+                raise OpsFailure(f"SELECT count(*) FROM bucket_versioning returned malformed result: {bv!r}")
+            bv_count = int(bv[0][0])
             checks.append(CheckResult("no_bucket_versioning_rows", bv_count == 0, f"rows={bv_count}"))
             rs = psql.query_tsv("SELECT state, COALESCE(finished_at, 0) FROM restore_state WHERE id = 1;")
-            if rs and len(rs[0]) >= 2:
+            if rs:
+                if len(rs[0]) < 2 or not rs[0][1].isdigit():
+                    raise OpsFailure(f"restore_state query returned malformed result: {rs!r}")
                 st, fin = rs[0][0], int(rs[0][1])
                 ok_rs = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
                 checks.append(CheckResult("restore_31d_elapsed", ok_rs, f"state={st} finished_at={fin}"))
@@ -192,7 +198,9 @@ def cmd_orphan_check(args: argparse.Namespace) -> int:
         rs = psql.query_tsv("SELECT state, COALESCE(finished_at, 0) FROM restore_state WHERE id = 1;")
         restore_ok = True
         rs_detail = "no restore_state row"
-        if rs and len(rs[0]) >= 2:
+        if rs:
+            if len(rs[0]) < 2 or not rs[0][1].isdigit():
+                raise OpsFailure(f"restore_state query returned malformed result: {rs!r}")
             st, fin = rs[0][0], int(rs[0][1])
             restore_ok = st != "replaying" and (fin == 0 or (now_ms - fin) >= GRACE_31D_MS)
             rs_detail = f"state={st} finished_at={fin}"
@@ -241,8 +249,7 @@ def cmd_abort_stale_uploads(args: argparse.Namespace) -> int:
         rows = psql.query_tsv("SELECT id FROM uploads WHERE state = 'open';")
         ctx["upload_ids"] = [r[0] for r in rows if r and r[0]]
         return [
-            CheckResult("maintenance_restore", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}"),
-            CheckResult("gc_mode_off", status.get("gc_mode") == "off", f"gc_mode={status.get('gc_mode')}"),
+            *check_admin_status(status, maintenance="restore", gc_mode="off"),
             CheckResult(
                 "gc_orphans_off",
                 args.gc_orphans == "off",
@@ -314,13 +321,14 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
         ctx["psql"] = psql
         status = client.get_status()
         checks = [
-            CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
-            CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
+            *check_admin_status(status, maintenance="off", replay_unfinished=False),
             CheckResult("limit_valid", 1 <= args.limit <= 500, f"limit={args.limit}"),
         ]
         if psql is not None:
             rows = psql.query_tsv("SELECT COUNT(*) FROM articles;")
-            ctx["articles_before"] = int(rows[0][0]) if rows and rows[0][0] else 0
+            if not rows or not rows[0] or not rows[0][0].isdigit():
+                raise OpsFailure(f"SELECT COUNT(*) FROM articles returned malformed result: {rows!r}")
+            ctx["articles_before"] = int(rows[0][0])
             checks.append(CheckResult("articles_backlog_counted", True, f"articles={ctx['articles_before']}"))
         return checks
 
@@ -366,7 +374,9 @@ def cmd_pack_plans(args: argparse.Namespace) -> int:
         psql: PsqlRunner | None = ctx.get("psql")
         if psql is not None:
             rows = psql.query_tsv("SELECT COUNT(*) FROM articles;")
-            after = int(rows[0][0]) if rows and rows[0][0] else 0
+            if not rows or not rows[0] or not rows[0][0].isdigit():
+                raise OpsFailure(f"SELECT COUNT(*) FROM articles returned malformed result: {rows!r}")
+            after = int(rows[0][0])
             checks.append(CheckResult("articles_after_counted", True, f"articles_remaining={after}"))
         return checks
 
@@ -394,9 +404,11 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
         psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         ctx["psql"] = psql
         status = client.get_status()
-        wi = status.get("write_intents") or {}
+        if "write_intents" not in status or not isinstance(status["write_intents"], dict):
+            raise OpsFailure("GET /_admin/status missing object field 'write_intents'")
+        wi = status["write_intents"]
         ctx["write_intents"] = wi
-        kept = int(wi.get("kept_writes", 0))
+        kept = require_nonneg_int(wi, "kept_writes", label="GET /_admin/status write_intents")
         ctx["oldest_kept_at"] = wi.get("oldest_kept_at")
         checks = [
             CheckResult(
@@ -467,7 +479,9 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
         if ctx.get("mark_extents") and psql is not None:
             ids_sql = ", ".join(sql_literal(i) for i in ctx["mark_extents"])
             rows = psql.query_tsv(f"SELECT count(*) FROM write_intents WHERE extent_id IN ({ids_sql}) AND state <> 'kept';")
-            rem = int(rows[0][0]) if rows and rows[0][0] else 0
+            if not rows or not rows[0] or not rows[0][0].isdigit():
+                raise OpsFailure(f"write_intents count query returned malformed result: {rows!r}")
+            rem = int(rows[0][0])
             return [CheckResult("deferred_intents_marked_kept", rem == 0, f"unmarked={rem}")]
         return [CheckResult("write_intents_verified", True, "ready for INTENT_SWEEP=on")]
 
@@ -514,8 +528,11 @@ def cmd_quota_preflight(args: argparse.Namespace) -> int:
         max_created = 0
         for r in rows:
             if len(r) < 5:
-                continue
-            tid, _ref, created, b_cnt, used_b = r[0], r[1], int(r[2]), int(r[3]), int(r[4])
+                raise OpsFailure(f"malformed tenant quota row returned by PostgreSQL: {r!r}")
+            try:
+                tid, _ref, created, b_cnt, used_b = r[0], r[1], int(r[2]), int(r[3]), int(r[4])
+            except ValueError as exc:
+                raise OpsFailure(f"malformed numeric field in tenant quota row: {r!r}") from exc
             max_created = max(max_created, created)
             if b_cnt > MAX_TENANT_BUCKETS or used_b > args.storage_limit_bytes:
                 over.append({"tenant": tid, "buckets": b_cnt, "bytes": used_b, "created_at_ms": created})
@@ -583,8 +600,12 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
                 )
             )
         if args.aws_config:
+            raw_cfg = read_text_file(args.aws_config, label="aws config")
             cp = configparser.ConfigParser()
-            cp.read(args.aws_config, encoding="utf-8")
+            try:
+                cp.read_string(raw_cfg)
+            except configparser.Error as exc:
+                raise OpsRefusal(f"aws config invalid INI: {exc}") from exc
             sec = args.aws_profile
             s3_block = cp.get(sec, "s3", fallback="") if cp.has_section(sec) else ""
             checks.append(CheckResult("aws_profile_present", cp.has_section(sec), f"section={sec}"))

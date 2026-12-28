@@ -29,10 +29,13 @@ from ops_lib import (  # noqa: E402
     OpsRefusal,
     PsqlRunner,
     RollbackPlan,
+    check_admin_status,
     emit_report,
     json_object,
+    read_json_file,
     read_s3_creds,
     read_secret_file,
+    read_text_file,
     require_bool,
     require_list,
     require_nonneg_int,
@@ -108,8 +111,7 @@ def cmd_usage_recount(args: argparse.Namespace) -> int:
         ctx["last_recount_before"] = snap_before["last_recount"]
         rec_running = bool((snap_before["recount"] or {}).get("running"))
         return [
-            CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
-            CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
+            *check_admin_status(status, maintenance="off", replay_unfinished=False),
             CheckResult("ops_snapshot_before", True, f"seeded={snap_before['seeded']} recount_running={rec_running}"),
             CheckResult("steps_valid", 1 <= args.steps <= 16, f"steps={args.steps}"),
             CheckResult("chunk_valid", 1 <= args.chunk <= 4000, f"chunk={args.chunk}"),
@@ -511,8 +513,7 @@ def cmd_usage_off(args: argparse.Namespace) -> int:
         snap_before = _read_ops_snapshot(client)
         ctx["seeded_before"] = snap_before["seeded"]
         return [
-            CheckResult("maintenance_off", status.get("maintenance") == "off", f"maintenance={status.get('maintenance')}"),
-            CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
+            *check_admin_status(status, maintenance="off", replay_unfinished=False),
             CheckResult("ops_snapshot_before", True, f"seeded={snap_before['seeded']}"),
         ]
 
@@ -725,7 +726,11 @@ def cmd_request_lookup(args: argparse.Namespace) -> int:
             if 3 <= len(tail) <= 4 and tail.isalpha():
                 ray = head
         bucket_hash = hashlib.sha256(args.bucket.encode("utf-8")).hexdigest()[:16] if args.bucket else None
-        wrangler = tomllib.loads((WORKER_DIR / "wrangler.toml").read_text(encoding="utf-8"))
+        raw_wrangler = read_text_file(WORKER_DIR / "wrangler.toml", label="wrangler.toml")
+        try:
+            wrangler = tomllib.loads(raw_wrangler)
+        except tomllib.TOMLDecodeError as exc:
+            raise OpsRefusal(f"wrangler.toml is not valid TOML: {exc}") from exc
         logs_enabled = bool(((wrangler.get("observability") or {}).get("logs") or {}).get("enabled", False))
         ctx["lookup"] = {
             "requestId": ray,
@@ -912,7 +917,11 @@ def cmd_symbolicate_wasm(args: argparse.Namespace) -> int:
         wasm_path = Path(args.wasm)
         if not wasm_path.is_file():
             return [CheckResult("wasm_exists", False, f"missing {wasm_path}")]
-        names = _parse_wasm_func_names(wasm_path.read_bytes())
+        try:
+            names = _parse_wasm_func_names(wasm_path.read_bytes())
+        except (OSError, IndexError) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+            raise OpsRefusal(f"wasm binary unreadable or truncated: {reason}") from exc
         ctx["symbol"] = names.get(idx)
         return [
             CheckResult("name_section_present", bool(names), f"named_functions={len(names)}"),
@@ -975,8 +984,7 @@ def cmd_cx_probe_setup(args: argparse.Namespace) -> int:
         ctx["client"] = client
         st = client.get_status()
         checks = [
-            CheckResult("maintenance_off", st.get("maintenance") == "off", f"maintenance={st.get('maintenance')}"),
-            CheckResult("replay_finished", not st.get("replay_unfinished"), f"replay_unfinished={st.get('replay_unfinished')}"),
+            *check_admin_status(st, maintenance="off", replay_unfinished=False),
         ]
         if not args.dry_run:
             checks.append(CheckResult("out_file_provided", bool(args.out_file), "--out-file required to store minted ro secret in mode 0600"))
@@ -1348,14 +1356,20 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
                 raise OpsFailure("usage/buckets pagination cursor repeated")
             seen.add(nxt)
             cursor = nxt
-        ledger = json.loads(Path(args.ledger_json).read_text(encoding="utf-8"))
+        ledger = read_json_file(args.ledger_json, label="ledger JSON")
         if not isinstance(ledger, dict):
             raise OpsRefusal("ledger JSON must be an object")
         expected: dict[str, tuple[int, int]] = {}
         for k, v in ledger.items():
             if not isinstance(v, dict):
                 raise OpsRefusal(f"ledger entry for {k!r} must be an object")
-            expected[str(k)] = (int(v["object_count"]), int(v["stored_bytes"]))
+            oc = v.get("object_count")
+            sb = v.get("stored_bytes")
+            if isinstance(oc, bool) or not isinstance(oc, int) or oc < 0:
+                raise OpsRefusal(f"ledger entry {k!r} field 'object_count' must be a non-negative integer")
+            if isinstance(sb, bool) or not isinstance(sb, int) or sb < 0:
+                raise OpsRefusal(f"ledger entry {k!r} field 'stored_bytes' must be a non-negative integer")
+            expected[str(k)] = (oc, sb)
         checks = [
             CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
             CheckResult("bucket_totals_match_ledger", observed == expected, f"observed={observed} expected={expected}"),
@@ -1441,8 +1455,7 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
             )
             row_check = CheckResult("stalled_post_row_matched", ok_row, f"row={row} now_ms={now_ms}")
         return [
-            CheckResult("maintenance_off", st.get("maintenance") == "off", f"maintenance={st.get('maintenance')}"),
-            CheckResult("replay_finished", not st.get("replay_unfinished"), f"replay_unfinished={st.get('replay_unfinished')}"),
+            *check_admin_status(st, maintenance="off", replay_unfinished=False),
             row_check,
         ]
 
@@ -1454,10 +1467,17 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
             return [CheckResult("post_dispatch_pending", True, "re-run with --verify-after after single SITE.scheduled() call")]
         admin: AdminClient = ctx["admin"]
         st = admin.get_status()
-        outbox = st.get("outbox") or {}
-        empty_ob = not any(outbox.get(s, 0) for s in ("post", "verify", "release"))
+        dead = require_nonneg_int(st, "dead", label="GET /_admin/status")
+        if "outbox" not in st or not isinstance(st["outbox"], dict):
+            raise OpsFailure("GET /_admin/status missing object field 'outbox'")
+        outbox = st["outbox"]
+        empty_ob = True
+        for stage in ("post", "verify", "release"):
+            if stage in outbox:
+                if require_nonneg_int(outbox, stage, label="GET /_admin/status outbox") != 0:
+                    empty_ob = False
         return [
-            CheckResult("dead_zero", int(st.get("dead", 0)) == 0, f"dead={st.get('dead')}"),
+            CheckResult("dead_zero", dead == 0, f"dead={dead}"),
             CheckResult("outbox_drained", empty_ob, f"outbox={outbox}"),
         ]
 

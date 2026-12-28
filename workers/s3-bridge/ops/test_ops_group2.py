@@ -2071,6 +2071,144 @@ class Group2OpsTest(unittest.TestCase):
                 self.assertEqual(rc, 2, rep)
                 self.assertEqual(self.state.object_calls, [], bad_url)
 
+    def test_group2_shared_fail_closed_guards(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+        orig_status = dict(self.state.status)
+        bad_bin = self.tmp / "g2_bad.bin"
+        bad_bin.write_bytes(b"\xff\xfe\n")
+        os.chmod(bad_bin, 0o600)
+        missing = self.tmp / "g2_does_not_exist"
+        recs = self.tmp / "g2_recs.json"
+        recs.write_text(json.dumps(["x_def_1"]), encoding="utf-8")
+        ann_only = self.tmp / "g2_ann_only.json"
+        ann_only.write_text(json.dumps({"annotations": {"workers/message": "ci 1.1 abc12345"}}), encoding="utf-8")
+        bad_age = self.tmp / "g2_bad_age.json"
+        bad_age.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "not-an-int", "EVICTION": "paused"}}), encoding="utf-8")
+        good_ver = self.tmp / "g2_good_ver.json"
+        good_ver.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+        good_targets = self.tmp / "g2_good_targets.json"
+        good_targets.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "a" * 64}]), encoding="utf-8")
+        dummy_log = self.tmp / "g2_dummy.log"
+        dummy_log.write_text("evict-sweep-done rule=r1\n", encoding="utf-8")
+        ledger_ok = self.tmp / "g2_ledger_ok.json"
+        ledger_ok.write_text(json.dumps({"b1": {"object_count": 2, "stored_bytes": 4096}, "b2": {"object_count": 1, "stored_bytes": 1024}}), encoding="utf-8")
+
+        try:
+            with self.subTest("strict /_admin/status checks across Group 2"):
+                self.state.status = {"maintenance": "off"}
+                for label, script, cli_args in (
+                    ("pack-plans omitted replay_unfinished", "ops_storage.py", ["pack-plans", *base]),
+                    ("usage-recount omitted replay_unfinished", "ops_observe.py", ["usage-recount", *base, "--dry-run"]),
+                    ("usage-off omitted replay_unfinished", "ops_observe.py", ["usage-off", *base, "--dry-run"]),
+                    ("cx-probe-setup omitted replay_unfinished", "ops_observe.py", ["cx-probe-setup", *base, "--dry-run"]),
+                    ("recovery-site-refused-post omitted replay_unfinished", "ops_observe.py", ["recovery-site-refused-post", *base, *pg, "--extent-id", "x_1", "--now-ms", "1700000000000"]),
+                ):
+                    rc, rep = _run_cli(script, cli_args)
+                    self.assertEqual(rc, 2, f"{label}: {rep}")
+                self.state.status = {"maintenance": "restore"}
+                rc_ab, rep_ab = _run_cli("ops_storage.py", ["abort-stale-uploads", *base, *pg, "--gc-orphans", "off", "--dry-run"])
+                self.assertEqual(rc_ab, 2, f"abort-stale-uploads omitted gc_mode: {rep_ab}")
+
+                self.state.status = {"maintenance": "off", "replay_unfinished": False}
+                rc_wi, rep_wi = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
+                self.assertEqual(rc_wi, 1, f"intent-sweep-check omitted write_intents: {rep_wi}")
+
+                self.state.status = {"maintenance": "off", "replay_unfinished": False, "write_intents": {}}
+                rc_kw, rep_kw = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(recs)])
+                self.assertEqual(rc_kw, 1, f"intent-sweep-check omitted kept_writes: {rep_kw}")
+
+                # recovery-site-refused-post --verify-after missing dead / outbox.
+                done_psql = self.tmp / "g2_done_psql.py"
+                done_psql.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps([{'extent_id':'x_1','generation_id':'g_1','stage':'done','next_at':0,'sent_at':1,'lease_until':None}]))\n", encoding="utf-8")
+                os.chmod(done_psql, 0o755)
+                for lbl, st_val in (
+                    ("missing_dead", {"maintenance": "off", "replay_unfinished": False, "outbox": {}}),
+                    ("missing_outbox", {"maintenance": "off", "replay_unfinished": False, "dead": 0}),
+                ):
+                    self.state.status = st_val
+                    rc_rp, rep_rp = _run_cli("ops_observe.py", ["recovery-site-refused-post", *base, "--pg-env", str(self.pg_env), "--psql-bin", str(done_psql), "--extent-id", "x_1", "--verify-after"])
+                    self.assertEqual(rc_rp, 1, f"{lbl}: {rep_rp}")
+
+                # ops_permits.py status non-list providers.
+                self.state.status = {"providers": "oops"}
+                rc_pm, rep_pm = _run_cli("ops_permits.py", ["status", *pg, *base])
+                self.assertEqual(rc_pm, 1, f"permits non-list providers: {rep_pm}")
+        finally:
+            self.state.status = orig_status
+
+        with self.subTest("shared extract_version_vars and safe ints in ops_scrub.py"):
+            for label, cli_args in (
+                ("hold-status ann_only", ["hold-status", "--serving-versions-json", str(ann_only), "--elapsed-since-deploy-secs", "1000"]),
+                ("hold-status bad_age", ["hold-status", "--serving-versions-json", str(bad_age), "--elapsed-since-deploy-secs", "1000"]),
+                ("fence-check ann_only", ["fence-check", "--step", "2", "--serving-version-json", str(ann_only), "--elapsed-secs", "960"]),
+                ("replan-batch arm ann_only", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(good_targets), "--serving-version-json", str(ann_only), "--dry-run"]),
+                ("replan-batch arm bad_age", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(good_targets), "--serving-version-json", str(bad_age), "--dry-run"]),
+            ):
+                p = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_scrub.py"), *cli_args], capture_output=True, text=True, check=False)
+                self.assertEqual(p.returncode, 2, f"{label}: rc={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}")
+                self.assertEqual(p.stderr, "", label)
+                self.assertFalse(json.loads(p.stdout)["ok"], label)
+
+        with self.subTest("evidence and skip checks across Group 2"):
+            ev_ver = self.tmp / "g2_ev_on.json"
+            ev_ver.write_text(json.dumps({"vars": {"EVICTION": "on"}}), encoding="utf-8")
+            for lbl, extra in (("fp_only", ["--expected-rule-fingerprint", "r1"]), ("log_only", ["--log-file", str(dummy_log)])):
+                rc_fc, rep_fc = _run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_ver), *extra])
+                self.assertEqual(rc_fc, 2, f"fence-check {lbl}: {rep_fc}")
+
+            for lbl, t_raw in (("empty_extent", json.dumps([{"extent": ""}])), ("string_entry", json.dumps(["x_1"]))):
+                tf = self.tmp / f"g2_t_{lbl}.json"
+                tf.write_text(t_raw, encoding="utf-8")
+                rc_tg, rep_tg = _run_cli("ops_scrub.py", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(tf), "--serving-version-json", str(good_ver), "--dry-run"])
+                self.assertEqual(rc_tg, 2, f"targets {lbl}: {rep_tg}")
+
+            short_q_psql = self.tmp / "g2_short_q_psql.py"
+            short_q_psql.write_text("#!/usr/bin/env python3\nprint('t1\\tref1')\n", encoding="utf-8")
+            os.chmod(short_q_psql, 0o755)
+            rc_sq, rep_sq = _run_cli("ops_storage.py", ["quota-preflight", *base, "--pg-env", str(self.pg_env), "--psql-bin", str(short_q_psql)])
+            self.assertEqual(rc_sq, 1, f"quota-preflight short PG row: {rep_sq}")
+
+            short_p_psql = self.tmp / "g2_short_p_psql.py"
+            short_p_psql.write_text("#!/usr/bin/env python3\nprint('p1\\tdo-gate:x')\n", encoding="utf-8")
+            os.chmod(short_p_psql, 0o755)
+            rc_sp, rep_sp = _run_cli("ops_permits.py", ["status", "--pg-env", str(self.pg_env), "--psql-bin", str(short_p_psql)])
+            self.assertEqual(rc_sp, 1, f"permits short PG row: {rep_sp}")
+
+            empty_psql = self.tmp / "g2_empty_psql.py"
+            empty_psql.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(empty_psql, 0o755)
+            rc_gc, rep_gc = _run_cli("ops_storage.py", ["gc-preflight", *base, "--pg-env", str(self.pg_env), "--psql-bin", str(empty_psql), "--bucket-versioning", "off"])
+            self.assertEqual(rc_gc, 1, f"gc-preflight empty PG count: {rep_gc}")
+
+        with self.subTest("shared file readers exit 2 JSON with empty stderr on missing or bad files"):
+            bad_ini = self.tmp / "g2_bad.ini"
+            bad_ini.write_text("not-an-ini-header\n", encoding="utf-8")
+            bad_ledger = self.tmp / "g2_bad_ledger.json"
+            bad_ledger.write_text(json.dumps({"b1": {"object_count": "nope", "stored_bytes": 1}}), encoding="utf-8")
+            trunc_wasm = self.tmp / "g2_trunc.wasm"
+            trunc_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00\x00")
+            cases = [
+                ("check-client-config missing", "ops_storage.py", ["check-client-config", "--aws-config", str(missing)]),
+                ("check-client-config bad_utf8", "ops_storage.py", ["check-client-config", "--aws-config", str(bad_bin)]),
+                ("check-client-config bad_ini", "ops_storage.py", ["check-client-config", "--aws-config", str(bad_ini)]),
+                ("watch log bad_utf8", "ops_scrub.py", ["watch", *pg, "--backbone", "alpha", "--log-file", str(bad_bin)]),
+                ("watch prev_snapshot bad_utf8", "ops_scrub.py", ["watch", *pg, "--backbone", "alpha", "--prev-snapshot", str(bad_bin)]),
+                ("hold-status versions bad_utf8", "ops_scrub.py", ["hold-status", "--serving-versions-json", str(bad_bin), "--elapsed-since-deploy-secs", "1000"]),
+                ("fence-check version bad_utf8", "ops_scrub.py", ["fence-check", "--step", "2", "--serving-version-json", str(bad_bin), "--elapsed-secs", "960"]),
+                ("fence-check log bad_utf8", "ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(good_ver), "--log-file", str(bad_bin), "--expected-rule-fingerprint", "r1"]),
+                ("replan-batch targets bad_utf8", "ops_scrub.py", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(bad_bin), "--serving-version-json", str(good_ver), "--dry-run"]),
+                ("replan-batch version bad_utf8", "ops_scrub.py", ["replan-batch", "--action", "arm", *base, *pg, "--targets-json", str(good_targets), "--serving-version-json", str(bad_bin), "--dry-run"]),
+                ("recovery-site-storage ledger bad_utf8", "ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(bad_bin)]),
+                ("recovery-site-storage ledger malformed", "ops_observe.py", ["recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok), "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111", "--ledger-json", str(bad_ledger)]),
+                ("symbolicate-wasm truncated", "ops_observe.py", ["symbolicate-wasm", "--wasm", str(trunc_wasm), "--frame", "wasm-function[0]"]),
+            ]
+            for label, script, cli_args in cases:
+                p = subprocess.run([PYTHON, "-I", str(OPS_DIR / script), *cli_args], capture_output=True, text=True, check=False)
+                self.assertEqual(p.returncode, 2, f"{label}: rc={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}")
+                self.assertEqual(p.stderr, "", label)
+                self.assertFalse(json.loads(p.stdout)["ok"], label)
+
 
 if __name__ == "__main__":
     unittest.main()
