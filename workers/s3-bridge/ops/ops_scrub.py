@@ -124,15 +124,33 @@ def cmd_watch(args: argparse.Namespace) -> int:
             prev = read_json_file(args.prev_snapshot, label="previous snapshot")
             if not isinstance(prev, dict):
                 raise OpsRefusal("previous snapshot must be a JSON object")
-            if int(state.get("incidents", 0)) > int(prev.get("state", {}).get("incidents", 0)):
+            prev_state = prev.get("state")
+            if not isinstance(prev_state, dict):
+                raise OpsRefusal("previous snapshot missing object field 'state'")
+            prev_backbones = prev.get("backbones")
+            if not isinstance(prev_backbones, dict):
+                raise OpsRefusal("previous snapshot missing object field 'backbones'")
+
+            def _req_int(obj: dict, field_name: str, label: str) -> int:
+                if field_name not in obj:
+                    raise OpsRefusal(f"{label} missing integer field {field_name!r}")
+                val = obj[field_name]
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise OpsRefusal(f"{label} field {field_name!r} must be an integer")
+                return val
+
+            if int(state.get("incidents", 0)) > _req_int(prev_state, "incidents", "previous snapshot state"):
                 pause_triggers.append("scrub-incident count rose")
-            if int(state.get("unrecoverable", 0)) > int(prev.get("state", {}).get("unrecoverable", 0)):
+            if int(state.get("unrecoverable", 0)) > _req_int(prev_state, "unrecoverable", "previous snapshot state"):
                 pause_triggers.append("unrecoverable count rose")
             for bb in args.backbone:
-                prev_due = prev.get("backbones", {}).get(bb, {}).get("due", {})
+                bb_obj = prev_backbones.get(bb)
+                if not isinstance(bb_obj, dict) or not isinstance(bb_obj.get("due"), dict):
+                    raise OpsRefusal(f"previous snapshot missing backbones[{bb!r}].due object")
+                prev_due = bb_obj["due"]
                 cur_due = backbones_data[bb]["due"]
                 for kind in ("stat", "full"):
-                    start_od = int(prev_due.get(f"{kind}_overdue", 0))
+                    start_od = _req_int(prev_due, f"{kind}_overdue", f"previous snapshot backbones[{bb!r}].due")
                     end_od = int(cur_due.get(f"{kind}_overdue", 0))
                     ans = answered_map.get(bb, {}).get(kind, 0)
                     came_due = end_od - start_od + ans
@@ -249,6 +267,8 @@ def cmd_hold_status(args: argparse.Namespace) -> int:
         return [ActionRecord("verify safety hold", False, "read-only hold verification", data={"min_next_at": ctx.get("min_next_at"), "headroom_hours": ctx.get("headroom_hours")})]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        if ctx.get("psql") is None:
+            return [CheckResult("hold_verified", True, "incomplete (release_headroom_sufficient skipped; --pg-env omitted)")]
         return [CheckResult("hold_verified", True, "hold state verified")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -302,7 +322,7 @@ def cmd_fence_check(args: argparse.Namespace) -> int:
                 )
             elif args.log_file and args.expected_rule_fingerprint:
                 logs = read_text_file(args.log_file, label="evict sweep log file")
-                done = f"evict-sweep-done rule={args.expected_rule_fingerprint}" in logs
+                done = re.search(rf"(?<!\S)evict-sweep-done\s+rule={re.escape(args.expected_rule_fingerprint)}(?!\S)", logs) is not None
                 checks.append(CheckResult("evict_sweep_done", done, f"rule={args.expected_rule_fingerprint}"))
         else:
             checks.append(CheckResult("step1_ready", True, "deploy EVICTION=paused and SCRUB_REPAIRS_PER_RUN=0 first"))
@@ -722,6 +742,9 @@ def _range_matches(got_range: object, size: int, first: int, last: int) -> bool:
     return got_range == [first, last]
 
 
+_UNSET = object()
+
+
 def _run_prove_uses(
     client: AdminClient,
     psql: PsqlRunner,
@@ -733,6 +756,7 @@ def _run_prove_uses(
     extent_ids = [t["extent"] for t in targets]
     by_target = {t["extent"]: t for t in targets}
     matched_any_under_live_at: dict[tuple[str, int], bool] = {}
+    mismatches_by_activation: dict[tuple[str, object], int] = {}
     results: list[dict] = []
     all_proven = True
     record: dict[str, object] = {"all_proven": False, "uses": results, "extents_checked": extent_ids, "transient_mismatches": []}
@@ -745,6 +769,7 @@ def _run_prove_uses(
         target = by_target[ext]
         attempts = 0
         mismatches = 0
+        seen_live_at: object = _UNSET
         verdict = "stopped_without_verdict"
         undo_authorized = False
         entry: dict[str, object] = {
@@ -763,6 +788,13 @@ def _run_prove_uses(
             entry["attempts"] = attempts
             insp_before = _replan_call(client, "inspect", [target])["rows"][0]
             case, expected_safety = _classify_settled(insp_before, target)
+            live_at = insp_before.get("live_at")
+            if seen_live_at is not _UNSET and live_at != seen_live_at:
+                verdict = "activation_changed"
+                all_proven = False
+                break
+            if seen_live_at is _UNSET:
+                seen_live_at = live_at
             uses_before = psql.query_json_rows(_uses_sql([ext]))
             state_before_rows = psql.query_json_rows(_extent_state_sql(ext))
             if (
@@ -776,7 +808,6 @@ def _run_prove_uses(
                 break
             st_before = state_before_rows[0]
             is_new_plan = case == "new_plan"
-            live_at = insp_before.get("live_at")
 
             path = f"/_admin/drill/{urllib.parse.quote(use['bucket'], safe='')}/{urllib.parse.quote(use['key'], safe='')}"
             if int(use["size"]) > 0:
@@ -816,7 +847,15 @@ def _run_prove_uses(
 
             uses_after = psql.query_json_rows(_uses_sql([ext]))
             state_after_rows = psql.query_json_rows(_extent_state_sql(ext))
-            if uses_after != uses_before or not state_after_rows or not _state_unchanged(st_before, state_after_rows[0]):
+            insp_after = _replan_call(client, "inspect", [target])["rows"][0]
+            if (
+                uses_after != uses_before
+                or not state_after_rows
+                or not _state_unchanged(st_before, state_after_rows[0])
+                or _classify_settled(insp_after, target) != (case, expected_safety)
+                or insp_after.get("live_at") != live_at
+                or not _pg_matches_before(state_after_rows[0], insp_after, target, case, expected_safety)
+            ):
                 verdict = "state_changed_after"
                 all_proven = False
                 break
@@ -834,7 +873,9 @@ def _run_prove_uses(
                 break
 
             if body.get("match") is False or (body.get("match") is True and HEX64_RE.match(digest)):
-                mismatches += 1
+                act_key = (ext, live_at)
+                mismatches_by_activation[act_key] = mismatches_by_activation.get(act_key, 0) + 1
+                mismatches = mismatches_by_activation[act_key]
                 entry["mismatches"] = mismatches
                 if mismatches == 1 and attempts < MAX_PROOF_ATTEMPTS:
                     continue
@@ -900,7 +941,7 @@ def _run_prove_full(
         results.append(entry)
         v_extents = sorted({u["extent"] for u in v_uses})
         # Part 1: Before checks for every repaired extent in this version.
-        before_states: dict[str, tuple[list[dict], dict]] = {}
+        before_states: dict[str, tuple[list[dict], dict, dict, str, str]] = {}
         ok_ver = True
         for ext in v_extents:
             t = by_target[ext]
@@ -917,7 +958,7 @@ def _run_prove_full(
                 verdict = "state_changed_before"
                 ok_ver = False
                 break
-            before_states[ext] = (u_now, st_rows[0])
+            before_states[ext] = (u_now, st_rows[0], insp, case, expected_safety)
 
         pos = 0
         state_tok = None
@@ -976,10 +1017,18 @@ def _run_prove_full(
 
         # Part 3: After checks for every repaired extent in this version.
         if ok_ver:
-            for ext, (u_before, st_before) in before_states.items():
+            for ext, (u_before, st_before, insp_before, case, expected_safety) in before_states.items():
                 u_after = psql.query_json_rows(_uses_sql([ext]))
                 st_after = psql.query_json_rows(_extent_state_sql(ext))
-                if u_after != u_before or not st_after or not _state_unchanged(st_before, st_after[0]):
+                insp_after = _replan_call(client, "inspect", [by_target[ext]])["rows"][0]
+                if (
+                    u_after != u_before
+                    or not st_after
+                    or not _state_unchanged(st_before, st_after[0])
+                    or _classify_settled(insp_after, by_target[ext]) != (case, expected_safety)
+                    or insp_after.get("live_at") != insp_before.get("live_at")
+                    or not _pg_matches_before(st_after[0], insp_after, by_target[ext], case, expected_safety)
+                ):
                     verdict = "state_changed_after"
                     ok_ver = False
                     break
@@ -987,6 +1036,12 @@ def _run_prove_full(
         all_proven = all_proven and ok_ver
         entry["proven"] = ok_ver
         entry["verdict"] = "proven" if ok_ver else verdict
+    if all_proven:
+        final_uses = psql.query_json_rows(_uses_sql([t["extent"] for t in targets]))
+        if final_uses != recorded_uses:
+            all_proven = False
+            record["final_uses_changed"] = True
+            record["final_uses"] = final_uses
     record["all_proven"] = all_proven
     ctx["proof_verdict"] = record
     action.detail = f"all_proven={all_proven}"

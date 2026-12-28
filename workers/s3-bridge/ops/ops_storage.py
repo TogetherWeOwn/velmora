@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import configparser
 from pathlib import Path
+import shlex
 import sys
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ from ops_lib import (  # noqa: E402
     require_list,
     require_nonneg_int,
     run_procedure,
+    split_lf,
     sql_literal,
 )
 
@@ -441,12 +443,34 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
             if args.mark_kept_from_records:
                 rec_extents = _parse_record_extents(args.mark_kept_from_records)
                 matched = sorted(e for e in deferred_extents if e in rec_extents)
+                unmatched = sorted(e for e in deferred_extents if e not in rec_extents)
                 ctx["mark_extents"] = matched
+                ctx["unmatched_deferred_extents"] = unmatched
+                audit_ok = len(unmatched) == 0 or bool(args.complete_records_inventory)
+                if not unmatched:
+                    detail = f"deferred={len(deferred_extents)} matching_records={len(matched)} unmatched=0"
+                elif args.complete_records_inventory:
+                    detail = (
+                        f"deferred={len(deferred_extents)} matching_records={len(matched)} "
+                        f"unmatched_without_record={len(unmatched)} ({unmatched[:10]}); asserted complete inventory"
+                    )
+                else:
+                    detail = (
+                        f"deferred={len(deferred_extents)} matching_records={len(matched)} "
+                        f"unmatched={len(unmatched)} ({unmatched[:10]}); "
+                        "records file does not cover every deferred extent (pass --complete-records-inventory only if scanned completely)"
+                    )
                 checks.append(
                     CheckResult(
                         "deferred_intents_audited",
-                        True,
-                        f"deferred={len(deferred_extents)} matching_records={len(matched)}",
+                        audit_ok,
+                        detail,
+                        data={
+                            "deferred": deferred_extents,
+                            "matched": matched,
+                            "unmatched": unmatched,
+                            "complete_records_inventory": bool(args.complete_records_inventory),
+                        },
                     )
                 )
             else:
@@ -476,13 +500,27 @@ def cmd_intent_sweep_check(args: argparse.Namespace) -> int:
 
     def post_check(ctx: dict) -> list[CheckResult]:
         psql: PsqlRunner | None = ctx.get("psql")
+        unmatched = ctx.get("unmatched_deferred_extents") or []
         if ctx.get("mark_extents") and psql is not None:
             ids_sql = ", ".join(sql_literal(i) for i in ctx["mark_extents"])
             rows = psql.query_tsv(f"SELECT count(*) FROM write_intents WHERE extent_id IN ({ids_sql}) AND state <> 'kept';")
             if not rows or not rows[0] or not rows[0][0].isdigit():
                 raise OpsFailure(f"write_intents count query returned malformed result: {rows!r}")
             rem = int(rows[0][0])
-            return [CheckResult("deferred_intents_marked_kept", rem == 0, f"unmarked={rem}")]
+            detail = (
+                f"unmarked={rem} marked_kept={len(ctx['mark_extents'])} unmatched_without_record={len(unmatched)}"
+                if unmatched
+                else f"unmarked={rem}"
+            )
+            return [CheckResult("deferred_intents_marked_kept", rem == 0, detail)]
+        if unmatched:
+            return [
+                CheckResult(
+                    "write_intents_verified",
+                    True,
+                    f"marked_kept=0 unmatched_without_record={len(unmatched)} ({unmatched[:10]}); complete inventory asserted",
+                )
+            ]
         return [CheckResult("write_intents_verified", True, "ready for INTENT_SWEEP=on")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -608,6 +646,15 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
                 raise OpsRefusal(f"aws config invalid INI: {exc}") from exc
             sec = args.aws_profile
             s3_block = cp.get(sec, "s3", fallback="") if cp.has_section(sec) else ""
+            s3_vals: dict[str, str] = {}
+            for lineno, raw_line in enumerate(split_lf(s3_block), 1):
+                line = raw_line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if "=" not in line:
+                    raise OpsRefusal(f"aws config section [{sec}] s3 line {lineno} is not key = value: {line!r}")
+                sk, sv = line.split("=", 1)
+                s3_vals[sk.strip()] = sv.strip()
             checks.append(CheckResult("aws_profile_present", cp.has_section(sec), f"section={sec}"))
             for k, expected in (
                 ("multipart_threshold", "16MB"),
@@ -615,12 +662,33 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
                 ("max_concurrent_requests", "16"),
                 ("preferred_transfer_client", "classic"),
             ):
-                present = f"{k} = {expected}" in s3_block or f"{k}={expected}" in s3_block
-                checks.append(CheckResult(f"aws_{k}", present, f"expected {k}={expected}"))
+                got = s3_vals.get(k)
+                checks.append(CheckResult(f"aws_{k}", got == expected, f"got={got!r} expected={expected!r}"))
         if args.rclone_flags:
-            joined = " ".join(args.rclone_flags)
-            for flag in ("--s3-upload-cutoff 16M", "--s3-chunk-size 16M", "--s3-disable-http2"):
-                checks.append(CheckResult(f"rclone_{flag.split()[0]}", flag in joined, f"expected {flag}"))
+            tokens: list[str] = []
+            for item in args.rclone_flags:
+                try:
+                    tokens.extend(shlex.split(item))
+                except ValueError as exc:
+                    raise OpsRefusal(f"invalid --rclone-flags syntax: {exc}") from exc
+            kv_flags: dict[str, str] = {}
+            bool_flags: set[str] = set()
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok.startswith("--") and "=" in tok:
+                    fk, fv = tok.split("=", 1)
+                    kv_flags[fk] = fv
+                elif tok in ("--s3-upload-cutoff", "--s3-chunk-size") and i + 1 < len(tokens):
+                    kv_flags[tok] = tokens[i + 1]
+                    i += 1
+                else:
+                    bool_flags.add(tok)
+                i += 1
+            for flag, expected in (("--s3-upload-cutoff", "16M"), ("--s3-chunk-size", "16M")):
+                got = kv_flags.get(flag)
+                checks.append(CheckResult(f"rclone_{flag}", got == expected, f"got={got!r} expected={expected!r}"))
+            checks.append(CheckResult("rclone_--s3-disable-http2", "--s3-disable-http2" in bool_flags, "expected exact --s3-disable-http2"))
         if not checks:
             checks.append(CheckResult("inputs_provided", False, "pass --aws-config, --rclone-flags, or budget/fanout args"))
         return checks
@@ -812,6 +880,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--defer-part-stamps", default=None, help="Explicit DEFER_PART_STAMPS setting (must be off).")
     sp.add_argument("--allow-kept-writes", action="store_true")
     sp.add_argument("--mark-kept-from-records")
+    sp.add_argument(
+        "--complete-records-inventory",
+        action="store_true",
+        help="Assert --mark-kept-from-records came from a complete recovery-records scan so unmatched deferred intents have no record.",
+    )
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_intent_sweep_check)
 

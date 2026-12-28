@@ -8,10 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import TypedDict
 import urllib.parse
@@ -19,6 +21,11 @@ import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OPS_DIR = REPO_ROOT / "workers/s3-bridge/ops"
+sys.path.insert(0, str(OPS_DIR))
+from ops_lib import OpsRefusal, read_secret_file  # noqa: E402
+
+RUN_MARKER_NAME = ".velmora-verify-ops-run"
+RUN_MARKER_VALUE = "velmora-verify-ops-v1"
 
 
 class StandInDb(TypedDict):
@@ -33,9 +40,91 @@ def _write_0600(path: Path, text: str) -> None:
     os.chmod(path, 0o600)
 
 
+def _atomic_write_json(path: Path, data: dict) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _proc_starttime(pid: int) -> str | None:
+    if pid <= 0:
+        return None
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+    proc = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, check=False)
+    out = proc.stdout.strip()
+    return out if proc.returncode == 0 and out else None
+
+
+def _is_owned_standin(pid: int, run_dir: Path, expected_starttime: str | None) -> bool:
+    if pid <= 0 or not expected_starttime:
+        return False
+    if _proc_starttime(pid) != expected_starttime:
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            parts = [p.decode("utf-8", errors="replace") for p in cmdline_path.read_bytes().split(b"\x00") if p]
+        except OSError:
+            return False
+        script_path = str(Path(__file__).resolve())
+        has_script = script_path in parts or any(Path(p).name == "verify_ops.py" for p in parts)
+        return has_script and "serve" in parts and str(run_dir) in parts
+    proc = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, check=False)
+    args_text = proc.stdout.strip()
+    return proc.returncode == 0 and "verify_ops.py" in args_text and "serve" in args_text and str(run_dir) in args_text
+
+
+def _validate_owned_run_dir(raw_run_dir: str) -> tuple[Path, dict]:
+    raw_path = Path(raw_run_dir)
+    if raw_path.is_symlink():
+        raise ValueError(f"refusing symlink run-dir: {raw_path}")
+    run_dir = raw_path.resolve()
+    if run_dir == Path("/") or run_dir == Path.home().resolve():
+        raise ValueError(f"refusing protected run-dir: {run_dir}")
+    marker_file = run_dir / RUN_MARKER_NAME
+    state_file = run_dir / "state.json"
+    for f in (marker_file, state_file):
+        if f.is_symlink() or not f.is_file():
+            raise ValueError(f"unowned run-dir {run_dir}: missing regular {f.name}")
+    try:
+        marker = json.loads(marker_file.read_text(encoding="utf-8"))
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"unowned run-dir {run_dir}: unreadable marker or state.json") from exc
+    if not isinstance(marker, dict) or not isinstance(state, dict):
+        raise ValueError(f"unowned run-dir {run_dir}: marker and state.json must be JSON objects")
+    for label, obj in ((RUN_MARKER_NAME, marker), ("state.json", state)):
+        if obj.get("marker") != RUN_MARKER_VALUE:
+            raise ValueError(f"unowned run-dir {run_dir}: invalid marker in {label}")
+        recorded = obj.get("run_dir")
+        if not isinstance(recorded, str) or Path(recorded).resolve() != run_dir:
+            raise ValueError(f"unowned run-dir {run_dir}: {label} run_dir mismatch")
+    return run_dir, state
+
+
 def _serve(run_dir: Path) -> int:
     state_file = run_dir / "state.json"
     db_file = run_dir / "db.json"
+    init_state = json.loads(state_file.read_text(encoding="utf-8"))
+    expected_token = read_secret_file(init_state["token_file"], label="admin token file")
     db: StandInDb = {
         "status": {
             "maintenance": "off",
@@ -79,8 +168,14 @@ def _serve(run_dir: Path) -> int:
             n = int(self.headers.get("Content-Length", "0"))
             return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
 
+        def _admin_authorized(self) -> bool:
+            return self.headers.get("Authorization") == f"Bearer {expected_token}"
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/_admin/") and not self._admin_authorized():
+                self._send(401, {"error": "unauthenticated"})
+                return
             if parsed.path == "/_admin/status":
                 self._send(200, db["status"])
             elif parsed.path == "/_admin/keys":
@@ -103,6 +198,9 @@ def _serve(run_dir: Path) -> int:
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/_admin/") and not self._admin_authorized():
+                self._send(401, {"error": "unauthenticated"})
+                return
             body = self._read_json()
             if parsed.path == "/_admin/keys":
                 akid = f"AKVLverify{db['next_key']:04d}"
@@ -140,6 +238,9 @@ def _serve(run_dir: Path) -> int:
 
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith("/_admin/") and not self._admin_authorized():
+                self._send(401, {"error": "unauthenticated"})
+                return
             if parsed.path.startswith("/_admin/keys/"):
                 akid = parsed.path.split("/")[3]
                 if akid in db["keys"]:
@@ -152,8 +253,16 @@ def _serve(run_dir: Path) -> int:
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     state = json.loads(state_file.read_text(encoding="utf-8"))
-    state.update({"pid": os.getpid(), "base_url": f"http://127.0.0.1:{srv.server_port}", "ready": True})
-    state_file.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    state.update(
+        {
+            "marker": RUN_MARKER_VALUE,
+            "pid": os.getpid(),
+            "pid_starttime": _proc_starttime(os.getpid()),
+            "base_url": f"http://127.0.0.1:{srv.server_port}",
+            "ready": True,
+        }
+    )
+    _atomic_write_json(state_file, state)
 
     def _stop(_sig, _frame) -> None:
         raise KeyboardInterrupt
@@ -169,7 +278,20 @@ def _serve(run_dir: Path) -> int:
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
-    run_dir = Path(args.run_dir).resolve()
+    raw_path = Path(args.run_dir)
+    if raw_path.is_symlink():
+        print(f"launch refused: symlink run-dir {raw_path}", file=sys.stderr)
+        return 1
+    run_dir = raw_path.resolve()
+    if run_dir == Path("/") or run_dir == Path.home().resolve():
+        print(f"launch refused: protected run-dir {run_dir}", file=sys.stderr)
+        return 1
+    if run_dir.exists() and any(run_dir.iterdir()):
+        try:
+            _validate_owned_run_dir(str(run_dir))
+        except ValueError as exc:
+            print(f"launch refused: {exc}", file=sys.stderr)
+            return 1
     run_dir.mkdir(parents=True, exist_ok=True)
     tok = run_dir / "admin.tok"
     pg_env = run_dir / "pg.env"
@@ -191,20 +313,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
     os.chmod(fake_psql, 0o755)
+    marker_file = run_dir / RUN_MARKER_NAME
+    _atomic_write_json(marker_file, {"marker": RUN_MARKER_VALUE, "run_dir": str(run_dir)})
     state_file = run_dir / "state.json"
-    state_file.write_text(
-        json.dumps(
-            {
-                "run_dir": str(run_dir),
-                "token_file": str(tok),
-                "pg_env": str(pg_env),
-                "psql_bin": str(fake_psql),
-                "ready": False,
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
+    _atomic_write_json(
+        state_file,
+        {
+            "marker": RUN_MARKER_VALUE,
+            "run_dir": str(run_dir),
+            "token_file": str(tok),
+            "pg_env": str(pg_env),
+            "psql_bin": str(fake_psql),
+            "ready": False,
+        },
     )
     proc = subprocess.Popen(
         [sys.executable, "-I", str(Path(__file__).resolve()), "serve", "--run-dir", str(run_dir)],
@@ -214,16 +335,20 @@ def cmd_launch(args: argparse.Namespace) -> int:
     )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        st = json.loads(state_file.read_text(encoding="utf-8"))
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            time.sleep(0.05)
+            continue
         if st.get("ready") and st.get("pid") == proc.pid:
             req = urllib.request.Request(st["base_url"] + "/_admin/status", headers={"Authorization": "Bearer " + "v" * 40})
             with urllib.request.urlopen(req, timeout=2.0) as resp:
                 if resp.status == 200:
                     (run_dir / "env.sh").write_text(
-                        f"export BASE_URL={st['base_url']}\n"
-                        f"export TOKEN_FILE={st['token_file']}\n"
-                        f"export PG_ENV={st['pg_env']}\n"
-                        f"export PSQL_BIN={st['psql_bin']}\n",
+                        f"export BASE_URL={shlex.quote(st['base_url'])}\n"
+                        f"export TOKEN_FILE={shlex.quote(st['token_file'])}\n"
+                        f"export PG_ENV={shlex.quote(st['pg_env'])}\n"
+                        f"export PSQL_BIN={shlex.quote(st['psql_bin'])}\n",
                         encoding="utf-8",
                     )
                     print(json.dumps(st, indent=2, sort_keys=True))
@@ -235,15 +360,26 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    run_dir = Path(args.run_dir).resolve()
-    state_file = run_dir / "state.json"
-    if not state_file.is_file():
-        print("doctor failed: state.json missing", file=sys.stderr)
+    try:
+        run_dir, st = _validate_owned_run_dir(args.run_dir)
+    except ValueError as exc:
+        print(f"doctor failed: {exc}", file=sys.stderr)
         return 1
-    st = json.loads(state_file.read_text(encoding="utf-8"))
     pid = int(st.get("pid", 0))
-    os.kill(pid, 0)
-    req = urllib.request.Request(st["base_url"] + "/_admin/status", headers={"Authorization": "Bearer " + Path(st["token_file"]).read_text().strip()})
+    if not _is_owned_standin(pid, run_dir, st.get("pid_starttime")):
+        print(f"doctor failed: pid {pid} is not the running stand-in owned by {run_dir}", file=sys.stderr)
+        return 1
+    try:
+        token = read_secret_file(st["token_file"], label="admin token file")
+        read_secret_file(st["pg_env"], label="pg env file")
+    except (KeyError, OpsRefusal) as exc:
+        print(f"doctor failed: {exc}", file=sys.stderr)
+        return 1
+    base_url = str(st.get("base_url", ""))
+    if not base_url.startswith("http://127.0.0.1:"):
+        print(f"doctor failed: unexpected base_url {base_url!r}", file=sys.stderr)
+        return 1
+    req = urllib.request.Request(base_url + "/_admin/status", headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=2.0) as resp:
         status_ok = resp.status == 200
     facts_proc = subprocess.run(
@@ -254,7 +390,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     out = {
         "pid": pid,
-        "base_url": st["base_url"],
+        "base_url": base_url,
         "status_200": status_ok,
         "facts_fresh": facts_proc.returncode == 0,
     }
@@ -263,17 +399,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
-    run_dir = Path(args.run_dir).resolve()
-    state_file = run_dir / "state.json"
-    if state_file.is_file():
-        st = json.loads(state_file.read_text(encoding="utf-8"))
-        pid = int(st.get("pid", 0))
-        if pid > 0:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-    shutil.rmtree(run_dir, ignore_errors=True)
+    try:
+        run_dir, st = _validate_owned_run_dir(args.run_dir)
+    except ValueError as exc:
+        print(f"cleanup refused: {exc}", file=sys.stderr)
+        return 1
+    pid = int(st.get("pid", 0))
+    if pid > 0 and _is_owned_standin(pid, run_dir, st.get("pid_starttime")):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    shutil.rmtree(run_dir)
     print(json.dumps({"cleaned": str(run_dir)}))
     return 0
 

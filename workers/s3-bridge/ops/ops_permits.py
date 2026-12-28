@@ -142,13 +142,21 @@ def cmd_switch_mode(args: argparse.Namespace) -> int:
         ]
 
     def post_check(ctx: dict) -> list[CheckResult]:
+        if not args.verify_after:
+            return [
+                CheckResult(
+                    "post_deploy_pending",
+                    True,
+                    f"preflight passed for PERMITS={args.target_mode}; re-run with --verify-after once deployed",
+                )
+            ]
         psql: PsqlRunner = ctx["psql"]
         holders = _query_holders(psql)
         gates = _gate_holders(holders)
         if args.target_mode == "do":
-            ok = len(gates) > 0 or not holders
+            ok = len(gates) == len(holders)
             return [CheckResult("gate_holders_active", ok, f"gate_groups={len(gates)} total_groups={len(holders)}")]
-        return [CheckResult("gate_holders_checked", True, f"remaining_gate_groups={len(gates)}")]
+        return [CheckResult("zero_gate_holders_after_switch", len(gates) == 0, f"remaining_gate_groups={len(gates)}")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         other = "d1" if args.target_mode == "do" else "do"
@@ -240,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(has_permit_gate_binding=None)
     sp.add_argument("--require-drained", action="store_true")
     sp.add_argument("--changing-sharding", action="store_true")
+    sp.add_argument("--verify-after", action="store_true", help="Verify live provider_permits holders after the mode-switch deploy.")
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_switch_mode)
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.parse
@@ -699,7 +701,21 @@ def cmd_analytics(args: argparse.Namespace) -> int:
     def post_check(ctx: dict) -> list[CheckResult]:
         rows = ctx.get("rows") or []
         if args.query == "r2-per-req":
-            nonzero = [r for r in rows if float(r.get("r2_ops", 0)) != 0.0]
+            nonzero: list[dict] = []
+            for idx, r in enumerate(rows):
+                if "r2_ops" not in r:
+                    raise OpsFailure(f"Analytics Engine SQL row[{idx}] missing numeric field 'r2_ops'")
+                raw_ops = r["r2_ops"]
+                if isinstance(raw_ops, bool) or raw_ops is None:
+                    raise OpsFailure(f"Analytics Engine SQL row[{idx}] field 'r2_ops' must be numeric, got {raw_ops!r}")
+                try:
+                    ops_val = float(raw_ops)
+                except (ValueError, TypeError) as exc:
+                    raise OpsFailure(f"Analytics Engine SQL row[{idx}] field 'r2_ops' must be numeric, got {raw_ops!r}") from exc
+                if not math.isfinite(ops_val):
+                    raise OpsFailure(f"Analytics Engine SQL row[{idx}] field 'r2_ops' must be finite, got {raw_ops!r}")
+                if ops_val != 0.0:
+                    nonzero.append(r)
             return [CheckResult("metadata_zero_r2_ops", not nonzero, f"nonzero_metadata_ops={len(nonzero)}")]
         return [CheckResult("analytics_rows_returned", isinstance(rows, list), f"rows={len(rows)}")]
 
@@ -806,34 +822,65 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
         if dry_run:
-            cleanup = "the object is kept" if args.keep_object else "then DELETE it"
-            plan = f"planned: refuse if an object is already there, PUT {args.bytes} bytes with x-kofra-timing, {cleanup}"
+            cleanup = "the object is kept" if args.keep_object else "then DELETE it with If-Match"
+            plan = f"planned: refuse if an object is already there, PUT {args.bytes} bytes with x-kofra-timing and If-None-Match: *, {cleanup}"
             return [ActionRecord(f"PUT {args.object_path}", False, f"{plan}. A dry run does not check the key")]
         kid, sec = ctx["s3_creds"]
         client = AdminClient(args.base_url)
         payload = b"t" * args.bytes
-        put_headers = sign_s3_headers("PUT", url, payload, kid, sec, extra={"x-kofra-timing": "1"})
+        put_headers = sign_s3_headers("PUT", url, payload, kid, sec, extra={"x-kofra-timing": "1", "if-none-match": "*"})
         ctx["put_sent"] = True
         t0 = time.monotonic()
         resp = client.request("PUT", url, raw_body=payload, headers=put_headers)
         wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if resp.status == 412:
+            ctx["put_rejected"] = True
+            raise OpsFailure(
+                f"PUT {args.object_path} returned HTTP 412 (key became occupied after HEAD; existing object untouched)"
+            )
+        if resp.status == 501:
+            ctx["put_rejected"] = True
+            raise OpsFailure(
+                f"PUT {args.object_path} returned HTTP 501 (conditional If-None-Match: * writes are unsupported; aborting probe)"
+            )
         if resp.status not in (200, 201):
             if 400 <= resp.status < 500:
                 ctx["put_rejected"] = True
             raise OpsFailure(f"PUT {args.object_path} returned HTTP {resp.status}")
+        etag = (resp.headers.get("etag") or "").strip()
+        ctx["put_etag"] = etag or None
         st = resp.headers.get("server-timing", "")
         hops = {}
         for part in st.split(","):
-            m = re.match(r"\s*([a-zA-Z0-9_-]+)\s*;\s*dur=([0-9.]+)", part)
+            m = re.match(r"\s*([a-zA-Z0-9_-]+)\s*;\s*dur=([0-9]+(?:\.[0-9]+)?)", part)
             if m:
                 hops[m.group(1)] = float(m.group(2))
-        ctx["timing"] = {"wall_ms": wall_ms, "server_timing": st, "hops": hops}
+        ctx["timing"] = {"wall_ms": wall_ms, "server_timing": st, "hops": hops, "etag": ctx["put_etag"]}
         actions = ctx["_actions"] = [ActionRecord(f"PUT {args.object_path}", True, f"wall_ms={wall_ms}", data=ctx["timing"])]
         if not args.keep_object:
-            del_headers = sign_s3_headers("DELETE", url, b"", kid, sec)
-            dresp = client.request("DELETE", url, headers=del_headers)
-            ctx["cleanup_status"] = dresp.status
-            actions.append(ActionRecord(f"DELETE {args.object_path}", True, f"HTTP {dresp.status}"))
+            if etag:
+                del_headers = sign_s3_headers("DELETE", url, b"", kid, sec, extra={"if-match": etag})
+                dresp = client.request("DELETE", url, headers=del_headers)
+                ctx["cleanup_status"] = dresp.status
+                if dresp.status == 412:
+                    actions.append(
+                        ActionRecord(
+                            f"DELETE {args.object_path}",
+                            False,
+                            f"HTTP 412: object was replaced after probe PUT (ETag no longer {etag}); left intact",
+                        )
+                    )
+                else:
+                    actions.append(ActionRecord(f"DELETE {args.object_path}", dresp.status in (200, 204), f"HTTP {dresp.status}"))
+            else:
+                ctx["cleanup_status"] = "skipped_missing_etag"
+                actions.append(
+                    ActionRecord(
+                        f"DELETE {args.object_path}",
+                        False,
+                        "skipped automatic DELETE because PUT returned no ETag",
+                    )
+                )
         return actions
 
     def post_check(ctx: dict) -> list[CheckResult]:
@@ -841,7 +888,14 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
         hops = ctx.get("timing", {}).get("hops") or {}
         checks = [CheckResult("server_timing_parsed", "total" in hops, f"hops={hops}")]
         if not args.keep_object:
-            checks.append(CheckResult("test_object_cleaned", ctx.get("cleanup_status") in (200, 204), f"DELETE HTTP {ctx.get('cleanup_status')}"))
+            cs = ctx.get("cleanup_status")
+            if cs == 412:
+                detail = f"DELETE HTTP 412 (object replaced after probe PUT; ETag no longer {ctx.get('put_etag')}, left intact)"
+            elif cs == "skipped_missing_etag":
+                detail = "skipped automatic DELETE because PUT returned no ETag"
+            else:
+                detail = f"DELETE HTTP {cs}"
+            checks.append(CheckResult("test_object_cleaned", cs in (200, 204), detail))
         return checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
@@ -849,7 +903,20 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
             return RollbackPlan(command="Nothing was written; no rollback required.")
         if ctx.get("cleanup_status") in (200, 204):
             return RollbackPlan(command="Probe object was already deleted; no rollback required.")
-        return RollbackPlan(command=f"DELETE {url}", notes="Disposable probe object is deleted automatically unless --keep-object is set.")
+        if ctx.get("cleanup_status") == 412:
+            return RollbackPlan(
+                command=f"Do not DELETE {url} unconditionally: object was replaced after probe PUT (If-Match: {ctx.get('put_etag')} returned 412).",
+                notes="Inspect the key manually; cleanup refused with HTTP 412 because If-Match no longer matched.",
+            )
+        if ctx.get("put_etag"):
+            return RollbackPlan(
+                command=f"DELETE {url} (with If-Match: {ctx['put_etag']})",
+                notes="Disposable probe object; delete conditionally only while ETag still matches.",
+            )
+        return RollbackPlan(
+            command=f"Inspect {url} before deleting (PUT returned no ETag; do not issue an unconditional DELETE).",
+            notes="Verify ownership of the object before manual cleanup.",
+        )
 
     code, report = run_procedure(
         "ops_observe.py put-timing",
@@ -1398,11 +1465,28 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
                     checks.append(unused)
                     if unused.ok:
                         payload = b"over-quota"
-                        sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec)
+                        sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec, extra={"if-none-match": "*"})
                         r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
-                        ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
-                        stored = "; the PUT was accepted, so delete the test object" if r.status == 200 else ""
-                        checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
+                        if r.status == 412:
+                            checks.append(
+                                CheckResult(
+                                    "over_quota_403",
+                                    False,
+                                    "HTTP 412: another writer created the object after HEAD; existing object preserved and over-quota was not verified",
+                                )
+                            )
+                        else:
+                            ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
+                            oq_etag = (r.headers.get("etag") or "").strip()
+                            if r.status == 200:
+                                stored = (
+                                    f"; the PUT was accepted, so delete the test object conditionally with If-Match: {oq_etag}"
+                                    if oq_etag
+                                    else "; the PUT was accepted without an ETag, so inspect the key before deleting"
+                                )
+                            else:
+                                stored = ""
+                            checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:
@@ -1498,6 +1582,14 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _resolve_executable(spec: str) -> str | None:
+    if os.sep in spec or (os.altsep and os.altsep in spec):
+        p = Path(spec)
+        return str(p.resolve()) if p.is_file() and os.access(p, os.X_OK) else None
+    found = shutil.which(spec)
+    return str(Path(found).resolve()) if found else None
+
+
 def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
         cmds = [
@@ -1506,11 +1598,13 @@ def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
             ("segment_boundary", ["bash", str(OPS_DIR / "segment_boundary.sh")]),
         ]
         ctx["commands"] = cmds
-        psql_ok = shutil.which(args.psql_bin) is not None or Path(args.psql_bin).is_file()
-        cargo_ok = shutil.which(args.cargo_bin) is not None or Path(args.cargo_bin).is_file()
+        psql_resolved = _resolve_executable(args.psql_bin)
+        cargo_resolved = _resolve_executable(args.cargo_bin)
+        ctx["resolved_psql"] = psql_resolved
+        ctx["resolved_cargo"] = cargo_resolved
         return [
-            CheckResult("psql_present", psql_ok, f"psql={args.psql_bin}"),
-            CheckResult("cargo_present", cargo_ok, f"cargo={args.cargo_bin}"),
+            CheckResult("psql_present", psql_resolved is not None, f"psql={args.psql_bin}"),
+            CheckResult("cargo_present", cargo_resolved is not None, f"cargo={args.cargo_bin}"),
             CheckResult("pg_host_configured", bool(args.pg_host or args.dry_run), f"PGHOST={args.pg_host}"),
         ]
 
@@ -1527,16 +1621,18 @@ def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
             "PGUSER": args.pg_user,
             "PGDATABASE": args.pg_database,
         }
-        import os
-
-        run_env = {**os.environ, **env}
         actions = []
-        for name, cmd in ctx["commands"]:
-            cwd = OPS_DIR if name == "test_pg_inventory" else (WORKER_DIR / "tools" if name == "test_dr_drill" else WORKER_DIR)
-            proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                raise OpsFailure(f"{name} exited {proc.returncode}: {proc.stderr[-300:]}")
-            actions.append(ActionRecord(name, True, "passed"))
+        with tempfile.TemporaryDirectory(prefix="velmora-ci-bins-") as bin_dir:
+            bin_path = Path(bin_dir)
+            os.symlink(ctx["resolved_psql"], bin_path / "psql")
+            os.symlink(ctx["resolved_cargo"], bin_path / "cargo")
+            run_env = {**os.environ, **env, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            for name, cmd in ctx["commands"]:
+                cwd = OPS_DIR if name == "test_pg_inventory" else (WORKER_DIR / "tools" if name == "test_dr_drill" else WORKER_DIR)
+                proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise OpsFailure(f"{name} exited {proc.returncode}: {proc.stderr[-300:]}")
+                actions.append(ActionRecord(name, True, "passed"))
         return actions
 
     def post_check(ctx: dict) -> list[CheckResult]:

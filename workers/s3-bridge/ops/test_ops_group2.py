@@ -7,6 +7,7 @@ from collections.abc import Callable
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
+import importlib.util
 import io
 import json
 import os
@@ -14,13 +15,17 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.parse
+import urllib.request
 
 OPS_DIR = Path(__file__).resolve().parent
 PYTHON = sys.executable
@@ -103,6 +108,25 @@ class Group2StandIn:
         self.analytics_rows: list[dict] = [{"operation": "HeadObject", "requests": 10, "r2_ops": 0}]
 
 
+def _parse_sigv4_signed_headers(auth: str) -> list[str] | None:
+    """Linear-time SigV4 Authorization header parser (avoids polynomial regex backtracking)."""
+    if not auth.startswith("AWS4-HMAC-SHA256 "):
+        return None
+    marker = "SignedHeaders="
+    sh_pos = auth.find(marker, len("AWS4-HMAC-SHA256 "))
+    if sh_pos == -1:
+        return None
+    val_start = sh_pos + len(marker)
+    comma_pos = auth.find(", Signature=", val_start)
+    if comma_pos == -1:
+        return None
+    signed = auth[val_start:comma_pos]
+    sig = auth[comma_pos + len(", Signature=") :]
+    if not signed or "," in signed or not sig or not sig.isalnum():
+        return None
+    return signed.split(";")
+
+
 def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -173,20 +197,28 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
             auth = self.headers.get("Authorization", "")
             # S3 object paths require SigV4 (never Bearer); bucket creation takes Bearer.
             if parsed.path.count("/") >= 2:
-                # The Worker also refuses a Content-Type that is not signed.
-                signed = re.fullmatch(r"AWS4-HMAC-SHA256 .*SignedHeaders=([^,]+), Signature=\w+", auth)
-                if not signed or ("Content-Type" in self.headers and "content-type" not in signed.group(1).split(";")):
+                # The Worker also refuses a Content-Type or If-None-Match that is not signed.
+                signed_headers = _parse_sigv4_signed_headers(auth)
+                if (
+                    signed_headers is None
+                    or ("Content-Type" in self.headers and "content-type" not in signed_headers)
+                    or ("If-None-Match" in self.headers and "if-none-match" not in signed_headers)
+                ):
                     self._send(403, "<Error><Code>AccessDenied</Code></Error>")
                     return
                 if parsed.path == "/over-quota/key":
                     self._send(403, "<Error><Code>StorageQuotaExceeded</Code></Error>")
                     return
+                if self.headers.get("If-None-Match") == "*" and parsed.path in st.objects:
+                    self._send(412, "<Error><Code>PreconditionFailed</Code></Error>")
+                    return
                 st.object_calls.append("PUT")
                 st.objects[parsed.path] = payload
+                etag = '"etag-' + secrets.token_hex(4) + '"'
                 if self.headers.get("x-kofra-timing") == "1":
-                    self._send(200, b"", {"Server-Timing": "auth;dur=1.2, blob;dur=8.4, commit;dur=3.1, total;dur=12.7", "server-timing": "entry;dur=13"})
+                    self._send(200, b"", {"ETag": etag, "Server-Timing": "auth;dur=1.2, blob;dur=8.4, commit;dur=3.1, total;dur=12.7", "server-timing": "entry;dur=13"})
                 else:
-                    self._send(200, b"")
+                    self._send(200, b"", {"ETag": etag})
             else:
                 if not auth.startswith("Bearer "):
                     self._send(403, "<Error><Code>AccessDenied</Code></Error>")
@@ -363,7 +395,7 @@ class Group2OpsTest(unittest.TestCase):
             "    db['marked_intents'] = [e for e in db['marked_intents'] if f\"'{e}'\" not in sql]\n"
             "    dbf.write_text(json.dumps(db))\n"
             "elif \"AND state <> 'kept'\" in sql:\n"
-            "    print(str(len(db['marked_intents'])))\n"
+            "    print(str(sum(1 for e in db['marked_intents'] if f\"'{e}'\" in sql)))\n"
             "elif 'FROM tenants t' in sql:\n"
             "    if 'ub.kind = 1' not in sql: sys.exit(1)\n"
             "    print('t_1\\tref1\\t1700000000000\\t5\\t1024')\n"
@@ -2208,6 +2240,496 @@ class Group2OpsTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, f"{label}: rc={p.returncode} stdout={p.stdout!r} stderr={p.stderr!r}")
                 self.assertEqual(p.stderr, "", label)
                 self.assertFalse(json.loads(p.stdout)["ok"], label)
+
+    def test_coderabbit_d65a7818_and_step3_fixes(self) -> None:
+        base = ["--base-url", self.url, "--token-file", str(self.tok)]
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+        verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
+
+        with self.subTest("CodeQL 228: no polynomial regex on Authorization header"):
+            src = Path(__file__).read_text(encoding="utf-8")
+            self.assertNotIn("AWS4-HMAC-SHA256 " + ".*SignedHeaders=", src)
+            adversarial = "AWS4-HMAC-SHA256 " * 2000 + "SignedHeaders=+" * 2000
+            req = urllib.request.Request(
+                f"{self.url}/bkt/obj",
+                data=b"x",
+                method="PUT",
+                headers={"Authorization": adversarial},
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(req, timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx_err.exception.code, 403)
+            self.assertLess(elapsed, 0.5, f"Authorization parse took {elapsed:.3f}s")
+
+        with self.subTest("Thread 1: verify_ops uses atomic state.json replacement"):
+            spec = importlib.util.spec_from_file_location("verify_ops_mod", verify_script)
+            assert spec and spec.loader
+            verify_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(verify_mod)
+            self.assertTrue(hasattr(verify_mod, "_atomic_write_json"))
+            vsrc = verify_script.read_text(encoding="utf-8")
+            self.assertNotIn("state_file.write_text(", vsrc)
+
+        with self.subTest("Thread 2: verify_ops env.sh quotes run-dir paths with spaces"):
+            spaced = self.tmp / "ops run space"
+            p_launch = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(spaced)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_launch.returncode, 0, p_launch.stderr)
+            try:
+                p_src = subprocess.run(
+                    ["bash", "-c", 'set -e; source "$1/env.sh"; test -f "$TOKEN_FILE" && test -f "$PG_ENV" && test -x "$PSQL_BIN"', "_", str(spaced)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_src.returncode, 0, p_src.stderr)
+            finally:
+                subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(spaced)], capture_output=True, check=False)
+
+        with self.subTest("Thread 3: verify_ops doctor enforces 0600 token and server checks Bearer"):
+            rd3 = self.tmp / "verify_tok_check"
+            p_launch = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(rd3)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_launch.returncode, 0, p_launch.stderr)
+            try:
+                st3 = json.loads((rd3 / "state.json").read_text(encoding="utf-8"))
+                req_unauth = urllib.request.Request(st3["base_url"] + "/_admin/status")
+                with self.assertRaises(urllib.error.HTTPError) as unauth_err:
+                    urllib.request.urlopen(req_unauth, timeout=2.0)
+                self.assertEqual(unauth_err.exception.code, 401)
+                tok3 = rd3 / "admin.tok"
+                os.chmod(tok3, 0o644)
+                p_bad = subprocess.run([PYTHON, "-I", str(verify_script), "doctor", "--run-dir", str(rd3)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_bad.returncode, 1, p_bad.stdout + p_bad.stderr)
+                os.chmod(tok3, 0o600)
+                p_ok = subprocess.run([PYTHON, "-I", str(verify_script), "doctor", "--run-dir", str(rd3)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            finally:
+                subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(rd3)], capture_output=True, check=False)
+
+        with self.subTest("Thread 4: verify_ops doctor and cleanup verify PID ownership before signaling"):
+            rd4 = self.tmp / "verify_pid_own"
+            p_launch = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(rd4)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_launch.returncode, 0, p_launch.stderr)
+            st4 = json.loads((rd4 / "state.json").read_text(encoding="utf-8"))
+            real_pid = int(st4["pid"])
+            import signal
+            try:
+                os.kill(real_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            for _ in range(40):
+                try:
+                    os.kill(real_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            sleeper = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(60)"])
+            try:
+                st4["pid"] = sleeper.pid
+                (rd4 / "state.json").write_text(json.dumps(st4, indent=2, sort_keys=True), encoding="utf-8")
+                p_doc = subprocess.run([PYTHON, "-I", str(verify_script), "doctor", "--run-dir", str(rd4)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_doc.returncode, 1, p_doc.stdout + p_doc.stderr)
+                p_cl = subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(rd4)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_cl.returncode, 0, p_cl.stdout + p_cl.stderr)
+                self.assertIsNone(sleeper.poll(), "cleanup killed an unrelated process")
+            finally:
+                if sleeper.poll() is None:
+                    sleeper.terminate()
+                sleeper.wait(timeout=5)
+
+        with self.subTest("Thread 5: verify_ops cleanup refuses unowned or mismatched directories"):
+            unowned = self.tmp / "keep_dir"
+            unowned.mkdir()
+            keep_f = unowned / "keep.txt"
+            keep_f.write_text("do not delete", encoding="utf-8")
+            p_un = subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(unowned)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_un.returncode, 1, p_un.stdout + p_un.stderr)
+            self.assertTrue(keep_f.exists(), "cleanup deleted unowned directory")
+
+            mismatch = self.tmp / "mismatch_dir"
+            mismatch.mkdir()
+            (mismatch / ".velmora-verify-ops-run").write_text(json.dumps({"marker": "velmora-verify-ops-v1", "run_dir": str(unowned)}), encoding="utf-8")
+            (mismatch / "state.json").write_text(json.dumps({"marker": "velmora-verify-ops-v1", "run_dir": str(unowned), "pid": 0}), encoding="utf-8")
+            p_mm = subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(mismatch)], capture_output=True, text=True, check=False)
+            self.assertEqual(p_mm.returncode, 1, p_mm.stdout + p_mm.stderr)
+            self.assertTrue((mismatch / "state.json").exists(), "cleanup deleted mismatched run_dir")
+
+        with self.subTest("Threads 6 & 7: put-timing and recovery-site-storage use conditional PUT and ETag DELETE"):
+            creds = _write_0600(self.tmp / "cond_s3.env", f"ACCESS_KEY_ID=AKVLtest01\nSECRET_ACCESS_KEY={self.state.sigv4_seed}\n")
+            ledger_f = self.tmp / "cond_ledger.json"
+            ledger_f.write_text(json.dumps({"b1": {"object_count": 2, "stored_bytes": 4096}, "b2": {"object_count": 1, "stored_bytes": 1024}}), encoding="utf-8")
+
+            def _start_cond(mode: str):
+                objs: dict[str, tuple[bytes, str]] = {}
+                seen_headers: list[tuple[str, dict[str, str]]] = []
+
+                class CondH(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: object) -> None:
+                        pass
+
+                    def _send(self, code: int, body: bytes | str | dict, headers: dict[str, str] | None = None) -> None:
+                        raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else (body.encode("utf-8") if isinstance(body, str) else body)
+                        self.send_response(code)
+                        self.send_header("Content-Length", str(len(raw)))
+                        for k, v in (headers or {}).items():
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_GET(self) -> None:
+                        if self.path == "/_admin/ops-snapshot":
+                            self._send(200, {"seeded": True})
+                        elif self.path.startswith("/v1/tenants/t_1111111111111111/usage/buckets"):
+                            self._send(200, {"items": [{"bucket_id": "id1", "bucket": "b1", "object_count": 2, "stored_bytes": 4096, "as_of_ms": 1}, {"bucket_id": "id2", "bucket": "b2", "object_count": 1, "stored_bytes": 1024, "as_of_ms": 1}], "next": None})
+                        else:
+                            self._send(404, {})
+
+                    def do_HEAD(self) -> None:
+                        hdrs = {k.lower(): v for k, v in self.headers.items()}
+                        seen_headers.append(("HEAD", hdrs))
+                        if self.path in objs:
+                            self._send(200, b"", {"ETag": objs[self.path][1]})
+                        else:
+                            if mode in ("race_put", "race_over_quota"):
+                                objs[self.path] = (b"concurrent-writer", '"etag-concurrent"')
+                            self._send(404, b"")
+
+                    def do_PUT(self) -> None:
+                        n = int(self.headers.get("Content-Length") or 0)
+                        body = self.rfile.read(n) if n else b""
+                        hdrs = {k.lower(): v for k, v in self.headers.items()}
+                        seen_headers.append(("PUT", hdrs))
+                        if hdrs.get("if-none-match") == "*" and self.path in objs:
+                            self._send(412, "<Error><Code>PreconditionFailed</Code></Error>")
+                            return
+                        if mode == "race_over_quota":
+                            objs[self.path] = (body, '"overwritten"')
+                            self._send(403, "<Error><Code>StorageQuotaExceeded</Code></Error>")
+                            return
+                        etag = '"etag-probe"'
+                        objs[self.path] = (body, etag)
+                        resp_hdrs = {"Server-Timing": "total;dur=1.5"}
+                        if mode != "no_etag":
+                            resp_hdrs["ETag"] = etag
+                        self._send(200, b"", resp_hdrs)
+                        if mode == "race_delete":
+                            objs[self.path] = (b"replacement", '"etag-new"')
+
+                    def do_DELETE(self) -> None:
+                        hdrs = {k.lower(): v for k, v in self.headers.items()}
+                        seen_headers.append(("DELETE", hdrs))
+                        if self.path in objs and "if-match" in hdrs and hdrs["if-match"] != objs[self.path][1]:
+                            self._send(412, "<Error><Code>PreconditionFailed</Code></Error>")
+                            return
+                        objs.pop(self.path, None)
+                        self._send(204, b"")
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), CondH)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                self.addCleanup(srv.server_close)
+                self.addCleanup(srv.shutdown)
+                return f"http://127.0.0.1:{srv.server_port}", objs, seen_headers
+
+            # 6a: put-timing race before PUT.
+            u_rp, objs_rp, hdrs_rp = _start_cond("race_put")
+            rc_rp, rep_rp = _run_cli("ops_observe.py", ["put-timing", "--base-url", u_rp, "--object-path", "/b1/k", "--s3-creds-file", str(creds)])
+            self.assertEqual(rc_rp, 1, rep_rp)
+            self.assertEqual(objs_rp["/b1/k"][0], b"concurrent-writer")
+            self.assertEqual([m for m, _ in hdrs_rp], ["HEAD", "PUT"])
+            self.assertEqual(hdrs_rp[1][1].get("if-none-match"), "*")
+
+            # 6b: recovery-site-storage over-quota race before PUT.
+            u_oq, objs_oq, hdrs_oq = _start_cond("race_over_quota")
+            rc_oq, rep_oq = _run_cli(
+                "ops_observe.py",
+                [
+                    "recovery-site-storage",
+                    "--mgmt-base-url", u_oq, "--mgmt-token-file", str(self.tok),
+                    "--admin-base-url", u_oq, "--admin-token-file", str(self.tok),
+                    "--tenant", "t_1111111111111111", "--ledger-json", str(ledger_f),
+                    "--over-quota-put-url", f"{u_oq}/b1/k", "--s3-creds-file", str(creds),
+                ],
+            )
+            self.assertEqual(rc_oq, 2, rep_oq)
+            self.assertEqual(objs_oq["/b1/k"][0], b"concurrent-writer")
+            self.assertEqual(hdrs_oq[1][1].get("if-none-match"), "*")
+
+            # 7a: put-timing race before DELETE.
+            u_rd, objs_rd, hdrs_rd = _start_cond("race_delete")
+            rc_rd, rep_rd = _run_cli("ops_observe.py", ["put-timing", "--base-url", u_rd, "--object-path", "/b1/k", "--s3-creds-file", str(creds)])
+            self.assertEqual(rc_rd, 1, rep_rd)
+            self.assertEqual(objs_rd["/b1/k"][0], b"replacement")
+            self.assertEqual(hdrs_rd[2][1].get("if-match"), '"etag-probe"')
+            self.assertIn("If-Match", rep_rd["rollback"]["command"])
+
+            # 7b: missing ETag skips automatic DELETE and warns against unconditional DELETE.
+            u_ne, objs_ne, hdrs_ne = _start_cond("no_etag")
+            rc_ne, rep_ne = _run_cli("ops_observe.py", ["put-timing", "--base-url", u_ne, "--object-path", "/b1/k", "--s3-creds-file", str(creds)])
+            self.assertEqual(rc_ne, 1, rep_ne)
+            self.assertNotIn("DELETE", [m for m, _ in hdrs_ne])
+            self.assertIn("/b1/k", objs_ne)
+            self.assertNotEqual(rep_ne["rollback"]["command"], f"DELETE {u_ne}/b1/k")
+
+            # Control: clean put-timing succeeds with conditional PUT + conditional DELETE.
+            u_ok, objs_ok, hdrs_ok = _start_cond("normal")
+            rc_ok, rep_ok = _run_cli("ops_observe.py", ["put-timing", "--base-url", u_ok, "--object-path", "/b1/k", "--s3-creds-file", str(creds)])
+            self.assertEqual(rc_ok, 0, rep_ok)
+            self.assertEqual(objs_ok, {})
+            self.assertEqual(hdrs_ok[1][1].get("if-none-match"), "*")
+            self.assertEqual(hdrs_ok[2][1].get("if-match"), '"etag-probe"')
+
+        with self.subTest("Thread 8: local-ci-omitted propagates custom psql-bin and cargo-bin"):
+            custom_dir = self.tmp / "custom_bins"
+            custom_dir.mkdir()
+            c_psql = custom_dir / "custom_psql.sh"
+            c_cargo = custom_dir / "custom_cargo.sh"
+            c_noexec = custom_dir / "noexec_psql.sh"
+            for f in (c_psql, c_cargo):
+                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(f, 0o755)
+            c_noexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(c_noexec, 0o644)
+            rc_nx, _ = _run_cli("ops_observe.py", ["local-ci-omitted", "--psql-bin", str(c_noexec), "--cargo-bin", str(c_cargo), "--dry-run"])
+            self.assertEqual(rc_nx, 2)
+            seen_bins: list[tuple[str | None, str | None]] = []
+
+            def _fake_run(_cmd, **kwargs):
+                env_path = kwargs["env"]["PATH"]
+                p_bin = shutil.which("psql", path=env_path)
+                c_bin = shutil.which("cargo", path=env_path)
+                seen_bins.append((str(Path(p_bin).resolve()) if p_bin else None, str(Path(c_bin).resolve()) if c_bin else None))
+                return subprocess.CompletedProcess(_cmd, 0, stdout="", stderr="")
+
+            buf = io.StringIO()
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(buf):
+                rc_lc = ops_observe.main(["local-ci-omitted", "--psql-bin", str(c_psql), "--cargo-bin", str(c_cargo), "--pg-host", "127.0.0.1"])
+            self.assertEqual(rc_lc, 0, buf.getvalue())
+            self.assertEqual(len(seen_bins), 3)
+            self.assertEqual(seen_bins[0], (str(c_psql.resolve()), str(c_cargo.resolve())))
+
+        with self.subTest("Thread 9: ops_permits switch-mode separates preflight from --verify-after"):
+            p_job = self.tmp / "psql_perm_job.py"
+            p_job.write_text("#!/usr/bin/env python3\nprint('p1\\tjob:123\\t1')\n", encoding="utf-8")
+            p_gate = self.tmp / "psql_perm_gate.py"
+            p_gate.write_text("#!/usr/bin/env python3\nprint('p1\\tdo-gate:g1\\t1')\n", encoding="utf-8")
+            os.chmod(p_job, 0o755)
+            os.chmod(p_gate, 0o755)
+            common_pm = ["--pg-env", str(self.pg_env), "--traffic-split-percent", "100", "--has-permit-gate-binding"]
+            rc_pre, rep_pre = _run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(p_job), "--target-mode", "do"])
+            self.assertEqual(rc_pre, 0, rep_pre)
+            self.assertEqual(rep_pre["post_checks"][0]["name"], "post_deploy_pending")
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(p_job), "--target-mode", "do", "--verify-after"])[0], 1)
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(p_gate), "--target-mode", "do", "--verify-after"])[0], 0)
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(p_gate), "--target-mode", "d1", "--verify-after"])[0], 1)
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(p_job), "--target-mode", "d1", "--verify-after"])[0], 0)
+
+        with self.subTest("Threads 10, 11, 12: replan-batch checks live_at after drill, keeps mismatches per activation, and rechecks all uses"):
+            # Thread 10: prove-uses detects live_at change after matching drill.
+            c10 = {"drill": 0}
+
+            def _r10(path: str, query: str, _body: dict):
+                if path == "/_admin/replan":
+                    live = 200 if c10["drill"] > 0 else 100
+                    return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": live}]}
+                c10["drill"] += 1
+                first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+                return 200, {"source": "nntp", "extents": 1, "generation": "g_1", "size": 100, "range": {"first": first, "last": last}, "rebuilt": 0, "plaintext_sha256": "a" * 64, "running": {"bytes": last + 1}, "match": True}
+
+            u10 = self._start_replan(_r10)
+            rc10, rep10 = _run_cli("ops_scrub.py", self._replan_args("prove-uses", u10, ["x_1"], self._uses(1)))
+            self.assertEqual(rc10, 1, rep10)
+            self.assertEqual(rep10["actions"][0]["data"]["uses"][0]["verdict"], "state_changed_after")
+            self.assertFalse(rep10["actions"][0]["data"]["all_proven"])
+
+            # Thread 10b: prove-full detects live_at change after version read.
+            c10b = {"drill": 0}
+
+            def _r10b(path: str, query: str, _body: dict):
+                if path == "/_admin/replan":
+                    live = 200 if c10b["drill"] > 0 else 100
+                    return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": live}]}
+                c10b["drill"] += 1
+                first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+                return 200, {"source": "nntp", "extents": 1, "generation": "g_1", "size": 100, "range": {"first": first, "last": last}, "rebuilt": 0, "plaintext_sha256": "a" * 64, "running": {"bytes": last + 1}, "match": True}
+
+            u10b = self._start_replan(_r10b)
+            rc10b, rep10b = _run_cli("ops_scrub.py", self._replan_args("prove-full", u10b, ["x_1"], self._uses(1)))
+            self.assertEqual(rc10b, 1, rep10b)
+            self.assertEqual(rep10b["actions"][0]["data"]["versions"][0]["verdict"], "state_changed_after")
+
+            # Thread 11: mismatch counter does not cross live_at=1 -> live_at=2.
+            c11 = {"drill": 0, "after1": False}
+
+            def _r11(path: str, query: str, _body: dict):
+                if path == "/_admin/replan":
+                    if c11["drill"] == 0:
+                        live = 1
+                    elif not c11["after1"]:
+                        c11["after1"] = True
+                        live = 1
+                    else:
+                        live = 2
+                    return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": live}]}
+                c11["drill"] += 1
+                first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+                return 200, {"source": "nntp", "extents": 1, "generation": "g_1", "size": 100, "range": {"first": first, "last": last}, "rebuilt": 0, "plaintext_sha256": "b" * 64, "match": False}
+
+            u11 = self._start_replan(_r11)
+            rc11, rep11 = _run_cli("ops_scrub.py", self._replan_args("prove-uses", u11, ["x_1"], self._uses(1)))
+            self.assertEqual(rc11, 1, rep11)
+            u11_res = rep11["actions"][0]["data"]["uses"][0]
+            self.assertEqual(u11_res["verdict"], "activation_changed")
+            self.assertFalse(u11_res["undo_authorized"])
+
+            # Thread 12: two-version prove-full rechecks all recorded uses at the end.
+            flag12 = self.tmp / "t12_flag.txt"
+            uses12 = [
+                {"extent": "x_1", "bucket": "b1", "key": "k1", "generation": "g_1", "size": 100, "seq": 0, "is_current": True, "first": 0, "last": 99, "plain_sha256": "a" * 64},
+                {"extent": "x_2", "bucket": "b1", "key": "k2", "generation": "g_2", "size": 100, "seq": 0, "is_current": True, "first": 0, "last": 99, "plain_sha256": "a" * 64},
+            ]
+            states12 = {
+                "x_1": {"extent": "x_1", "generation": "g_1", "stage": "release", "plan_rev": 2, "safety_state": "held", "scrub_result": "repairing", "cipher_sha256": "c" * 64},
+                "x_2": {"extent": "x_2", "generation": "g_2", "stage": "release", "plan_rev": 2, "safety_state": "held", "scrub_result": "repairing", "cipher_sha256": "c" * 64},
+            }
+            psql12 = self.tmp / "t12_psql.py"
+            psql12.write_text(
+                "#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+                f"uses = {uses12!r}\nstates = {states12!r}\nflag = pathlib.Path({str(flag12)!r})\n"
+                "sql = sys.argv[-1]\n"
+                "if 'FROM generation_extents' in sql:\n"
+                "    out = [u for u in uses if f\"'{u['extent']}'\" in sql]\n"
+                "    if flag.exists() and \"'x_1'\" in sql:\n"
+                "        out.append({'extent': 'x_1', 'bucket': 'b1', 'key': 'k3', 'generation': 'g_3', 'size': 100, 'seq': 0, 'is_current': True, 'first': 0, 'last': 99, 'plain_sha256': 'a' * 64})\n"
+                "    print(json.dumps(out))\n"
+                "else:\n"
+                "    print(json.dumps([v for k, v in states.items() if f\"'{k}'\" in sql]))\n",
+                encoding="utf-8",
+            )
+            os.chmod(psql12, 0o755)
+            targets12 = self.tmp / "t12_targets.json"
+            targets12.write_text(
+                json.dumps([
+                    {"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64},
+                    {"extent": "x_2", "generation": "g_2", "plan_rev": 1, "cipher_sha256": "c" * 64},
+                ]),
+                encoding="utf-8",
+            )
+            held12 = self.tmp / "t12_ver.json"
+            held12.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+
+            def _make_r12(mutate: bool):
+                def _r(path: str, query: str, body: dict):
+                    if path == "/_admin/replan":
+                        return 200, {"action": "inspect", "rows": [{"extent": e["extent"], "outcome": "replaced", "stage": "release", "plan_rev": 2, "step": "live", "live_at": 5} for e in body["extents"]]}
+                    if mutate and path.endswith("/k2"):
+                        flag12.write_text("1", encoding="utf-8")
+                    gen = "g_1" if path.endswith("/k1") else "g_2"
+                    first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+                    return 200, {"source": "nntp", "extents": 1, "generation": gen, "size": 100, "range": {"first": first, "last": last}, "rebuilt": 0, "plaintext_sha256": "a" * 64, "running": {"bytes": last + 1}, "match": True}
+                return _r
+
+            u12_bad = self._start_replan(_make_r12(True))
+            rc12_bad, rep12_bad = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", "--base-url", u12_bad, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(psql12), "--targets-json", str(targets12), "--serving-version-json", str(held12), "--retry-delay-s", "0"])
+            self.assertEqual(rc12_bad, 1, rep12_bad)
+            self.assertFalse(rep12_bad["actions"][0]["data"]["all_proven"])
+            self.assertTrue(rep12_bad["actions"][0]["data"].get("final_uses_changed"))
+
+            flag12.unlink(missing_ok=True)
+            u12_ok = self._start_replan(_make_r12(False))
+            rc12_ok, rep12_ok = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", "--base-url", u12_ok, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(psql12), "--targets-json", str(targets12), "--serving-version-json", str(held12), "--retry-delay-s", "0"])
+            self.assertEqual(rc12_ok, 0, rep12_ok)
+            self.assertTrue(rep12_ok["actions"][0]["data"]["all_proven"])
+
+        with self.subTest("Thread 13: intent-sweep-check refuses incomplete records coverage unless asserted complete"):
+            db_i = json.loads(self.db_file.read_text(encoding="utf-8"))
+            orig_intents = list(db_i.get("marked_intents", []))
+            try:
+                for label, rec_list in (("empty", []), ("unrelated", ["x_other"]), ("partial", ["x_def_1"])):
+                    db_i["marked_intents"] = ["x_def_1", "x_def_2"]
+                    self.db_file.write_text(json.dumps(db_i), encoding="utf-8")
+                    rf = self.tmp / f"t13_{label}.json"
+                    rf.write_text(json.dumps(rec_list), encoding="utf-8")
+                    rc_i, rep_i = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(rf)])
+                    self.assertEqual(rc_i, 2, f"{label}: {rep_i}")
+                    self.assertNotIn("ready for INTENT_SWEEP=on", json.dumps(rep_i))
+                    self.assertIn("x_def_2", json.dumps(rep_i))
+
+                # Full match passes.
+                db_i["marked_intents"] = ["x_def_1", "x_def_2"]
+                self.db_file.write_text(json.dumps(db_i), encoding="utf-8")
+                rf_full = self.tmp / "t13_full.json"
+                rf_full.write_text(json.dumps(["x_def_1", "x_def_2"]), encoding="utf-8")
+                self.assertEqual(_run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(rf_full)])[0], 0)
+
+                # Partial with explicit --complete-records-inventory passes and reports unmatched.
+                db_i["marked_intents"] = ["x_def_1", "x_def_2"]
+                self.db_file.write_text(json.dumps(db_i), encoding="utf-8")
+                rf_part = self.tmp / "t13_part.json"
+                rf_part.write_text(json.dumps(["x_def_1"]), encoding="utf-8")
+                rc_comp, rep_comp = _run_cli("ops_storage.py", ["intent-sweep-check", *base, *pg, "--defer-part-stamps", "off", "--mark-kept-from-records", str(rf_part), "--complete-records-inventory"])
+                self.assertEqual(rc_comp, 0, rep_comp)
+                self.assertIn("x_def_2", json.dumps(rep_comp))
+            finally:
+                db_i["marked_intents"] = orig_intents
+                self.db_file.write_text(json.dumps(db_i), encoding="utf-8")
+
+        with self.subTest("Thread 14 & Step 3: exact config/rclone/fence/watch/hold/analytics checks"):
+            # Thread 14: AWS s3 nested exact values.
+            for label, body in (
+                ("16MB0", "[default]\ns3 =\n  multipart_threshold = 16MB0\n  multipart_chunksize = 16MB\n  max_concurrent_requests = 16\n  preferred_transfer_client = classic\n"),
+                ("160", "[default]\ns3 =\n  multipart_threshold = 16MB\n  multipart_chunksize = 16MB\n  max_concurrent_requests = 160\n  preferred_transfer_client = classic\n"),
+                ("classic_broken", "[default]\ns3 =\n  multipart_threshold = 16MB\n  multipart_chunksize = 16MB\n  max_concurrent_requests = 16\n  preferred_transfer_client = classic-broken\n"),
+                ("commented", "[default]\ns3 =\n  # multipart_threshold = 16MB\n  multipart_chunksize = 16MB\n  max_concurrent_requests = 16\n  preferred_transfer_client = classic\n"),
+            ):
+                cf = self.tmp / f"aws_{label}.ini"
+                cf.write_text(body, encoding="utf-8")
+                self.assertEqual(_run_cli("ops_storage.py", ["check-client-config", "--aws-config", str(cf)])[0], 2, label)
+
+            # Step 3a: rclone exact tokens (pass via --rclone-flags=... so argparse does not swallow leading dashes).
+            for label, flags, exp_check in (
+                ("cutoff_suffix", ["--s3-upload-cutoff", "16M0", "--s3-chunk-size", "16M", "--s3-disable-http2"], "rclone_--s3-upload-cutoff"),
+                ("http2_suffix", ["--s3-upload-cutoff", "16M", "--s3-chunk-size", "16M", "--s3-disable-http2-fake"], "rclone_--s3-disable-http2"),
+            ):
+                rc_rc, rep_rc = _run_cli("ops_storage.py", ["check-client-config", f"--rclone-flags={' '.join(flags)}"])
+                self.assertEqual(rc_rc, 2, f"{label}: {rep_rc}")
+                self.assertIn(exp_check, rep_rc.get("error") or "", f"{label}: {rep_rc}")
+            rc_rc_ok, rep_rc_ok = _run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2"])
+            self.assertEqual(rc_rc_ok, 0, rep_rc_ok)
+
+            # Step 3b: fence-check exact rule fingerprint boundary.
+            ev_on = self.tmp / "s3_ev_on.json"
+            ev_on.write_text(json.dumps({"vars": {"EVICTION": "on"}}), encoding="utf-8")
+            log_bad_fp = self.tmp / "s3_fp_bad.log"
+            log_bad_fp.write_text("evict-sweep-done rule=r100\n", encoding="utf-8")
+            log_ok_fp = self.tmp / "s3_fp_ok.log"
+            log_ok_fp.write_text("evict-sweep-done rule=r1\n", encoding="utf-8")
+            self.assertEqual(_run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_on), "--log-file", str(log_bad_fp), "--expected-rule-fingerprint", "r1"])[0], 2)
+            self.assertEqual(_run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_on), "--log-file", str(log_ok_fp), "--expected-rule-fingerprint", "r1"])[0], 0)
+
+            # Step 3c: watch --prev-snapshot {} refuses missing counts.
+            empty_prev = self.tmp / "s3_empty_prev.json"
+            empty_prev.write_text("{}", encoding="utf-8")
+            self.assertEqual(_run_cli("ops_scrub.py", ["watch", *pg, "--backbone", "alpha", "--prev-snapshot", str(empty_prev)])[0], 2)
+
+            # Step 3d: hold-status without --pg-env reports incomplete.
+            held_ok = self.tmp / "s3_held.json"
+            held_ok.write_text(json.dumps({"vars": {"SAFETY_MIN_AGE_SECS": "2592000", "EVICTION": "paused"}}), encoding="utf-8")
+            rc_hs, rep_hs = _run_cli("ops_scrub.py", ["hold-status", "--serving-versions-json", str(held_ok), "--elapsed-since-deploy-secs", "1000"])
+            self.assertEqual(rc_hs, 0, rep_hs)
+            self.assertIn("incomplete", rep_hs["post_checks"][0]["detail"])
+
+            # Step 3e: analytics r2-per-req refuses missing/non-numeric r2_ops cleanly.
+            orig_rows = list(self.state.analytics_rows)
+            try:
+                for bad_rows in ([{"operation": "HeadObject"}], [{"operation": "HeadObject", "r2_ops": "bad"}]):
+                    self.state.analytics_rows = bad_rows
+                    p_an = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_observe.py"), "analytics", "--query", "r2-per-req", "--cf-api-base", self.url, "--cf-account-id", "acct1", "--cf-token-file", str(self.tok)], capture_output=True, text=True, check=False)
+                    self.assertEqual(p_an.returncode, 1, f"{bad_rows}: {p_an.stdout!r} {p_an.stderr!r}")
+                    self.assertEqual(p_an.stderr, "")
+                    self.assertFalse(json.loads(p_an.stdout)["ok"])
+            finally:
+                self.state.analytics_rows = orig_rows
 
 
 if __name__ == "__main__":
