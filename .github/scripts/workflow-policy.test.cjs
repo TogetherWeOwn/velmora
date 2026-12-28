@@ -52,11 +52,11 @@ for (const { file, text } of workflows) {
 
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
     const top = text.split(/^jobs:\n/m)[0];
-    assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
+    assert.doesNotMatch(top, /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
       if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
       const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
-      assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
+      assert.doesNotMatch(env, /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i, `${name} puts a secret in job-level env`);
     }
   });
 
@@ -88,7 +88,7 @@ test("ci.yml: Check, the one check main requires, needs every other job", () => 
 });
 
 test("ci.yml: CI runs pull requests' code, so it takes no repository secret", () => {
-  assert.doesNotMatch(ci, /secrets\./);
+  assert.doesNotMatch(ci, /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i);
 });
 
 test("ci.yml: the secret scan reads the whole history", () => {
@@ -176,7 +176,7 @@ test("a run that stops before it deploys leaves the production status of its com
   const all = steps(publish.deploy);
   const mark = all.findIndex((text) => text.includes('run: echo "started=true" >> "$GITHUB_OUTPUT"') && /id: production$/m.test(text));
   assert.equal(mark, all.findIndex((text) => text.includes("telemetry/deploy.py deploy")) - 1);
-  assert.doesNotMatch(all[mark], /^ {8}(?:if|continue-on-error):/m);
+  assert.doesNotMatch(all[mark], /^ {8}["']?(?:if|continue-on-error)["']?\s*:/m);
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
@@ -232,12 +232,12 @@ function ungatedJobs(text) {
       if (name === "deploy-alert") return false;
       const gateStep = (step) => {
         const always = finishing.includes(name) ? step.replace("        if: needs.deploy.outputs.attempt != github.run_attempt\n", "") : step;
-        return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !/^(?: {8})?(?:if|continue-on-error):/m.test(always);
+        return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(always);
       };
       const all = steps(block);
-      const secret = all.findIndex((step) => /secrets\./.test(step));
+      const secret = all.findIndex((step) => /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
@@ -279,7 +279,11 @@ test("each production job checks its commit before it reads a secret", () => {
     "",
     `        if: false\n${run}`,
     `        continue-on-error: true\n${run}`,
+    `        "continue-on-error": true\n${run}`,
+    `        'if': false\n${run}`,
     `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
+    `${run}        env:\n          TOKEN: \${{ secrets['TOKEN'] }}\n`,
+    `${run}        env:\n          ALL: \${{ toJSON(secrets) }}\n`,
   ]) {
     // `deploy-build` reads no secret, so it counts only when the change adds one.
     const ungated = ungatedJobs(text.replaceAll(run, broken)).filter((name) => name !== "deploy-build");
@@ -294,8 +298,8 @@ test("a deploy checks its migrations against every release that can be live, not
   const all = steps(block);
   const check = all.findIndex((step) => step.includes("live-release.sh"));
   assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
-  assert.doesNotMatch(all[check], /^(?: {8})?(?:if|continue-on-error):/m);
-  assert.ok(all.slice(0, check).every((step) => !/secrets\./.test(step)), "a step before the check reads a secret");
+  assert.doesNotMatch(all[check], /^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m);
+  assert.ok(all.slice(0, check).every((step) => !/\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step)), "a step before the check reads a secret");
   const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(all[check])[1].replace(/^ {10}/gm, "");
 
   const repo = mkdtempSync(join(tmpdir(), "live-release-"));
@@ -388,7 +392,7 @@ test("a deploy checks its migrations against every release that can be live, not
   const answers = (states, started) => {
     const all = {};
     for (const [sha, list] of Object.entries(states)) {
-      all[`commits/${sha}/statuses`] = list.map((state) => ({ context: "deploy / production", state }));
+      all[`commits/${sha}/statuses`] = list.map((state) => ({ context: "deploy / production", ...(state === "superseded" ? { state: "success", description: "Superseded by a newer main deploy." } : { state }) }));
     }
     for (const [id, run] of (started ?? []).entries()) {
       const { sha = run, checks = ["success"], status = "completed", listed = checks, unlisted = {} } = run;
@@ -434,6 +438,8 @@ test("a deploy checks its migrations against every release that can be live, not
   assert.notEqual(batch.status, 0, "a column goes while the live release still reads it");
   assert.match(batch.stdout + batch.stderr, /live_col/);
   assert.notEqual(deploy({ [stopped]: ["failure"], [reads]: ["success"] }).status, 0, "a failed deploy counts as live");
+  const skipped = deploy({ [stopped]: ["superseded"], [reads]: ["success"] }, "", [], "bash .github/scripts/live-release.sh");
+  assert.ok(skipped.stdout.split("\n").includes(reads), "a commit that a newer deploy skipped counts as live");
   const next = deploy({ [stopped]: ["success"], [reads]: ["success"] });
   assert.equal(next.status, 0, next.stdout + next.stderr);
   assert.equal(deploy({ [stopped]: ["failure", "success"] }).status, 0, "a later failed run hides the live release");
@@ -601,6 +607,9 @@ test("a deploy checks its migrations against every release that can be live, not
     ["has an older twin that was dropped again", { ...single, "0003_drop.sql": dropped, "0004_again.sql": column }, { ...single, "0003_drop.sql": dropped }],
     ["now comes before the drop", { "0002_drop.sql": dropped, "0003_next.sql": column }, { "0002_next.sql": column, "0003_drop.sql": dropped }],
     ["is used after the drop now", { ...single, "0003_fill.sql": fill, "0004_drop.sql": dropped }, { ...single, "0003_drop.sql": dropped, "0004_fill.sql": fill }],
+    ["has other spaces in a quoted name", { "0002_next.sql": 'ALTER TABLE things ADD COLUMN "full  name" TEXT;\n' }, { "0002_next.sql": 'ALTER TABLE things ADD COLUMN "full name" TEXT;\n' }],
+    ["has other spaces in a value", { "0002_next.sql": "INSERT INTO things (id) VALUES ('a  b');\n" }, { "0002_next.sql": "INSERT INTO things (id) VALUES ('a b');\n" }],
+    ["has other spaces next to a semicolon in a value", { "0002_next.sql": "INSERT INTO things (id) VALUES ('a ; b');\n" }, { "0002_next.sql": "INSERT INTO things (id) VALUES ('a;b');\n" }],
     ["was replaced in its file", single, { "0002_next.sql": index }],
   ]) {
     const moved = swap(why, from, to);
@@ -634,6 +643,7 @@ test("a deploy checks its migrations against every release that can be live, not
     for (const [why, from, keep] of [
       ["makes the table that a trigger writes to", { "0002_history.sql": history, "0003_note.sql": trigger }, ["0003_note.sql"]],
       ["drops what a later one adds again", { "0002_drop.sql": unused, "0003_again.sql": "ALTER TABLE things ADD COLUMN live_col TEXT;\n" }, ["0003_again.sql"]],
+      ["drops what other tables hold on to", { "0002_drop.sql": "DROP TABLE history CASCADE;\n", "0003_other.sql": "CREATE TABLE other (id TEXT);\n" }, ["0003_other.sql"]],
       ["drops the table that a later one makes again", { "0002_drop.sql": "DROP TABLE IF EXISTS history;\n", "0003_history.sql": history }, ["0003_history.sql"]],
     ]) {
       const partial = pending(from, keep, code);
@@ -643,6 +653,9 @@ test("a deploy checks its migrations against every release that can be live, not
     const apart = pending({ "0002_drop.sql": unused, "0003_history.sql": history }, ["0003_history.sql"], code, `node .github/scripts/removed-migrations.cjs BOTH ${stopped} workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations`);
     assert.equal(apart.status, 0, `a drop has to stay that no later migration builds on, ${because}: ${apart.stdout}${apart.stderr}`);
   }
+  const taken = pending({ "0002_drop.sql": unused }, [], more, `both=BOTH; node .github/scripts/removed-migrations.cjs $both "${stopped} $both" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations`);
+  assert.notEqual(taken.status, 0, "a drop goes that a deploy may have applied");
+  assert.match(taken.stdout, /Keep this migration/, taken.stderr);
   const whole = pending({ "0002_history.sql": history, "0003_note.sql": trigger }, [], {});
   assert.equal(whole.status, 0, `a full revert is refused: ${whole.stdout}${whole.stderr}`);
   // CI asks this for a file that is edited in place too.

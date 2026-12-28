@@ -14,27 +14,30 @@ function git(args, allowed = [0]) {
 }
 const succeeds = (...args) => git(args, [0, 1]).status === 0;
 
-// Comments and the borders of a transaction go, text in quotes stays as it is.
+// Comments and the borders of a transaction go, and spaces count once. Text in quotes stays as it is.
+const QUOTED = "('[^']*'|\"[^\"]*\"|`[^`]*`|\\$(\\w*)\\$[\\s\\S]*?\\$\\2\\$)";
+const outside = (sql, pattern, to) => sql.replace(new RegExp(`${QUOTED}|${pattern}`, "g"), (_, quoted) => quoted ?? to);
 const statements = (sql) =>
-  sql
-    .replace(/'[^']*'|"[^"]*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (text) => (/^['"]/.test(text) ? text : " "))
-    .split(";")
-    .map((statement) => statement.trim().replace(/\s+/g, " "))
+  outside(outside(outside(sql, "--[^\\n]*|/\\*[\\s\\S]*?\\*/", " "), "\\s+", " "), ";", "\0")
+    .split("\0")
+    .map((statement) => statement.trim())
     .filter((statement) => !/^(?:BEGIN|COMMIT)?$/i.test(statement));
 
 const NAME = '["`]?(\\w+)["`]?';
 const TABLE = '(?:["`]?\\w+["`]?\\.)?' + NAME;
 const like = (pattern) => new RegExp(`^(?:${pattern})$`, "i");
 const drops = [
-  like(`DROP TABLE (?:IF EXISTS )?${TABLE}(?: CASCADE| RESTRICT)?`),
-  like(`ALTER TABLE (?:IF EXISTS )?(?:ONLY )?${TABLE} DROP COLUMN (?:IF EXISTS )?${NAME}(?: CASCADE| RESTRICT)?`),
+  like(`DROP TABLE (?:IF EXISTS )?${TABLE}(?: RESTRICT)?`),
+  like(`ALTER TABLE (?:IF EXISTS )?(?:ONLY )?${TABLE} DROP COLUMN (?:IF EXISTS )?${NAME}(?: RESTRICT)?`),
 ];
 const timeout = like("SET (?:LOCAL )?(?:lock|statement)_timeout ?(?:=|TO) ?[^;]*");
 
-// Whether what stays works without this statement. A later one that names the table was written for the state after it.
-function free({ text, moved, later }) {
+// Whether what stays works without this statement. A later one that names the table was written for the state after it. A
+// drop that a deploy may have applied stays, and so does one with CASCADE, which also changes tables it does not name.
+function free({ text, moved, later }, shipped) {
   if (moved) return false;
   if (timeout.test(text)) return true;
+  if (shipped.has(text)) return false;
   const table = drops.map((pattern) => pattern.exec(text)?.[1]).find(Boolean);
   return Boolean(table) && !later.some((statement) => new RegExp(`\\b${table}\\b`, "i").test(statement.text));
 }
@@ -96,16 +99,14 @@ const same = (other) => {
   return texts(other) === texts(now);
 };
 // This script also gets releases with other code on top of the live one. Those are no commits on main.
-const live = releases
-  .split(/\s+/)
-  .filter(Boolean)
-  .some(
-    (sha) =>
-      succeeds("merge-base", "--is-ancestor", sha, "HEAD^") && succeeds("diff", "--quiet", sha, "HEAD", "--", ...code) && same(applied(sha)),
-  );
+const candidates = releases.split(/\s+/).filter(Boolean);
+const live = candidates.some(
+  (sha) => succeeds("merge-base", "--is-ancestor", sha, "HEAD^") && succeeds("diff", "--quiet", sha, "HEAD", "--", ...code) && same(applied(sha)),
+);
 for (const [database, before] of live ? [] : applied(base)) {
+  const shipped = new Set(candidates.flatMap((sha) => (applied(sha).get(database) ?? []).map(({ text }) => text)));
   for (const statement of missing(before, now.get(database) ?? [])) {
-    if (free(statement)) continue;
+    if (free(statement, shipped)) continue;
     console.log(
       `::error file=${statement.file}::Keep this migration. Only a plain drop may go that no later migration builds on, or bring all code and migrations back to the live release. Missing: ${statement.text.slice(0, 100)}`,
     );
