@@ -976,6 +976,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # Find the releases that can be live.
+      actions: read
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -983,8 +986,15 @@ jobs:
           persist-credentials: false
       - name: Check that the migrations are rollback-safe
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations
+        run: |
+          migrations=(workers/s3-bridge/pg workers/s3-bridge/migrations workers/alerts/migrations)
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" "${migrations[@]}"
+          if ! git diff --quiet --no-renames --diff-filter=D "$BASE_SHA" -- "${migrations[@]}"; then
+            releases=$(bash .github/scripts/live-release.sh)
+            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" "${migrations[@]}"
+          fi
       - name: Check that new comments are 1-4 lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

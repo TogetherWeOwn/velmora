@@ -72,10 +72,11 @@ details() {
     | "\(.number | numbers) \(.resources.script.etag | strings) \(.metadata.created_on | sub("[.][0-9]+Z$"; "Z") | fromdate | todate) \(.annotations["workers/triggered_by"] // "unknown")"'
 }
 # Prints the commit of each deploy that was going on at one of the given times. A run can start again for 30 days after it
-# was created. GitHub lists at most 1000 runs for one question, so ask for a week at a time.
+# was created, and does nothing between two attempts. GitHub lists at most 1000 runs for one question, so ask for a week
+# at a time.
 deployed_at() {
   if (($# == 0)); then return; fi
-  local from to end runs=
+  local from to end runs= found sha id attempts made attempt going
   from=$(jq -nr '$ARGS.positional | min | fromdate - 32 * 86400 | todate' --args "$@")
   end=$(jq -nr '$ARGS.positional | max' --args "$@")
   while [[ $from < $end ]]; do
@@ -86,10 +87,26 @@ deployed_at() {
     from=$to
   done
   # A run that waits since it was created has done nothing.
-  jq -rs '[.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
+  found=$(jq -rs '[.[] | select(.status == "completed" or .updated_at != .created_at)] as $runs
     | [$ARGS.positional[] as $made | $runs[]
-      | select(.created_at <= $made and (.status != "completed" or .updated_at >= $made)) | .head_sha]
-    | unique[]' --args "$@" <<<"$runs"
+      | select(.created_at <= $made and (.status != "completed" or .updated_at >= $made))
+      | if [.head_sha, .id, .run_attempt | type] == ["string", "number", "number"]
+        then "\(.head_sha) \(.id) \(.run_attempt) \($made)" else error("unreadable run") end] | unique[]' --args "$@" <<<"$runs")
+  while read -r sha id attempts made; do
+    if [[ -z $sha ]]; then continue; fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+      going=true
+      if ((attempts > 1)); then
+        going=$(gh api "$api/actions/runs/$id/attempts/$attempt" | jq -r --arg made "$made" '
+          if [.status, .run_started_at, .updated_at] | all(type == "string")
+          then .run_started_at <= $made and (.status != "completed" or .updated_at >= $made) else error("unreadable attempt") end')
+      fi
+      if [[ $going == true ]]; then
+        echo "$sha"
+        break
+      fi
+    done
+  done <<<"$found" | sort -u
 }
 for name in "$@"; do
   worker=${name%%:*}
