@@ -441,22 +441,22 @@ test("the live check reads the alerts database id from the Worker that serves, a
   }
 });
 
-test("ci.yml: an unsafe PostgreSQL migration fails and an unsafe D1 migration only warns", (t) => {
+test("ci.yml: an unsafe migration that is applied by hand fails, and one that the deploy applies only warns", (t) => {
   const all = steps(jobs(ci)["diff-rules"]).filter((step) => step.includes("check-migration-safety.cjs"));
   assert.equal(all.length, 2);
-  const [pg, d1] = all.map((step) => /^ {8}run: (?:\|\n)?((?:.*\n)(?: {10}.*\n)*)/m.exec(step)[1].replace(/^ {10}/gm, ""));
+  const [byHand, byDeploy] = all.map((step) => /^ {8}run: (?:\|\n)?((?:.*\n)(?: {10}.*\n)*)/m.exec(step)[1].replace(/^ {10}/gm, ""));
   for (const step of all) assert.doesNotMatch(step, /^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:/m);
-  assert.match(pg, /^node \.github\/scripts\/check-migration-safety\.cjs "\$BASE_SHA" workers\/s3-bridge\/pg$/m);
-  assert.match(d1, /"\$BASE_SHA" workers\/s3-bridge\/migrations workers\/alerts\/migrations /);
+  assert.match(byHand, /^node \.github\/scripts\/check-migration-safety\.cjs "\$BASE_SHA" workers\/s3-bridge\/pg workers\/alerts\/migrations$/m);
+  assert.match(byDeploy, /"\$BASE_SHA" workers\/s3-bridge\/migrations > /);
   const root = mkdtempSync(join(tmpdir(), "d1-warning-"));
   t.after(() => rmSync(root, { recursive: true }));
   writeFileSync(join(root, "node"), '#!/usr/bin/env bash\necho "::error file=a.sql::drops a"\nexit "$FOUND"\n', { mode: 0o755 });
   const run = (script, FOUND) => spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a", FOUND } });
-  assert.equal(run(pg, "1").status, 1);
-  assert.equal(run(d1, "0").status, 0);
-  assert.equal(run(d1, "1").status, 0);
-  assert.equal(run(d1, "1").stdout, "::warning file=a.sql::drops a\n");
-  assert.notEqual(run(d1, "2").status, 0, "a check that did not run passes");
+  assert.equal(run(byHand, "1").status, 1);
+  assert.equal(run(byDeploy, "0").status, 0);
+  assert.equal(run(byDeploy, "1").status, 0);
+  assert.equal(run(byDeploy, "1").stdout, "::warning file=a.sql::drops a\n");
+  assert.notEqual(run(byDeploy, "2").status, 0, "a check that did not run passes");
 });
 
 test("a rerun of only the alerts deploy accepts the S3 version of the attempt that deployed it", (t) => {
