@@ -321,9 +321,11 @@ def _replacement_lines(
             f"though PostgreSQL wrap_version=1 confirmed no per-grant path limits. Recorded grants: [{grant_desc}]. "
             "Pass --owner or verify ownership from independent records before recreating."
         ], "unknown_owner", False
-    b_flags = " ".join(f"--bucket {_sh_arg(g['bucket'])}" for g in grants)
-    rw_buckets = [g["bucket"] for g in grants if g.get("perm") == "rw"]
-    ro_buckets = [g["bucket"] for g in grants if g.get("perm") != "rw"]
+    mint_grants = grants[:32]
+    extra_grants = grants[32:]
+    b_flags = " ".join(f"--bucket {_sh_arg(g['bucket'])}" for g in mint_grants)
+    rw_buckets = [g["bucket"] for g in mint_grants if g.get("perm") == "rw"]
+    ro_buckets = [g["bucket"] for g in mint_grants if g.get("perm") != "rw"]
     if rw_buckets and ro_buckets:
         lines = [
             f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
@@ -334,12 +336,18 @@ def _replacement_lines(
                 f"python3 ops/ops_access.py grant-key --base-url {_sh_arg(base_url)} "
                 f"--token-file {_sh_arg(token_file)} --key-id <new-key-id> --bucket {_sh_arg(b)} --perm rw"
             )
-        return lines, "admin", True
-    perm = "rw" if rw_buckets else "ro"
-    return [
-        f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
-        f"--token-file {_sh_arg(token_file)} {b_flags} --perm {perm} --kind {_sh_arg(kind)} --out-file <0600-creds-file>"
-    ], "admin", True
+    else:
+        perm = "rw" if rw_buckets else "ro"
+        lines = [
+            f"python3 ops/ops_access.py mint-key --base-url {_sh_arg(base_url)} "
+            f"--token-file {_sh_arg(token_file)} {b_flags} --perm {perm} --kind {_sh_arg(kind)} --out-file <0600-creds-file>"
+        ]
+    for g in extra_grants:
+        lines.append(
+            f"python3 ops/ops_access.py grant-key --base-url {_sh_arg(base_url)} "
+            f"--token-file {_sh_arg(token_file)} --key-id <new-key-id> --bucket {_sh_arg(g['bucket'])} --perm {_sh_arg(g.get('perm', 'ro'))}"
+        )
+    return lines, "admin", True
 
 
 def _unknown_owner_note(grants: list[dict], *, kind: str = "s3", key_id: str = "") -> str:
@@ -371,11 +379,15 @@ def _client(args: argparse.Namespace) -> AdminClient:
 def _check_mutable(status: dict) -> list[CheckResult]:
     maint = status.get("maintenance")
     replay = bool(status.get("replay_unfinished"))
-    rolled_back = bool(status.get("catalogue_rolled_back"))
+    rolled_back = status.get("catalogue_rolled_back")
+    id_mismatch = status.get("catalogue_id_mismatch")
+    fence = status.get("write_fence")
     return [
         CheckResult("maintenance_off", maint == "off", f"maintenance={maint}"),
         CheckResult("replay_finished", not replay, f"replay_unfinished={replay}"),
-        CheckResult("stamp_level", not rolled_back, f"catalogue_rolled_back={rolled_back}"),
+        CheckResult("stamp_level", rolled_back is False, f"catalogue_rolled_back={rolled_back!r}"),
+        CheckResult("catalogue_id_matches", id_mismatch is not True, f"catalogue_id_mismatch={id_mismatch!r}"),
+        CheckResult("write_fence_down", fence is None, f"write_fence={fence!r}"),
     ]
 
 

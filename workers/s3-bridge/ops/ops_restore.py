@@ -193,9 +193,15 @@ def _load_resolutions(path: str | Path) -> list[dict]:
                 raise OpsRefusal(f"resolutions line {lineno} invalid JSON: {exc.msg}") from exc
             entries.append(obj)
     out: list[dict] = []
+    seen_by_id: dict[str, dict] = {}
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("id") or not isinstance(entry.get("acknowledged"), bool):
             raise OpsRefusal("each resolution entry requires id, boolean acknowledged, and resolution note")
+        rid = str(entry["id"])
+        prev = seen_by_id.get(rid)
+        if prev is not None and prev != entry:
+            raise OpsRefusal(f"resolutions file contains conflicting entries for record {rid!r}")
+        seen_by_id[rid] = entry
         out.append(entry)
     return out
 
@@ -306,13 +312,28 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
         psql = PsqlRunner(args.pg_env, psql_bin=args.psql_bin) if args.pg_env else None
         status = client.get_status()
         report_data = _load_replay_report(args.replay_report)
-        listed_raw = report_data.get("other_bucket") or []
-        listed_ids = [str(item) for item in listed_raw if isinstance(item, str) and item.strip()]
-        total = int(report_data.get("other_bucket_total", len(listed_ids)))
+        raw_list = report_data.get("other_bucket")
+        list_valid = isinstance(raw_list, list) and all(isinstance(item, str) and item.strip() for item in raw_list)
+        listed_ids = [item.strip() for item in raw_list if isinstance(item, str) and item.strip()] if isinstance(raw_list, list) else []
+        raw_total = report_data.get("other_bucket_total")
+        total_valid = isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+        total = raw_total if total_valid else -1
+        list_complete = total_valid and list_valid and len(listed_ids) == total
         checks = [
             CheckResult("maintenance_restore", status.get("maintenance") == "restore", f"maintenance={status.get('maintenance')}"),
             CheckResult("initial_replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
-            CheckResult("other_bucket_present", total > 0 and len(listed_ids) > 0, f"other_bucket_total={total} listed={len(listed_ids)}"),
+            CheckResult(
+                "other_bucket_present",
+                total_valid and list_valid and total > 0 and len(listed_ids) > 0,
+                f"other_bucket_total={raw_total!r} listed={len(listed_ids)}",
+            ),
+            CheckResult(
+                "other_bucket_list_complete",
+                list_complete,
+                f"listed={len(listed_ids)} other_bucket_total={raw_total!r}"
+                if list_complete
+                else f"listed={len(listed_ids)} other_bucket_total={raw_total!r} (truncated or invalid replay list; disable REPLAY_READ_AHEAD or rerun until complete)",
+            ),
             CheckResult("bucket_not_record_id", args.bucket not in listed_ids, f"bucket={args.bucket}"),
         ]
         if not args.record_evidence:
@@ -569,7 +590,10 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
                         if not isinstance(rec, dict) or not rec.get("id") or not str(rec.get("resolution") or "").strip():
                             raise OpsRefusal(f"prior classification report {group_key} entry missing id or resolution")
                         rid = str(rec["id"])
-                        prior_resolved[rid] = str(rec["resolution"]).strip()
+                        res_text = str(rec["resolution"]).strip()
+                        if rid in prior_resolved and prior_resolved[rid] != res_text:
+                            raise OpsRefusal(f"prior classification report contains conflicting entries for record {rid!r}")
+                        prior_resolved[rid] = res_text
                         prior_seen_ids.add(rid)
             else:
                 prior_issues = _validate_replay_report_shape(prior)
@@ -668,10 +692,11 @@ def cmd_diff_damaged_unpublished(args: argparse.Namespace) -> int:
 def _probe_object(args: argparse.Namespace) -> CheckResult:
     """Read one object as an S3 client does. The S3 path refuses the admin bearer token."""
     path = args.probe_object_path
-    if not path.startswith("/") or "?" in path or "#" in path:
+    bucket, sep, key = path[1:].partition("/") if path.startswith("/") else ("", "", "")
+    if not path.startswith("/") or "?" in path or "#" in path or not (bucket and sep and key):
         raise OpsRefusal(
-            "--probe-object-path is /<bucket>/<key> without a query: the command signs the request itself, "
-            "so pass no presigned URL, and write %, ? and # in a key as %25, %3F and %23"
+            "--probe-object-path must be /<bucket>/<key> (non-empty bucket and key, without a query): "
+            "the command signs the request itself, so pass no presigned URL, and write %, ? and # in a key as %25, %3F and %23"
         )
     key_id, secret = read_s3_creds(args.s3_creds_file)
     client = AdminClient(args.base_url)
@@ -695,8 +720,26 @@ def cmd_verify_restore_post(args: argparse.Namespace) -> int:
         status = client.get_status()
         ctx["status"] = status
         checks = [
-            CheckResult("replay_finished", not status.get("replay_unfinished"), f"replay_unfinished={status.get('replay_unfinished')}"),
-            CheckResult("stamp_level", not status.get("catalogue_rolled_back"), f"catalogue_rolled_back={status.get('catalogue_rolled_back')}"),
+            CheckResult(
+                "replay_finished",
+                status.get("replay_unfinished") is False,
+                f"replay_unfinished={status.get('replay_unfinished')!r} reported={'replay_unfinished' in status}",
+            ),
+            CheckResult(
+                "stamp_level",
+                status.get("catalogue_rolled_back") is False,
+                f"catalogue_rolled_back={status.get('catalogue_rolled_back')!r} reported={'catalogue_rolled_back' in status}",
+            ),
+            CheckResult(
+                "catalogue_id_matches",
+                status.get("catalogue_id_mismatch") is False,
+                f"catalogue_id_mismatch={status.get('catalogue_id_mismatch')!r} reported={'catalogue_id_mismatch' in status}",
+            ),
+            CheckResult(
+                "write_fence_down",
+                "write_fence" in status and status.get("write_fence") is None,
+                f"write_fence={status.get('write_fence')!r} reported={'write_fence' in status}",
+            ),
         ]
         if args.tenants_file and psql is None:
             checks.append(CheckResult("pg_env_for_tenants", False, "--pg-env is required when --tenants-file is supplied"))
