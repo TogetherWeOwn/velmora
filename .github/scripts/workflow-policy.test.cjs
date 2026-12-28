@@ -111,7 +111,7 @@ function triggers(text) {
 const reachesProduction = (text) =>
   Object.values(jobs(text)).some((block) =>
     /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
-  ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "[^"$`]*(?:\$\{?\w+[^"$`]*)*"(?: >&2)?$/gm, ""));
+  ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
 
 // These hold a production credential and run on a schedule. None of them publishes code.
 const scheduled = {
