@@ -84,7 +84,11 @@ def read_secret_file(path: str | Path, *, label: str = "secret file") -> str:
         raise OpsRefusal(f"{label} must be a regular file, not a symlink or directory")
     if stat.S_IMODE(st.st_mode) != 0o600:
         raise OpsRefusal(f"{label} must have mode 0600")
-    val = p.read_text(encoding="utf-8").strip()
+    try:
+        val = p.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        raise OpsRefusal(f"{label} unreadable: {reason}") from exc
     if not val:
         raise OpsRefusal(f"{label} is empty")
     return val
@@ -114,8 +118,9 @@ def read_json_file(path: str | Path, *, label: str = "JSON file") -> object:
     p = Path(path)
     try:
         raw = p.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise OpsRefusal(f"{label} unreadable: {exc.strerror or exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+        raise OpsRefusal(f"{label} unreadable: {reason}") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -200,6 +205,7 @@ class HttpResponse:
     status: int
     headers: dict[str, str]
     body: bytes
+    bytes_read: int | None = None
 
     def text(self) -> str:
         return self.body.decode("utf-8", errors="replace")
@@ -253,6 +259,7 @@ class AdminClient:
         raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         retry_statuses: tuple[int, ...] = (),
+        discard_body: bool = False,
     ) -> HttpResponse:
         url = path if path.startswith(("http://", "https://")) else f"{self.base_url}{path}"
         parsed_url = urllib.parse.urlsplit(url)
@@ -266,8 +273,14 @@ class AdminClient:
         if headers:
             req_headers.update(headers)
         has_auth = any(k.lower() == "authorization" for k in req_headers)
-        if has_auth and parsed_url.scheme != "https" and (parsed_url.hostname or "").lower() not in LOOPBACK_HOSTS:
-            raise OpsRefusal(f"refusing to send Authorization over non-HTTPS URL: {parsed_url.scheme}://{parsed_url.netloc}")
+        query_lower = parsed_url.query.lower()
+        has_signed_query = any(
+            tok in query_lower
+            for tok in ("x-amz-signature=", "x-amz-credential=", "x-amz-security-token=", "awsaccesskeyid=")
+        )
+        if (has_auth or has_signed_query) and parsed_url.scheme != "https" and (parsed_url.hostname or "").lower() not in LOOPBACK_HOSTS:
+            kind = "Authorization" if has_auth else "signed query credentials"
+            raise OpsRefusal(f"refusing to send {kind} over non-HTTPS URL: {parsed_url.scheme}://{parsed_url.netloc}")
 
         attempts = self.max_retries + 1 if retry_statuses else 1
         last_exc: Exception | None = None
@@ -275,20 +288,47 @@ class AdminClient:
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             try:
                 with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
+                    if discard_body:
+                        discarded = 0
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            discarded += len(chunk)
+                        return HttpResponse(
+                            status=resp.status,
+                            headers={k.lower(): v for k, v in resp.headers.items()},
+                            body=b"",
+                            bytes_read=discarded,
+                        )
+                    body = resp.read()
                     return HttpResponse(
                         status=resp.status,
                         headers={k.lower(): v for k, v in resp.headers.items()},
-                        body=resp.read(),
+                        body=body,
+                        bytes_read=len(body),
                     )
             except urllib.error.HTTPError as exc:
                 try:
-                    body = exc.read()
+                    if discard_body:
+                        body = exc.read(65536)
+                        extra_read = len(body)
+                        while True:
+                            chunk = exc.read(65536)
+                            if not chunk:
+                                break
+                            extra_read += len(chunk)
+                    else:
+                        body = exc.read()
+                        extra_read = len(body)
                 except (http.client.HTTPException, OSError):
                     body = b""
+                    extra_read = 0
                 resp = HttpResponse(
                     status=exc.code,
                     headers={k.lower(): v for k, v in exc.headers.items()},
                     body=body,
+                    bytes_read=extra_read,
                 )
                 if exc.code in retry_statuses and attempt + 1 < attempts:
                     if self.retry_delay_s > 0:
