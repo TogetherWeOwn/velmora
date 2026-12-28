@@ -638,9 +638,18 @@ fn e2_list_reads_references_and_the_continuation_token() {
 
 #[test]
 fn e2_list_refuses_what_it_cannot_read_exactly() {
-    use velmora_s3_proto::sign::parse_list;
+    use velmora_s3_proto::sign::{parse_list, Listed, ListedPage};
     let good = format!("{ENTRY}{END}");
-    assert!(parse_list(&list_of(&good)).is_ok());
+    let expected = ListedPage {
+        objects: vec![Listed {
+            key: "k".into(),
+            size: 1,
+            etag: "e".into(),
+        }],
+        truncated: false,
+        next_token: None,
+    };
+    assert_eq!(parse_list(&list_of(&good)), Ok(expected.clone()));
     let entry = |fields: &str| format!("<Contents>{fields}</Contents>{END}");
     for inner in [
         entry("<ETag>e</ETag><Size>1</Size>"),
@@ -688,7 +697,11 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
         entry("<Key><![CDATA[k]]></Key><ETag>e</ETag><Size>1</Size>"),
         format!("<?pi x?>{good}"),
     ] {
-        assert!(parse_list(&list_of(&inner)).is_err(), "{inner}");
+        assert_eq!(
+            parse_list(&list_of(&inner)),
+            Err(ErrorCode::MalformedXML),
+            "{inner}"
+        );
     }
     let whole = String::from_utf8(list_of(&good)).unwrap();
     for body in [
@@ -710,9 +723,16 @@ fn e2_list_refuses_what_it_cannot_read_exactly() {
         String::new(),
         " ".to_owned(),
     ] {
-        assert!(parse_list(body.as_bytes()).is_err(), "{body}");
+        assert_eq!(
+            parse_list(body.as_bytes()),
+            Err(ErrorCode::MalformedXML),
+            "{body}"
+        );
     }
-    assert!(parse_list(format!("<?xml version=\"1.0\"?>\n{whole}\n").as_bytes()).is_ok());
+    assert_eq!(
+        parse_list(format!("<?xml version=\"1.0\"?>\n{whole}\n").as_bytes()),
+        Ok(expected)
+    );
 }
 
 #[test]

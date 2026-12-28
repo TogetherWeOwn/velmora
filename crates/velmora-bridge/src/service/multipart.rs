@@ -15,7 +15,8 @@
 //!   refused body leaves no blob and no part. A body above one extent is
 //!   stored as slices, like a PutObject
 //!   of that length, and the part is the list of their extents. Nothing
-//!   is posted before Complete.
+//!   is posted before Complete. A part copied from an object is read and
+//!   sealed the same way, a window at a time, if R2 has its source.
 //! - **Complete** validates the listed parts against the upload as read at
 //!   revision `R` and publishes their extents, in part order and body
 //!   order, in one guarded batch pinned to `R`. An upload that holds
@@ -43,7 +44,7 @@ use velmora_s3_proto::mutation::{
     UploadMetadata,
 };
 use velmora_s3_proto::{
-    verify, Authority, ChecksumAlgorithm, Credential, DecodedUpload, ErrorCode, Headers, Limits,
+    verify, Authority, ChecksumAlgorithm, Credential, ErrorCode, Headers, Limits,
     PartUploadValidator, Policy, StoredChecksum, Target, UploadValidator, VerifiedRequest,
 };
 use zeroize::Zeroizing;
@@ -52,10 +53,10 @@ use crate::config::{BridgeConfig, Maintenance};
 use velmora::media::HEADER_SIZE;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
+use crate::crypto::{seal_extent, unwrap_bdk, WrappedKey};
 use crate::ingress::{
     body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
-    upload_part_lengths, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
+    upload_part_lengths, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::intents::WRITER_MAX_AGE_MS;
 use crate::keepalive::{Deferred, XML_DECLARATION};
@@ -71,6 +72,7 @@ use crate::service::common::{
     precondition, restore_gate_observed, send_post_jobs, serialize_metadata, signed_host,
     store_streamed, writes_refused, REGION_ALIASES,
 };
+use crate::service::part_copy::{copy_charge, HotSource};
 use crate::service::slices::{SliceError, SliceSink};
 use crate::service::streamed_parts::{store_part_slices, StoredPartSlices};
 use crate::types::{
@@ -437,6 +439,7 @@ where
         .map_err(|refusal| header_refused(&refusal))?;
 
     let mut authority = OneKey::default();
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut bucket = None;
     let mut replaying = None;
     let mut upload_status = None;
@@ -476,13 +479,8 @@ where
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
         {
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .inspect_err(observed.on_error(Stage::Auth))?;
+            let opened = crate::crypto::open_key(&bridge.kek, &row)
+                .inspect_err(observed.on_error(Stage::Auth))?;
             bucket = found.bucket.filter(|b| b.name == target.bucket);
             let perm = match &bucket {
                 Some(_) => found.perm,
@@ -497,10 +495,11 @@ where
             authority.granted = perm.is_some();
             authority.writable_bucket =
                 (perm == Some(Perm::Rw) && own).then(|| target.bucket.clone());
+            prefixes = opened.prefixes;
             authority.key = Some(KeyMaterial {
                 access_key_id: row.access_key_id,
                 principal: row.principal,
-                secret,
+                secret: opened.secret,
             });
         }
     }
@@ -525,6 +524,7 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)?;
     if let Some(key) = authority.key.filter(|key| {
         key.access_key_id
             .starts_with(crate::entry::SCOPED_KEY_PREFIX)
@@ -734,12 +734,12 @@ where
 }
 
 pub(super) async fn upload_part<
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
 >(
     bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
@@ -759,9 +759,15 @@ struct StoredPart {
     checksum_sha256: Option<String>,
 }
 
-fn validated_sha256(decoded: &DecodedUpload, enabled: bool) -> Option<String> {
-    let (algorithm, value) = decoded.checksum()?;
-    (enabled && *algorithm == ChecksumAlgorithm::Sha256).then(|| value.clone())
+type PartChecksum = (ChecksumAlgorithm, String);
+
+/// The part's validated checksum, as SHA-256 or as that of another
+/// algorithm.
+fn split_checksum(checksum: Option<PartChecksum>) -> (Option<String>, Option<PartChecksum>) {
+    match checksum {
+        Some((ChecksumAlgorithm::Sha256, value)) => (Some(value), None),
+        other => (None, other),
+    }
 }
 
 fn upload_part_response(part: UploadPartRow) -> S3Response {
@@ -777,17 +783,17 @@ fn upload_part_response(part: UploadPartRow) -> S3Response {
 }
 
 async fn upload_part_inner<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
     req: S3Request,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
 {
     let mut a = authenticate_asking(bridge, &req, true, observed).await?;
     refuse_conditional(&a.headers)?;
@@ -818,7 +824,7 @@ where
     };
 
     // A fresh id per seal: the key wrap binds the id, never a version.
-    let extent_id = ExtentId::mint(random()?);
+    let mut extent_id = ExtentId::mint(random()?);
     let bdk = || {
         unwrap_bdk(
             &bridge.kek,
@@ -827,39 +833,19 @@ where
             &a.bucket.bdk_wrapped,
         )
     };
+    let mut checksum_other = None;
     let stored = if copy {
-        // Plaintext and ciphertext live together while sealing: the
-        // charge covers both and is held until the ciphertext has been
-        // handed over.
-        let (body, charge) = copied_part(bridge, &a, &req.headers, req.body, observed).await?;
-        let sealed = seal_extent(&bdk()?, &a.bucket.id, &extent_id, &body, &mut SystemRng)?;
-        let plain_size = body.len() as u64;
-        drop(body);
-        let cipher_size = sealed.ciphertext.len() as u64;
-        bridge
-            .safety
-            .put(
-                &extent_id.safety_key(),
-                sealed.ciphertext,
-                &BlobMeta {
-                    bucket: &a.bucket.id,
-                    extent: &extent_id,
-                    cipher_sha256: &sealed.cipher_sha256,
-                },
-            )
-            .await
-            .inspect_err(observed.on_error(Stage::R2))?;
-        drop(charge);
-        StoredPart {
-            plain_size,
-            cipher_size,
-            media_header: sealed.media_header,
-            wrapped_file_key: sealed.wrapped_file_key,
-            plain_md5: sealed.plain_md5,
-            plain_sha256: sealed.plain_sha256,
-            cipher_sha256: sealed.cipher_sha256,
-            checksum_sha256: sha256_composite.then(|| STANDARD.encode(sealed.plain_sha256)),
-        }
+        let source = copy_source(bridge, &a, &req.headers, req.body, observed).await?;
+        let mut stored =
+            match copy_streamed(bridge, &a.bucket, &source, &extent_id, bdk()?, observed).await? {
+                Some(stored) => stored,
+                None => {
+                    extent_id = ExtentId::mint(random()?);
+                    copy_whole(bridge, &a.bucket, source, &extent_id, &bdk()?, observed).await?
+                }
+            };
+        stored.checksum_sha256 = sha256_composite.then(|| STANDARD.encode(stored.plain_sha256));
+        stored
     } else {
         // A part may be as long as a PutObject. Above one extent it is
         // stored as slices, never read whole.
@@ -892,6 +878,11 @@ where
         )
         .await?;
         drop(charge);
+        let checksum = decoded
+            .checksum()
+            .filter(|_| bridge.catalog.multipart_sha256_enabled());
+        let (checksum_sha256, other) = split_checksum(checksum.cloned());
+        checksum_other = other;
         StoredPart {
             plain_size: decoded.length(),
             cipher_size: sealed.cipher_size,
@@ -900,7 +891,7 @@ where
             plain_md5: *decoded.md5(),
             plain_sha256: *decoded.sha256(),
             cipher_sha256: sealed.cipher_sha256,
-            checksum_sha256: validated_sha256(&decoded, bridge.catalog.multipart_sha256_enabled()),
+            checksum_sha256,
         }
     };
     let declared = stored.plain_size;
@@ -937,6 +928,7 @@ where
         size: declared,
         etag,
         checksum_sha256: stored.checksum_sha256,
+        checksum_other,
         uploaded_at: now,
     };
     match bridge
@@ -1058,7 +1050,7 @@ where
     let StoredPartSlices {
         slices,
         md5,
-        checksum_sha256,
+        checksum,
     } = match store_part_slices(sink, body, lengths, charge, validator).await {
         Ok(stored) => stored,
         Err(e) => {
@@ -1066,7 +1058,7 @@ where
             return Err(match e {
                 SliceError::Ingress(e) => Fail::Ingress(e),
                 SliceError::Proto(e) => Fail::S3(e),
-                SliceError::Internal => Fail::Internal,
+                SliceError::Internal | SliceError::SourceUnread => Fail::Internal,
                 SliceError::Store(fault) => {
                     observed.mark_fault(Stage::R2, fault);
                     Fail::Internal
@@ -1114,13 +1106,16 @@ where
         give_up().await;
         return Err(Fail::Internal);
     };
+    let (checksum_sha256, checksum_other) =
+        split_checksum(checksum.filter(|_| bridge.catalog.multipart_sha256_enabled()));
     let part = UploadPartRow {
         upload_id: target.id.clone(),
         part_number: number,
         extent_id: first.clone(),
         size: lengths.decoded,
         etag,
-        checksum_sha256: checksum_sha256.filter(|_| bridge.catalog.multipart_sha256_enabled()),
+        checksum_sha256,
+        checksum_other,
         uploaded_at: now,
     };
     // A write this old stops here. The sweep takes `open` rows only
@@ -1202,6 +1197,13 @@ fn copy_range(value: &str, size: u64) -> Outcome<(u64, u64)> {
         .ok_or_else(|| ErrorCode::InvalidArgument.into())
 }
 
+/// Plaintext `[start, start + len)` of an object and the extents it is in.
+struct CopySource {
+    extents: Vec<ExtentRow>,
+    start: u64,
+    len: u64,
+}
+
 /// The bytes UploadPartCopy names: a range of a live object in the same
 /// bucket (see `copy.rs`), or all of it. They are read the way a GET
 /// reads them, authenticated extent by extent, and the caller seals them
@@ -1211,13 +1213,13 @@ fn copy_range(value: &str, size: u64) -> Outcome<(u64, u64)> {
 /// The source's extents are not referenced, whatever the range: a part
 /// row would then keep an extent of another object in service, which the
 /// part garbage collection does not account for.
-async fn copied_part<C, B, N, J, K, T>(
+async fn copy_source<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     a: &Authed,
     raw: &[(String, String)],
     sent: crate::types::Body,
     observed: &mut RequestObservation,
-) -> Outcome<(Vec<u8>, Charge)>
+) -> Outcome<CopySource>
 where
     C: Catalog,
     B: BlobStore,
@@ -1257,12 +1259,111 @@ where
         .extents_in(&source.id, start, end)
         .await
         .inspect_err(observed.on_error(Stage::Lookup))?;
+    Ok(CopySource {
+        extents,
+        start,
+        len,
+    })
+}
+
+/// Stores the copy as `extent` while its source is read. If a smaller
+/// whole copy is needed or R2 cannot supply the source, returns `None`
+/// with nothing stored under `extent`.
+async fn copy_streamed<C, B, N, J, K, T>(
+    bridge: &Rc<Bridge<C, B, N, J, K, T>>,
+    bucket: &Bucket,
+    source: &CopySource,
+    extent: &ExtentId,
+    bdk: crate::crypto::DataKey,
+    observed: &mut RequestObservation,
+) -> Outcome<Option<StoredPart>>
+where
+    C: Catalog + 'static,
+    B: BlobStore + 'static,
+    N: NntpConnector + 'static,
+    J: JobSink + 'static,
+    K: Kek + 'static,
+    T: Clock + 'static,
+{
+    let CopySource {
+        extents,
+        start,
+        len,
+    } = source;
+    // An empty source has nothing to stream and must not wait for memory.
+    let pieces = super::get::copy_pieces(extents.clone(), *start, *len);
+    let Some(pieces) = pieces.filter(|pieces| !pieces.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes = copy_charge(*len);
+    let charge = if bytes > 2 * len {
+        // A short copy can fit whole even when the stream window cannot.
+        let Some(charge) = bridge.budget.try_charge(bytes) else {
+            return Ok(None);
+        };
+        charge
+    } else {
+        bridge
+            .budget
+            .charge(bytes)
+            .await
+            .inspect_err(observed.on_error(Stage::Budget))?
+    };
+    let Some(hot) = HotSource::open(bridge, bucket, bdk, pieces, charge).await else {
+        return Ok(None);
+    };
+    match hot.store(extent, *len).await {
+        Ok(slice) => Ok(Some(StoredPart {
+            plain_size: slice.plain_size,
+            cipher_size: slice.sealed.cipher_size,
+            media_header: slice.sealed.media_header,
+            wrapped_file_key: slice.sealed.wrapped_file_key,
+            plain_md5: slice.plain_md5,
+            plain_sha256: slice.plain_sha256,
+            cipher_sha256: slice.sealed.cipher_sha256,
+            checksum_sha256: None,
+        })),
+        Err(SliceError::SourceUnread) => Ok(None),
+        Err(SliceError::Store(fault)) => {
+            observed.mark_fault(Stage::R2, fault);
+            Err(Fail::Internal)
+        }
+        Err(SliceError::Ingress(_) | SliceError::Proto(_) | SliceError::Internal) => {
+            Err(Fail::Internal)
+        }
+    }
+}
+
+/// Reads all of `source` into memory, from R2 or Usenet, then seals and
+/// stores it as `extent`.
+async fn copy_whole<C, B, N, J, K, T>(
+    bridge: &Bridge<C, B, N, J, K, T>,
+    bucket: &Bucket,
+    source: CopySource,
+    extent: &ExtentId,
+    bdk: &crate::crypto::DataKey,
+    observed: &mut RequestObservation,
+) -> Outcome<StoredPart>
+where
+    C: Catalog,
+    B: BlobStore,
+    N: NntpConnector,
+    J: JobSink,
+    K: Kek,
+    T: Clock,
+{
+    let CopySource {
+        extents,
+        start,
+        len,
+    } = source;
     // The read holds what it needs piece by piece and hands back the
     // charge for the plaintext. Charging for the seal before the read
     // would leave a full-size extent no room to be read in.
     let (body, mut charge) =
-        super::get::read_range(bridge, &a.bucket, extents, start, len, observed).await?;
-    // Plaintext and ciphertext live together while sealing.
+        super::get::read_range(bridge, bucket, extents, start, len, observed).await?;
+    // Plaintext and ciphertext live together while sealing: the charge
+    // covers both and is held until the ciphertext has been handed over.
     charge.absorb(
         bridge
             .budget
@@ -1270,7 +1371,34 @@ where
             .await
             .inspect_err(observed.on_error(Stage::Budget))?,
     );
-    Ok((body, charge))
+    let sealed = seal_extent(bdk, &bucket.id, extent, &body, &mut SystemRng)?;
+    let plain_size = body.len() as u64;
+    drop(body);
+    let cipher_size = sealed.ciphertext.len() as u64;
+    bridge
+        .safety
+        .put(
+            &extent.safety_key(),
+            sealed.ciphertext,
+            &BlobMeta {
+                bucket: &bucket.id,
+                extent,
+                cipher_sha256: &sealed.cipher_sha256,
+            },
+        )
+        .await
+        .inspect_err(observed.on_error(Stage::R2))?;
+    drop(charge);
+    Ok(StoredPart {
+        plain_size,
+        cipher_size,
+        media_header: sealed.media_header,
+        wrapped_file_key: sealed.wrapped_file_key,
+        plain_md5: sealed.plain_md5,
+        plain_sha256: sealed.plain_sha256,
+        cipher_sha256: sealed.cipher_sha256,
+        checksum_sha256: None,
+    })
 }
 
 /// SHA-256 of the canonical `(part_number, etag)` list of a Complete
@@ -1284,9 +1412,18 @@ fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
             h.update(part.number.to_be_bytes());
             h.update((etag.len() as u64).to_be_bytes());
             h.update(etag);
-            h.update([u8::from(part.checksum.is_some())]);
-            if let Some(checksum) = &part.checksum {
-                h.update(checksum);
+            match &part.checksum {
+                None => h.update([0]),
+                Some((ChecksumAlgorithm::Sha256, checksum)) => {
+                    h.update([1]);
+                    h.update(checksum);
+                }
+                Some((algorithm, checksum)) => {
+                    h.update([2]);
+                    h.update(algorithm.name());
+                    h.update([0]);
+                    h.update(checksum);
+                }
             }
         }
         return h.finalize().into();
@@ -1299,6 +1436,10 @@ fn receipt_digest(listed: &[PartEvidence]) -> [u8; 32] {
         h.update(b"\n");
     }
     h.finalize().into()
+}
+
+fn names_sha256(part: &PartEvidence) -> bool {
+    matches!(part.checksum, Some((ChecksumAlgorithm::Sha256, _)))
 }
 
 struct ListedPart {
@@ -1332,8 +1473,13 @@ fn plan(
         if bare_etag(&want.etag) != bare_etag(&have.etag) {
             return Err(ErrorCode::InvalidPart.into());
         }
-        if let Some(checksum) = &want.checksum {
-            if have.checksum_sha256.as_deref() != Some(STANDARD.encode(checksum).as_str()) {
+        if let Some((algorithm, checksum)) = &want.checksum {
+            let validated = match (algorithm, &have.checksum_other) {
+                (ChecksumAlgorithm::Sha256, _) => have.checksum_sha256.as_ref(),
+                (want, Some((have, value))) if want == have => Some(value),
+                _ => None,
+            };
+            if validated != Some(&STANDARD.encode(checksum)) {
                 return Err(ErrorCode::InvalidPart.into());
             }
         }
@@ -1351,8 +1497,7 @@ fn plan(
         return Err(ErrorCode::EntityTooSmall.into());
     }
     let etag = format!("\"{}-{}\"", hex(&md5::compute(&md5s).0), listed.len());
-    let requires_composite =
-        requires_composite || listed.iter().any(|part| part.checksum.is_some());
+    let requires_composite = requires_composite || listed.iter().any(names_sha256);
     let consecutive = listed
         .iter()
         .enumerate()
@@ -1386,6 +1531,7 @@ fn place(
     first_seq: u32,
     mut offset: u64,
 ) -> Option<(Vec<ExtentRow>, Vec<PartPlacement>)> {
+    let mut out = Vec::with_capacity(staged.len());
     let mut by_part: HashMap<u16, Vec<ExtentRow>> = HashMap::new();
     for PartExtent {
         part_number,
@@ -1393,17 +1539,22 @@ fn place(
         extent,
     } in staged
     {
-        let rows = by_part.entry(part_number).or_default();
+        // Most parts are one extent. A `Vec` left to grow makes room for
+        // four rows at once, and an upload has up to 10,000 parts.
+        let rows = by_part
+            .entry(part_number)
+            .or_insert_with(|| Vec::with_capacity(1));
         if usize::try_from(piece).ok() != Some(rows.len()) {
             return None;
         }
         rows.push(extent);
     }
-    let mut out = Vec::new();
     let mut starts = Vec::with_capacity(parts.len());
     for part in parts {
         let rows = by_part.remove(&part.number)?;
-        if rows.first().map(|e| &e.id) != Some(&part.first) {
+        if rows.first().map(|e| &e.id) != Some(&part.first)
+            || rows.iter().any(|e| e.safety_state == SafetyState::Deleted)
+        {
             return None;
         }
         let start = offset;
@@ -1650,7 +1801,7 @@ where
         &a.policy,
         MAX_PARTS,
         if sha256_enabled {
-            MultipartChecksum::OptionalCompositeSha256
+            MultipartChecksum::Optional
         } else {
             MultipartChecksum::None
         },
@@ -1693,7 +1844,7 @@ where
         None
     };
     let sha256_response = checksum_type.is_some()
-        || listed.iter().any(|part| part.checksum.is_some())
+        || listed.iter().any(names_sha256)
         || initial.as_ref().is_some_and(|(upload, parts)| {
             upload.sha256_composite
                 || upload.result_checksum_json.is_some()
@@ -2198,4 +2349,65 @@ where
         }
     }
     Err(ErrorCode::SlowDown.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::types::{BucketId, UnixMs};
+
+    fn staged(part_number: u16, piece: u32) -> PartExtent {
+        PartExtent {
+            part_number,
+            piece,
+            extent: ExtentRow {
+                id: ExtentId::new(format!("x_{part_number:016x}{piece:016x}")),
+                bucket_id: BucketId::new("b_0123456789abcdef"),
+                generation_id: None,
+                state: ExtentState::Staged,
+                seq: None,
+                plain_offset: None,
+                plain_size: 10,
+                cipher_size: 50,
+                media_header: vec![1; 56],
+                key_mode: 1,
+                wrapped_file_key: Some(vec![2; 73]),
+                plain_md5: [3; 16],
+                plain_sha256: [4; 32],
+                cipher_sha256: [5; 32],
+                safety_state: SafetyState::Held,
+                article_count: None,
+                plan_rev: 0,
+                last_verified_at: None,
+                release_evidence: None,
+                released_at: None,
+                created_at: UnixMs(0),
+            },
+        }
+    }
+
+    #[test]
+    fn placing_ten_thousand_parts_holds_their_rows_twice_at_most() {
+        let rows: Vec<PartExtent> = (1..=10_000).map(|part| staged(part, 0)).collect();
+        let listed: Vec<ListedPart> = rows
+            .iter()
+            .map(|row| ListedPart {
+                number: row.part_number,
+                first: row.extent.id.clone(),
+                size: row.extent.plain_size,
+            })
+            .collect();
+        let held = rows.len() * size_of::<PartExtent>();
+
+        let before = heap::mark();
+        let (extents, _) = place(&listed, rows, 0, 0).unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        assert!(extents.iter().map(|e| e.seq).eq((0..10_000).map(Some)));
+        assert!(
+            grew < held * 5 / 2,
+            "placing rows of {held} bytes took {grew} more bytes of heap"
+        );
+    }
 }
