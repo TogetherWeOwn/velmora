@@ -53,7 +53,7 @@ use crate::config::{BridgeConfig, Maintenance};
 use velmora::media::HEADER_SIZE;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
+use crate::crypto::{seal_extent, unwrap_bdk, WrappedKey};
 use crate::ingress::{
     body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
     upload_part_lengths, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -439,6 +439,7 @@ where
         .map_err(|refusal| header_refused(&refusal))?;
 
     let mut authority = OneKey::default();
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut bucket = None;
     let mut replaying = None;
     let mut upload_status = None;
@@ -478,13 +479,8 @@ where
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
         {
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .inspect_err(observed.on_error(Stage::Auth))?;
+            let opened = crate::crypto::open_key(&bridge.kek, &row)
+                .inspect_err(observed.on_error(Stage::Auth))?;
             bucket = found.bucket.filter(|b| b.name == target.bucket);
             let perm = match &bucket {
                 Some(_) => found.perm,
@@ -499,10 +495,11 @@ where
             authority.granted = perm.is_some();
             authority.writable_bucket =
                 (perm == Some(Perm::Rw) && own).then(|| target.bucket.clone());
+            prefixes = opened.prefixes;
             authority.key = Some(KeyMaterial {
                 access_key_id: row.access_key_id,
                 principal: row.principal,
-                secret,
+                secret: opened.secret,
             });
         }
     }
@@ -527,6 +524,7 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)?;
     if let Some(key) = authority.key.filter(|key| {
         key.access_key_id
             .starts_with(crate::entry::SCOPED_KEY_PREFIX)
@@ -1533,6 +1531,7 @@ fn place(
     first_seq: u32,
     mut offset: u64,
 ) -> Option<(Vec<ExtentRow>, Vec<PartPlacement>)> {
+    let mut out = Vec::with_capacity(staged.len());
     let mut by_part: HashMap<u16, Vec<ExtentRow>> = HashMap::new();
     for PartExtent {
         part_number,
@@ -1540,13 +1539,16 @@ fn place(
         extent,
     } in staged
     {
-        let rows = by_part.entry(part_number).or_default();
+        // Most parts are one extent. A `Vec` left to grow makes room for
+        // four rows at once, and an upload has up to 10,000 parts.
+        let rows = by_part
+            .entry(part_number)
+            .or_insert_with(|| Vec::with_capacity(1));
         if usize::try_from(piece).ok() != Some(rows.len()) {
             return None;
         }
         rows.push(extent);
     }
-    let mut out = Vec::new();
     let mut starts = Vec::with_capacity(parts.len());
     for part in parts {
         let rows = by_part.remove(&part.number)?;
@@ -2345,4 +2347,65 @@ where
         }
     }
     Err(ErrorCode::SlowDown.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::types::{BucketId, UnixMs};
+
+    fn staged(part_number: u16, piece: u32) -> PartExtent {
+        PartExtent {
+            part_number,
+            piece,
+            extent: ExtentRow {
+                id: ExtentId::new(format!("x_{part_number:016x}{piece:016x}")),
+                bucket_id: BucketId::new("b_0123456789abcdef"),
+                generation_id: None,
+                state: ExtentState::Staged,
+                seq: None,
+                plain_offset: None,
+                plain_size: 10,
+                cipher_size: 50,
+                media_header: vec![1; 56],
+                key_mode: 1,
+                wrapped_file_key: Some(vec![2; 73]),
+                plain_md5: [3; 16],
+                plain_sha256: [4; 32],
+                cipher_sha256: [5; 32],
+                safety_state: SafetyState::Held,
+                article_count: None,
+                plan_rev: 0,
+                last_verified_at: None,
+                release_evidence: None,
+                released_at: None,
+                created_at: UnixMs(0),
+            },
+        }
+    }
+
+    #[test]
+    fn placing_ten_thousand_parts_holds_their_rows_twice_at_most() {
+        let rows: Vec<PartExtent> = (1..=10_000).map(|part| staged(part, 0)).collect();
+        let listed: Vec<ListedPart> = rows
+            .iter()
+            .map(|row| ListedPart {
+                number: row.part_number,
+                first: row.extent.id.clone(),
+                size: row.extent.plain_size,
+            })
+            .collect();
+        let held = rows.len() * size_of::<PartExtent>();
+
+        let before = heap::mark();
+        let (extents, _) = place(&listed, rows, 0, 0).unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        assert!(extents.iter().map(|e| e.seq).eq((0..10_000).map(Some)));
+        assert!(
+            grew < held * 5 / 2,
+            "placing rows of {held} bytes took {grew} more bytes of heap"
+        );
+    }
 }

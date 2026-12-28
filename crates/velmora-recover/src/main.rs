@@ -178,6 +178,7 @@ async fn restore(
     let mut output = OutputRoot::open(path)?;
     let mut source = Measured::start(source);
     let (mut recovered, mut failed, mut unmapped, mut reused) = (0, 0, 0, 0);
+    let mut already_restored = false;
     for choice in objects {
         match catalogue
             .restore(choice, kek, &mut source, &mut output)
@@ -187,6 +188,7 @@ async fn restore(
                 recovered += 1;
                 unmapped += usize::from(result.unmapped);
                 reused += result.reused_extents;
+                already_restored |= result.already_restored;
                 emit(
                     serde_json::json!({"bucket": choice.bucket.name, "key": choice.object.key, "generation_id": choice.object.generation, "result": result}),
                 )?;
@@ -211,7 +213,7 @@ async fn restore(
         "failed": failed,
         "unmapped": unmapped,
         "run": {
-            "covers_selection": failed == 0 && reused == 0,
+            "covers_selection": failed == 0 && reused == 0 && !already_restored,
             "elapsed_ms": source.elapsed_ms(),
             "attempts": counts.attempts,
             "retries": counts.retries,

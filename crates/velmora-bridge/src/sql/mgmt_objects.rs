@@ -54,6 +54,7 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         }
         lower
     };
+    let end = successor(delimiter).unwrap_or_default();
     vec![
         text(bucket),
         text(owner),
@@ -62,7 +63,7 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         SqlValue::Int(i64::from(q.max_keys) + 1),
         SqlValue::Int(q.prefix.chars().count() as i64),
         text(delimiter),
-        text(&successor(delimiter).unwrap_or_default()),
+        text(&end),
         text("\u{1}"),
         text("\u{10ffff}"),
     ]
