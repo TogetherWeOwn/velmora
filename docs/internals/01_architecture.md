@@ -152,16 +152,17 @@ fails an unsafe pull request. Somebody applies the migrations by hand with
 applied file with its checksum, and `--pending` lists the others
 ([Adding migrations](../../workers/s3-bridge/pg/README.md#adding-migrations)).
 
-**D1:** CI only warns about `velmora-catalog` (`workers/s3-bridge/migrations`), which the deploy
-applies, and fails an unsafe pull request for `velmora-alerts` (`workers/alerts/migrations`),
-which somebody applies by hand before any deploy can check it. Before a deploy changes anything, `scripts/shared-check live-base` asks Cloudflare which
-commit each Worker serves, also after a rollback by hand, and asks both databases which
-migrations they have. The pending ones have to work with that code and with the new code.
+**D1:** the deploy applies `velmora-catalog` (`workers/s3-bridge/migrations`) and
+`velmora-alerts` (`workers/alerts/migrations`), and CI only warns about an unsafe one. Before a
+deploy changes anything, `scripts/shared-check live-base` asks Cloudflare which commit each Worker
+serves, also after a rollback by hand, and asks both databases which migrations they have. The
+pending ones have to work with that code and with the new code. Don't apply one by hand: `main` can
+be ahead of production, so it could break the Worker that serves.
 The deploy applies `velmora-catalog` migrations only while D1 is writable, and refuses
-any change to that folder while D1 is frozen. It never applies those of `velmora-alerts`:
-run them by hand ([Setup](../../workers/alerts/README.md#setup)).
+any change to that folder while D1 is frozen. It applies those of `velmora-alerts` right before
+the alerts Worker, and only while the version that it checked still serves.
 
-A merged `velmora-catalog` migration that production does not have can still be changed or
+A merged D1 migration that production does not have can still be changed or
 taken out in a pull request. One that production has stays as it is.
 
 When the check stops the deploy, nothing has changed. What to do depends on its message:

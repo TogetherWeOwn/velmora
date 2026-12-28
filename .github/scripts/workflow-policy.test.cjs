@@ -347,7 +347,7 @@ function liveCheckProblems(text) {
 test("a deploy asks production before it changes anything", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(liveCheckProblems(text), []);
-  const name = "      - name: Check the pending migrations against production\n";
+  const name = "      - id: live\n        name: Check the pending migrations against production\n";
   const step = name + jobs(text)["deploy"].split(name)[1].split(/^ {6}- /m)[0];
   const gate = "      - name: Check the release commit\n";
   const deploy = text.indexOf("\n  deploy:\n");
@@ -391,13 +391,14 @@ test("the live check reads the alerts database id from the Worker that serves, a
     spawnSync("bash", ["-e", "-c", script], {
       cwd: root,
       encoding: "utf8",
-      env: { PATH: `${root}:${process.env.PATH}`, CLOUDFLARE_ACCOUNT_ID: "a", CLOUDFLARE_API_TOKEN: "t", CATALOG_ID: "catalog", FOUND, DEPLOYMENTS: JSON.stringify({ result: { deployments: [{ versions }] } }), VERSION: JSON.stringify(answer) },
+      env: { PATH: `${root}:${process.env.PATH}`, CLOUDFLARE_ACCOUNT_ID: "a", CLOUDFLARE_API_TOKEN: "t", CATALOG_ID: "catalog", GITHUB_OUTPUT: join(root, "output"), FOUND, DEPLOYMENTS: JSON.stringify({ result: { deployments: [{ versions }] } }), VERSION: JSON.stringify(answer) },
     });
   const one = [{ version_id: "v1", percentage: 100 }];
   const state = version({ type: "plain_text", name: "STATE", id: "no" }, { type: "d1", name: "STATE", id: "state" });
   const good = run(one, state);
   assert.equal(good.status, 0, good.stdout + good.stderr);
   assert.match(good.stdout, /^workers\/s3-bridge\/migrations\/=catalog\n--d1\nworkers\/alerts\/migrations\/=state$/m);
+  assert.equal(readFileSync(join(root, "output"), "utf8"), "alerts_version=v1\n");
   assert.equal(run(one, state, "1").status, 1, "a finding does not stop the deploy");
   for (const stopped of [run(one, version()), run([...one, ...one], state), run([{ version_id: "v2" }], state)]) {
     assert.notEqual(stopped.status, 0);
@@ -406,13 +407,13 @@ test("the live check reads the alerts database id from the Worker that serves, a
   }
 });
 
-test("ci.yml: an unsafe migration that is applied by hand fails, and one that the deploy applies only warns", (t) => {
+test("ci.yml: only a PostgreSQL migration is applied by hand, so an unsafe one fails; the deploy applies the others, so they warn", (t) => {
   const all = steps(jobs(ci)["diff-rules"]).filter((step) => step.includes("check-migration-safety.cjs"));
   assert.equal(all.length, 2);
   const [byHand, byDeploy] = all.map((step) => /^ {8}run: (?:\|\n)?((?:.*\n)(?: {10}.*\n)*)/m.exec(step)[1].replace(/^ {10}/gm, ""));
   for (const step of all) assert.doesNotMatch(step, /^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:/m);
-  assert.match(byHand, /^node \.github\/scripts\/check-migration-safety\.cjs "\$BASE_SHA" workers\/s3-bridge\/pg workers\/alerts\/migrations$/m);
-  assert.match(byDeploy, /"\$BASE_SHA" workers\/s3-bridge\/migrations > /);
+  assert.match(byHand, /^node \.github\/scripts\/check-migration-safety\.cjs "\$BASE_SHA" workers\/s3-bridge\/pg$/m);
+  assert.match(byDeploy, /"\$BASE_SHA" workers\/s3-bridge\/migrations workers\/alerts\/migrations > /);
   const root = mkdtempSync(join(tmpdir(), "d1-warning-"));
   t.after(() => rmSync(root, { recursive: true }));
   writeFileSync(join(root, "node"), '#!/usr/bin/env bash\nprintf "%s" "$SAID"\nexit "$FOUND"\n', { mode: 0o755 });
@@ -430,7 +431,7 @@ test("ci.yml: an unsafe migration that is applied by hand fails, and one that th
 });
 
 test("ci.yml: the migration warning fails when the real check cannot read Git", (t) => {
-  const step = steps(jobs(ci)["diff-rules"]).find((text) => text.includes("workers/s3-bridge/migrations > "));
+  const step = steps(jobs(ci)["diff-rules"]).find((text) => text.includes("workers/alerts/migrations > "));
   const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "").replace(".github/scripts/", `${__dirname}/`);
   const root = mkdtempSync(join(tmpdir(), "d1-crash-"));
   t.after(() => rmSync(root, { recursive: true }));
@@ -438,6 +439,13 @@ test("ci.yml: the migration warning fails when the real check cannot read Git", 
   const run = spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a".repeat(40) } });
   assert.match(run.stderr, /Command failed: git diff/);
   assert.notEqual(run.status, 0);
+});
+
+test("the alerts deploy applies its migrations only under the version that the live check saw", () => {
+  const all = jobs(workflow("deploy-production.yml"));
+  assert.match(all["deploy"], /^ {6}alerts_version: \$\{\{ steps\.live\.outputs\.alerts_version \}\}$/m);
+  assert.match(steps(all["deploy"]).find((step) => step.includes("shared-check live-base")), /^id: live$/m);
+  assert.match(all["deploy-alerts"], /^ {10}CHECKED_ALERTS_VERSION: \$\{\{ needs\.deploy\.outputs\.alerts_version \}\}$/m);
 });
 
 test("a rerun of only the alerts deploy accepts the S3 version of the attempt that deployed it", (t) => {

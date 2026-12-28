@@ -130,6 +130,8 @@ jobs:
       deployed: ${{ steps.deployed.outputs.deployed }}
       # The run attempt that deployed S3. A rerun of only the later jobs keeps it.
       attempt: ${{ steps.deployed.outputs.attempt }}
+      # The alerts version that the pending migrations were checked with.
+      alerts_version: ${{ steps.live.outputs.alerts_version }}
       # The run attempt that changed production. Empty when the job stopped before that.
       started: ${{ steps.production.outputs.started }}
     env:
@@ -146,7 +148,8 @@ jobs:
         run: bash .github/scripts/release-gate.sh
       # No variable holds the id of the alerts database. The serving Worker names it, as in workers/alerts/tools/deploy.sh.
       # The three known versions are from before a deploy marked its versions.
-      - name: Check the pending migrations against production
+      - id: live
+        name: Check the pending migrations against production
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -162,6 +165,7 @@ jobs:
           version=$(alerts deployments | jq -er '.result.deployments[0].versions | select(length == 1) | .[0].version_id')
           STATE_ID=$(alerts "versions/$version" | jq -er '.result.resources.bindings[] | select(.type == "d1" and .name == "STATE") | .id')
           trap - ERR
+          echo "alerts_version=$version" >> "$GITHUB_OUTPUT"
           scripts/shared-check live-base --worker velmora-s3 --worker velmora-console --worker velmora-alerts \
             --known 46422396-8e14-4549-a109-14af31971b11=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
             --known 2e2d2002-99d7-419b-901f-789c4b10a4dc=e8d5ac7b87cb14c59781b3bb9b268f999a1ee63a \
@@ -863,7 +867,7 @@ jobs:
       - id: production
         name: Start changing production
         run: echo "started=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - name: Deploy and smoke-test the alerts Worker
+      - name: Apply the alerts migrations, deploy and smoke-test the alerts Worker
         working-directory: workers/alerts
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -871,6 +875,7 @@ jobs:
           ALERTS_INGEST_URL: ${{ vars.ALERTS_INGEST_URL }}
           VELMORA_HYPERDRIVE_READ_ID: ${{ vars.VELMORA_HYPERDRIVE_READ_ID }}
           S3_RUN_ATTEMPT: ${{ needs.deploy.outputs.attempt }}
+          CHECKED_ALERTS_VERSION: ${{ needs.deploy.outputs.alerts_version }}
         run: bash tools/deploy.sh
       - id: deployed
         name: Mark the deploy as done

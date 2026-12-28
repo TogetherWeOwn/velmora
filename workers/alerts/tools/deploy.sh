@@ -43,19 +43,6 @@ if ! wr versions view "$previous" --json >"$scratch/previous.json" 2>"$scratch/w
   exit 1
 fi
 
-revision=$(git -C ../.. ls-tree -r HEAD -- workers/alerts/src workers/alerts/tools \
-  workers/alerts/package.json workers/alerts/package-lock.json workers/alerts/wrangler.toml \
-  workers/s3-bridge/package-lock.json | sha256sum | cut -d ' ' -f 1)
-# shellcheck disable=SC2016
-check_bindings='([.resources.bindings[] | select(.type == "d1") | .name] == ["STATE"]) and
-  ([.resources.bindings[] | select(.type == "hyperdrive") | [.name, .id]] == [["CATALOG_PG_R", $pool]])'
-if jq -e --arg suffix " alerts=$revision" --arg pool "$VELMORA_HYPERDRIVE_READ_ID" \
-  "(.annotations[\"workers/message\"] // \"\" | endswith(\$suffix)) and ($check_bindings)" \
-  "$scratch/previous.json" >/dev/null; then
-  echo "Alerts revision is already live"
-  exit 0
-fi
-
 # Carry the current STATE database and sender forward without requiring
 # separate production variables or printing their values.
 VELMORA_ALERTS_FROM=$(jq -er '.resources.bindings[] | select(.type == "plain_text" and .name == "ALERT_FROM") | .text' "$scratch/previous.json")
@@ -69,6 +56,28 @@ trap 'if [[ -f "$deploy_config" ]]; then rm -- "$deploy_config"; fi; rm -r -- "$
 umask 077
 python3 -I tools/render-deploy-config.py "$deploy_config"
 config=$deploy_config
+
+# `deploy` checked the pending migrations with the version that served then. Under another version they could break it.
+if [[ "$previous" != "${CHECKED_ALERTS_VERSION:?Missing the alerts version that the migrations were checked with}" ]] &&
+  ! jq -e --arg sha "$GITHUB_SHA" '.annotations["workers/tag"] == $sha' "$scratch/previous.json" >/dev/null; then
+  echo "The alerts version changed since the migrations were checked. Start a new run from main."
+  exit 1
+fi
+wr d1 migrations apply velmora-alerts --remote
+
+revision=$(git -C ../.. ls-tree -r HEAD -- workers/alerts/src workers/alerts/tools \
+  workers/alerts/package.json workers/alerts/package-lock.json workers/alerts/wrangler.toml \
+  workers/s3-bridge/package-lock.json | sha256sum | cut -d ' ' -f 1)
+# shellcheck disable=SC2016
+check_bindings='([.resources.bindings[] | select(.type == "d1") | .name] == ["STATE"]) and
+  ([.resources.bindings[] | select(.type == "hyperdrive") | [.name, .id]] == [["CATALOG_PG_R", $pool]])'
+if jq -e --arg suffix " alerts=$revision" --arg pool "$VELMORA_HYPERDRIVE_READ_ID" \
+  "(.annotations[\"workers/message\"] // \"\" | endswith(\$suffix)) and ($check_bindings)" \
+  "$scratch/previous.json" >/dev/null; then
+  echo "Alerts revision is already live"
+  exit 0
+fi
+
 env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID npm ci --ignore-scripts --no-audit --no-fund
 if ! read_observability >"$scratch/previous-observability.json"; then
   echo "Could not read the previous alerts observability settings"
