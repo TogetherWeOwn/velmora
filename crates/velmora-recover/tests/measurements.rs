@@ -29,8 +29,9 @@ use velmora_recover::catalogue::hex;
 
 const KEK: [u8; 32] = [0x41; 32];
 /// Each file is a list of extents, and each extent is one article.
-const FILES: [(&str, &[usize]); 3] = [
+const FILES: [(&str, &[usize]); 4] = [
     ("album.bin", &[70_000, 50_000]),
+    ("empty.txt", &[]),
     ("notes/plan.txt", &[1_234]),
     ("photo.bin", &[90_000]),
 ];
@@ -236,12 +237,17 @@ impl Fixture {
     }
 
     fn get(&self, out: &str) -> Run {
+        self.get_with(out, &[])
+    }
+
+    fn get_with(&self, out: &str, more: &[&str]) -> Run {
         self.spool.lock().unwrap().requests.clear();
         let started = Instant::now();
         let done = Command::new(env!("CARGO_BIN_EXE_velmora-recover"))
             .current_dir(&self.root)
             .args(["--kit", ".", "--kek-file", "key", "get", "--bucket"])
             .args(["vault", "--providers", "providers.toml", "--out", out])
+            .args(more)
             .output()
             .unwrap();
         let outside = started.elapsed();
@@ -299,7 +305,7 @@ fn a_clean_restore_reports_its_time_and_retries_and_the_files_match() {
     assert_eq!(run.requests.len(), 6, "{:?}", run.requests);
     assert_eq!(
         run.last,
-        json!({"recovered": 3, "failed": 0, "unmapped": 0, "run": {
+        json!({"recovered": 4, "failed": 0, "unmapped": 0, "run": {
             "covers_selection": true,
             "elapsed_ms": null,
             "attempts": 6,
@@ -330,7 +336,7 @@ fn a_partial_restore_and_its_resume_never_stand_for_the_whole() {
     arrived.retain(|id| *id != lost);
     assert_eq!(
         partial.last,
-        json!({"recovered": 2, "failed": 1, "unmapped": 0, "run": {
+        json!({"recovered": 3, "failed": 1, "unmapped": 0, "run": {
             "covers_selection": false,
             "elapsed_ms": null,
             "attempts": 5,
@@ -347,7 +353,7 @@ fn a_partial_restore_and_its_resume_never_stand_for_the_whole() {
     assert_eq!(resumed.requests, [lost.as_str()]);
     assert_eq!(
         resumed.last,
-        json!({"recovered": 3, "failed": 0, "unmapped": 0, "run": {
+        json!({"recovered": 4, "failed": 0, "unmapped": 0, "run": {
             "covers_selection": false,
             "elapsed_ms": null,
             "attempts": 1,
@@ -361,4 +367,53 @@ fn a_partial_restore_and_its_resume_never_stand_for_the_whole() {
     assert_eq!(kit.on_disk("clean"), kit.sealed);
     assert_eq!(clean.requests, every_article());
     assert_eq!(clean.last["run"]["covers_selection"], true);
+}
+
+#[test]
+fn an_object_without_extents_counts_only_for_the_run_that_wrote_it() {
+    let kit = Fixture::new();
+    let only = ["--key", "empty.txt"];
+    let last = |covers: bool| {
+        json!({"recovered": 1, "failed": 0, "unmapped": 0, "run": {
+            "covers_selection": covers,
+            "elapsed_ms": null,
+            "attempts": 0,
+            "retries": 0,
+            "article_bytes": 0,
+            "reused_extents": 0,
+        }})
+    };
+    assert_eq!(kit.get_with("out", &only).last, last(true));
+    assert_eq!(kit.on_disk("out"), kit.sealed[1..2]);
+    assert_eq!(kit.get_with("out", &only).last, last(false));
+
+    // Every article is fetched here, but the empty file was already there.
+    let rest = kit.get("out");
+    assert_eq!(rest.requests, every_article());
+    assert_eq!(rest.last["recovered"], 4);
+    assert_eq!(rest.last["run"]["reused_extents"], 0);
+    assert_eq!(rest.last["run"]["covers_selection"], false);
+}
+
+#[test]
+fn a_try_counts_even_when_no_provider_accepts_a_connection() {
+    let kit = Fixture::new();
+    let dead = "[[providers]]\nhost = \"127.0.0.1\"\nport = 1\ntls = false\nmax_conns = 1\n";
+    fs::write(kit.root.join("providers.toml"), dead).unwrap();
+
+    // Two tries for the first article of each file that has one.
+    let run = kit.get("out");
+    assert_eq!(run.exit, 1);
+    assert!(run.requests.is_empty(), "{:?}", run.requests);
+    assert_eq!(
+        run.last,
+        json!({"recovered": 1, "failed": 3, "unmapped": 0, "run": {
+            "covers_selection": false,
+            "elapsed_ms": null,
+            "attempts": 6,
+            "retries": 3,
+            "article_bytes": 0,
+            "reused_extents": 0,
+        }})
+    );
 }
