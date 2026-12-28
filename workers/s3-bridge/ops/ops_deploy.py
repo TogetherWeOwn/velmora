@@ -22,46 +22,21 @@ from ops_lib import (  # noqa: E402
     OpsFailure,
     OpsRefusal,
     RollbackPlan,
+    SWITCH_VAR_DEFAULTS,
+    check_admin_status,
+    effective_var as _effective_var,
     emit_report,
+    extract_version_vars as _extract_version_vars,
     read_json_file,
     read_secret_file,
     run_procedure,
+    validate_worker_vars,
 )
 
 CI_MSG_RE = re.compile(r"^ci\s+(\d+)\.(\d+)\s+([0-9a-f]{7,40})\b")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 MAX_PUSH_AGE_DAYS = 7
 MAX_EXTRA_S3_HOSTS = 8
-# Defaults from crates/velmora-bridge/src/config.rs and .github/workflows/deploy-production.yml.
-SWITCH_VAR_DEFAULTS: dict[str, str] = {
-    "VERIFY_MODE": "body",
-    "RECORD_LAYOUT": "flat",
-    "RELEASE_AT_VERIFY": "off",
-    "RECOVERY_COPY": "off",
-    "RECOVERY_COPY_PARALLEL_FRESH": "off",
-    "SCRUB": "off",
-    "EVICTION": "on",
-    "SCRUB_REPLAN": "off",
-    "MGMT_ENTRY": "off",
-    "TENANT_QUOTAS": "off",
-    "MGMT_OBJECTS_PRESIGN": "false",
-    "INTENT_SWEEP": "off",
-    "GC_ORPHANS": "off",
-    "DEFER_PART_STAMPS": "off",
-    "PACKED_PLANS": "off",
-    "PARITY": "off",
-    "VERIFY_OVERLAP": "off",
-    "COLD_FILL": "reread",
-    "REPLAY_READ_AHEAD": "off",
-    "MAX_OBJECT_EXTENTS": "10000",
-}
-
-
-def _effective_var(vars_map: dict[str, str], name: str) -> str | None:
-    raw = vars_map.get(name)
-    if raw is not None and raw != "":
-        return raw
-    return SWITCH_VAR_DEFAULTS.get(name)
 
 
 def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
@@ -104,20 +79,6 @@ def _load_json_or_cmd(file_path: str | None, cmd: list[str]) -> object:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise OpsFailure(f"command {' '.join(cmd[:3])} emitted invalid JSON: {exc.msg}") from exc
-
-
-def _extract_version_vars(version_json: dict) -> dict[str, str]:
-    if isinstance(version_json.get("vars"), dict):
-        return {str(k): str(v) for k, v in version_json["vars"].items()}
-    resources = version_json.get("resources")
-    bindings = resources.get("bindings") if isinstance(resources, dict) else None
-    if not isinstance(bindings, list):
-        raise OpsRefusal("version JSON must contain a 'vars' object or a 'resources.bindings' list")
-    out: dict[str, str] = {}
-    for b in bindings:
-        if isinstance(b, dict) and b.get("type") == "plain_text" and "name" in b:
-            out[str(b["name"])] = str(b.get("text", ""))
-    return out
 
 
 def cmd_switch_check(args: argparse.Namespace) -> int:
@@ -226,92 +187,10 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 data=drift or None,
             )
         )
-        # Cross-variable safety invariants from config.rs and deploy-production.yml.
+        # Cross-variable safety invariants from config.rs, env.rs, catalog_sql.rs, gate.rs, and deploy-production.yml.
         eff = dict(desired)
         eff[args.switch_var] = args.target_value
-        raw_extents = (_effective_var(eff, "MAX_OBJECT_EXTENTS") or "").strip() or "10000"
-        try:
-            max_extents = int(raw_extents)
-        except ValueError as exc:
-            raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be an integer") from exc
-        if max_extents <= 0:
-            raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be a positive integer")
-        raw_layout = (_effective_var(eff, "RECORD_LAYOUT") or "").strip()
-        layout = raw_layout or "flat"
-        checks.append(
-            CheckResult(
-                "record_layout_valid",
-                layout in ("flat", "tenant"),
-                f"RECORD_LAYOUT={raw_layout!r} (must be '', 'flat', or 'tenant')",
-            )
-        )
-        checks.append(
-            CheckResult(
-                "segmented_requires_tenant_layout",
-                not (max_extents > 10000 and layout != "tenant"),
-                f"MAX_OBJECT_EXTENTS={max_extents} RECORD_LAYOUT={layout}",
-            )
-        )
-        parity_raw = (_effective_var(eff, "PARITY") or "").strip()
-        packed_raw = (_effective_var(eff, "PACKED_PLANS") or "").strip()
-        if parity_raw not in ("", "off", "on"):
-            checks.append(CheckResult("parity_valid", False, f"PARITY={parity_raw!r} (must be '', 'off', or 'on')"))
-        if packed_raw not in ("", "off", "on"):
-            checks.append(CheckResult("packed_plans_valid", False, f"PACKED_PLANS={packed_raw!r} (must be '', 'off', or 'on')"))
-        if parity_raw == "on":
-            checks.append(
-                CheckResult(
-                    "parity_requires_packed_plans",
-                    packed_raw == "on",
-                    f"PARITY={parity_raw!r} PACKED_PLANS={packed_raw!r}",
-                )
-            )
-        if _effective_var(eff, "SCRUB") == "on":
-            backend_ok = _effective_var(eff, "CATALOG_BACKEND") in ("pg", "pg-frozen") and _effective_var(eff, "D1_ROLLBACK_RETIRED") == "1"
-            checks.append(
-                CheckResult(
-                    "scrub_requires_pg_and_d1_retired",
-                    backend_ok,
-                    f"CATALOG_BACKEND={_effective_var(eff, 'CATALOG_BACKEND')} D1_ROLLBACK_RETIRED={_effective_var(eff, 'D1_ROLLBACK_RETIRED')}",
-                )
-            )
-        if _effective_var(eff, "MGMT_ENTRY") == "on":
-            required_mgmt_secrets = ("MGMT_TOKEN_SHA256_STANDARD", "MGMT_TOKEN_SHA256_CONFIRMED")
-            missing_mgmt_secrets = [s for s in required_mgmt_secrets if s not in secret_names]
-            checks.append(
-                CheckResult(
-                    "mgmt_entry_requires_token_secrets",
-                    not missing_mgmt_secrets,
-                    "MGMT_TOKEN_SHA256_STANDARD and MGMT_TOKEN_SHA256_CONFIRMED present"
-                    if not missing_mgmt_secrets
-                    else f"missing Worker secrets: {', '.join(missing_mgmt_secrets)}",
-                )
-            )
-            cat_backend = _effective_var(eff, "CATALOG_BACKEND")
-            checks.append(
-                CheckResult(
-                    "mgmt_entry_requires_pg_catalog",
-                    cat_backend == "pg",
-                    f"CATALOG_BACKEND={cat_backend!r}",
-                )
-            )
-        if _effective_var(eff, "MGMT_OBJECTS_PRESIGN") == "true":
-            s3_hosts = _parse_s3_hosts(_effective_var(eff, "S3_HOSTS") or "", _effective_var(eff, "S3_HOST") or "s3.example.test")
-            # Match deploy-production.yml: first customer host must not be workers.dev or *.workers.dev.
-            first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
-            has_custom_customer = (
-                first_customer is not None
-                and first_customer != "workers.dev"
-                and not first_customer.endswith(".workers.dev")
-            )
-            presign_ok = _effective_var(eff, "MGMT_ENTRY") == "on" and has_custom_customer
-            checks.append(
-                CheckResult(
-                    "presign_requires_mgmt_and_customer_domain",
-                    presign_ok,
-                    f"MGMT_ENTRY={_effective_var(eff, 'MGMT_ENTRY')} first_customer={first_customer!r}",
-                )
-            )
+        checks.extend(validate_worker_vars(eff, secret_names, parse_s3_hosts=_parse_s3_hosts))
         ctx["expected_vars"] = eff
         return checks
 
@@ -474,20 +353,10 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
         if has_admin:
             client = AdminClient(args.base_url, read_secret_file(args.token_file, label="admin token file"))
             status = client.get_status()
-            replay_ok = not status.get("replay_unfinished")
-            ctx["replay_checked_clean"] = replay_ok
-            checks.append(
-                CheckResult(
-                    "replay_finished",
-                    replay_ok,
-                    f"replay_unfinished={status.get('replay_unfinished')}",
-                )
-            )
-            # A Worker from before the write fence obeys one but cannot lift it, and doesn't report the field.
-            fence_reported = "write_fence" in status
-            fence = status.get("write_fence")
-            ctx["fence_down"] = fence_reported and fence is None
-            checks.append(CheckResult("write_fence_down", ctx["fence_down"], f"write_fence={fence} reported={fence_reported}"))
+            status_checks = check_admin_status(status, replay_unfinished=False, write_fence_down=True)
+            checks.extend(status_checks)
+            ctx["replay_checked_clean"] = next(c.ok for c in status_checks if c.name == "replay_finished")
+            ctx["fence_down"] = next(c.ok for c in status_checks if c.name == "write_fence_down")
         versions = _fetch_all_versions(args)
         checks.append(CheckResult("versions_loaded", len(versions) > 0, f"versions={len(versions)}"))
         # Versions arrive newest-first; secret triggers inherit the preceding version's commit.
@@ -534,15 +403,19 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
         return [CheckResult("floor_computed", ctx.get("oldest_safe") is not None, "floor ready")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
+        held_note = (
+            " Once a Generation delete has been served, rolling back to a version from before held records "
+            'requires GC_MODE="off" in that target version, and never run a restore replay with a pre-held-records version.'
+        )
         if not ctx.get("replay_checked_clean") or not ctx.get("fence_down") or not ctx.get("oldest_safe"):
             return RollbackPlan(
                 command="Do not roll back until GET /_admin/status confirms replay_unfinished is false and write_fence is null, and a floor version is verified.",
-                notes="Never roll back while a replay is unfinished, while a write fence stands, or before verifying the floor.",
+                notes="Never roll back while a replay is unfinished, while a write fence stands, or before verifying the floor." + held_note,
             )
         vid = ctx["oldest_safe"].get("id", "<version-id>")
         return RollbackPlan(
             command=f"npx wrangler rollback {vid}",
-            notes="Never roll back past this version; roll forward via CI deploy to restore main.",
+            notes="Never roll back past this version; roll forward via CI deploy to restore main." + held_note,
         )
 
     code, report = run_procedure(
@@ -773,7 +646,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_switch_check)
 
-    sp = sub.add_parser("rollback-floor", help="Compute oldest Worker version satisfying all active floor commits.")
+    sp = sub.add_parser(
+        "rollback-floor",
+        help='Compute oldest Worker version satisfying all floor commits (pre-held-records versions require GC_MODE="off" and never replay).',
+        description='Compute oldest Worker version satisfying all active floor commits. Once a Generation delete has been served, rolling back to a version from before held records requires GC_MODE="off" in that target version, and never run a restore replay with a pre-held-records version.',
+    )
     sp.add_argument("--repo", default=".")
     sp.add_argument("--floor-commit", action="append", required=True)
     sp.add_argument("--versions-json")
