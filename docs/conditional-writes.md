@@ -143,7 +143,7 @@ They are extensions of Velmora, not of S3.
 GET and HEAD of an object answer `x-kofra-generation`: the id of the
 object that was read, new for every write. A browser reads it only when
 the CORS rule of the bucket lists it in `ExposeHeaders`. It goes back in
-DeleteObjects, the elements in this order:
+DeleteObjects:
 
 ```xml
 <Object>
@@ -156,6 +156,11 @@ DeleteObjects, the elements in this order:
   </WhileCopied>
 </Object>
 ```
+
+`Object` accepts its child elements in any order, each at most once:
+`Key`, `Generation`, `WhileCopied`, `ETag`, and `VersionId`. Inside
+`WhileCopied`, the child elements must appear in the exact order
+`Bucket`, `Key`, `UploadId`, each once and none empty.
 
 `WhileCopied` names the multipart upload that made the copy. The key is
 deleted only while that upload's own object is the current one at that
@@ -183,16 +188,28 @@ Worker from before this rule treats the id as any other.
 
 For the whole request, with no key deleted:
 
-- `400` when an id is malformed, an element is empty, missing, unknown or
-  out of order, `WhileCopied` stands without `Generation`, or it names
-  the key itself as the copy. A document over 2 MiB is refused as
-  well: 1,000 keys with a copy fit while each key has up to about 800
-  bytes, and 800 keys do at the longest key length.
+- `400` when a `Generation`, `UploadId`, or copy `Key` is malformed. The
+  same `400` applies when `WhileCopied` stands without `Generation`,
+  when `WhileCopied` names the source bucket and key as the copy, when a
+  required element is missing, empty, duplicate, nested, or unknown, or
+  when the children of `WhileCopied` are not in the exact order
+  `Bucket`, `Key`, `UploadId`. Empty `ETag`, `LastModifiedTime`, and
+  `Size` on `Object` return `501` instead. A document over 2 MiB is
+  refused as well. 1,000 keys with a copy fit while each key has up to
+  about 800 bytes, and 800 keys fit at the longest key length.
 - `501 NotImplemented` when a `Generation` stands beside an `ETag` or a
   `VersionId`, one key has two different conditions, versioning is
   configured on the source or the destination bucket, or the catalogue
   is D1. A catalogue that cannot do this sends no
   `x-kofra-generation` either, so a client can tell beforehand.
+
+Reordering child elements of `Object` does not fail the request. The
+parser accepts `Key`, `Generation`, `WhileCopied`, `ETag`, and
+`VersionId` inside `Object` in any order. A request such as
+`<Object><Generation>…</Generation><Key>a</Key></Object><Object><Key>b</Key></Object>`
+returns `200` and can still delete both keys when `a` matches that
+generation. Only `WhileCopied` enforces child order, and its children
+must be `Bucket`, `Key`, `UploadId` in that exact order.
 
 **Its recovery record.** Every other delete stores its tombstone first,
 and a rebuild applies that tombstone whatever became of the request. This
