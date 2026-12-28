@@ -1348,6 +1348,16 @@ impl Desk<'_> {
     }
 }
 
+/// Whether a read can ask for every article of `spans`. If not, it ends as
+/// [`ColdFetch::Unavailable`] before it asks any provider.
+pub(crate) fn plan_covers(plan: &[ArticleRow], spans: &[crate::types::ByteSpan]) -> bool {
+    !plan.is_empty()
+        && plan.len() == spans.len()
+        && (0u32..).zip(plan).zip(spans).all(|((idx, row), span)| {
+            row.idx == idx && row.cipher_offset == span.start && row.cipher_len == span.len
+        })
+}
+
 /// Reads extents from Usenet over several connections at once.
 ///
 /// One reader belongs to one invocation: every slot it takes carries one
@@ -2235,11 +2245,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let size =
             usize::try_from(extent.cipher_size).map_err(|_| BridgeError::Invalid("extent size"))?;
         let spans = article_spans(extent.cipher_size);
-        let planned = plan.len() == spans.len()
-            && (0u32..).zip(plan).zip(&spans).all(|((idx, row), span)| {
-                row.idx == idx && row.cipher_offset == span.start && row.cipher_len == span.len
-            });
-        if plan.is_empty() || !planned {
+        if !plan_covers(plan, &spans) {
             return Ok(RangeRead::Whole(ColdFetch::Unavailable));
         }
 

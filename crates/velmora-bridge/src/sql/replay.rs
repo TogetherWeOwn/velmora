@@ -18,16 +18,21 @@
 //! published, which is what makes "already present" a safe reason to
 //! skip a manifest.
 
-use super::objects::{clear_floor, ms, opt, retire_live_in, text, uint};
+use super::objects::{
+    clear_floor, extent_cols, extent_row, ms, opt, retire_live_in, text, uint, Cols,
+};
 use super::uploads::{guarded, int};
 use super::SqlCatalog;
 use crate::ports::{Guard, Sql, SqlLimits, SqlValue, MAX_SQL_INT};
 use crate::recovery::{start_after, GENERATION_PREFIX, RECORD_PREFIX};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, RecordRef, ReplayCursor, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish,
+    RestoreProgress,
+};
 use crate::stamp::StampRow;
 use crate::types::{
-    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, GenerationId, GenerationRow,
-    GenerationState, Result, SafetyState, UnixMs,
+    ArticleRow, BridgeError, Bucket, ExtentId, ExtentPlacement, ExtentRow, GenerationId,
+    GenerationRow, GenerationState, Result, SafetyState, UnixMs,
 };
 
 type Stmt = (&'static str, Vec<SqlValue>);
@@ -428,11 +433,7 @@ pub(super) async fn replay_damaged<S: Sql>(
     c: &SqlCatalog<S>,
     limit: u32,
 ) -> Result<(u64, Vec<GenerationId>)> {
-    let count = c.sql.query(COUNT_DAMAGED, &[]).await?;
-    let count = match count.first().map(Vec::as_slice) {
-        Some([SqlValue::Int(n)]) => u64::try_from(*n).unwrap_or(0),
-        _ => return Err(BridgeError::Sql("row decode: damaged count".into())),
-    };
+    let count = count(c, COUNT_DAMAGED).await?;
     let rows = c
         .sql
         .query(LIST_DAMAGED, &[SqlValue::Int(i64::from(limit))])
@@ -447,11 +448,62 @@ pub(super) async fn replay_damaged<S: Sql>(
     Ok((count, ids))
 }
 
+pub(super) async fn replay_unchecked<S: Sql>(c: &SqlCatalog<S>) -> Result<u64> {
+    count(c, COUNT_UNCHECKED).await
+}
+
+pub(super) async fn replay_unchecked_page<S: Sql>(
+    c: &SqlCatalog<S>,
+    after: &str,
+    limit: u32,
+) -> Result<Vec<ExtentRow>> {
+    let page = [text(after), SqlValue::Int(i64::from(limit))];
+    let rows = c.sql.query(LIST_UNCHECKED, &page).await?;
+    rows.into_iter().map(extent_row).collect()
+}
+
+pub(super) async fn extent_files<S: Sql>(
+    c: &SqlCatalog<S>,
+    extent: &ExtentId,
+    limit: u32,
+) -> Result<(u64, Vec<RecordRef>)> {
+    let asked = [text(extent.as_str()), SqlValue::Int(i64::from(limit))];
+    let mut total = 0;
+    let mut files = Vec::new();
+    for row in c.sql.query(EXTENT_FILES, &asked).await? {
+        let mut cols = Cols::new(row);
+        files.push(RecordRef {
+            id: cols.text()?,
+            bucket: cols.text()?,
+            key: cols.text()?,
+        });
+        total = cols.num()?;
+    }
+    Ok((total, files))
+}
+
+pub(super) async fn replay_ended<S: Sql>(c: &SqlCatalog<S>) -> Result<Option<UnixMs>> {
+    let rows = c.sql.query(REPLAY_STATE, &[]).await?;
+    match rows.first().map(Vec::as_slice) {
+        None | Some([_, SqlValue::Int(0), _]) => Ok(None),
+        Some([SqlValue::Int(mark), SqlValue::Int(1), _]) => Ok(Some(UnixMs(*mark))),
+        _ => Err(BridgeError::Sql("row decode: restore mark".into())),
+    }
+}
+
+async fn count<S: Sql>(c: &SqlCatalog<S>, sql: &str) -> Result<u64> {
+    let bad = || BridgeError::Sql("row decode: replay count".into());
+    match c.sql.query(sql, &[]).await?.first().map(Vec::as_slice) {
+        Some([SqlValue::Int(n)]) => u64::try_from(*n).map_err(|_| bad()),
+        _ => Err(bad()),
+    }
+}
+
 pub(super) async fn held_extents<S: Sql>(
     c: &SqlCatalog<S>,
     after: &str,
     limit: u32,
-) -> Result<Vec<ExtentId>> {
+) -> Result<Vec<HeldExtent>> {
     let rows = c
         .sql
         .query(
@@ -459,14 +511,17 @@ pub(super) async fn held_extents<S: Sql>(
             &[text(after), SqlValue::Int(i64::from(limit))],
         )
         .await?;
-    let mut ids = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         match row.as_slice() {
-            [SqlValue::Text(id)] => ids.push(ExtentId::new(id.clone())),
+            [SqlValue::Text(id), SqlValue::Int(live)] => out.push(HeldExtent {
+                id: ExtentId::new(id.clone()),
+                live: *live != 0,
+            }),
             _ => return Err(BridgeError::Sql("row decode: held extent".into())),
         }
     }
-    Ok(ids)
+    Ok(out)
 }
 
 pub(super) async fn lost_parts<S: Sql>(
@@ -493,7 +548,9 @@ pub(super) async fn restore_begin<S: Sql>(
     c: &SqlCatalog<S>,
     since: UnixMs,
     now: UnixMs,
+    read_only: bool,
 ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+    let place = read_only.then(|| ReplayCursor::start(since).mark());
     for _ in 0..BEGIN_ATTEMPTS {
         // The mark is the start time, moved past the mark of the replay
         // before it when the two fall into one millisecond. It is read
@@ -541,7 +598,18 @@ pub(super) async fn restore_begin<S: Sql>(
             // the only sign of a record without an object, and no sweep
             // deletes anything of a `kept` write.
             (PRUNE_WRITE_INTENTS, vec![text(first_read)]),
-            (ARM_REPLAY, vec![ms(since), SqlValue::Int(run)]),
+            (
+                ARM_REPLAY,
+                vec![
+                    ms(since),
+                    SqlValue::Int(run),
+                    opt(place.as_ref(), |p| {
+                        SqlValue::Int(i64::from(p.phase) + READ_ONLY_PHASES)
+                    }),
+                    opt(place.as_ref(), |p| text(&p.after)),
+                    opt(place.as_ref(), |p| SqlValue::Int(i64::from(p.extent))),
+                ],
+            ),
         ];
         match c.sql.batch(stmts).await {
             Ok(_) => return Ok(Ok(UnixMs(run))),
@@ -779,19 +847,29 @@ pub(super) async fn restore_progress<S: Sql>(
                 since: UnixMs(*since),
                 reached: None,
                 ended: *ended != 0,
+                read_only: false,
             }))
         }
         Some(
             [SqlValue::Int(since), SqlValue::Int(phase), SqlValue::Text(after), SqlValue::Int(extent), SqlValue::Int(ended)],
-        ) => Ok(Some(RestoreProgress {
-            since: UnixMs(*since),
-            reached: Some(ReplayMark {
-                phase: i16::try_from(*phase).map_err(|_| bad())?,
-                after: after.clone(),
-                extent: u32::try_from(*extent).map_err(|_| bad())?,
-            }),
-            ended: *ended != 0,
-        })),
+        ) => {
+            let read_only = *phase < READ_ONLY_BELOW;
+            let phase = if read_only {
+                *phase - READ_ONLY_PHASES
+            } else {
+                *phase
+            };
+            Ok(Some(RestoreProgress {
+                since: UnixMs(*since),
+                reached: Some(ReplayMark {
+                    phase: i16::try_from(phase).map_err(|_| bad())?,
+                    after: after.clone(),
+                    extent: u32::try_from(*extent).map_err(|_| bad())?,
+                }),
+                ended: *ended != 0,
+                read_only,
+            }))
+        }
         Some(_) => Err(bad()),
     }
 }
@@ -800,13 +878,15 @@ pub(super) async fn restore_advance<S: Sql>(
     c: &SqlCatalog<S>,
     run: UnixMs,
     next: &ReplayMark,
+    read_only: bool,
 ) -> Result<()> {
+    let shift = if read_only { READ_ONLY_PHASES } else { 0 };
     c.sql
         .exec(
             ADVANCE_REPLAY_PROGRESS,
             &[
                 ms(run),
-                SqlValue::Int(i64::from(next.phase)),
+                SqlValue::Int(i64::from(next.phase) + shift),
                 text(&next.after),
                 SqlValue::Int(i64::from(next.extent)),
             ],
@@ -1245,6 +1325,12 @@ const GUARD_REPLAY_RUN: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
 const GUARD_REPLAY_RUN_PG: &str = "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
                    (SELECT started_at FROM restore_state WHERE id = 1) IS DISTINCT FROM ?1";
 
+/// `reached_phase` of a replay that may not write is this much lower, from
+/// the batch that starts it on: the catalogue knows, not the caller. Every
+/// cursor is ahead of such a place, so a build without the mode refuses it.
+const READ_ONLY_PHASES: i64 = -100;
+const READ_ONLY_BELOW: i64 = -50;
+
 macro_rules! replay_under_way {
     () => {
         "SELECT 1 FROM restore_state WHERE id = 1 AND started_at = ?1 AND state = 'replaying'"
@@ -1259,14 +1345,16 @@ const GUARD_REPLAY_UNDER_WAY: &str = concat!(
 
 const LEVEL_STAMP: &str = "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
                  SELECT 1, ?1, ?3, NULL WHERE EXISTS (SELECT 1 FROM restore_state \
-                   WHERE id = 1 AND started_at = ?2 AND state = 'replaying') \
+                   WHERE id = 1 AND started_at = ?2 AND state = 'replaying' \
+                     AND COALESCE(reached_phase, 0) >= -50) \
                    AND (SELECT counter FROM rollback_stamp WHERE id = 1) IS ?4 \
                  ON CONFLICT(id) DO UPDATE SET \
                    counter = max(counter, excluded.counter), rolled_back_at = NULL";
 
 const LEVEL_STAMP_PG: &str = "INSERT INTO rollback_stamp(id, counter, catalogue_id, rolled_back_at) \
                  SELECT 1, ?1, ?3, NULL WHERE EXISTS (SELECT 1 FROM restore_state \
-                   WHERE id = 1 AND started_at = ?2 AND state = 'replaying') \
+                   WHERE id = 1 AND started_at = ?2 AND state = 'replaying' \
+                     AND COALESCE(reached_phase, 0) >= -50) \
                    AND (SELECT counter FROM rollback_stamp WHERE id = 1) IS NOT DISTINCT FROM ?4 \
                  ON CONFLICT(id) DO UPDATE SET \
                    counter = GREATEST(rollback_stamp.counter, excluded.counter), rolled_back_at = NULL";
@@ -1287,6 +1375,30 @@ const LIST_DAMAGED: &str = concat!(
     damaged!(),
     " ORDER BY o.generation_id LIMIT ?1"
 );
+
+/// Whether an extent has a plan makes no difference: without one it is
+/// damage, which `damaged!` finds for current objects only.
+macro_rules! unchecked {
+    () => {
+        " FROM extents e WHERE e.safety_state = 'deleted' \
+           AND EXISTS (SELECT 1 FROM generation_extents ge \
+             JOIN generations g ON g.id = ge.generation_id \
+             WHERE ge.extent_id = e.id AND g.state = 'live')"
+    };
+}
+const COUNT_UNCHECKED: &str = concat!("SELECT COUNT(*)", unchecked!());
+const LIST_UNCHECKED: &str = concat!(
+    "SELECT ",
+    extent_cols!(),
+    unchecked!(),
+    " AND e.id > ?1 ORDER BY e.id LIMIT ?2"
+);
+
+const EXTENT_FILES: &str = "SELECT g.id, b.name, g.key, COUNT(*) OVER () \
+     FROM generation_extents ge JOIN generations g ON g.id = ge.generation_id \
+       JOIN buckets b ON b.id = g.bucket_id \
+     WHERE ge.extent_id = ?1 AND g.state = 'live' \
+     GROUP BY g.id, b.name, g.key ORDER BY b.name, g.key, g.id LIMIT ?2";
 
 const UNREAD_PLAN_SIZES: &str = "SELECT e.id, length(e.plan) FROM json_each(?1) j \
                    CROSS JOIN extents e ON e.id = json_extract(j.value,'$[0]') \
@@ -1385,9 +1497,12 @@ const REPLACE_UNREADABLE_PLAN: &str =
                    parity = ?6, parity_count = ?7 \
                  WHERE id = ?1 AND plan = ?5";
 
-const REPLAY_HELD_PAGE: &str =
-    "SELECT id FROM extents WHERE id > ?1 AND safety_state IN ('held', 'releasing') \
-             ORDER BY id LIMIT ?2";
+const REPLAY_HELD_PAGE: &str = concat!(
+    "SELECT e.id, ",
+    live_ref!("e.id"),
+    " FROM extents e WHERE e.id > ?1 AND e.safety_state IN ('held', 'releasing') \
+             ORDER BY e.id LIMIT ?2"
+);
 
 // Driven by the open uploads: no index holds the `deleted` extents.
 const LOST_PARTS: &str = "SELECT e.id, COUNT(*) OVER () FROM \
@@ -1409,16 +1524,19 @@ const GUARD_REPLAY_WINDOW: &str =
 const PRUNE_WRITE_INTENTS: &str = "DELETE FROM write_intents WHERE NOT \
                    (state = 'kept' AND generation_id IS NOT NULL AND generation_id <= ?1)";
 
-const ARM_REPLAY: &str = "INSERT INTO restore_state(id, state, since_ms, started_at, finished_at) \
-                 VALUES (1, 'replaying', ?1, ?2, NULL) \
+const ARM_REPLAY: &str = "INSERT INTO restore_state(id, state, since_ms, started_at, finished_at, \
+                   reached_phase, reached_after, reached_extent) \
+                 VALUES (1, 'replaying', ?1, ?2, NULL, ?3, ?4, ?5) \
                  ON CONFLICT(id) DO UPDATE SET state = 'replaying', since_ms = excluded.since_ms, \
                    started_at = excluded.started_at, \
-                   finished_at = NULL, reached_phase = NULL, reached_after = NULL, \
-                   reached_extent = NULL";
+                   finished_at = NULL, reached_phase = excluded.reached_phase, \
+                   reached_after = excluded.reached_after, \
+                   reached_extent = excluded.reached_extent";
 
 const FINISH_REPLAY_STATE: &str = "UPDATE restore_state SET state = 'complete', \
                    finished_at = COALESCE(finished_at, ?1) \
-                 WHERE id = 1 AND started_at = ?2 AND (state = 'complete' OR EXISTS \
+                 WHERE id = 1 AND started_at = ?2 AND COALESCE(reached_phase, 0) >= -50 \
+                   AND (state = 'complete' OR EXISTS \
                    (SELECT 1 FROM rollback_stamp WHERE id = 1 AND counter >= ?3 \
                     AND rolled_back_at IS NULL))";
 
@@ -1500,7 +1618,9 @@ const REPLAY_PROGRESS: &str =
 
 const ADVANCE_REPLAY_PROGRESS: &str =
     "UPDATE restore_state SET reached_phase = ?2, reached_after = ?3, reached_extent = ?4 \
-             WHERE id = 1 AND started_at = ?1 AND (reached_phase IS NULL \
+             WHERE id = 1 AND started_at = ?1 \
+               AND (COALESCE(reached_phase, 0) < -50) = (?2 < -50) \
+               AND (reached_phase IS NULL \
                OR (reached_phase, reached_after, reached_extent) < (?2, ?3, ?4))";
 
 const COUNT_REPLAY_EXTENTS: &str =
@@ -1587,6 +1707,9 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (LEVEL_STAMP_PG.to_owned(), vec![I, I, T, I]),
         (COUNT_DAMAGED.to_owned(), vec![]),
         (LIST_DAMAGED.to_owned(), vec![I]),
+        (COUNT_UNCHECKED.to_owned(), vec![]),
+        (LIST_UNCHECKED.to_owned(), vec![T, I]),
+        (EXTENT_FILES.to_owned(), vec![T, I]),
         (UNREAD_PLAN_SIZES_PG.to_owned(), vec![T]),
         (UNREAD_PLAN_VALUES_PG.to_owned(), vec![T]),
         (COUNT_MATCHED_PLACEMENTS_PG.to_owned(), vec![T, T]),
@@ -1608,7 +1731,7 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
         (REPLAY_STATE.to_owned(), vec![]),
         (GUARD_REPLAY_WINDOW.to_owned(), vec![I]),
         (PRUNE_WRITE_INTENTS.to_owned(), vec![T]),
-        (ARM_REPLAY.to_owned(), vec![I, I]),
+        (ARM_REPLAY.to_owned(), vec![I, I, I, T, I]),
         (FINISH_REPLAY_STATE.to_owned(), vec![I, I, I]),
         (READ_STAMP.to_owned(), vec![T]),
         (SEED_STAMP.to_owned(), vec![T]),

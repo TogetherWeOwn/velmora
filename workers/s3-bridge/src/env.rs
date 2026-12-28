@@ -27,6 +27,7 @@ use crate::jobs::{abandon_from_var, set_abandon, DEV_ABANDON_JOB_N};
 use crate::nntp::WorkerConnector;
 use crate::queues::{binding_name, bound_queues, DropNotify, QueueSink, AUX_Q, DEV_DROP_NOTIFY_N};
 use crate::r2::{tombstone_delay_from_var, R2Blobs, DEV_TOMBSTONE_PUT_DELAY_MS};
+use velmora_bridge::read_only::Guarded;
 use velmora_bridge::remote::{RemoteConfig, S3Remote};
 
 pub struct WorkerClock;
@@ -37,8 +38,14 @@ impl Clock for WorkerClock {
     }
 }
 
-pub type WorkerBridge =
-    Bridge<SqlCatalog<CatalogSql>, R2Blobs, WorkerConnector, QueueSink, KekRing, WorkerClock>;
+pub type WorkerBridge = Bridge<
+    SqlCatalog<CatalogSql>,
+    Guarded<R2Blobs>,
+    WorkerConnector,
+    QueueSink,
+    KekRing,
+    WorkerClock,
+>;
 
 pub(crate) fn lookup(env: &Env, name: &str) -> Option<String> {
     env.var(name)
@@ -186,14 +193,20 @@ fn build(env: &Env) -> Result<WorkerBridge, String> {
     }
     Ok(Bridge {
         catalog,
-        safety: R2Blobs::new(
-            env.bucket("SAFETY").map_err(binding("SAFETY"))?,
-            velmora_bridge::metrics::download::Tier::Safety,
-        )
-        .with_tombstone_delay(tombstone_delay),
-        cache: R2Blobs::new(
-            env.bucket("CACHE").map_err(binding("CACHE"))?,
-            velmora_bridge::metrics::download::Tier::Cache,
+        safety: Guarded::new(
+            R2Blobs::new(
+                env.bucket("SAFETY").map_err(binding("SAFETY"))?,
+                velmora_bridge::metrics::download::Tier::Safety,
+            )
+            .with_tombstone_delay(tombstone_delay),
+            cfg.safety_read_only,
+        ),
+        cache: Guarded::new(
+            R2Blobs::new(
+                env.bucket("CACHE").map_err(binding("CACHE"))?,
+                velmora_bridge::metrics::download::Tier::Cache,
+            ),
+            false,
         ),
         nntp: WorkerConnector::new(),
         jobs: QueueSink::new(
