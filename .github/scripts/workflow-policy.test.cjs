@@ -37,11 +37,12 @@ const runsProjectCode = (block) =>
 
 // Outside the steps of a job the word may not appear at all, because YAML can spread one expression over several lines.
 // An escape such as "\\x73" could spell it, so that counts too.
+// Only a plain name on one line is free, because it is text for people.
 function sharedSecrets(text) {
   const named = /secrets|\\[xu]/i;
-  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "");
+  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "").replace(/^ {4}name: \w[\w ,.()/-]*$/m, "");
   return [
-    ...(named.test(text.split(/^jobs:\n/m)[0]) ? ["the workflow"] : []),
+    ...(named.test(text.split(/^jobs:\n/m)[0].replace(/^name: \w[\w ,.()/-]*$/m, "")) ? ["the workflow"] : []),
     ...Object.entries(jobs(text))
       // A call of a reusable workflow passes secrets: explicitly.
       .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(outsideSteps(block)))
@@ -144,6 +145,16 @@ test("a secret for a whole workflow or job is seen in every form, in any workflo
       );
     }
   }
+});
+
+test("a name may mention secrets, and an expression in it may not", () => {
+  const text = (name, more = "") => `name: ${name}\non: push\njobs:\n  a:\n    name: ${name}\n${more}    steps:\n      - run: echo\n`;
+  assert.deepEqual(sharedSecrets(text("Deploy production without shared secrets")), []);
+  for (const name of ["${{ secrets.A }}", '"${{ secrets.A }}"', "all\n      ${{ secrets.A }}", '"\\x73ecrets"', ">-\n      ${{\n      secrets.A }}"]) {
+    assert.deepEqual(sharedSecrets(text(name)), ["the workflow", "a"], name);
+  }
+  assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      name: ${{ secrets.A }}\n")), ["a"]);
+  assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      A: ${{\n        secrets.A }}\n")), ["a"]);
 });
 
 // The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
