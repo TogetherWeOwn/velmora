@@ -35,8 +35,9 @@ const runsProjectCode = (block) =>
     block,
   );
 
-// A name on one line is text for people. One with an expression, an escape or a second line stays.
-const withoutNames = (text) => text.replace(/^ *(?:- )?name: (?:[\w(][^$\\\n]*|"[^"$\\\n]*"|'[^'$\\\n]*')$/gm, "");
+// A plain value on one line, such as a name or a description, is text: only an expression reads a secret.
+// One with an expression or an escape stays, and so does `secrets:`, which passes them on.
+const withoutText = (text) => text.replace(/^ *(?:- )?(?!secrets:)[\w-]+: (?:[\w(][^$\\}\n]*|"[^"$\\}\n]*"|'[^'$\\}\n]*')$/gm, "");
 
 // Outside the steps of a job the word may not appear at all, because YAML can spread one expression over several lines.
 // An escape such as "\\x73" could spell it, so that counts too.
@@ -44,10 +45,10 @@ function sharedSecrets(text) {
   const named = /secrets|\\[xu]/i;
   const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "");
   return [
-    ...(named.test(withoutNames(text.split(/^jobs:\n/m)[0])) ? ["the workflow"] : []),
+    ...(named.test(withoutText(text.split(/^jobs:\n/m)[0])) ? ["the workflow"] : []),
     ...Object.entries(jobs(text))
       // A call of a reusable workflow passes secrets: explicitly.
-      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(withoutNames(outsideSteps(block))))
+      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(withoutText(outsideSteps(block))))
       .map(([name]) => name),
   ];
 }
@@ -101,7 +102,7 @@ test("ci.yml: Check, the one check main requires, needs every other job", () => 
 });
 
 test("ci.yml: CI runs pull requests' code, so it takes no repository secret", () => {
-  assert.doesNotMatch(withoutNames(ci), /secrets|\\[xu]/i);
+  assert.doesNotMatch(withoutText(ci), /secrets|\\[xu]/i);
 });
 
 test("ci.yml: the secret scan reads the whole history", () => {
@@ -149,16 +150,21 @@ test("a secret for a whole workflow or job is seen in every form, in any workflo
   }
 });
 
-test("a name may mention secrets, and an expression in it may not", () => {
+test("plain text may mention secrets, and an expression in it may not", () => {
   const text = (name, more = "") => `name: ${name}\non: push\njobs:\n  a:\n    name: ${name}\n${more}    steps:\n      - run: echo\n`;
   for (const name of ["Deploy production without shared secrets", "No secrets!", "(no) secrets & more: none", '"No secrets, please"']) {
     assert.deepEqual(sharedSecrets(text(name)), [], name);
-    assert.equal(withoutNames(`      - name: ${name}\n        run: echo\n`), "\n        run: echo\n", name);
+    assert.doesNotMatch(withoutText(`      - name: ${name}\n        run: echo\n`), /secrets/i, name);
   }
   for (const name of ["${{ secrets.A }}", '"${{ secrets.A }}"', "all\n      ${{ secrets.A }}", "a ${{ secrets.A }}", '"no\n      ${{ secrets.A }}"', '"\\x73ecrets"', ">-\n      ${{\n      secrets.A }}"]) {
     assert.deepEqual(sharedSecrets(text(name)), ["the workflow", "a"], name);
   }
   assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      name: ${{ secrets.A }}\n")), ["a"]);
+  for (const [value, found] of [["Without secrets", []], ['"No secrets, please"', []], ["${{ secrets.A }}", ["the workflow", "a"]], ["none\n      ${{ secrets.A }}", ["the workflow", "a"]]]) {
+    const inputs = `on:\n  workflow_dispatch:\n    inputs:\n      a:\n        description: ${value}\n`;
+    assert.deepEqual(sharedSecrets(text("a", `    env:\n      A: ${value}\n`).replace("on: push\n", inputs)), found, value);
+  }
+  assert.deepEqual(sharedSecrets(text("a", "    secrets: inherit\n")), ["a"]);
   assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      A: ${{\n        secrets.A }}\n")), ["a"]);
 });
 
@@ -300,7 +306,7 @@ function ungatedJobs(text) {
         return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !otherShell(always) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(always);
       };
       const all = steps(block);
-      const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(withoutNames(step)));
+      const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(withoutText(step)));
       const gate = all.findIndex(gateStep);
       return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
@@ -375,7 +381,7 @@ function liveCheckProblems(text) {
   expect(at > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
   expect(at < all.findIndex((step) => /id: production$/m.test(step)), "production changes before the check");
   expect(!/^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:|\|\||set \+e/m.test(check), "the check can be skipped or its failure ignored");
-  expect(all.slice(0, at).every((step) => !/secrets|\\[xu]/i.test(withoutNames(step))), "a step before the check reads a secret");
+  expect(all.slice(0, at).every((step) => !/secrets|\\[xu]/i.test(withoutText(step))), "a step before the check reads a secret");
   // The telemetry Worker has no database, and its own check refuses any variable.
   for (const name of ["velmora-s3", "velmora-console", "velmora-alerts"]) expect(check.includes(`--worker ${name} `), `${name} is not asked`);
   const command = check.slice(check.indexOf(" -- node .github/scripts/check-migration-safety.cjs {base} "));
