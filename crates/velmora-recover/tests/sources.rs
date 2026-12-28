@@ -77,6 +77,36 @@ async fn offline_payload_via_renamed_legacy_file_hash_not_iteration_order() {
 }
 
 #[tokio::test]
+async fn renamed_download_unreadable_during_another_lookup_is_retried() {
+    let root = std::env::temp_dir().join(format!("velmora-retry-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let second = root.join("renamed-b");
+    std::fs::write(root.join("renamed-a"), b"alpha").unwrap();
+    std::fs::write(&second, b"bravo").unwrap();
+    let mut downloads = Downloads::open(&root).unwrap();
+    let article = |name: &str, data: &[u8]| Article {
+        message_id: format!("{name}@example.invalid"),
+        sha256: Sha256::digest(data).into(),
+        yenc_name: Some(name.into()),
+        newsgroup: "alt.test".into(),
+    };
+    let place = Placement {
+        offset: 0,
+        len: 5,
+        total: 5,
+        number: 1,
+        parity: false,
+    };
+    std::fs::remove_file(&second).unwrap();
+    let a = downloads.candidate(&article("a", b"alpha"), place).await;
+    std::fs::write(&second, b"bravo").unwrap();
+    let b = downloads.candidate(&article("b", b"bravo"), place).await;
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(a.unwrap(), b"alpha");
+    assert_eq!(b.unwrap(), b"bravo");
+}
+
+#[tokio::test]
 async fn equal_length_duplicates_with_the_same_download_name_use_the_digest() {
     let root = std::env::temp_dir().join(format!("velmora-download-names-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

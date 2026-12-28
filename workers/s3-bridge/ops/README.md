@@ -109,8 +109,11 @@ Limits to know:
   copy) is assumed posted: the record is written before the first POST,
   so a replay cannot tell an extent that was fully posted from one whose
   posting never finished and whose pinned copy was then lost. Such an
-  extent is counted in `safety_missing`, not in `damaged`; a read of it
-  fails loudly.
+  extent is not in `damaged`; a read of it fails loudly. The last answer
+  of every replay counts all of them in `unchecked_total`, kept versions
+  and those of earlier replays included, and the replay script then ends
+  with status 4, never 0. `safety_missing` counts only the ones whose
+  records one call read: a zero there proves nothing.
 - An article plan record that does not open is listed under
   `unreadable` and its extent is restored without a plan.
 - A packed plan in the catalogue that cannot be read is replaced by the
@@ -222,7 +225,10 @@ Limits to know:
   moment still says `held` for the extent, and a replay from the restore
   point does not read records that old. The replay checks every `held`
   row against the store at its end and counts the ones without a copy
-  in `held_missing_total`; a replay from `0` sets them right.
+  in `held_missing_total`; a replay from `0` sets them right. It does
+  not clear the collected parts of an upload that is open in a copy more
+  than 30 days old (Restore step 2): the ones in this total stay in it
+  until the upload is aborted ("After a restore" below).
 - A part that left its upload and whose copy `GC_ORPHANS` took after
   the restore point also still says `held`. Nothing can read it again
   (no object or copy adopted it, no open upload lists it, and no write
@@ -231,7 +237,10 @@ Limits to know:
   that an upload was begun on is), so the replay
   counts it in `held_dropped_total` instead, and it does not stop the
   restore. The collector closes its row once it runs again, 31 days
-  after the replay ended ("After a restore" below).
+  after the replay ended ("After a restore" below). The replay can also
+  mark the row `deleted`, when the record of a failed completion names
+  the part and the key had an older object. Neither total counts such a
+  part once no open upload lists it.
 - One id stored under the names of both layouts (`m/<id>` and
   `m/x/<tenant id>/<id>`) is replayed once. The flat name is read
   first, and the tenant name only when the flat one gives no record
@@ -285,16 +294,18 @@ curl -X POST -H @<0600 header file with the bearer> -H 'content-type: applicatio
 ```
 
 `200` with `{access_key_id, bucket, perm}`: the key now has `perm`
-(`rw` or `ro`) on the bucket. A second call may repeat the permission
-or widen it from `ro` to `rw`. It never narrows it: `rw` to `ro`
+(`rw` or `ro`) on the bucket. A path limit that the key still keeps for
+the bucket applies again ("Restricting a managed S3 grant to a path"
+below). A second call may repeat the permission or widen it from `ro` to
+`rw`. It never narrows it: `rw` to `ro`
 answers `409 GrantNarrowingRefused` and changes nothing. A grant never
 crosses owners: a bucket whose owner is not the key's principal
 answers `409 CrossOwnerGrantRefused` and changes nothing (the check is
 in the statement that stores the grant, so a reassignment that commits
 at the same time cannot leave one behind; minting a key with
 `POST /_admin/keys` answers the same for a bucket of another owner, and
-then leaves the new key without that grant). The only way
-to reduce a key's access is to revoke it (and mint a new one), because
+then leaves the new key without that grant). On the admin interface,
+to reduce a key's access, revoke it (and mint a new one), because
 a revocation has a record and survives a restore, where a narrowed grant
 would silently come back wide. A
 client that holds one key and creates buckets uses this to open each
@@ -358,6 +369,60 @@ step 2). Start the replay (`since_ms`) and run it to its end on builds
 with the tenancy catalogue: a build without it begins at the objects
 and restores no tenant state, and it answers `409` to a cursor within
 the tenant state, recording nothing.
+
+### Restricting a managed S3 grant to a path
+
+Prefix writes default off. First verify the catalogue has no restricted
+keys if any serving or automatic rollback version predates prefix support.
+Check the wrapped format across all keys, including disabled ones. Stop
+on unknown formats or an incomplete inventory. Keep all writers that
+could create the new format fenced throughout that transition.
+
+Only set the Worker variable `MGMT_GRANT_PREFIXES = "on"` once every
+reader and rollback target understands the envelope and every writer
+preserves the limits. This includes retries and reconciliation. Turning
+it off blocks new prefix grants and grant changes on keys that hold a
+restricted grant. Existing reads, enforcement, renames and revocation
+continue to work.
+
+Use the private management entrypoint. In the grant list of
+`POST /v1/tenants/<t>/keys` or `PATCH /v1/tenants/<t>/keys/<k>`, include
+`{"bucket_id":"<id>","access":"rw","prefix":"team/reports/"}`.
+Use a relative slash-ended prefix of at most 1,024 UTF-8 bytes, without
+control characters, empty components, `.` or `..`. Omission on a new
+grant gives the whole bucket. Send the full replacement list and current
+`if_seq` on a grant change. A retained restricted grant must include its
+prefix even with a confirmed token. An explicit parent or sibling prefix
+requires confirmation. Read back the management response and check signed
+access. The admin interface shows only bucket permissions.
+
+List objects or multipart uploads with exactly one `prefix` at or below
+the allowed path. Unfiltered inventory requires a separately authorized
+observer. Use single-object deletes. The restricted grant refuses bulk
+delete, copy and bucket operations. One restricted grant also refuses
+ListBuckets for the whole key, whatever its other grants. Read-only and
+temporary key limits still apply. Expiry and IP limits on individual
+grants remain unsupported.
+
+Moving a bucket to another owner or deleting it drops its grants, not
+their path limits. The key keeps such a limit until its next grant
+change, which leaves exactly the limits it names. Until then the
+management response does not show the limit and ListBuckets stays
+refused. Sending the remaining grant list again clears it, also while
+prefix writes are off.
+
+A grant put back through the admin interface in the meantime is held to
+the old limit, although that interface answers only the permission. The
+management response then shows the prefix. To give the whole bucket, send
+a grant list without the bucket, then one that names it without a prefix
+and with a confirmed token.
+
+The prefix map is authenticated with the signing secret in a versioned
+envelope. A Worker that predates this format cannot serve the affected
+key, including its other grants. Never roll back to such a build with
+restricted records present. If compatibility is uncertain, fence affected
+clients and writers, drain work and roll forward with the catalogue intact.
+Check signed reads and sibling denials before reopening.
 
 ## Moving buckets and keys to a tenant
 
@@ -540,7 +605,23 @@ older Worker cannot enforce it on a direct replay call.
 
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
-2. Bring the database back, one of:
+   Before bringing back an older catalogue, identify every key narrowed
+   since the restore point from independent history covering all writers,
+   including direct management calls. Revoke those keys on the current
+   catalogue with `DELETE /_admin/keys/<id>` under maintenance and verify
+   their independent `SAFETY` records at `m/rk/<id>`. Maintenance serves
+   reads. Keep callers fenced if history or records are incomplete.
+2. Check the age of the copy: the time since its restore point. This
+   procedure is for a copy that is at most 30 days old. An older export,
+   backup or retained branch can list upload parts that `GC_ORPHANS` has
+   collected since ("After a restore" below). Step 4 has a separate rule
+   for such an old copy. A new, empty database is not an old copy.
+
+   `GC_ORPHANS = "off"` must be live by now, for a copy of any age
+   (rule 1 of "After a restore"). Turning it off does not make an old
+   copy an ordinary one.
+
+   Bring the database back, one of:
    - Time Travel: `npx wrangler d1 time-travel restore <db> --timestamp <T>`.
      The restore point is `T` in milliseconds.
    - Export: find the newest complete export with
@@ -618,19 +699,42 @@ older Worker cannot enforce it on a direct replay call.
         `CATALOG_PG_R` (reads), at the restored branch, the same branch
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
-        records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0: a `409` with
-        `tenant_conflicts`, or any damage, stops the procedure with
-        maintenance on. One exception: when the replay exits with
+        records do not open without it), then step 4 from `T`. Step 4
+        can take two replays. The first is from `T`. The second is from
+        `0`: step 4 asks for it when the first ends with
+        `held_missing_total` above 0, and always, after the abort, for
+        a copy more than 30 days old. These rules decide whether to go
+        on:
+        - The last replay that step 4 asks for must end with exit
+          status 0, or 4 followed by a successful `catalog-check.sh` (exit 0).
+          For a copy more than 30 days old that is never the
+          one from `T`: exit status 0 there, with `held_missing_total`
+          0, does not end step 4.
+        - `held_missing_total` above 0 gives exit status 2. After the
+          first replay that alone is no reason to stop: go on as step 4
+          says for the age of the copy. After the last replay it stops
+          the procedure with maintenance on.
+        - Exit 4 on the first of two passes also requires readback after
+          the final replay if unchecked extents remain.
+        - Anything else stops the procedure with maintenance on, after
+          the first replay as after the last: a `409` with
+          `tenant_conflicts`, exit status 3, or any other damage.
+
+        One exception, for both replays: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
-        `held_missing_total`, `damaged_total` and `other_bucket_total`
-        are 0 and the only list that is not empty is
+        `damaged_total` and `other_bucket_total` are 0,
+        `held_missing_total` is 0 too if this is the last replay, and
+        the only list that is not empty, apart from `held_missing`, is
         `damaged_unpublished`, go on after resolving
-        every entry as that list's notes say (above): the write was
+        every entry as that list's notes say (above), and every
+        unchecked extent as after status 4: the write was
         not acknowledged, and the key's current state (its live
         object, or 404 after a later delete) is the one its newer
         writes left. Record each entry and its resolution. An entry
-        whose write was acknowledged is data loss: stop.
+        whose write was acknowledged is data loss: stop. Resolve the
+        entries of the first replay before the abort and before the
+        second replay. The second can leave them out, so its exit
+        status 0 does not resolve them.
      7. After step 4 and before step 6: for each tenant created after
         `T`, its reference has its row
         (`SELECT id FROM tenants WHERE external_ref = '<ref>'`), and
@@ -656,9 +760,68 @@ older Worker cannot enforce it on a direct replay call.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
    It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on.
+   lists before going on. This replay settles deletes that were under way
+   and writes that to the safety bucket. A Worker with
+   `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
+   drills, so remove the variable for a restore. For a copy older than 30
+   days, abort open uploads and replay from `0` as below before readback.
+   Exit status 4 means that no damage was found,
+   but `unchecked_total` extents in service have no pinned copy, and a
+   replay cannot tell whether their articles were ever posted. A file
+   among them may be lost. After most restores of records this is the
+   usual end, because a copy is released once its articles are verified.
+   Running the replay again, also from a later restore point, does not
+   clear it. The same holds after status 2 or 3 while `unchecked_total`
+   is above 0: those statuses take the place of 4, and the script still
+   prints the number. If `held_missing_total` is above 0, first run the
+   replay again from restore point `0`, as said below: until then the
+   check does not see the extents that it counts. Keep maintenance on and run
+   `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-check.sh <base-url>`. It
+   reads each of those extents back from Usenet, so it takes as long as
+   downloading them, and it changes no file. Its exit status:
+   - 0: every one was read back whole. Go on.
+   - 1: the check did not finish. Run it again.
+   - 2: `lost_files` names the files that are lost: every configured
+     provider was asked, and the parity does not cover what is missing,
+     or no record has an article plan for it, so that it was never
+     posted, and it has no other copy (the replay names those among its
+     damage too, except older versions).
+     Settle each one before step 6. Of an extent that more than 100
+     versions share, `lost_files_unlisted` counts the ones not named:
+     while it is above 0, the list is not all that is lost, so do not go
+     on by the list alone. Read `unresolved` too: status 2 takes the
+     place of 4, and what is said there holds for those files.
+   - 4: nothing is known to be lost, but the files under `unresolved`
+     could not be read now, or a configured provider is disabled or only
+     posts and was not asked. This is not a success. Bring the providers
+     back and run it again until `unresolved` is empty. An extent that
+     stays there with every provider up may have an article plan that is
+     not whole or does not open (the replay lists that one under
+     `unreadable`), so that no provider can be asked. Its articles may
+     still be on Usenet, but nothing finds them without a plan. If no
+     readable plan record can be brought back, settle its files as lost
+     ones. `files_total` above the number of `files` means that some
+     are not named.
+
+   The check starts from the first extent each time, and a replay that is
+   started later ends it. An extent that is `released` in the catalogue
+   has the evidence of its verification there, and is not read again.
+
+   - If the copy is more than 30 days old, always replay twice.
+     `held_missing_total` does not decide this: it can be 0 while parts
+     of an open upload are gone. When the first replay, from the copy's
+     restore point, has run to its end, always do both, with writes and
+     collection still off:
+     1. Abort every open upload, as "After a restore" below says.
+     2. Run the replay again from restore point `0`. Do not go on to
+        step 5 until this replay ends with `held_missing_total` 0.
+
+     A total above 0 in the first replay is no reason to stop before the
+     abort. All other rules for damage, and the rule for exit status 3,
+     hold for both replays.
    - Replay from the copy's restore point first: its end checks every
-     `held` row against the store. Run it again from restore point `0`
+     `held` row against the store. For a copy at most 30 days old (step
+     2), leave its uploads open, and run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
      record, so it takes longer; it is always correct. A database copy
      older than `SAFETY_MIN_AGE_SECS` is likely to need it. Production
@@ -694,27 +857,12 @@ older Worker cannot enforce it on a direct replay call.
    database was rebuilt from the records alone. Keys revoked after the
    restore point stay revoked (`GET /_admin/keys` to check).
 
-   Key grant changes and renames made through the management plane
-   (`PATCH /v1/tenants/<t>/keys/<k>`) after the restore point are lost,
-   whatever brought the database back (D1 Time Travel, an export, or a
-   PostgreSQL point-in-time restore). They are catalogue rows only, with
-   no recovery record, so each key has its
-   grants and name as of the restore point, and a narrowing made after
-   it is wide again (a revoke is not lost: its `m/rk/` record removes the
-   key in step 4). Before this step, list every key update after the
-   restore point from `kofra-api`'s audit log. Then either:
-   - re-apply them right after this step, before anything else on the
-     management plane: send each key's latest grant list and name again,
-     with the key's current `seq` as `if_seq`. A narrowed key has its old
-     access from this step until its update is sent again; or
-   - for no such window, revoke each key narrowed after the restore point
-     right after step 1, before the database is brought back, with
-     `DELETE /_admin/keys/<id>` (served under maintenance), and have
-     `kofra-api` issue its holder a replacement. Reads are served under
-     maintenance, but its revocation record refuses the key from then on,
-     whatever the restored catalogue holds, and step 4 deletes the key.
-     Revoked any later, a narrowed key can read with its old grants from
-     the moment the Worker serves the restored catalogue until its revoke.
+   Grant edits and renames have no recovery record. Step 4 removes the
+   keys revoked in step 1. Keep external callers fenced while a prefix-aware
+   issuer restores the intended access with replacement keys. Reconcile
+   other changes from independent history using the current `seq` as
+   `if_seq`. Verify revoked IDs, grant readback, permitted bytes and denied
+   sibling access before resuming traffic.
 
 From the first call of the replay to its last, the catalogue itself
 refuses every write with 503, also when `MAINTENANCE` is already `off`:
@@ -1006,7 +1154,7 @@ While the fence stands every write answers `503`, and a job that starts then pos
 
 One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
 
-*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
+*After a replay, first.* Keep the hold and stop here when any call of an earlier replay could still be active, however long ago it was sent. In a version of the Worker from before the fence, the mark does not stop such a call: it looks at the state of its replay once, when it starts. Later it can still publish a version or apply a delete, after its replay has ended and while the fence stands, and `lift` then answers `200` for a look that is no longer true. From the version with the fence on, a replay that is over writes no version, delete or floor. It ends no held record either ("Held records", under Bucket versioning), except one it is writing at that moment. It can still add tenant rows, disable tokens and delete revoked keys, which changes no use. But a call goes on in the version it started in, also after a deploy, and nothing shows which one that is. So the rule here is the same for every call. A call of `/_admin/restore` could still be active when one of these is so:
 
 - It got no answer or a `5xx`, also when it was sent again and the second one was answered. `ops/catalog-replay.sh` sends such a call again by itself. It prints `sent again` and ends with status `3`, or with `1` when it gives up.
 - The script, or another caller, was stopped before the answer came.
@@ -1159,6 +1307,40 @@ the code real data relies on. Never roll back past the floor:
   good (see the rollback hazard under Bucket versioning). Fix forward,
   or roll back with writes refused. The deploy that turns it on rolls
   back to a release with versioning, which is safe.
+- **Once a delete of a `Generation` has been served** (from then on a
+  held record can exist; see "Held records" under Bucket versioning): to
+  a version from before held records only with `GC_MODE = "off"` in the
+  version that is rolled back to, and never to replay with it.
+  - Its disposable GC does not know that a delete can still lack its
+    tombstone, and takes the bytes in its next run after such a delete. The
+    next replay then brings the object back and every GET of it fails. The CI
+    auto-rollback does not check this. Production has `GC_MODE = "off"`
+    today, so do not turn it on in the deploy that first brings held
+    records, or in any deploy that could roll back past them.
+  - Its replay reports held records as `unreadable` and ends none, so a
+    request that still runs can store its tombstone after that replay.
+    Never run a restore replay with a version from before held records.
+
+  These rows are the deletes that still lack their tombstone:
+
+  ```
+  SELECT count(*) FROM generations g
+  JOIN key_floors f ON f.bucket_id = g.bucket_id AND f.key = g.key
+  WHERE g.state = 'deleted' AND g.deleted_by IS NOT NULL
+    AND f.unpublished <> 0;
+  ```
+
+  The same request sent again settles a row, and so does any later write
+  or delete of its key that is acknowledged. The count can include keys
+  marked by another write that failed. Keep `GC_MODE = "off"` on any
+  rolled-back version from before held records even if this query returns
+  0. `MAINTENANCE` stops new requests, not previously admitted generation
+  deletes that can still commit after the query unless blocked by a
+  standing write fence or active replay, and a standing write fence must
+  be lifted before rolling back to a version that cannot lift it.
+- **While a write fence stands** ("The write fence"): not to a version
+  from before it. That version refuses every write, as it should, but has
+  no call to lift the fence. Lift it first. A lifted fence is no hindrance.
 
 Above the floor a rollback is still not free:
 
@@ -1637,6 +1819,15 @@ npx wrangler d1 execute <db> --remote --command \
   "SELECT b.name, f.key, f.floor_id FROM key_floors f JOIN buckets b ON b.id = f.bucket_id WHERE f.unpublished <> 0"
 ```
 
+A delete of a `Generation` (DeleteObjects) that ended after its batch and
+before its tombstone was stored leaves the same mark. The object is
+deleted in the catalogue, its record is only held, and a rebuild brings
+the object back. So its bytes stay while the key is marked:
+`GC_MODE=full` stops at any marked key, and `GC_MODE=disposable` passes
+over the extents of every deleted object of a marked key and looks at
+them again an hour later. The client's same request sent again ends
+this, and so does settling the key as below.
+
 To let the parts go, settle the key: PUT the object again, or DELETE
 the key (a delete of a marked key stores a tombstone also when the key
 has no object). The parts of that key's upload go with the pass after
@@ -1757,18 +1948,28 @@ the rollback check did not report:
 
 A restore from an older export, backup, or retained branch (one more
 than 30 days old, outside the normal procedure while collection is
-on) can list parts that have already been collected. The replay counts
-the ones nothing can need in `held_dropped_total`, and a collected part
-that an open upload lists in `held_missing_total`, but not every such
-part: one that the replay itself marked `deleted` (a lingering record
-of a failed completion named it) is in neither. So after such a
-restore keep writes and collection off, and abort every upload that is
-open in the restored catalogue (`SELECT id FROM uploads WHERE state =
-'open'`, served by `uploads_open`) before reopening writes; clients
-start those uploads again. The
-public AbortMultipartUpload answers `SlowDown` in restore maintenance,
-and a client that completes the upload once writes are open would get
-an object whose bytes are gone. As the migration role, in one
+on) can list parts that have already been collected. How the replay
+counts such a part depends on its row:
+
+- `held`: in `held_missing_total` while an open upload lists it, and in
+  `held_dropped_total` once nothing can need it.
+- `deleted`, which the replay itself sets when the lingering record of a
+  failed completion names the part. If the key had an older object, the
+  part is in `held_missing_total` while an open upload lists it, and in
+  neither total after the abort. If the key had none, the replay takes
+  the part into the object of that record, and neither total counts it
+  while the upload is open.
+
+A completion refuses a part marked `deleted` (`InvalidPart`), but not
+one whose row still says `held`: once writes are open, a client that
+completes such an upload gets an object whose bytes are gone, in place
+of the one the key had. Only the abort prevents that. So after such a
+restore keep writes and collection off. When the first replay of Restore
+step 4 has ended, abort every upload that is open in the restored
+catalogue (`SELECT id FROM uploads WHERE state = 'open'`, served by
+`uploads_open`) before reopening writes, also when `held_missing_total`
+is 0; clients start those uploads again. The public AbortMultipartUpload
+answers `SlowDown` in restore maintenance. As the migration role, in one
 transaction per upload (`<id>` the upload id, `<now>` the time in Unix
 milliseconds), run the batch the abort runs. Each statement acts only
 while the upload is still open, so running it again changes nothing:
@@ -1791,9 +1992,14 @@ UPDATE uploads SET state = 'aborted', revision = revision + 1
 COMMIT;
 ```
 
-Then run the replay again: those parts count in `held_dropped_total`,
-and `held_missing_total` must be 0. A client that completes the upload
-later gets `NoSuchUpload`.
+Then, with writes and collection still off, run the replay again from
+`0`. `held_missing_total` must be 0 before writes reopen; while it is
+not, stay in maintenance and find out what still needs the parts listed
+in `held_missing`. A collected part of an aborted upload now counts in
+`held_dropped_total` if its row says `held`. One that the replay marked
+`deleted` on a key with an older object is in neither total, so a
+`held_dropped_total` of 0 does not mean that the abort failed. A client
+that completes an aborted upload later gets `NoSuchUpload`.
 A catalogue rebuilt from recovery records alone does not know the
 parts that were not collected yet: their copies stay in `SAFETY`.
 
@@ -1879,7 +2085,8 @@ batch, as any delete does. A delete with `versionId` stores no record.
 **Refused deletes.** A delete reads the bucket's status before its
 batch. When versioning is configured in between, the unversioned batch
 is refused (DeleteObject and DeleteObjects answer `SlowDown` for the
-key, a conditional DeleteObject `501`) and deletes nothing. A retry of
+key, a conditional DeleteObject `501`, a key of DeleteObjects with an
+`ETag` `NotImplemented`) and deletes nothing. A retry of
 a plain delete leaves a marker; a retry of a conditional delete gets
 `501` again, as every conditional delete on a bucket with versioning
 configured does. Residual: a delete that was refused or lost keeps its
@@ -1892,6 +2099,26 @@ restores the object. While the bucket is `Suspended`, the replay puts
 a null marker that replaces the key's null version, as a Suspended
 delete does: the null version is retired and deleting the marker does
 not bring it back. Numbered versions of the key are kept either way.
+A key of DeleteObjects with a `Generation` has no such residual: it is
+answered `NotImplemented`, and what it can leave is a held record.
+
+**Held records.** Under `m/del/` there are also records of version 2, from
+deletes of a `Generation` (`docs/conditional-writes.md`, "Deleting one
+generation"). They delete nothing. A restore's replay ends each one it
+meets, as a tombstone or as void, so it writes to the safety bucket. Only
+the catalogue that will be in service may decide that. A replay into any
+other catalogue on the same bucket has to run with
+`SAFETY_READ_ONLY = "on"`, as the production drill does: it leaves the
+records as they are, counts them (`undecided_deletes`) and never opens its
+catalogue for writes. Do not replay with a Worker from before held
+records (see "Rollback floor"). By default replay scans from one hour
+before the restore point (`margin_ms`, default one hour), which is not a
+request-lifetime bound: a held record is stamped before awaited storage
+and catalogue calls, so a request that is still running can hold an older
+record. Where outstanding requests can predate that window, pass a larger
+`margin_ms` or an earlier `since_ms`; `undecided_deletes` counts only
+held records within the scanned window and does not prove that older held
+records were settled.
 
 **Restores.** A PlanetScale point-in-time branch restore (the
 production restore path) keeps every version and marker: they are
@@ -2371,6 +2598,15 @@ ahead of it (a later phase, a later record, another restore point)
 answers 400, so no part of the records can be left out; a cursor that
 is behind repeats a step, which changes nothing.
 
+It also keeps what the replay was started as. A replay of a drill
+(`read_only`) steps over held records, so nothing but a drill goes on from
+its cursors, and a drill goes on from no cursor of a restore: both answer
+409, whatever the request and the Worker's variables say. In
+`restore_state` such a replay has a `reached_phase` below -50 (100 less
+than the phase it is in). It is never `complete`. Only a new restore,
+begun with `since_ms`, ends that. A Worker from before this rule finds
+every cursor of a drill ahead of the replay and answers 400.
+
 ## A GET above GET_FANOUT_BYTES
 
 One invocation has `cpu_ms` of CPU (300 s), and every byte of a GET is
@@ -2452,12 +2688,16 @@ A read from Usenet (an extent that is neither in the cache nor a safety
 copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
 
 - **Verified, then sent.** The articles of an extent arrive on whichever
-  connection is free, each is checked against its hash, the extent
-  against its own, and only then is it decrypted and sent. The cache
-  write of an extent normally runs beside the read of the next one. If
-  the next extent cannot charge the bytes for a rebuild, the GET waits
-  for its own previous cache write, then tries that charge once more
-  before giving up on that rebuild attempt. A cache write that fails
+  connection is free, and each is checked against its hash. A read of the
+  whole extent also checks the extent against its own hash. For the last
+  extent of a range that is not to be cached (see "Cold-read cache
+  admission"), the read may ask only for the articles that hold the
+  range, and then the hash of the extent is not checked. In both cases
+  every chunk is authenticated as it is decrypted, and only then sent.
+  The cache write of an extent normally runs beside the read of the next
+  one. If the next extent cannot charge the bytes for a rebuild, the GET
+  waits for its own previous cache write, then tries that charge once
+  more before giving up on that rebuild attempt. A cache write that fails
   does not fail the read.
 - **One step ahead, no further.** The Worker reads one extent ahead of
   the client and holds one cache write, all within
@@ -2471,11 +2711,16 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   shipped 48 MiB budget already fits.
 - **A failed article.** An article a provider lacks, or sends wrong, is
   asked for from the next provider that has a connection or a permit. A
-  connection that breaks is opened again a bounded number of times,
-  and a provider that keeps failing is left for the others. The
-  read fails only when no provider can supply an article, and then the
-  download breaks as described above: never a short body that looks
-  complete.
+  provider that said it lacks one is asked once more after the other
+  articles, as a fresh article can take a moment to appear. A range read
+  that asks for its own articles first goes on with all the others, over
+  the same connections, as soon as one of them does not arrive intact. A
+  retry after that, and every extent that another one of the range
+  follows, is read whole from the start. A connection that breaks is
+  opened again a bounded number of times, and a provider that keeps
+  failing is left for the others. The read fails only when no provider
+  can supply an article, and then the download breaks as described
+  above: never a short body that looks complete.
 - **A slow connection.** A connection that takes over three times as
   long per article as the others, and over a second, holds up every
   extent. It is ended and another is opened in its place, at most
@@ -3155,14 +3400,83 @@ writes it to CACHE. Unset or `reread` caches it only if the extent's
 creation time for eviction order. For extents under 1 MiB, the first
 actual read replaces that creation stamp and a subsequent cold read can
 promote the extent. When the read skips promotion, the GET serves from
-the ciphertext the cold reader checked against the extent's SHA-256,
-authenticates every chunk it serves, and stamps the read, so a re-read
-within 24 hours fills.
+the ciphertext the cold reader holds, authenticates every chunk it
+serves, and stamps the read, so a re-read within 24 hours fills.
 Such a read skips the fill PUT and its readback GET. Any CACHE probes
 the GET made before reading Usenet are charged as for any cold read.
-`always` restores
-a fill and readback on every cold read. Extents that are not released,
-or no longer releasable, always fill, the latter as their safety copy.
+
+What the cold reader checked depends on what it read:
+
+- **Only the articles that hold the range.** Each matched the SHA-256 of
+  its plan row. The extent's SHA-256 was not checked, because the rest
+  of the extent was not read. These bytes are never written to CACHE.
+- **The whole extent.** Every article and the extent's SHA-256 matched.
+  This is the only ciphertext a fill writes. A range read also ends here
+  when one of its articles does not arrive intact, or when the extent
+  turns out to need a fill.
+
+`always` restores a fill and readback on every cold read. Extents that
+are not released, or no longer releasable, always fill, the latter as
+their safety copy.
+
+### Hot-cache size proposals
+
+Production sets `HOT_CAP_MODE = "shadow"`. About once an hour the
+dispatcher stores a proposed cap between `HOT_CAP_MIN_BYTES` (10 GiB)
+and `HOT_CAP_MAX_BYTES` (100 GiB). Eviction uses `HOT_CAP_BYTES`
+(100 GiB) and nothing else. The maximum equals the cap, so demand for
+more reads `capped_at_max` and never proposes a larger cache.
+
+`GET /_admin/status` shows the latest decision under `hot`:
+
+- `cap_bytes` and `ctl.cap_after` are the cap that eviction uses. In
+  shadow both stay `107374182400`.
+- `ctl.target`, `ctl.reason`, `ctl.step` and `ctl.at` are the proposal.
+  The status keeps only the latest one, and the Worker's log line for
+  each decision is not retained. Record the status every hour to keep a
+  history.
+- A decision with valid inputs and no stored sample reads `hold_err`.
+  It stores a baseline sample and proposes nothing.
+
+Each decision turns the counts since the stored sample into daily
+rates. Fixed mode pauses counting and makes no decisions, but it leaves
+the stored sample and proposal in place. After a return to shadow, the
+next decision divides the counts by the whole time since that sample,
+the uncounted fixed period included. It can propose a shrink at once,
+with reason `idle` or `shrink` and `ctl.reads_day` far below the real
+reads. The rates are averages over past decisions, so that low estimate
+also weighs on the proposals that follow.
+
+Reads are counted in each isolate and sent in batches. When a batch
+fails or its answer is lost, the counter `hotc_unsure` in `meta` goes
+up. The next decision then reads `hold_unsure`: it keeps the last
+proposal and starts a new sample. Counts held by an isolate that the
+runtime evicts are lost without a trace, so a proposal can be too low.
+
+Held copies are not in the measured set. While `SAFETY_MIN_AGE_SECS`
+holds new uploads, their bytes are left out but their reads are not,
+so proposals made in that time can be far below the size needed.
+Proposals can also stay low after the hold ends and the released
+copies join the measured set.
+
+Disregard a proposal that a return from fixed or held copies can bias.
+Use it only when representative, continuous measurements support it:
+hourly status records over normal traffic, with no fixed period and no
+`hold_unsure` among them.
+
+To stop proposing, set `HOT_CAP_MODE = "fixed"` in `wrangler.toml` and
+deploy. Fixed mode ignores the stored state, so nothing needs cleaning
+up. It keeps that state, and a later return to shadow starts from it.
+
+Before `adaptive` is ever deployed, check the stored state:
+
+```sql
+SELECT k, v FROM meta WHERE k IN ('hot_cap_target', 'hot_ctl_applied_cap');
+```
+
+`hot_ctl_applied_cap` must be absent or `0`, and `hot_cap_target` at
+most `HOT_CAP_MAX_BYTES`. Adaptive keeps a stored cap above the maximum
+when the two rows match.
 
 ### Sampled queue attempts
 
@@ -3412,6 +3726,8 @@ request's ray ID without the data center suffix (`a634c543b84792ce`). An XML
 error repeats it in `<RequestId>` and `<HostId>`. A request through a service
 binding has no ray ID and gets an ID ending in `-local`. A client that quotes
 the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
+A request whose `cf-ray` header has the suffix gets the ID without it; any other
+value than these two forms is no ray ID, and the request gets a `-local` ID.
 
 The fetch handler writes one JSON record per answered request
 (`src/request_log.rs`, built by `ingress::record`):
@@ -3427,7 +3743,8 @@ The fetch handler writes one JSON record per answered request
 | `bucket`                | only for the internal routes `_fanout` and `_admin`; any other name is hashed            |
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
-| `bytesIn`, `bytesOut`   | the request's and the answer's `Content-Length`; 0 when unknown                        |
+| `bytesIn`               | the request's `Content-Length`; 0 when unknown                                         |
+| `bytesOut`              | the size of a buffered body, or the `Content-Length` of a streamed one (0 when unknown); 0 for HEAD |
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 
@@ -3493,6 +3810,14 @@ The escrow file holds one `VELMORA_KEK_<version>=<base64 of 32 bytes>` line
 per version, mode 0600, outside any repository. `ops/kek-restore.sh` sets
 each one as a Worker secret through stdin. Nothing else can replace a lost
 KEK.
+
+A ListObjectsV2 continuation token is signed with the active version
+(`VELMORA_KEK_ACTIVE`). A Worker accepts a token of any version it holds, so
+keep the earlier secrets after a rotation: a listing that began before it
+then goes on. A Worker cannot check a token of a version above its own
+active one. While a rotation, or its rollback, splits traffic between two
+Worker versions, a listing can still stop with `400 InvalidArgument`, and
+the client has to start it again.
 
 ## Naming a wasm frame
 
@@ -3638,8 +3963,11 @@ operator-owned directory (`umask 077`).
   replay start with `python3 ops/pg-cutover-disarm.py --f1 f1.json --r1b-census
   census.json`. Pass the returned `since_ms` and `margin_ms` to `catalog-replay.sh`
   (margin 0; the tool already subtracts ten minutes). If `held_missing_total`
-  is nonzero, replay again from zero. Keep maintenance on through clean replay
-  and read verification; do not reopen with unresolved damage or wrong-bucket
+  is nonzero, replay again from zero. Status 4 is the usual end here: go on as
+  "Restore", step 4, says, and run `catalog-check.sh` until it ends with 0, or
+  until every file under `lost_files` and `unresolved` is settled and none is
+  left unnamed. Keep maintenance on through clean replay,
+  that check and read verification; do not reopen with unresolved damage or wrong-bucket
   results. Restore the recorded queue/runner states after rollback and verify
   their progress.
 
@@ -3647,6 +3975,9 @@ Run the local copy tests with `python3 tools/test_pg_copy.py`. For the integrati
 cases set `WP5_TEST_PG_SOCKET` and `WP5_TEST_PG_PORT` to a disposable local cluster
 and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests at
 an existing shared or production cluster.
+`tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
+synthetic files at each step, rolls back with R0 and compares every file and key;
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
 
 ### Rolling back grouped queue notifications
 
@@ -4032,12 +4363,73 @@ check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
 
+The two modes treat the records differently. A rehearsal owns its buckets
+and runs the restore itself: it settles held records, ends the replay and
+opens the catalogue. A production drill shares `SAFETY` with the running
+production Worker, so it only reads it (`SAFETY_READ_ONLY`, below).
+
 Every run keeps `state.json` in its private `--work` directory and
 records each branch, backup, Hyperdrive config, bucket, queue, Worker
-and credential file the moment it exists. The run deletes all of them
-at its end and reads back that each is gone; after an interrupted run,
+and credential file the moment it exists. The run deletes them at its
+end, except what it cannot show to be its own (below), and reads back
+that each is gone; after an interrupted run,
 `dr_drill.py teardown --work <dir> --planetscale-env <file>` finishes the
 job. Use `--keep` only while debugging, and tear down the same day.
+
+A Hyperdrive config or queue is the run's only when Cloudflare answered
+its create with one clear success and an id (`answered` in `state.json`).
+Teardown deletes by that id alone, then checks that the same id is gone.
+It never searches for such a resource by name, and neither touches nor
+reports another one of the same name.
+
+After any other answer, or none, the resource may still exist, also
+while no listing shows it. The drill does not send that create again,
+because a second one could make a duplicate: the run stops and tears
+down the rest. An answer with a repeated field is not clear.
+
+One kind of answer can close the record without a person: the API's own
+well-formed report of a failure with status 400, 401, 403 or 422
+(`refused` in `state.json`). Teardown then looks once for the name. If a whole listing lacks it and no page showed an id, the record is
+closed as `never created`. If an id is listed on any page, the record
+stays open like any other below. If the lookup fails, for example because
+the token may not read the listing, the record stays open until a later
+teardown can read it, keeping any readable id seen on a page it read. One gap
+remains: a resource that was made despite the refusal and is listed only
+after that lookup stays behind, and teardown does not report it. Whether
+Cloudflare ever does this was not checked.
+
+Nothing in a listing shows who made a resource. Another owner's can have
+the same name, settings and time, and can be listed when the run's own
+is not. So after a create without a clear answer the run uses nothing of
+the name and teardown deletes nothing of it. Each time, teardown looks
+once for the name, reports the ids, exits with an error and leaves the
+record open, whatever it finds; only a refusal can be closed (above). In `state.json`, `kept` holds every id seen under the name so far, saved
+as each page is read (even if that page fails pagination checks), and
+`listed` holds those of the last lookup saved
+there, or null when that lookup failed or was interrupted after saving a
+new id. An interrupted lookup that saw no new id is not saved, so
+`listed` can still show an earlier one. They are
+leads for a person: an id in `kept` may be gone, and neither shows whose
+it is. A lookup reads every page (40 at most) but shows one moment, so a
+missing name does not show that nothing was made or that it is gone. A
+listing that cannot be read to its end counts as a failed lookup.
+
+A record of an older version (no `answered`) is treated the same, and
+the id it holds is in `kept` too: that version could take over another
+owner's resource.
+
+A run can therefore leave one Hyperdrive config or one queue behind, the
+one whose create ended it. A run of an older version can have several
+open records, up to every config and queue it made. A person reconciles
+each one: look for its name and its `kept` ids in the Cloudflare
+account, find out from everyone who uses the account whose they are, and
+delete what is the drill's. Teardown does not learn of this and keeps
+failing.
+
+Keep the `--work` directory until both are true: every open record is
+reconciled and nothing else is left to tear down, and the replay's
+findings (below) are resolved. `state.json` and `replay-evidence.jsonl`
+hold the only record of them.
 
 The replay's findings stay in `replay-evidence.jsonl`: each id an answer
 lists, once, synced before the call counts as progress. The file is mode
@@ -4056,12 +4448,14 @@ drill links each one to every version that uses it on the restored
 branch (`generation_extents`, with the version's state and its bucket's
 owner) and appends that to the same file, synced per batch. It links
 only on the branch keyed to this run's catalogue once the replay has
-ended, and links made before a later pass do not count. Anything else
-stays unresolved with its reason; `state.json` holds the counts
-(`replay_links`). Linking is optional: if it fails, `replay_links`
-says why (`stopped`), every piece not linked stays unresolved, and the
+ended (a production drill's branch is still `replaying` then), and
+links made before a later pass do not count. Anything else stays
+unresolved with its reason; `state.json` holds the counts
+(`replay_links`). Linking is optional: if it fails, `replay_links` says
+why (`stopped`), every piece not linked stays unresolved, and the
 replay's own exit status alone decides the run. Delete the directory
-once the findings are dealt with.
+only once the findings are resolved and every open record in
+`state.json` is reconciled (above).
 
 Inputs (all files mode 0600, parsed, never sourced): the PlanetScale
 service token file, the production connection files of `kofra_app` and
@@ -4122,7 +4516,10 @@ python3 ops/dr_drill.py rehearse --work <dir> --planetscale-env <file> \
    lists and applies pending migrations, runs `pg-restore-arm.sql`,
    redeploys with both pools on the restored branch, checks the fence
    again and replays from the restore point: the same calls, sums and
-   exit status as `catalog-replay.sh`. The log and `state.json` hold
+   exit status as `catalog-replay.sh`, except that it never ends with 4.
+   The drill reaches no Usenet provider, so it proves the catalogue only:
+   `replay_unchecked` in `state.json` is the number of extents it says
+   nothing about. The log and `state.json` hold
    counts only; the ids an answer lists (never a bucket or object name)
    go to `replay-evidence.jsonl` (see above). The
    restored branch has the source branch's (rotated) passwords, so the
@@ -4163,7 +4560,10 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
 1. **t0:** the incident is declared. The newest successful automatic
    backup of `main` (one with a backup policy; manual backups taken
    for a release are skipped) is what a real recovery starts from; its start is
-   the restore point. The 50 newest generation ids are read from `main`
+   the restore point. It is the one that completed last on any page of the
+   listing. If the listing cannot be read to its end (40 pages at most), the
+   drill stops before it restores anything and says the newest backup is not
+   known. The 50 newest generation ids are read from `main`
    with `kofra_ro` (primary-key order, read only).
 2. Restores that backup into `drill-<stamp>-rst`, fresh credentials,
    two Hyperdrive configs, counts how many of the 50 generations the
@@ -4176,21 +4576,40 @@ VELMORA_DRILL_PRODUCTION=yes python3 ops/dr_drill.py drill --work <dir> \
    migrations since the backup and runs `pg-restore-arm.sql`.
 3. Deploys the pre-merge drill Worker with both pools on the branch,
    production's SAFETY bucket for the records and the escrowed KEK
-   versions, and `MAINTENANCE = "restore"` from its first deploy to
-   its deletion: it never writes there (the replay only reads records,
-   and every write answers 503, checked before and after the replay).
+   versions, and `MAINTENANCE = "restore"` with
+   `SAFETY_READ_ONLY = "on"` from its first deploy to its deletion. Every
+   request that writes answers 503 (checked before and after the replay),
+   and the Worker's store refuses every put and delete in SAFETY, also
+   those of a replay and of admin routes that maintenance lets through.
 4. Replays as the Restore's step 4 does (again from 0 on
-   `held_missing` only), checks `restore_state` is `complete`, counts
-   the 50 generations on the branch again (point lookups) and checks
-   the fence once more. **t1**, only when every one is there.
+   `held_missing` only), but with `read_only` in each call. A Worker that
+   may write records refuses that before it reads any, and a call that
+   does not confirm the mode fails the drill. The replay ends no held
+   record. A delete that is not decided stays as the backup has it, and
+   the run reports how many there are (`undecided_deletes`). It is no
+   damage: production's own requests decide them. Then the drill counts
+   the 50 generations on the branch again (point lookups) and checks the
+   fence once more. **t1**, only when every one is there.
+
+`restore_state` stays `replaying`, and the drill fails if it does not: no
+Worker takes writes on the branch, so it can never be put in service with
+deletes undecided. The last step of a restore (`complete`, writes open
+again) is what the rehearsal proves, not this drill. To use such a branch
+after all, run a whole restore on it, from the first call (`since_ms`): the
+catalogue refuses a Worker that goes on from the drill's cursor.
+
+The release has to know `SAFETY_READ_ONLY`. The drill looks for the name in
+the archived module and stops before it creates anything when it is not
+there. So the first release that can be drilled on production is the one
+that brings the mode. For an older one there is only the rehearsal.
 
 RTO is t1 - t0. RPO is the number of those generations missing (it
 must be 0); the run also reports how many the backup held and how many
 came back through the replay. With no key rows on the copy, the one admin
 route served under maintenance that writes to SAFETY (`DELETE
 /_admin/keys/<id>`, which stores a revocation record) answers 404
-before it writes; the drill's admin token stays in the run directory
-and goes at teardown.
+before it writes, and the store would refuse that write as well; the
+drill's admin token stays in the run directory and goes at teardown.
 
 The tool passes libpq only the connection fields it routes
 (`PG_FIELDS`, `verify-full` TLS) and gives Wrangler only the account
@@ -4373,8 +4792,11 @@ the version byte 0x01, a 24-byte nonce, the secret and a 16-byte tag
 (`crypto.rs` `wrap_secret`). The secret of a key the admin or management
 plane minted (`AKVL`, `AIVL`, `APVL`) is 40 bytes, so its wrap is 81. A
 scoped key (`ASVL`) also holds its limits, so its wrap is longer, up to
-1065. A key of any other id holds a secret of 1 to 1024 bytes. A wrap
-of another form is `missing_wrapped_key`. One the ledger
+1065. A key of any other id holds a secret of 1 to 1024 bytes. A key
+with path limits holds 0x02, the limits and 0x00 before its wrap. A wrap
+of another form is `missing_wrapped_key`. The report does not compare
+the limits themselves: read them back through the management plane
+(`GET /v1/tenants/<t>/keys/<k>`). One the ledger
 never confirmed is `missing_from_ledger.key`. A revocation is
 confirmed only by the key's `mgmt_keys` row with the key absent. A
 missing key proves absence, not revocation. A key revoked by its row

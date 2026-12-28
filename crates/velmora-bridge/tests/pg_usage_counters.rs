@@ -1,27 +1,36 @@
-#![cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
-
-use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
-
-use tokio::sync::RwLock;
-use tokio_postgres::{Client, SimpleQueryMessage};
-use velmora_bridge::pg::normalize_statement;
-use velmora_bridge::sql::{pg_background_statements, pg_datapath_statements};
-use velmora_bridge::testkit::{RusqliteSql, TestPostgres, TestSql};
+use velmora_bridge::testkit::RusqliteSql;
 use velmora_bridge::{Sql, SqlValue};
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
+use {
+    std::collections::BTreeSet,
+    std::time::{Duration, Instant},
+    tokio::sync::RwLock,
+    tokio_postgres::{Client, SimpleQueryMessage},
+    velmora_bridge::pg::normalize_statement,
+    velmora_bridge::sql::{pg_background_statements, pg_datapath_statements},
+    velmora_bridge::testkit::{TestPostgres, TestSql},
+};
+
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const LATEST: &str = "0003";
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const ROW_TRIGGERS: &str = "0002";
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const HOUR: i64 = 3_600_000;
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const T0: i64 = 1_762_992_000_000;
 
 // PostgreSQL namespace changes invalidate cached plans across sessions.
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 static FIXTURE_SCHEMAS: RwLock<()> = RwLock::const_new(());
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn stage_under_test() -> String {
     std::env::var("VELMORA_TEST_PG_USAGE_STAGE").unwrap_or_else(|_| LATEST.into())
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn session(pg: &TestPostgres) -> Client {
     let db = pg.client().await.unwrap();
     db.batch_execute("SET idle_in_transaction_session_timeout = '1s'")
@@ -30,11 +39,13 @@ async fn session(pg: &TestPostgres) -> Client {
     db
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn sqlstate(sql: &str, error: &tokio_postgres::Error) -> String {
     let code = error.code().map_or("none", |code| code.code());
     format!("SQLSTATE {code}: {sql}")
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn rows(db: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
     let messages = db
         .simple_query(sql)
@@ -53,6 +64,7 @@ async fn rows(db: &Client, sql: &str) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn exec(db: &Client, sql: &str) -> u64 {
     let messages = db
         .simple_query(sql)
@@ -68,18 +80,21 @@ async fn exec(db: &Client, sql: &str) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const GLOBAL: &str = "id, cur_x, all_x, cur_o, all_o, cur_g, all_g, \
     x_unreleased, unreleased_bytes, x_released, released_bytes, x_deleted, \
     ob_post, ob_verify, ob_release, ob_done, ob_cancelled, ob_dead, \
     posts_total, verifies_total, releases_total, dead_total, failures_total, \
     hour, h_posts, h_verifies, h_releases, h_dead, h_failures";
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const SNAPSHOT: [&str; 3] = [
     "SELECT 'global', * FROM (SELECT {GLOBAL} FROM usage_global) g ORDER BY 2",
     "SELECT 'bucket', kind, bucket_id, live_objects, live_bytes FROM usage_buckets ORDER BY 2, 3",
     "SELECT 'hour', hour, posts, verifies, releases, dead, failures FROM usage_hours ORDER BY 2",
 ];
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn snapshot_sql() -> Vec<String> {
     SNAPSHOT
         .iter()
@@ -87,6 +102,7 @@ fn snapshot_sql() -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn pg_snapshot(db: &Client) -> Vec<String> {
     let mut out = Vec::new();
     for sql in snapshot_sql() {
@@ -101,6 +117,7 @@ async fn pg_snapshot(db: &Client) -> Vec<String> {
     out
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn sqlite_snapshot(db: &RusqliteSql) -> Vec<String> {
     let mut out = Vec::new();
     for sql in snapshot_sql() {
@@ -120,6 +137,7 @@ async fn sqlite_snapshot(db: &RusqliteSql) -> Vec<String> {
     out
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn global(db: &Client, id: i64, cols: &str) -> Vec<i64> {
     rows(
         db,
@@ -134,6 +152,7 @@ async fn global(db: &Client, id: i64, cols: &str) -> Vec<i64> {
 
 /// Use differences within one transaction: the view also includes counts
 /// of earlier transactions that the backend has not flushed yet.
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn usage_writes(db: &Client) -> [i64; 3] {
     let row = rows(
         db,
@@ -147,6 +166,7 @@ async fn usage_writes(db: &Client) -> [i64; 3] {
     [0, 1, 2].map(|i| row[i].as_deref().unwrap().parse().unwrap())
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn manifest_sql(needle: &[&str]) -> String {
     let all: Vec<String> = pg_datapath_statements()
         .into_iter()
@@ -166,12 +186,14 @@ fn manifest_sql(needle: &[&str]) -> String {
     normalize_statement(sql).unwrap()
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 struct Bulk {
     sql: String,
     params: Vec<i64>,
     bound: [i64; 3],
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 impl Bulk {
     fn new(sql: impl Into<String>, bound: [i64; 3]) -> Self {
         Self {
@@ -182,6 +204,7 @@ impl Bulk {
     }
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn run_bulk(db: &Client, statement: &Bulk, rows_expected: u64) -> Duration {
     let before = usage_writes(db).await;
     let started = Instant::now();
@@ -211,6 +234,7 @@ async fn run_bulk(db: &Client, statement: &Bulk, rows_expected: u64) -> Duration
     elapsed
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn bulk_workload(n: i64) -> Duration {
     let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
     let db = session(&pg).await;
@@ -333,6 +357,7 @@ async fn bulk_workload(n: i64) -> Duration {
     elapsed
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn sql_words(sql: &str) -> Vec<String> {
     let mut text = String::new();
     let mut rest = sql;
@@ -358,6 +383,7 @@ fn sql_words(sql: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 #[test]
 fn sql_words_reads_quoted_and_qualified_targets() {
     let words = sql_words("WITH a AS (UPDATE/**/\"cat\".\"outbox\" /* hidden1 */ SET x = 1) -- hidden2\nUPDATE ONLY outbox SET y = 2; MERGE/* hidden3 */INTO t");
@@ -371,6 +397,7 @@ fn sql_words_reads_quoted_and_qualified_targets() {
     assert!(words.windows(2).any(|w| w[0] == "MERGE" && w[1] == "INTO"));
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn bucket_rows(db: &Client) -> Vec<Vec<i64>> {
     rows(
         db,
@@ -384,23 +411,70 @@ async fn bucket_rows(db: &Client) -> Vec<Vec<i64>> {
 
 #[tokio::test]
 async fn bulk_statements_write_each_usage_row_once() {
-    if !TestSql::postgres_selected() {
-        return;
+    let setup = "UPDATE usage_global SET cur_x = 'a' WHERE id = 2; \
+        INSERT INTO buckets(id,name,owner,bdk_wrapped,kek_version,created_at) VALUES ('b','b','o',{B},1,0); \
+        INSERT INTO extents(id,bucket_id,state,plain_size,cipher_size,media_header,plain_md5,\
+          plain_sha256,cipher_sha256,safety_state,created_at) VALUES \
+          ('a','b','staged',1,3,{B},{B},{B},{B},'held',0), \
+          ('b','b','staged',1,7,{B},{B},{B},{B},'held',0)";
+    let counters = "x_unreleased, unreleased_bytes, x_released, released_bytes";
+    let steps = [
+        (
+            "UPDATE extents SET safety_state = CASE id WHEN 'a' THEN 'releasing' ELSE 'released' END",
+            1,
+            [1, 3, 1, 7],
+            [1, 3, 0, 0],
+        ),
+        ("UPDATE extents SET safety_state = 'released'", 2, [0, 0, 2, 10], [0, 0, 1, 3]),
+    ];
+
+    let sqlite = RusqliteSql::with_schema().unwrap();
+    sqlite.apply(&setup.replace("{B}", "X''")).unwrap();
+    let query = format!("SELECT {counters} FROM usage_global ORDER BY id");
+    sqlite.meter_writes().unwrap();
+    for (sql, writes, full, partial) in steps {
+        sqlite.reset_writes();
+        sqlite.exec(sql, &[]).await.unwrap();
+        assert_eq!(sqlite.writes().table("usage_global"), writes, "{sql}");
+        assert_eq!(
+            sqlite.query(&query, &[]).await.unwrap(),
+            [full, partial].map(|row| row.map(SqlValue::Int).to_vec()),
+            "{sql}"
+        );
     }
-    let _schemas = FIXTURE_SCHEMAS.read().await;
-    bulk_workload(2_000).await;
-    let elapsed = bulk_workload(100_000).await;
-    assert!(
-        elapsed < Duration::from_secs(60),
-        "100,000-row statements took {elapsed:?} in total"
-    );
-    eprintln!("usage bulk workload, 12 statements of 100,000 rows: {elapsed:?}");
+
+    #[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
+    if TestSql::postgres_selected() {
+        let _schemas = FIXTURE_SCHEMAS.read().await;
+        {
+            let pg = TestPostgres::through_stage(&stage_under_test(), true).unwrap();
+            let db = session(&pg).await;
+            exec(&db, &setup.replace("{B}", "'\\x'")).await;
+            exec(&db, "BEGIN").await;
+            for (sql, writes, full, partial) in steps {
+                run_bulk(&db, &Bulk::new(sql, [writes as i64, 0, 0]), 2).await;
+                assert_eq!(global(&db, 1, counters).await, full, "{sql}");
+                assert_eq!(global(&db, 2, counters).await, partial, "{sql}");
+            }
+            exec(&db, "ROLLBACK").await;
+        }
+
+        bulk_workload(2_000).await;
+        let elapsed = bulk_workload(100_000).await;
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "100,000-row statements took {elapsed:?} in total"
+        );
+        eprintln!("usage bulk workload, 12 statements of 100,000 rows: {elapsed:?}");
+    }
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn timed_rollback(db: &Client, prep: &str, sql: &str) -> (u64, Duration) {
     timed_rollback_replanned(db, prep, sql, false).await
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn timed_rollback_replanned(
     db: &Client,
     prep: &str,
@@ -421,6 +495,7 @@ async fn timed_rollback_replanned(
     (changed, elapsed)
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn fastest_rollback(
     db: &Client,
     warm: &str,
@@ -444,6 +519,7 @@ async fn fastest_rollback(
     best
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 async fn fastest_without_usage_triggers(db: &Client, prep: &str, sql: &str) -> Duration {
     let (table, triggers): (&str, &[&str]) = if sql.contains(" extents ") {
         (
@@ -493,12 +569,14 @@ async fn fastest_without_usage_triggers(db: &Client, prep: &str, sql: &str) -> D
     best
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 struct Shape {
     warm: String,
     prep: Box<dyn Fn(i64) -> String>,
     bulk: Box<dyn Fn(i64) -> String>,
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn shape(warm: &str, bulk: impl Fn(i64) -> String + 'static) -> Shape {
     Shape {
         warm: warm.to_owned(),
@@ -510,6 +588,7 @@ fn shape(warm: &str, bulk: impl Fn(i64) -> String + 'static) -> Shape {
 /// PL/pgSQL caches each trigger query with the transition-table size of
 /// the firing that parsed it, and a pooled session's first event is usually
 /// one row.
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 #[tokio::test]
 async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_session() {
     if !TestSql::postgres_selected() {
@@ -631,6 +710,7 @@ async fn bulk_statements_stay_linear_after_a_single_row_firing_on_the_same_sessi
     eprintln!("warm-session usage triggers:\n{}", report.join("\n"));
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 #[tokio::test]
 async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     if !TestSql::postgres_selected() {
@@ -664,6 +744,7 @@ async fn byte_deltas_do_not_overflow_at_the_bigint_boundary() {
     assert_eq!(global(&db, 1, x).await, [1, min, 1, 8]);
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 #[tokio::test]
 async fn failure_trigger_is_statement_level_and_exact() {
     if !TestSql::postgres_selected() {
@@ -845,8 +926,10 @@ async fn failure_trigger_is_statement_level_and_exact() {
     }
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 struct Rng(u64);
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
@@ -880,6 +963,7 @@ impl Rng {
     }
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn list(keys: &[&String]) -> String {
     keys.iter()
         .map(|k| format!("'{k}'"))
@@ -887,6 +971,7 @@ fn list(keys: &[&String]) -> String {
         .join(",")
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn case(rng: &mut Rng, key: &str, keys: &[&String], values: &[&str], otherwise: &str) -> String {
     let mut sql = format!("CASE {key} ");
     for k in keys {
@@ -895,6 +980,7 @@ fn case(rng: &mut Rng, key: &str, keys: &[&String], values: &[&str], otherwise: 
     sql + &format!("ELSE {otherwise} END")
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn at(rng: &mut Rng, hour: &mut i64) -> i64 {
     match rng.below(10) {
         0 => *hour += 1 + rng.below(2) as i64,
@@ -904,6 +990,7 @@ fn at(rng: &mut Rng, hour: &mut i64) -> i64 {
     *hour * HOUR + rng.below(HOUR as usize) as i64
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const STAGES: [&str; 6] = [
     "'post'",
     "'verify'",
@@ -912,10 +999,14 @@ const STAGES: [&str; 6] = [
     "'cancelled'",
     "'dead'",
 ];
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const SAFETY: [&str; 4] = ["'held'", "'releasing'", "'released'", "'deleted'"];
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const GEN_STATES: [&str; 3] = ["'live'", "'superseded'", "'deleted'"];
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 const BUCKETS: [&str; 3] = ["'bA'", "'ba'", "'bm'"];
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64) -> String {
     match rng.below(17) {
         0 => {
@@ -1109,6 +1200,7 @@ fn statement(rng: &mut Rng, extents: &[String], gens: &[String], hour: &mut i64)
     }
 }
 
+#[cfg(all(feature = "testkit-pg", feature = "pg-test-record"))]
 #[tokio::test]
 async fn statement_counters_equal_row_counters_after_every_statement() {
     if !TestSql::postgres_selected() {

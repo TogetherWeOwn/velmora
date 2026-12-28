@@ -14,6 +14,7 @@ mod copy;
 mod cors;
 pub(crate) use cors::{preflight_bucket, ActualRequest};
 mod delete;
+mod generation_delete;
 mod get;
 #[cfg(feature = "testkit")]
 pub(crate) use get::take_hot_counters;
@@ -21,6 +22,7 @@ pub use get::{INTERRUPTED_RETRIES, PIECE_WAIT_MS, READ_STAMP_MS};
 mod list;
 mod multipart;
 mod multipart_list;
+mod part_copy;
 mod put;
 mod scope;
 mod slices;

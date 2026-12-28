@@ -144,6 +144,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
     };
+    let sent = |out: &Response| request_log::bytes_out(&method, out.body(), length(out.headers()));
     let bytes_in = length(req.headers());
     let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
     // A sub-request of a large GET is this Worker calling itself: the
@@ -172,7 +173,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get("cf-ray")
         .ok()
         .flatten()
-        .filter(|ray| !ray.is_empty())
+        .and_then(|ray| velmora_bridge::ray_id(&ray).map(str::to_owned))
         .unwrap_or_else(|| {
             use worker::js_sys::{Date, Math};
             velmora_bridge::local_request_id(
@@ -235,7 +236,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -277,7 +278,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -352,7 +353,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             colo: &colo,
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
             bytes_in,
-            bytes_out: length(out.headers()),
+            bytes_out: sent(&out),
             s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
             copy,
         },
@@ -398,6 +399,29 @@ mod queue_export {
     }
 }
 
+// Keep malformed deliveries individually acknowledgeable in a mixed batch.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Delivery {
+    Valid(Job),
+    Malformed(serde::de::IgnoredAny),
+}
+
+#[test]
+fn a_malformed_message_does_not_discard_its_batch() {
+    let batch: Vec<Delivery> = serde_json::from_str(
+        r#"[{"t":"recovery_copy","v":1,"pass":1},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":7},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":""}]"#,
+    )
+    .unwrap();
+    assert!(matches!(batch.as_slice(), [
+        Delivery::Malformed(_),
+        Delivery::Malformed(_),
+        Delivery::Valid(Job::RecoveryCopy { pass: UnixMs(1), cursor, .. }),
+    ] if cursor.is_empty()));
+}
+
 async fn handle_queue(
     event: worker::worker_sys::MessageBatch,
     env: Env,
@@ -424,17 +448,17 @@ async fn handle_queue(
     } else {
         String::new()
     };
-    let batch = MessageBatch::<serde_json::Value>::from(event);
+    let batch = MessageBatch::<Delivery>::from(event);
     log_budget(&bridge);
     for msg in batch.messages()? {
-        let Ok(job) = serde_json::from_value::<Job>(msg.body().clone()) else {
+        let Delivery::Valid(job) = msg.body() else {
             // A job only names an outbox row; the dispatcher re-drives it.
             console_error!("malformed job message dropped");
             msg.ack();
             continue;
         };
         let outcome = bridge
-            .deliver_job(&job, started, |job, wakes| {
+            .deliver_job(job, started, |job, wakes| {
                 run_queue_job(&env, &ctx, &bridge, &queue, sample, job, wakes)
             })
             .await;
@@ -524,7 +548,13 @@ fn log_budget(bridge: &env::WorkerBridge) {
 fn copier<'a>(
     bridge: &'a env::WorkerBridge,
     remote: &'a velmora_bridge::remote::S3Remote<e2::FetchHttp>,
-) -> Copier<'a, r2::R2Blobs, velmora_bridge::KekRing, env::WorkerClock, e2::FetchHttp> {
+) -> Copier<
+    'a,
+    velmora_bridge::read_only::Guarded<r2::R2Blobs>,
+    velmora_bridge::KekRing,
+    env::WorkerClock,
+    e2::FetchHttp,
+> {
     Copier {
         safety: &bridge.safety,
         kek: &bridge.kek,

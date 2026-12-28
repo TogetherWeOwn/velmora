@@ -306,6 +306,29 @@ fn from_io_error_preserves_kind_and_source() {
 }
 
 #[test]
+fn from_io_error_preserves_typed_source_payload() {
+    #[derive(Debug, PartialEq)]
+    struct ReadFailure {
+        offset: u64,
+    }
+
+    impl std::fmt::Display for ReadFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("read failed")
+        }
+    }
+
+    impl StdError for ReadFailure {}
+
+    for offset in [128, 512] {
+        let err = Error::from(io::Error::other(ReadFailure { offset }));
+        let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        let payload = source.get_ref().unwrap().downcast_ref::<ReadFailure>();
+        assert_eq!(payload, Some(&ReadFailure { offset }));
+    }
+}
+
+#[test]
 fn code_covers_all_twelve_variants() {
     let cases: Vec<(Error, &'static str)> = vec![
         (Error::Io(io::Error::other("x")), "request_failed"),

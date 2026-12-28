@@ -711,20 +711,28 @@ async fn digest_mismatch_stores_nothing() {
         .await;
     put.expect(200);
     assert_eq!(put.header("x-amz-checksum-sha256"), Some(sum.as_str()));
-    let head = rig
-        .call(
-            &signer,
-            Method::Head,
-            &path(BUCKET, "k"),
-            &[],
-            &[("x-amz-checksum-mode", "ENABLED")],
-            b"",
-        )
-        .await;
-    assert_eq!(
-        head.expect(200).header("x-amz-checksum-sha256"),
-        Some(sum.as_str())
-    );
+    // The CRT client, aws-cli's default, sends the mode in lower case.
+    for (method, mode) in [
+        (Method::Head, "ENABLED"),
+        (Method::Head, "enabled"),
+        (Method::Get, "enabled"),
+    ] {
+        let read = rig
+            .call(
+                &signer,
+                method,
+                &path(BUCKET, "k"),
+                &[],
+                &[("x-amz-checksum-mode", mode)],
+                b"",
+            )
+            .await;
+        assert_eq!(
+            read.expect(200).header("x-amz-checksum-sha256"),
+            Some(sum.as_str()),
+            "{mode}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
