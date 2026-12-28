@@ -12,11 +12,10 @@ make check          # the whole workspace: fmt, clippy, cargo check, tests, carg
 
 Tools:
 
-- Rust stable with rustfmt and clippy.
-- The `wasm32-unknown-unknown` target for the Worker crates.
+- rustup. `rust-toolchain.toml` gives it the Rust release, rustfmt, clippy and the `wasm32-unknown-unknown` target. If `rustup show active-toolchain` names another reason than that file, run `unset RUSTUP_TOOLCHAIN` and `rustup override unset`, because both outrank it.
 - Rust 1.89 and 1.91 for the MSRV checks.
 - Node 24 for the Workers' own tests and Wrangler.
-- Python 3 for the deploy and tool tests.
+- Python 3 for the deploy and tool tests, with PyYAML for the workflow tests in `.github/scripts`.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
 ### Push hook problems

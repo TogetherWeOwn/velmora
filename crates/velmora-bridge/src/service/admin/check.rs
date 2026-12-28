@@ -8,6 +8,7 @@ use crate::articles::article_spans;
 use crate::fetch::plan_covers;
 use crate::recovery::read_article_plan;
 use crate::replay::RecordRef;
+use crate::types::ExtentId;
 use serde::Serialize;
 
 const PAGE: u32 = 16;
@@ -23,12 +24,12 @@ pub(super) struct CheckBody {
     cursor: Option<CheckCursor>,
 }
 
+/// `run_ms` is the replay that the check belongs to. A later one ends it.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckCursor {
-    /// The replay that this check belongs to. A later one ends the check.
-    run_ms: i64,
-    after: String,
+#[serde(untagged, deny_unknown_fields)]
+enum CheckCursor {
+    After { run_ms: i64, after: String },
+    Only { run_ms: i64, only: Vec<String> },
 }
 
 #[derive(Serialize)]
@@ -53,13 +54,17 @@ struct CheckReport {
     /// busy or failed, or its article plan is not whole or cannot be read.
     unresolved: Vec<Unread>,
     next: Option<CheckCursor>,
+    /// The `unresolved` ones whose read failed. Asking again for the others
+    /// gives the same answer until a provider or the article plan is put right.
+    again: Option<CheckCursor>,
 }
 
 enum Found {
     Whole,
     Missing,
     NeverPlanned,
-    Unknown,
+    NoWholePlan,
+    ReadFailed,
 }
 
 pub(super) async fn check<
@@ -82,18 +87,25 @@ pub(super) async fn check<
         .ok_or_else(|| refused("No replay has run to its end. Run it first."))?;
     still_covers(bridge, run).await?;
     let first = body.cursor.is_none();
-    let after = match body.cursor {
-        Some(cursor) if cursor.run_ms != run.0 => {
-            return Err(refused(
-                "This cursor is of a check before the last replay. Start again without one.",
-            ));
+    let cursor = body.cursor.unwrap_or(CheckCursor::After {
+        run_ms: run.0,
+        after: String::new(),
+    });
+    let (CheckCursor::After { run_ms, .. } | CheckCursor::Only { run_ms, .. }) = &cursor;
+    if *run_ms != run.0 {
+        return Err(refused(
+            "This cursor is of a check before the last replay. Start again without one.",
+        ));
+    }
+    let extents = match &cursor {
+        CheckCursor::After { after, .. } => bridge.catalog.replay_unchecked_page(after, PAGE).await,
+        CheckCursor::Only { only, .. } if only.len() > PAGE as usize => {
+            let why = "A call reads at most 16 named extents.";
+            return Err(fail(400, "InvalidArgument", why));
         }
-        Some(cursor) => cursor.after,
-        None => String::new(),
-    };
-
-    let page = bridge.catalog.replay_unchecked_page(&after, PAGE);
-    let extents = page.await.or_internal()?;
+        CheckCursor::Only { only, .. } => bridge.catalog.replay_unchecked_among(only).await,
+    }
+    .or_internal()?;
     let until = bridge.clock.now().plus_ms(CALL_MS);
     let mut reader = bridge.drill_reader(bridge.cfg.cold_sockets).or_internal()?;
     let mut reads = Vec::with_capacity(extents.len());
@@ -109,7 +121,7 @@ pub(super) async fn check<
         let found = match read.await {
             Ok(Some(_)) => Found::Whole,
             Ok(None) => unread(bridge, extent).await,
-            Err(_) => Found::Unknown,
+            Err(_) => Found::ReadFailed,
         };
         reads.push((&extent.id, found));
         if bridge.clock.now() >= until {
@@ -120,17 +132,34 @@ pub(super) async fn check<
 
     let providers = &bridge.cfg.providers;
     let all_asked = !providers.is_empty() && providers.iter().all(|p| p.enabled && p.read);
-    let last = reads.last().map(|(id, _)| id.as_str().to_owned());
-    let more = reads.len() < extents.len() || extents.len() == PAGE as usize;
+    let only = |only: Vec<String>| {
+        let run_ms = run.0;
+        (!only.is_empty()).then_some(CheckCursor::Only { run_ms, only })
+    };
+    let name = |id: &ExtentId| id.as_str().to_owned();
+    let rest = &extents[reads.len()..];
+    let next = match cursor {
+        CheckCursor::Only { .. } => only(rest.iter().map(|e| name(&e.id)).collect()),
+        CheckCursor::After { run_ms, .. } => {
+            let more = !rest.is_empty() || extents.len() == PAGE as usize;
+            let last = reads.last().filter(|_| more);
+            last.map(|(id, _)| CheckCursor::After {
+                run_ms,
+                after: name(id),
+            })
+        }
+    };
+    let failed = reads
+        .iter()
+        .filter(|(_, found)| matches!(found, Found::ReadFailed));
+    let again = only(failed.map(|(id, _)| name(id)).collect());
     let mut report = CheckReport {
         unchecked_total: None,
         whole: 0,
         lost: Vec::new(),
         unresolved: Vec::new(),
-        next: last.filter(|_| more).map(|after| CheckCursor {
-            run_ms: run.0,
-            after,
-        }),
+        next,
+        again,
     };
     for (extent, found) in reads {
         let list = match found {
@@ -140,7 +169,7 @@ pub(super) async fn check<
             }
             Found::NeverPlanned => &mut report.lost,
             Found::Missing if all_asked => &mut report.lost,
-            Found::Missing | Found::Unknown => &mut report.unresolved,
+            Found::Missing | Found::NoWholePlan | Found::ReadFailed => &mut report.unresolved,
         };
         let files = bridge.catalog.extent_files(extent, FILES_NAMED);
         let (files_total, files) = files.await.or_internal()?;
@@ -170,7 +199,7 @@ async fn unread<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     extent: &ExtentRow,
 ) -> Found {
     let Ok(plan) = bridge.catalog.stored_plan(&extent.id).await else {
-        return Found::Unknown;
+        return Found::ReadFailed;
     };
     let posted = plan.rows.iter().all(|a| a.state == ArticleState::Posted);
     if plan.rows.is_empty() {
@@ -179,11 +208,12 @@ async fn unread<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         let record = read_article_plan(&bridge.safety, &bridge.kek, &extent.id).await;
         match record {
             Ok(read) if read.record.is_none() && read.unreadable.is_empty() => Found::NeverPlanned,
-            _ => Found::Unknown,
+            Ok(_) => Found::NoWholePlan,
+            Err(_) => Found::ReadFailed,
         }
     } else if posted && plan_covers(&plan.rows, &article_spans(extent.cipher_size)) {
         Found::Missing
     } else {
-        Found::Unknown
+        Found::NoWholePlan
     }
 }
