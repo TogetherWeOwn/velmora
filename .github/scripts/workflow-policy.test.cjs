@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -432,9 +432,10 @@ test("ci.yml: only a PostgreSQL migration is applied by hand, so an unsafe one f
 
 test("ci.yml: the migration warning fails when the real check cannot read Git", (t) => {
   const step = steps(jobs(ci)["diff-rules"]).find((text) => text.includes("workers/alerts/migrations > "));
-  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "").replace(".github/scripts/", `${__dirname}/`);
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "");
   const root = mkdtempSync(join(tmpdir(), "d1-crash-"));
   t.after(() => rmSync(root, { recursive: true }));
+  cpSync(__dirname, join(root, ".github/scripts"), { recursive: true });
   writeFileSync(join(root, "git"), "#!/usr/bin/env bash\nexit 128\n", { mode: 0o755 });
   const run = spawnSync("bash", ["-e", "-c", script], { cwd: root, encoding: "utf8", env: { PATH: `${root}:${process.env.PATH}`, BASE_SHA: "a".repeat(40) } });
   assert.match(run.stderr, /Command failed: git diff/);
