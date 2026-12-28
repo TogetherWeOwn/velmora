@@ -682,8 +682,8 @@ older Worker cannot enforce it on a direct replay call.
         for both, and deploy with maintenance still on.
      6. Go on with step 3 (the KEK, if the secret is gone too: the
         records do not open without it), then step 4 from `T`. Here
-        step 4 must end with exit status 0, or with 4 and every
-        unchecked extent accounted for (see step 4): a `409` with
+        step 4 must end with exit status 0, or with 4 followed by a
+        `catalog-check.sh` that ends with 0: a `409` with
         `tenant_conflicts`, or any damage, stops the procedure with
         maintenance on. One exception: when the replay exits with
         status 2 (never 3: a retried call may have lost diagnostics),
@@ -724,13 +724,44 @@ older Worker cannot enforce it on a direct replay call.
    lists before going on. Exit status 4 means that no damage was found,
    but `unchecked_total` extents in service have no pinned copy, and a
    replay cannot tell whether their articles were ever posted. A file
-   among them may be lost. Keep maintenance on until each of them has
-   been read back whole from Usenet; a GET that the cache answers proves
-   nothing. After most restores of records this is the usual end, because
-   a copy is released once its articles are verified. Running the replay
-   again, also from a later restore point, does not clear it. The same
-   holds after status 2 or 3 while `unchecked_total` is above 0: those
-   statuses take the place of 4, and the script still prints the number.
+   among them may be lost. After most restores of records this is the
+   usual end, because a copy is released once its articles are verified.
+   Running the replay again, also from a later restore point, does not
+   clear it. The same holds after status 2 or 3 while `unchecked_total`
+   is above 0: those statuses take the place of 4, and the script still
+   prints the number. If `held_missing_total` is above 0, first run the
+   replay again from restore point `0`, as said below: until then the
+   check does not see the extents that it counts. Keep maintenance on and run
+   `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-check.sh <base-url>`. It
+   reads each of those extents back from Usenet, so it takes as long as
+   downloading them, and it changes no file. Its exit status:
+   - 0: every one was read back whole. Go on.
+   - 1: the check did not finish. Run it again.
+   - 2: `lost_files` names the files that are lost: every configured
+     provider was asked, and the parity does not cover what is missing,
+     or no record has an article plan for it, so that it was never
+     posted, and it has no other copy (the replay names those among its
+     damage too, except older versions).
+     Settle each one before step 6. Of an extent that more than 100
+     versions share, `lost_files_unlisted` counts the ones not named:
+     while it is above 0, the list is not all that is lost, so do not go
+     on by the list alone. Read `unresolved` too: status 2 takes the
+     place of 4, and what is said there holds for those files.
+   - 4: nothing is known to be lost, but the files under `unresolved`
+     could not be read now, or a configured provider is disabled or only
+     posts and was not asked. This is not a success. Bring the providers
+     back and run it again until `unresolved` is empty. An extent that
+     stays there with every provider up may have an article plan that is
+     not whole or does not open (the replay lists that one under
+     `unreadable`), so that no provider can be asked. Its articles may
+     still be on Usenet, but nothing finds them without a plan. If no
+     readable plan record can be brought back, settle its files as lost
+     ones. `files_total` above the number of `files` means that some
+     are not named.
+
+   The check starts from the first extent each time, and a replay that is
+   started later ends it. An extent that is `released` in the catalogue
+   has the evidence of its verification there, and is not read again.
    - Replay from the copy's restore point first: its end checks every
      `held` row against the store. Run it again from restore point `0`
      only if it ends with `held_missing_total` above 0. That reads every
@@ -3770,8 +3801,11 @@ operator-owned directory (`umask 077`).
   replay start with `python3 ops/pg-cutover-disarm.py --f1 f1.json --r1b-census
   census.json`. Pass the returned `since_ms` and `margin_ms` to `catalog-replay.sh`
   (margin 0; the tool already subtracts ten minutes). If `held_missing_total`
-  is nonzero, replay again from zero. Keep maintenance on through clean replay
-  and read verification; do not reopen with unresolved damage or wrong-bucket
+  is nonzero, replay again from zero. Status 4 is the usual end here: go on as
+  "Restore", step 4, says, and run `catalog-check.sh` until it ends with 0, or
+  until every file under `lost_files` and `unresolved` is settled and none is
+  left unnamed. Keep maintenance on through clean replay,
+  that check and read verification; do not reopen with unresolved damage or wrong-bucket
   results. Restore the recorded queue/runner states after rollback and verify
   their progress.
 

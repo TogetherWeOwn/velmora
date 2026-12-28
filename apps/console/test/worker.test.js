@@ -85,6 +85,18 @@ test("unexpected upstream failures log only a fixed event", async (t) => {
   ]);
 });
 
+const emptyListing = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+
+test("an empty folder requires an explicit last page from S3", async () => {
+  const list = (xml) => call(fakeUpstream(() => new Response(xml)), "/api/list?bucket=files");
+  assert.deepEqual(await (await list(emptyListing)).json(), { folders: [], files: [], truncated: false, next: null });
+  for (const xml of [null, "", "  \n", "<ListBucketResult/>", emptyListing.replace("false", "7")]) {
+    const res = await list(xml);
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).error, "IncompleteListing");
+  }
+});
+
 test("ListObjectsV2 sends a signed, encoded query and decodes url-encoded keys", async () => {
   const up = fakeUpstream(
     () =>
@@ -585,7 +597,7 @@ test("only the release check is told which version answered", async () => {
 });
 
 test("a query value with ( ) ! * is sent encoded exactly as it was signed", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("Photos (2019)!*/"));
   const raw = up.calls[0].url.search;
   assert.match(raw, /prefix=Photos%20%282019%29%21%2A%2F/);
@@ -695,7 +707,7 @@ test("a source deleted by someone else after the copy counts as moved", async ()
 });
 
 test("a list prefix with dot segments is allowed (it travels in the query)", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   const res = await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("a/./"));
   assert.equal(res.status, 200);
   assert.equal(up.calls[0].url.searchParams.get("prefix"), "a/./");
@@ -813,7 +825,7 @@ test("a smoke service token is refused when the deploy configures no client id",
 });
 
 test("a human session is not confined to the smoke routes", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   const res = await call(up, "/api/list?bucket=files", {}, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID });
   assert.notEqual(res.status, 403);
 });
