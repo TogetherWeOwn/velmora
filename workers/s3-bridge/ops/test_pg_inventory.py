@@ -16,6 +16,7 @@ import copy
 import functools
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,8 @@ TOOL = OPS / "pg_inventory.py"
 # Integers the snapshot only hashes, sorts by or tests: Python never sees them. The engine refuses
 # one past the range of safe_int as in any column, and Python then does the comparison.
 PYTHON_TAKES_ANY = {("articles", "idx"), ("articles", "cipher_offset"), ("articles", "cipher_len")}
+# crypto.rs bind_prefixes: what a key with path limits holds before its wrap.
+PATH_LIMITS = b'\x02{"b_1":"reports/"}\0'
 
 
 def fixture_env(path):
@@ -299,9 +302,13 @@ class World:
                  cipher_len=cipher, payload_sha256=b64(bytes(32))) for i, m in enumerate(messages)])
         return record
 
-    def tombstone(self, bucket, key, tid, at):
+    def tombstone(self, bucket, key, tid, at, held=None):
+        """`held`: recovery.rs HeldTombstone, of a delete that was refused or is not settled, void or not."""
         bucket_id, owner, _ = self.buckets[bucket]
-        self.records[f"{self.roots[owner]}del/{tid}"] = dict(v=1, id=tid, bucket_id=bucket_id, key=key, deleted_at=at)
+        record = dict(v=1, id=tid, bucket_id=bucket_id, key=key, deleted_at=at)
+        if held is not None:
+            record.update(v=2, generation=self.generation_id(at), void=held)
+        self.records[f"{self.roots[owner]}del/{tid}"] = record
 
     def generation_row(self, bucket, key, gid, size, pieces, at, **extra):
         bucket_id, _, versioning = self.buckets[bucket]
@@ -1317,36 +1324,120 @@ class Catalogue(unittest.TestCase):
             self.skipTest("velmora-inventory is not built")
         return engine
 
+    def both(self, lines=None, records=None, offsite=None):
+        """Python's run, after the engine by itself gave the same exit and report."""
+        inputs = dict(ledger=lines or self.world.ledger_lines(), records=records or self.world.record_lines())
+        if offsite:
+            inputs["offsite"] = offsite
+        args = ["--pg-env", str(self.tmp / "kofra_ro.env")]
+        for name, rows in inputs.items():
+            path = self.tmp / f"{name}.jsonl"
+            path.write_text("\n".join(rows) + "\n")
+            args += [f"--{name}", str(path)]
+        python, native = (subprocess.run([*command, *args], capture_output=True, text=True, check=False, env={
+            **os.environ, "VELMORA_INVENTORY_ENGINE": "python"}) for command in ([sys.executable, str(TOOL)], [self.engine()]))
+        self.assertEqual((native.returncode, native.stdout), (python.returncode, python.stdout), native.stderr)
+        return python
+
     def test_the_native_engine_agrees_with_python(self):
-        engine = self.engine()
-        ledger, listing = self.tmp / "ledger.jsonl", self.tmp / "records.jsonl"
-        args = ["--pg-env", str(self.tmp / "kofra_ro.env"), "--ledger", str(ledger), "--records", str(listing)]
-
-        def both(lines=None, records=None):
-            ledger.write_text("\n".join(lines or self.world.ledger_lines()) + "\n")
-            listing.write_text("\n".join(records or self.world.record_lines()) + "\n")
-            python, native = (subprocess.run([*command, *args], capture_output=True, text=True, env={
-                **os.environ, "VELMORA_INVENTORY_ENGINE": "python"}) for command in ([sys.executable, str(TOOL)], [engine]))
-            self.assertEqual((native.returncode, native.stdout), (python.returncode, python.stdout), native.stderr)
-            return native.returncode
-
-        self.assertEqual(both(), 0)
-        self.assertEqual(both(lines=self.world.ledger_lines()[:-1]), 1)
+        self.assertEqual(self.both().returncode, 0)
+        self.assertEqual(self.both(lines=self.world.ledger_lines()[:-1]).returncode, 1)
         rows = [json.loads(line) for line in self.world.ledger_lines()]
         one, two = [r for r in rows if r.get("kind") == "version" and r["attrs"]["current"] and r["attrs"]["size"] == 10][:2]
         one["id"][3], two["id"][3] = two["id"][3], one["id"][3]
-        self.assertEqual(both(lines=[json.dumps(r) for r in rows]), 3)
+        self.assertEqual(self.both(lines=[json.dumps(r) for r in rows]).returncode, 3)
         # A record that names one piece twice: Python compares the content of the last.
         rows = [json.loads(line) for line in self.world.record_lines()]
         split = next(r["record"]["extents"] for r in rows if len(r.get("record", {}).get("extents") or ()) == 3)
         split[0]["id"] = split[1]["id"]
-        self.assertEqual(both(records=[json.dumps(r) for r in rows]), 3)
+        self.assertEqual(self.both(records=[json.dumps(r) for r in rows]).returncode, 3)
         # A row that names nothing: the closing counts differ, so nothing is compared.
         psql(f'SET session_replication_role = replica; DELETE FROM "{self.schema}".access_keys;')
-        self.assertEqual(both(), 1)
+        self.assertEqual(self.both().returncode, 1)
+
+    def test_the_engine_reads_every_key_wrap_as_python_does(self):
+        """Each start of a stored key before a wrap of each length at a limit, under each kind of key.
+
+        The ledger says of each key what Python reads, so one other reading of the engine is a changed key."""
+        self.engine()
+        starts = (b"", PATH_LIMITS, b'\x02{"\0', PATH_LIMITS[:-1], PATH_LIMITS + b"\0", PATH_LIMITS * 2, b"\x02{\0",
+                  b'\x02["b"]\0', b'\x03{"b"}\0', b'\x01{"b"}\0', b"\x02")
+        # Zero bytes after the first: only the first one ends the limits.
+        wraps = [b"\x01\0".ljust(size, b"\x05")[:size] for size in (0, 1, 41, 42, 80, 81, 82, 1065, 1066)]
+
+        def every_key():
+            w = scenario()
+            for start, stored, prefix in itertools.product(starts, wraps, ("AKVL", "AIVL", "APVL", "ASVL", "AKID")):
+                w.access_key(next(iter(w.roots)), prefix=prefix, wrapped=start + stored)
+            return w
+
+        self.load(every_key)
+        read = {tuple(ident): attrs for ident, attrs in pg_inventory.read_catalogue(self.tmp / "kofra_ro.env")["key"]}
+        keys = {ident: attrs for (kind, ident), attrs in self.world.facts.items() if kind == "key"}
+        for ident, attrs in keys.items():
+            attrs["wrapped_secret"] = read[ident]["wrapped_secret"]
+        whole = sum(attrs["wrapped_secret"] for attrs in keys.values())
+        self.assertEqual((whole, len(keys)), (40, 497))
+        self.assertEqual(json.loads(self.both().stdout)["findings"], {"wrong": {
+            f"missing_wrapped_key.{side}": {"count": len(keys) - whole, "bytes": 0} for side in ("catalogue", "ledger")}})
+
+    def test_the_engine_reads_a_held_tombstone_as_python_does(self):
+        """It deletes nothing wherever it is listed, and its two fields come with version 2 alone."""
+        self.engine()
+        w = self.world
+        own = next(n for n, r in w.records.items() if "/del/" in n and r["key"] == w.key("tmp"))
+        first, root = w.records[own], own.rpartition("/")[0]
+        tid = w.generation_id(first["deleted_at"])
+        held = {**first, "v": 2, "generation": w.generation_id(1), "void": False}
+        refused, new = {**held, "id": tid}, f"{root}/{tid}"
+        for case, code, name, record in (
+                ("of a refused delete", 0, new, refused),
+                ("void", 0, new, {**refused, "void": True}),
+                ("in another order of fields", 0, new, dict(reversed(refused.items()))),
+                ("of a bucket the snapshot lacks", 0, new, {**refused, "bucket_id": w.name("b_")}),
+                ("where the delete was made", 3, own, held),
+                ("void where the delete was made", 3, own, {**held, "void": True}),
+                ("under another id", 3, new, held),
+                ("in the directory that names no account", 0, f"m/del/{tid}", refused),
+                ("in another account's directory", 3, new, {**refused, "bucket_id": w.buckets[w.handles["alpha"]][0]}),
+                ("of version 1", 1, new, {**refused, "v": 1}),
+                ("of version 3", 1, new, {**refused, "v": 3}),
+                ("of version 2.0", 1, new, {**refused, "v": 2.0}),
+                ("without its fields", 1, new, {**first, "id": tid, "v": 2}),
+                ("of the generation of zeros", 0, new, {**refused, "generation": "g_" + "0" * 29}),
+                *((f"of generation {bad!r}", 1, new, {**refused, "generation": bad, "void": void}) for void in (False, True)
+                  for bad in ("", "0" * 31, "g_" + "0" * 28, "g_" + "0" * 30, "g_" + "0" * 29 + "\n", "g_" + "A" * 29,
+                              "g_" + "0" * 27 + "\u00e9", "x_" + "0" * 29)),
+                *((f"without {field}", 1, new, {k: v for k, v in refused.items() if k != field}) for field in refused)):
+            with self.subTest(case):
+                records = {**w.records, name: record}
+                run = self.both(records=w.record_lines(records), offsite=w.offsite_lines([*records, *w.segments]))
+                self.assertEqual(run.returncode, code, run.stdout)
+
+        def racing(held):
+            # A delete over an open write: the floor it raised still waits for its record.
+            def make():
+                w = scenario()
+                alpha = w.handles["alpha"]
+                w.attempt(alpha, "racing", 4)
+                tid = w.delete_attempt(alpha, "racing")
+                w.tombstone(alpha, w.key("racing"), tid, w.now, held=held)
+                return w
+            return make
+
+        for held in (None, False, True):
+            with self.subTest("an unpublished floor", held=held):
+                self.load(racing(held))
+                findings = json.loads(self.both().stdout)["findings"]["unknown"]
+                self.assertEqual("floor_without_record" in findings, held is not None)
 
     def with_every_record_form(self):
-        """The scenario with a packed plan and a format-2 head too. The snapshot still confirms it."""
+        """The scenario with a packed plan, a format-2 head, a held tombstone and a key with path limits too.
+        The snapshot still confirms it."""
+        alpha, key = self.world.handles["alpha"], next(ident[0] for kind, ident in self.world.facts if kind == "key")
+        self.owner_sql(f"UPDATE access_keys SET secret_wrapped = {lit(PATH_LIMITS + wrap(40))} "
+                       f"WHERE access_key_id = {lit(key)};")
+        self.world.tombstone(alpha, self.world.key("doc"), self.world.generation_id(T0), T0, held=False)
         plan = next(name for name in self.world.records if "art/" in name)
         self.packed = plan.rpartition("/")[2]
         packed, parity = b"\x01" + bytes(24) + bytes.fromhex(self.world.plans[self.packed]["check"]), b"parity"

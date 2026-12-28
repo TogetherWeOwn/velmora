@@ -8,16 +8,17 @@ const SAFE: i64 = (1 << 53) - 1;
 const GID: &str = "g_00000000000000000000000000001";
 
 #[derive(Clone, Copy)]
-enum Field {
+enum Field<'a> {
     Int(i64),
-    Text(&'static str),
+    Text(&'a str),
+    Bytes(&'a [u8]),
     Bool,
     Null,
 }
-use Field::{Bool, Int, Null, Text};
+use Field::{Bool, Bytes, Int, Null, Text};
 
 /// One row for each query of src/pg.rs that reads an integer, in the order of its columns.
-fn rows() -> [(&'static str, Vec<Field>); 7] {
+fn rows<'a>() -> [(&'static str, Vec<Field<'a>>); 7] {
     let (t, i) = (Text("x"), Int(1));
     [
         ("buckets", vec![t, t, t, Null, t, i, Bool, i]),
@@ -48,6 +49,7 @@ fn copy(row: Option<&[Field]>) -> Vec<u8> {
             let bytes = match field {
                 Int(v) => v.to_be_bytes().to_vec(),
                 Text(v) => v.as_bytes().to_vec(),
+                Bytes(v) => v.to_vec(),
                 Bool => vec![0],
                 Null => {
                     out.extend((-1i32).to_be_bytes());
@@ -62,9 +64,9 @@ fn copy(row: Option<&[Field]>) -> Vec<u8> {
     out
 }
 
-fn decodes(rows: &[(&str, Vec<Field>)]) -> bool {
+fn buffers(rows: &[(&str, Vec<Field>)]) -> PgRawBuffers {
     let table = |name| copy(rows.iter().find(|(n, _)| *n == name).map(|(_, r)| &**r));
-    let raw = PgRawBuffers {
+    PgRawBuffers {
         extents_parts: vec![table("extents")],
         articles_raw: Some(table("articles")),
         articles_plans: None,
@@ -79,9 +81,11 @@ fn decodes(rows: &[(&str, Vec<Field>)]) -> bool {
         write_intents: copy(None),
         open_uploads: copy(None),
         cleanup: copy(None),
-    };
-    let decoded = decode_catalogue(&raw).is_ok();
-    decoded
+    }
+}
+
+fn decodes(rows: &[(&str, Vec<Field>)]) -> bool {
+    decode_catalogue(&buffers(rows)).is_ok()
 }
 
 #[test]
@@ -110,6 +114,53 @@ fn a_catalogue_integer_past_pythons_range_is_refused_in_every_column() {
     let casts = source.match_indices("::bigint");
     let read = casts.filter(|(at, _)| source.as_bytes()[at - 1] != b')');
     assert_eq!(columns, read.count(), "a query reads another integer");
+}
+
+/// crypto.rs bind_prefixes puts a key's path limits before its wrap, up to the first zero byte.
+#[test]
+fn a_key_is_wrapped_whether_or_not_path_limits_stand_before_it() {
+    const LIMITS: &[u8] = b"\x02{\"b_1\":\"reports/\"}\0";
+    let unended = &LIMITS[..LIMITS.len() - 1];
+    let wrapped = |id: &str, start: &[u8], size: usize| {
+        let mut wrap = vec![1, 0];
+        wrap.resize(size, 5);
+        let stored = [start, &wrap].concat();
+        let mut changed = rows();
+        changed[1].1[0] = Text(id);
+        changed[1].1[3] = Bytes(&stored);
+        let raw = buffers(&changed);
+        let catalogue = decode_catalogue(&raw).ok().unwrap();
+        catalogue.core.key[0].1.wrapped_secret
+    };
+    for (id, least, most) in [
+        ("AKVL1", 81, 81),
+        ("AIVL1", 81, 81),
+        ("APVL1", 81, 81),
+        ("ASVL1", 82, 1065),
+        ("AKID1", 42, 1065),
+    ] {
+        for size in [least, most] {
+            for start in [&b""[..], LIMITS, b"\x02{\"\0"] {
+                assert!(wrapped(id, start, size), "{id} {start:?} {size}");
+            }
+            for start in [
+                unended,
+                &[LIMITS, b"\0"].concat(),
+                &[LIMITS, LIMITS].concat(),
+                b"\x02{\0",
+                b"\x02[\"\0",
+                b"\x03{\"\0",
+                b"\x02",
+            ] {
+                assert!(!wrapped(id, start, size), "{id} {start:?} {size}");
+            }
+        }
+        for size in [0, least - 1, most + 1] {
+            for start in [&b""[..], LIMITS] {
+                assert!(!wrapped(id, start, size), "{id} {start:?} {size}");
+            }
+        }
+    }
 }
 
 type Listing = (&'static str, Vec<String>, fn(&[u8]) -> bool);
@@ -182,11 +233,12 @@ fn only_the_white_space_python_takes_is_taken() {
 /// Whether a format 2 listing of this one record is read.
 fn takes(name: &str, record: &Value) -> bool {
     let kind = |yes: bool| i32::from(yes);
-    let plan = name.starts_with("m/art/");
+    let (plan, tombstone) = (name.starts_with("m/art/"), name.starts_with("m/del/"));
     let lines = [
         json!({"format": "velmora-recovery-listing/2", "cutoff_ms": 1}),
         json!({"name": name, "record": record}),
-        json!({"end": {"generation": kind(!plan), "tombstone": 0, "segment": 0, "plan": kind(plan), "revocation": 0}}),
+        json!({"end": {"generation": kind(!plan && !tombstone), "tombstone": kind(tombstone), "segment": 0,
+                       "plan": kind(plan), "revocation": 0}}),
     ];
     read_records(lines.map(|l| l.to_string()).join("\n").as_bytes()).is_ok()
 }
@@ -236,6 +288,69 @@ fn a_plan_form_that_is_null_is_refused() {
             let mut changed = plan.clone();
             changed[form] = value.clone();
             assert_eq!(takes("m/art/x_1", &changed), accepted, "{form}: {value}");
+        }
+    }
+}
+
+/// recovery.rs HeldTombstone: version 2 has exactly two fields more than version 1.
+#[test]
+fn a_tombstone_has_the_fields_of_its_version() {
+    let name = format!("m/del/{GID}");
+    let first = json!({"v": 1, "id": GID, "bucket_id": "b", "key": "k", "deleted_at": 1});
+    let mut held = first.clone();
+    held["v"] = json!(2);
+    held["generation"] = json!(GID);
+    held["void"] = json!(false);
+    let with = |record: &Value, field: &str, value: Value| {
+        let mut changed = record.clone();
+        changed[field] = value;
+        takes(&name, &changed)
+    };
+    assert!(takes(&name, &first));
+    assert!(takes(&name, &held));
+    assert!(with(&held, "void", json!(true)));
+    for (record, versions) in [(&first, [0, 2, 3]), (&held, [0, 1, 3])] {
+        for v in versions {
+            assert!(!with(record, "v", json!(v)), "{record} as version {v}");
+        }
+        assert!(!with(record, "other", json!(1)));
+        for field in record.as_object().unwrap().keys() {
+            let mut changed = record.clone();
+            changed.as_object_mut().unwrap().remove(field);
+            assert!(!takes(&name, &changed), "{record} without {field}");
+        }
+    }
+    for value in [json!(null), json!(0), json!("false")] {
+        assert!(!with(&held, "void", value.clone()), "void {value}");
+        assert!(!with(&first, "void", value));
+    }
+    for value in [json!(null), json!(0), json!([])] {
+        assert!(
+            !with(&held, "generation", value.clone()),
+            "generation {value}"
+        );
+    }
+    assert!(!with(&first, "generation", json!(GID)));
+    // GenerationId::parse, whether or not the record is void.
+    let (zeros, letters) = ("0".repeat(29), "a".repeat(29));
+    for void in [false, true] {
+        held["void"] = json!(void);
+        for id in [format!("g_{zeros}"), format!("g_{letters}")] {
+            assert!(with(&held, "generation", json!(id)), "{id}");
+        }
+        for id in [
+            String::new(),
+            zeros.clone(),
+            format!("x_{zeros}"),
+            format!("G_{zeros}"),
+            format!("g_{}", &zeros[1..]),
+            format!("g_{zeros}0"),
+            format!("g_{zeros}\n"),
+            format!("g_{}", letters.to_uppercase()),
+            format!("g_{}g", &zeros[1..]),
+            format!("g_{}\u{e9}", &zeros[2..]),
+        ] {
+            assert!(!with(&held, "generation", json!(id)), "{id:?}");
         }
     }
 }

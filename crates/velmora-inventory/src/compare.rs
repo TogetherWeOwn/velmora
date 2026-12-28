@@ -199,7 +199,7 @@ fn stored_under<'a>(
             out.insert(((acc, bkt, r.ident.2.as_ref()), gid.as_ref()));
         }
     }
-    for t in records.tombstone.values() {
+    for t in records.tombstone.values().filter(|t| !t.held) {
         if let Some(&(acc, bkt)) = places.get(t.bucket_id.as_ref()) {
             out.insert(((acc, bkt, t.key.as_ref()), t.id.as_ref()));
         }
@@ -1813,6 +1813,9 @@ fn recovery_and_integrity<'a>(
                     .push(Some(0));
                 continue;
             }
+            if t.held {
+                continue;
+            }
             let Some((acc, bkt)) = home else {
                 found
                     .entry("tombstone_unconfirmed")
@@ -2485,7 +2488,7 @@ pub fn compare(
     got_inv.insert("records_with_wrapped_keys", g_cov);
     want_inv.insert("tombstone_records", w_tomb);
     let mut g_tomb = TallyAcc::default();
-    g_tomb.extend_known(0, records.tombstone.len());
+    g_tomb.extend_known(0, records.tombstone.values().filter(|t| !t.held).count());
     got_inv.insert("tombstone_records", g_tomb);
 
     let mut w_rev = TallyAcc::default();

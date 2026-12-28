@@ -1506,8 +1506,13 @@ pub fn decode_catalogue<'a>(raw: &'a PgRawBuffers) -> Result<CatalogueData<'a>, 
             let secret_wrapped = cur.read_bytes()?;
             let kek_version = cur.read_i64()?;
             let created_at = cur.read_i64()?;
-            let wrapped_secret = secret_wrapped.first() == Some(&1) && {
-                let n = secret_wrapped.len();
+            // crypto.rs bind_prefixes: a key's path limits stand before its wrap, up to a zero byte.
+            let wrap = match memchr::memchr(0, secret_wrapped) {
+                Some(end) if secret_wrapped.starts_with(b"\x02{\"") => &secret_wrapped[end + 1..],
+                _ => secret_wrapped,
+            };
+            let wrapped_secret = wrap.first() == Some(&1) && {
+                let n = wrap.len();
                 if akid.starts_with("ASVL") {
                     (82..=1065).contains(&n)
                 } else if akid.starts_with("AKVL")

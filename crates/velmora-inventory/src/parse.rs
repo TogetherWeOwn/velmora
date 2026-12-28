@@ -897,6 +897,10 @@ fn is_lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
+fn is_generation_id(id: &str) -> bool {
+    id.len() == 31 && id.starts_with("g_") && id.bytes().skip(2).all(is_lower_hex)
+}
+
 #[inline]
 fn is_lower_alnum(b: u8) -> bool {
     b.is_ascii_digit() || b.is_ascii_lowercase()
@@ -933,10 +937,7 @@ pub fn parse_record_name(name: &str) -> Option<ParsedName<'_>> {
         ("m/", None, after_m)
     };
     if let Some(gid) = tail.strip_prefix("del/") {
-        if gid.len() == 31
-            && gid.starts_with("g_")
-            && gid.as_bytes()[2..].iter().copied().all(is_lower_hex)
-        {
+        if is_generation_id(gid) {
             return Some(ParsedName::Tombstone {
                 root,
                 tenant,
@@ -945,10 +946,7 @@ pub fn parse_record_name(name: &str) -> Option<ParsedName<'_>> {
         }
         return None;
     }
-    if tail.len() == 31
-        && tail.starts_with("g_")
-        && tail.as_bytes()[2..].iter().copied().all(is_lower_hex)
-    {
+    if is_generation_id(tail) {
         return Some(ParsedName::Generation {
             root,
             tenant,
@@ -1783,10 +1781,26 @@ fn parse_tombstone_body<'a>(
             at = s.parse_safe_int()?;
             Ok(())
         }
+        b"generation" => {
+            mark_field(&mut tseen, 5)?;
+            require(
+                is_generation_id(&s.parse_str()?),
+                "held tombstone generation is invalid",
+            )
+        }
+        b"void" => {
+            mark_field(&mut tseen, 6)?;
+            s.parse_bool()?;
+            Ok(())
+        }
         _ => Err(fail("tombstone fields are incomplete or unknown")),
     })?;
-    require(tseen == 0x1f, "tombstone fields are incomplete or unknown")?;
-    require(v == 1, "unsupported tombstone version")?;
+    let held = v == 2;
+    require(
+        tseen == if held { 0x7f } else { 0x1f },
+        "tombstone fields are incomplete or unknown",
+    )?;
+    require(held || v == 1, "unsupported tombstone version")?;
     Ok(TombstoneRecord {
         name,
         tenant,
@@ -1794,6 +1808,7 @@ fn parse_tombstone_body<'a>(
         bucket_id,
         key,
         at,
+        held,
     })
 }
 

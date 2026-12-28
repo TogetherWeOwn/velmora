@@ -4635,8 +4635,11 @@ comparison in every other case:
   longer. It refuses the inputs Python refuses, and also:
   - rare forms in the input files, such as a negative number or a
     carriage return without a newline, and byte totals past 64 bits;
+  - a catalogue integer past 2^53 − 1 in a column whose values Python
+    never sees, such as `articles.idx`;
   - what it leaves to psql: a login it cannot finish, verify-full TLS
     without `PGSSLROOTCERT` or with `~/.postgresql/root.crl`,
+    `PGSSLMODE=require` or `verify-ca` on localhost,
     `PGSSLROOTCERT=system`, and a `PGCONNECT_TIMEOUT` of 0.
 
 The engine gives each login, from name lookup to the server's first

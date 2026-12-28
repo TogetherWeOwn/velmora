@@ -286,6 +286,8 @@ pub struct TombstoneRecord<'a> {
     pub bucket_id: Str<'a>,
     pub key: Str<'a>,
     pub at: i64,
+    /// Version 2: its delete was refused, or is not settled. It deletes nothing.
+    pub held: bool,
 }
 
 #[derive(Debug)]
