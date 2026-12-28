@@ -322,7 +322,13 @@ def cmd_fence_check(args: argparse.Namespace) -> int:
                 )
             elif args.log_file and args.expected_rule_fingerprint:
                 logs = read_text_file(args.log_file, label="evict sweep log file")
-                done = re.search(rf"(?<!\S)evict-sweep-done\s+rule={re.escape(args.expected_rule_fingerprint)}(?!\S)", logs) is not None
+                done = (
+                    re.search(
+                        rf"(?<![A-Za-z0-9_.-])evict-sweep-done\s+rule={re.escape(args.expected_rule_fingerprint)}(?![A-Za-z0-9_.:-])",
+                        logs,
+                    )
+                    is not None
+                )
                 checks.append(CheckResult("evict_sweep_done", done, f"rule={args.expected_rule_fingerprint}"))
         else:
             checks.append(CheckResult("step1_ready", True, "deploy EVICTION=paused and SCRUB_REPAIRS_PER_RUN=0 first"))
@@ -756,7 +762,6 @@ def _run_prove_uses(
     extent_ids = [t["extent"] for t in targets]
     by_target = {t["extent"]: t for t in targets}
     matched_any_under_live_at: dict[tuple[str, int], bool] = {}
-    mismatches_by_activation: dict[tuple[str, object], int] = {}
     results: list[dict] = []
     all_proven = True
     record: dict[str, object] = {"all_proven": False, "uses": results, "extents_checked": extent_ids, "transient_mismatches": []}
@@ -873,9 +878,7 @@ def _run_prove_uses(
                 break
 
             if body.get("match") is False or (body.get("match") is True and HEX64_RE.match(digest)):
-                act_key = (ext, live_at)
-                mismatches_by_activation[act_key] = mismatches_by_activation.get(act_key, 0) + 1
-                mismatches = mismatches_by_activation[act_key]
+                mismatches += 1
                 entry["mismatches"] = mismatches
                 if mismatches == 1 and attempts < MAX_PROOF_ATTEMPTS:
                     continue

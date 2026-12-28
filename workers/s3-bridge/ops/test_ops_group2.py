@@ -2480,25 +2480,27 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(hdrs_ok[2][1].get("if-match"), '"etag-probe"')
 
         with self.subTest("Thread 8: local-ci-omitted propagates custom psql-bin and cargo-bin"):
+            real_run = subprocess.run
             custom_dir = self.tmp / "custom_bins"
             custom_dir.mkdir()
             c_psql = custom_dir / "custom_psql.sh"
             c_cargo = custom_dir / "custom_cargo.sh"
             c_noexec = custom_dir / "noexec_psql.sh"
-            for f in (c_psql, c_cargo):
-                f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                os.chmod(f, 0o755)
+            c_psql.write_text("#!/bin/sh\necho CUSTOM_PSQL\n", encoding="utf-8")
+            c_cargo.write_text("#!/bin/sh\necho CUSTOM_CARGO\n", encoding="utf-8")
+            os.chmod(c_psql, 0o755)
+            os.chmod(c_cargo, 0o755)
             c_noexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(c_noexec, 0o644)
             rc_nx, _ = _run_cli("ops_observe.py", ["local-ci-omitted", "--psql-bin", str(c_noexec), "--cargo-bin", str(c_cargo), "--dry-run"])
             self.assertEqual(rc_nx, 2)
-            seen_bins: list[tuple[str | None, str | None]] = []
+            seen_bins: list[tuple[str, str]] = []
 
             def _fake_run(_cmd, **kwargs):
                 env_path = kwargs["env"]["PATH"]
-                p_bin = shutil.which("psql", path=env_path)
-                c_bin = shutil.which("cargo", path=env_path)
-                seen_bins.append((str(Path(p_bin).resolve()) if p_bin else None, str(Path(c_bin).resolve()) if c_bin else None))
+                p_out = real_run(["psql"], env={"PATH": env_path}, capture_output=True, text=True, check=True).stdout.strip()
+                c_out = real_run(["cargo"], env={"PATH": env_path}, capture_output=True, text=True, check=True).stdout.strip()
+                seen_bins.append((p_out, c_out))
                 return subprocess.CompletedProcess(_cmd, 0, stdout="", stderr="")
 
             buf = io.StringIO()
@@ -2506,7 +2508,7 @@ class Group2OpsTest(unittest.TestCase):
                 rc_lc = ops_observe.main(["local-ci-omitted", "--psql-bin", str(c_psql), "--cargo-bin", str(c_cargo), "--pg-host", "127.0.0.1"])
             self.assertEqual(rc_lc, 0, buf.getvalue())
             self.assertEqual(len(seen_bins), 3)
-            self.assertEqual(seen_bins[0], (str(c_psql.resolve()), str(c_cargo.resolve())))
+            self.assertEqual(seen_bins[0], ("CUSTOM_PSQL", "CUSTOM_CARGO"))
 
         with self.subTest("Thread 9: ops_permits switch-mode separates preflight from --verify-after"):
             p_job = self.tmp / "psql_perm_job.py"
@@ -2730,6 +2732,166 @@ class Group2OpsTest(unittest.TestCase):
                     self.assertFalse(json.loads(p_an.stdout)["ok"])
             finally:
                 self.state.analytics_rows = orig_rows
+
+    def test_verdict_8157700702_six_fixes(self) -> None:
+        pg = ["--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)]
+        verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
+
+        with self.subTest("1: prove-uses counts mismatches per use"):
+            url, calls = self._start_drill(lambda n, _key: "mismatch" if n in (1, 3) else "ok")
+            rc, rep = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url, ["x_1"], self._uses(2)))
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(len(calls), 4)
+            data = rep["actions"][0]["data"]
+            self.assertTrue(data["all_proven"])
+            uses = data["uses"]
+            self.assertEqual(
+                [(u["verdict"], u["attempts"], u["mismatches"], u["transient_mismatch"]) for u in uses],
+                [("proven", 2, 1, True), ("proven", 2, 1, True)],
+            )
+
+            # Control: a single use reading wrong twice is still confirmed and authorizes undo.
+            url_c, _calls_c = self._start_drill(lambda _n, _key: "mismatch")
+            rc_c, rep_c = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_c, ["x_1"], self._uses(1)))
+            self.assertEqual(rc_c, 1, rep_c)
+            u_c = rep_c["actions"][0]["data"]["uses"][0]
+            self.assertEqual((u_c["verdict"], u_c["attempts"], u_c["mismatches"], u_c["undo_authorized"]), ("confirmed_mismatch", 2, 2, True))
+
+        with self.subTest("2: local-ci-omitted preserves wrapper sibling paths and multicall argv[0]"):
+            real_run = subprocess.run
+            wrap_dir = self.tmp / "wrap_cargo"
+            wrap_dir.mkdir()
+            (wrap_dir / "cargo").write_text(
+                f"#!{PYTHON}\nimport os, pathlib, sys\n"
+                "old = pathlib.Path(__file__).with_name('cargo-slot-original')\n"
+                "os.execv(old, [str(old), *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            os.chmod(wrap_dir / "cargo", 0o755)
+            (wrap_dir / "cargo-slot-original").write_text("#!/bin/sh\necho NEIGHBOUR_OK\n", encoding="utf-8")
+            os.chmod(wrap_dir / "cargo-slot-original", 0o755)
+            (wrap_dir / "psql").write_text("#!/bin/sh\necho PSQL_OK\n", encoding="utf-8")
+            os.chmod(wrap_dir / "psql", 0o755)
+
+            mc_dir = self.tmp / "multicall_cargo"
+            mc_dir.mkdir()
+            mc_target = mc_dir / "multicall_tool"
+            mc_target.write_text(
+                f"#!{PYTHON}\nimport os, sys\n"
+                "name = os.path.basename(sys.argv[0])\n"
+                "if name != 'cargo':\n"
+                "    print(f'WRONG_ARGV0:{name}', file=sys.stderr)\n"
+                "    sys.exit(42)\n"
+                "print(f'MULTICALL_OK:{name}')\n",
+                encoding="utf-8",
+            )
+            os.chmod(mc_target, 0o755)
+            mc_link = mc_dir / "cargo"
+            os.symlink(mc_target, mc_link)
+
+            def _exec_cargo_check(argv: list[str], extra_path: str | None, expect: str) -> None:
+                outputs: list[tuple[int, str, str]] = []
+
+                def _fake_run(_cmd, **kwargs):
+                    proc = real_run(["cargo", "--version"], env=kwargs["env"], capture_output=True, text=True, check=False)
+                    outputs.append((proc.returncode, proc.stdout.strip(), proc.stderr.strip()))
+                    return subprocess.CompletedProcess(_cmd, 0, stdout="", stderr="")
+
+                env_patch = {"PATH": extra_path} if extra_path is not None else {}
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env_patch),
+                    mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc_lc = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", *argv])
+                self.assertEqual(rc_lc, 0, buf.getvalue())
+                self.assertEqual(len(outputs), 3)
+                for p_rc, p_out, p_err in outputs:
+                    self.assertEqual(p_rc, 0, f"cargo failed: out={p_out!r} err={p_err!r}")
+                    self.assertIn(expect, p_out)
+
+            # 2a: default options, wrapper on PATH.
+            _exec_cargo_check([], f"{wrap_dir}{os.pathsep}{os.environ.get('PATH', '')}", "NEIGHBOUR_OK")
+            # 2b: same wrapper named with --cargo-bin.
+            _exec_cargo_check(["--psql-bin", str(wrap_dir / "psql"), "--cargo-bin", str(wrap_dir / "cargo")], None, "NEIGHBOUR_OK")
+            # 2c: --cargo-bin pointing at a symlink named cargo to a multicall binary.
+            resolved_mc = ops_observe._resolve_executable(str(mc_link))
+            self.assertEqual(os.path.basename(resolved_mc or ""), "cargo", f"resolved={resolved_mc!r}")
+            _exec_cargo_check(["--psql-bin", str(wrap_dir / "psql"), "--cargo-bin", str(mc_link)], None, "MULTICALL_OK:cargo")
+
+        with self.subTest("3: fence-check step 4 matches evict-sweep-done in JSON logs"):
+            ev_on = self.tmp / "v8157_ev_on.json"
+            ev_on.write_text(json.dumps({"vars": {"EVICTION": "on"}}), encoding="utf-8")
+            log_json_ok = self.tmp / "v8157_fp_json_ok.log"
+            log_json_ok.write_text('{"level":"warn","msg":"evict-sweep-done rule=r1"}\n', encoding="utf-8")
+            log_json_bad = self.tmp / "v8157_fp_json_bad.log"
+            log_json_bad.write_text('{"msg":"evict-sweep-done rule=r100"}\n', encoding="utf-8")
+            log_plain_ok = self.tmp / "v8157_fp_plain_ok.log"
+            log_plain_ok.write_text("evict-sweep-done rule=r1\n", encoding="utf-8")
+            rc_j, rep_j = _run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_on), "--log-file", str(log_json_ok), "--expected-rule-fingerprint", "r1"])
+            self.assertEqual(rc_j, 0, rep_j)
+            self.assertEqual(_run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_on), "--log-file", str(log_json_bad), "--expected-rule-fingerprint", "r1"])[0], 2)
+            self.assertEqual(_run_cli("ops_scrub.py", ["fence-check", "--step", "4", "--serving-version-json", str(ev_on), "--log-file", str(log_plain_ok), "--expected-rule-fingerprint", "r1"])[0], 0)
+
+        with self.subTest("4: check-client-config accepts --s3-disable-http2=true and rejects =false"):
+            rc_true, rep_true = _run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2=true"])
+            self.assertEqual(rc_true, 0, rep_true)
+            self.assertEqual(_run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2=false"])[0], 2)
+            self.assertEqual(_run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2 --s3-disable-http2=false"])[0], 2)
+            self.assertEqual(_run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2-fake"])[0], 2)
+            self.assertEqual(_run_cli("ops_storage.py", ["check-client-config", "--rclone-flags=--s3-upload-cutoff 16M --s3-chunk-size 16M --s3-disable-http2"])[0], 0)
+
+        with self.subTest("5: switch-mode --target-mode do --verify-after fails on zero permit holders"):
+            psql_empty = self.tmp / "v8157_psql_empty.py"
+            psql_empty.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            psql_gate = self.tmp / "v8157_psql_gate.py"
+            psql_gate.write_text("#!/usr/bin/env python3\nprint('p1\\tdo-gate:g1\\t1')\n", encoding="utf-8")
+            os.chmod(psql_empty, 0o755)
+            os.chmod(psql_gate, 0o755)
+            common_pm = ["--pg-env", str(self.pg_env), "--traffic-split-percent", "100", "--has-permit-gate-binding"]
+            rc_zero, rep_zero = _run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(psql_empty), "--target-mode", "do", "--verify-after"])
+            self.assertEqual(rc_zero, 1, rep_zero)
+            self.assertIn("nothing proven", rep_zero["post_checks"][0]["detail"])
+            # Controls: d1 with zero rows and do with active gate holder still pass.
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(psql_empty), "--target-mode", "d1", "--verify-after"])[0], 0)
+            self.assertEqual(_run_cli("ops_permits.py", ["switch-mode", *common_pm, "--psql-bin", str(psql_gate), "--target-mode", "do", "--verify-after"])[0], 0)
+
+        with self.subTest("6: verify_ops launch refuses second launch while first stand-in is alive"):
+            import signal
+
+            rd6 = self.tmp / "v8157_double_launch"
+            p1 = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(rd6)], capture_output=True, text=True, check=False)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            pid1 = int(json.loads((rd6 / "state.json").read_text(encoding="utf-8"))["pid"])
+            pids_to_kill = {pid1}
+            try:
+                p2 = subprocess.run([PYTHON, "-I", str(verify_script), "launch", "--run-dir", str(rd6)], capture_output=True, text=True, check=False)
+                st_after = json.loads((rd6 / "state.json").read_text(encoding="utf-8"))
+                pids_to_kill.add(int(st_after.get("pid", 0)))
+                self.assertEqual(p2.returncode, 1, f"second launch succeeded: out={p2.stdout!r} err={p2.stderr!r}")
+                self.assertIn("already running", p2.stderr)
+                self.assertEqual(int(st_after["pid"]), pid1)
+                p_doc = subprocess.run([PYTHON, "-I", str(verify_script), "doctor", "--run-dir", str(rd6)], capture_output=True, text=True, check=False)
+                self.assertEqual(p_doc.returncode, 0, p_doc.stdout + p_doc.stderr)
+            finally:
+                subprocess.run([PYTHON, "-I", str(verify_script), "cleanup", "--run-dir", str(rd6)], capture_output=True, check=False)
+                for pid in pids_to_kill:
+                    if pid > 0:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                for pid in pids_to_kill:
+                    if pid <= 0:
+                        continue
+                    for _ in range(40):
+                        try:
+                            os.kill(pid, 0)
+                            time.sleep(0.05)
+                        except ProcessLookupError:
+                            break
+        _ = pg
 
 
 if __name__ == "__main__":

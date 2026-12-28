@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -1583,11 +1584,19 @@ def cmd_recovery_site_refused_post(args: argparse.Namespace) -> int:
 
 
 def _resolve_executable(spec: str) -> str | None:
+    if not spec:
+        return None
     if os.sep in spec or (os.altsep and os.altsep in spec):
-        p = Path(spec)
-        return str(p.resolve()) if p.is_file() and os.access(p, os.X_OK) else None
+        p = os.path.abspath(spec)
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else None
     found = shutil.which(spec)
-    return str(Path(found).resolve()) if found else None
+    return os.path.abspath(found) if found else None
+
+
+def _write_exec_shim(bin_dir: Path, name: str, target: str) -> None:
+    shim = bin_dir / name
+    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(target)} \"$@\"\n", encoding="utf-8")
+    os.chmod(shim, 0o700)
 
 
 def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
@@ -1622,11 +1631,18 @@ def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
             "PGDATABASE": args.pg_database,
         }
         actions = []
-        with tempfile.TemporaryDirectory(prefix="velmora-ci-bins-") as bin_dir:
-            bin_path = Path(bin_dir)
-            os.symlink(ctx["resolved_psql"], bin_path / "psql")
-            os.symlink(ctx["resolved_cargo"], bin_path / "cargo")
-            run_env = {**os.environ, **env, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        overrides: list[tuple[str, str]] = []
+        if args.psql_bin != "psql":
+            overrides.append(("psql", ctx["resolved_psql"]))
+        if args.cargo_bin != "cargo":
+            overrides.append(("cargo", ctx["resolved_cargo"]))
+        with contextlib.ExitStack() as stack:
+            run_env = {**os.environ, **env}
+            if overrides:
+                bin_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="velmora-ci-bins-")))
+                for shim_name, target in overrides:
+                    _write_exec_shim(bin_dir, shim_name, target)
+                run_env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
             for name, cmd in ctx["commands"]:
                 cwd = OPS_DIR if name == "test_pg_inventory" else (WORKER_DIR / "tools" if name == "test_dr_drill" else WORKER_DIR)
                 proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, check=False)

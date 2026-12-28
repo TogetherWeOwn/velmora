@@ -673,22 +673,36 @@ def cmd_check_client_config(args: argparse.Namespace) -> int:
                     raise OpsRefusal(f"invalid --rclone-flags syntax: {exc}") from exc
             kv_flags: dict[str, str] = {}
             bool_flags: set[str] = set()
+            disable_http2: bool | None = None
+            disable_http2_raw: str | None = None
             i = 0
             while i < len(tokens):
                 tok = tokens[i]
                 if tok.startswith("--") and "=" in tok:
                     fk, fv = tok.split("=", 1)
                     kv_flags[fk] = fv
+                    if fk == "--s3-disable-http2":
+                        disable_http2 = fv.lower() == "true"
+                        disable_http2_raw = tok
                 elif tok in ("--s3-upload-cutoff", "--s3-chunk-size") and i + 1 < len(tokens):
                     kv_flags[tok] = tokens[i + 1]
                     i += 1
                 else:
                     bool_flags.add(tok)
+                    if tok == "--s3-disable-http2":
+                        disable_http2 = True
+                        disable_http2_raw = tok
                 i += 1
             for flag, expected in (("--s3-upload-cutoff", "16M"), ("--s3-chunk-size", "16M")):
                 got = kv_flags.get(flag)
                 checks.append(CheckResult(f"rclone_{flag}", got == expected, f"got={got!r} expected={expected!r}"))
-            checks.append(CheckResult("rclone_--s3-disable-http2", "--s3-disable-http2" in bool_flags, "expected exact --s3-disable-http2"))
+            checks.append(
+                CheckResult(
+                    "rclone_--s3-disable-http2",
+                    disable_http2 is True,
+                    f"got={disable_http2_raw!r} expected='--s3-disable-http2' or '--s3-disable-http2=true'",
+                )
+            )
         if not checks:
             checks.append(CheckResult("inputs_provided", False, "pass --aws-config, --rclone-flags, or budget/fanout args"))
         return checks

@@ -154,6 +154,14 @@ def cmd_switch_mode(args: argparse.Namespace) -> int:
         holders = _query_holders(psql)
         gates = _gate_holders(holders)
         if args.target_mode == "do":
+            if not holders:
+                return [
+                    CheckResult(
+                        "gate_holders_active",
+                        False,
+                        "no permit holders found; nothing proven (generate active traffic and re-run --verify-after)",
+                    )
+                ]
             ok = len(gates) == len(holders)
             return [CheckResult("gate_holders_active", ok, f"gate_groups={len(gates)} total_groups={len(holders)}")]
         return [CheckResult("zero_gate_holders_after_switch", len(gates) == 0, f"remaining_gate_groups={len(gates)}")]

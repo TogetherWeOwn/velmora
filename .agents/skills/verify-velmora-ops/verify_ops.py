@@ -288,9 +288,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
         return 1
     if run_dir.exists() and any(run_dir.iterdir()):
         try:
-            _validate_owned_run_dir(str(run_dir))
+            _, existing = _validate_owned_run_dir(str(run_dir))
         except ValueError as exc:
             print(f"launch refused: {exc}", file=sys.stderr)
+            return 1
+        raw_pid = existing.get("pid")
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and _is_owned_standin(raw_pid, run_dir, existing.get("pid_starttime")):
+            print(
+                f"launch refused: stand-in pid {raw_pid} is already running for {run_dir}; run cleanup first",
+                file=sys.stderr,
+            )
             return 1
     run_dir.mkdir(parents=True, exist_ok=True)
     tok = run_dir / "admin.tok"
