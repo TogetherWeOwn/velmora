@@ -1,6 +1,8 @@
+mod intent_support;
 mod service_support;
 
 use futures_util::{stream, StreamExt};
+use intent_support::{md5_etag, run_until, Ran};
 use serde_json::{json, Value};
 use service_support::*;
 use std::rc::Rc;
@@ -75,6 +77,7 @@ async fn mgmt_as(
             catalog: &bridge.catalog,
             safety: &bridge.safety,
             maintenance: bridge.cfg.maintenance,
+            grant_prefix_writes: false,
             presign: gate::presign_enabled(switch).then_some(&bridge.cfg),
             meter: None,
         },
@@ -568,6 +571,144 @@ async fn presigned_writes_run_against_the_s3_front_door() {
 }
 
 #[tokio::test]
+async fn a_presigned_delete_keeps_a_file_replaced_at_any_point_of_it() {
+    use base64::Engine;
+    let mut refused = 0;
+    for n in 0.. {
+        let rig = rig_with_selected(NoNntp, config_with_customer());
+        tenant(&rig, TENANT).await;
+        let bucket = rig.bucket_owned("files", true, TENANT).await;
+        let writer = rig
+            .key_of("AKVLWRITER", secret(), KeyStatus::Active, TENANT)
+            .await;
+        rig.grant(&writer.akid, &bucket, Perm::Rw).await;
+        let put = |key: &'static str, body: &'static [u8]| {
+            let (rig, writer) = (&rig, &writer);
+            async move {
+                rig.put(writer, "files", key, body).await.expect(200);
+            }
+        };
+        put("changed", b"confirmed").await;
+        put("same", b"confirmed").await;
+        rig.bridge.clock.advance_ms(1000);
+
+        let etag = md5_etag(b"confirmed").replace('"', "&quot;");
+        let body: String = ["changed", "gone", "same"]
+            .map(|key| format!("<Object><Key>{key}</Key><ETag>{etag}</ETag></Object>"))
+            .concat();
+        let body = format!("<Delete>{body}</Delete>");
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(&body).0);
+        let fields = json!({"op": "DeleteObjects"});
+        let url = link(&issue_as(&rig, CONFIRMED, &bucket, fields).await);
+        let headers = [("content-md5", md5.as_str())];
+        let delete = send_link(&rig, &url, Method::Post, &headers, body.as_bytes());
+        let Ran::Stalled(delete) = run_until(&rig, delete, n, Trip::Stall).await else {
+            rig.trip().disarm();
+            break;
+        };
+        // The keys that are not stalled go on beside the replacement.
+        let replace = async {
+            put("changed", b"replacement").await;
+            rig.trip().disarm();
+        };
+        let (answer, ()) = tokio::join!(delete, replace);
+
+        let what = format!("call {n}: {}", answer.text());
+        answer.expect(200);
+        if answer.values("Code").len() == 1 {
+            // The delete of the confirmed file came before the replacement.
+            assert_eq!(answer.values("Code"), ["NoSuchKey"], "{what}");
+        } else {
+            refused += 1;
+            assert_eq!(
+                answer.values("Code"),
+                ["PreconditionFailed", "NoSuchKey"],
+                "{what}"
+            );
+        }
+        assert_eq!(answer.values("Key"), ["changed", "gone", "same"], "{what}");
+        let kept = get_as(&rig, &writer, "changed").await;
+        assert_eq!(kept.expect(200).body, b"replacement", "{what}");
+        get_as(&rig, &writer, "same")
+            .await
+            .expect_error(404, "NoSuchKey");
+    }
+    assert!(refused > 5, "{refused} deletes met the replacement");
+}
+
+/// A console moves a file between two buckets with links alone: the copy
+/// is an upload, and the last link deletes the source while it stands.
+#[tokio::test]
+async fn a_presigned_move_deletes_its_source_only_while_the_copy_stands() {
+    use base64::Engine;
+    for copy_replaced in [true, false] {
+        let rig = rig_with_selected(NoNntp, config_with_customer());
+        tenant(&rig, TENANT).await;
+        let files = rig.bucket_owned("files", true, TENANT).await;
+        let archive = rig.bucket_owned("archive", true, TENANT).await;
+        let unused = rig.bucket_owned("unused", true, TENANT).await;
+        let write = |bucket, fields: Value| {
+            let rig = &rig;
+            async move { link(&issue_as(rig, CONFIRMED, bucket, fields).await) }
+        };
+        let put = write(&files, json!({"op": "PutObject", "key": "a"})).await;
+        send_link(&rig, &put, Method::Put, &[], b"moved")
+            .await
+            .expect(200);
+        let read = redeem(&rig, &link(&issue(&rig, TENANT, &files, "a").await)).await;
+        let generation = read.expect(200).header("x-kofra-generation").unwrap();
+
+        let fields = json!({"op": "CreateMultipart", "key": "b"});
+        let create = write(&archive, fields).await;
+        let created = send_link(&rig, &create, Method::Post, &[], b"").await;
+        let id = created.expect(200).values("UploadId").remove(0);
+        let fields = json!({"op": "UploadPart", "key": "b", "part_number": 1, "upload_id": id});
+        let part = write(&archive, fields).await;
+        let sent = send_link(&rig, &part, Method::Put, &[], b"moved").await;
+        let etag = sent.expect(200).header("etag").unwrap().to_owned();
+        let fields = json!({"op": "CompleteMultipart", "key": "b", "upload_id": id});
+        let complete = write(&archive, fields).await;
+        let xml = complete_xml(&etag);
+        send_link(&rig, &complete, Method::Post, &[], xml.as_bytes())
+            .await
+            .expect(200);
+        rig.bridge.clock.advance_ms(1000);
+        if copy_replaced {
+            let again = write(&archive, json!({"op": "PutObject", "key": "b"})).await;
+            send_link(&rig, &again, Method::Put, &[], b"moved")
+                .await
+                .expect(200);
+        }
+
+        let delete = |bucket: &str| {
+            let body = format!(
+                "<Delete><Object><Key>a</Key><Generation>{generation}</Generation><WhileCopied>\
+                 <Bucket>{bucket}</Bucket><Key>b</Key><UploadId>{id}</UploadId></WhileCopied>\
+                 </Object></Delete>"
+            );
+            let (rig, files) = (&rig, &files);
+            async move {
+                let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(&body).0);
+                let url = issue_as(rig, CONFIRMED, files, json!({"op": "DeleteObjects"})).await;
+                let headers = [("content-md5", md5.as_str())];
+                send_link(rig, &link(&url), Method::Post, &headers, body.as_bytes()).await
+            }
+        };
+        // Owned by the tenant, but no link was ever issued for it.
+        let ungranted = delete(&unused.name).await;
+        assert_eq!(ungranted.expect(200).values("Code"), ["AccessDenied"]);
+        let answer = delete(&archive.name).await;
+        let codes = answer.expect(200).values("Code");
+        let kept = rig.live(&files, "a").await.is_some();
+        if copy_replaced {
+            assert_eq!((codes, kept), (vec!["DestinationChanged".into()], true));
+        } else {
+            assert_eq!((codes, kept), (vec![], false));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_bucket_moved_after_lookup_cannot_receive_an_internal_grant() {
     let rig = rig_with_selected(NoNntp, config_with_customer());
     tenant(&rig, TENANT).await;
@@ -698,12 +839,20 @@ async fn mint_rechecks_tenant_state_and_ignores_disabled_internal_keys() {
 #[cfg(feature = "testkit-pg")]
 #[tokio::test]
 async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
+    use std::cell::Cell;
     use std::time::Duration;
 
-    let rig = rig_with_selected(NoNntp, config_with_customer());
-    let Some(pg) = rig.bridge.catalog.sql.inner.postgres() else {
+    let mut rig = rig_with_selected(NoNntp, config_with_customer());
+    let Some(pg) = Rc::get_mut(&mut rig.bridge)
+        .unwrap()
+        .catalog
+        .sql
+        .inner
+        .postgres_mut()
+    else {
         return;
     };
+    pg.disable_lock_timeout_for_test();
     let holder = pg.client().await.unwrap();
     let key = pg.lock_key();
     let high = (key as u64 >> 32) as u32;
@@ -718,40 +867,94 @@ async fn concurrent_first_presigns_queue_on_w1_and_mint_one_key() {
             .query_one("SELECT pg_advisory_lock($1)", &[&key])
             .await
             .unwrap();
+        let finished = Cell::new(0u8);
+        let run = || async {
+            let served = issue(&rig, &owner, &bucket, "key").await;
+            finished.set(finished.get() + 1);
+            served
+        };
         let release = async {
-            let waiting = tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let waiters: i64 = holder
-                        .query_one(
-                            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+            let mut waited = false;
+            let mut keys_before_unlock = 0i64;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while finished.get() == 0 && tokio::time::Instant::now() < deadline {
+                let waiters: i64 = holder
+                    .query_one(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
                          AND classid = $1 AND objid = $2 AND objsubid = 1 AND NOT granted",
-                            &[&high, &low],
+                        &[&high, &low],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiters == 2 {
+                    if round == 1 {
+                        tokio::time::sleep(Duration::from_millis(2200)).await;
+                    }
+                    keys_before_unlock = holder
+                        .query_one(
+                            "SELECT count(*) FROM access_keys WHERE principal = $1",
+                            &[&owner],
                         )
                         .await
                         .unwrap()
                         .get(0);
-                    if waiters == 2 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    waited = true;
+                    break;
                 }
-            })
-            .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             holder
                 .query_one("SELECT pg_advisory_unlock($1)", &[&key])
                 .await
                 .unwrap();
-            waiting.expect("both first mints must wait on the writer lock");
+            assert!(
+                waited,
+                "round {round}: both first mints must wait on the writer lock \
+                 (finished early: {})",
+                finished.get()
+            );
+            assert_eq!(
+                keys_before_unlock, 0,
+                "round {round}: a key was minted before the writer lock was released"
+            );
         };
-        let (first, second, ()) = tokio::join!(
-            issue(&rig, &owner, &bucket, "key"),
-            issue(&rig, &owner, &bucket, "key"),
-            release,
-        );
+        let (first, second, ()) = tokio::join!(run(), run(), release);
         let first = link(&first);
         let second = link(&second);
         assert!(first == second, "both requests must use the winning key");
         assert_eq!(internal_ids(&rig, &owner).await.len(), 1);
         redeem(&rig, &first).await.expect_error(404, "NoSuchKey");
     }
+}
+
+#[cfg(feature = "testkit-pg")]
+#[tokio::test]
+async fn first_presign_returns_503_when_w1_exceeds_lock_timeout() {
+    use std::time::{Duration, Instant};
+
+    let rig = rig_with_selected(NoNntp, config_with_customer());
+    let Some(pg) = rig.bridge.catalog.sql.inner.postgres() else {
+        return;
+    };
+    tenant(&rig, TENANT).await;
+    let bucket = rig.bucket_owned("downloads", true, TENANT).await;
+    let holder = pg.client().await.unwrap();
+    let key = pg.lock_key();
+    holder
+        .query_one("SELECT pg_advisory_lock($1)", &[&key])
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let refused = issue(&rig, TENANT, &bucket, "key").await.answer;
+    holder
+        .query_one("SELECT pg_advisory_unlock($1)", &[&key])
+        .await
+        .unwrap();
+    assert_eq!(refused, gate::Answer::unavailable(gate::RETRY_AFTER_SECS));
+    assert!(
+        start.elapsed() >= Duration::from_millis(1900),
+        "lock_timeout is 2 s"
+    );
+    assert!(internal_ids(&rig, TENANT).await.is_empty());
 }
