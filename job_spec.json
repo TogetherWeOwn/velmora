@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-velmora-737-prove-uses-memor-a1-d58550f4b688",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-velmora-737-prove-uses-memory-r1",
+  "repo": "TogetherWeOwn/velmora",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "d483dadd273bafeb3fe17adab9bf7543f5a28a1d",
+  "setup": "full",
+  "start_by": 1798533548,
+  "task": "job-velmora-737-prove-uses-memory-r1",
+  "timeout_seconds": 3600
+}
