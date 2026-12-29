@@ -4,7 +4,7 @@ on:
 
 permissions:
   contents: read
-  checks: read
+  checks: read # release-gate.sh reads the Check result for the current main commit.
 
 concurrency:
   group: velmora-production
@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   verify:
+    name: Verify the production permit pool
     if: github.repository == 'TogetherWeOwn/velmora' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     timeout-minutes: 10
@@ -57,7 +58,7 @@ jobs:
                   require_live_guard(production, [worker])
                   require(production.wrangler("deployments", "status", "--json") == before,
                           "deployment changed during the check")
-          except Failure:
-              sys.exit("Guard check refused. Check the serving binding, access and guard state.")
+          except Failure as refused:
+              sys.exit(f"Guard check refused. {refused}")
           print("Hosted permit pool guard check passed for the serving Worker.")
           PY
