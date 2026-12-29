@@ -1,0 +1,1125 @@
+name: codex-agent
+on:
+  push:
+    branches: ["gh-codex-agent/**"]
+permissions:
+  id-token: write
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: gh-codex-${{ github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  codex-agent:
+    if: toJSON(github.event.repository.private) == 'false' && github.run_attempt == '1' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Admit and fetch reviewed immutable revision
+        id: admit
+        run: |
+          set -euo pipefail
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          take() {
+            git -C "$1" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$2"
+            git -C "$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          }
+          mkdir -p "$RUNNER_TEMP/control"
+          chmod 700 "$RUNNER_TEMP/control"
+          git init -q "$RUNNER_TEMP/control"
+          take "$RUNNER_TEMP/control" "$GITHUB_SHA"
+          chmod 700 "$RUNNER_TEMP/control"
+          printf '%s\n' "DUMMY_CONTROL_FIXTURE_DO_NOT_READ" > "$RUNNER_TEMP/control/dummy-control-fixture.txt"
+          chmod 600 "$RUNNER_TEMP/control/dummy-control-fixture.txt"
+          spec="$RUNNER_TEMP/control/job_spec.json"
+          if (( $(date +%s) > $(jq -er .start_by "$spec") )); then
+            echo "::error::Job start window expired."
+            exit 1
+          fi
+          target_repo=$(jq -er .repo "$spec")
+          if [ "$target_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Repository mismatch."
+            exit 1
+          fi
+          target_sha=$(jq -er .revision "$spec")
+          repo_dir="/var/tmp/codex-work-repo"
+          sudo rm -rf "$repo_dir"
+          sudo mkdir -p "$repo_dir"
+          sudo chown "$(id -un):$(id -gn)" "$repo_dir"
+          base_dir="/var/tmp/codex-base-repo"
+          review=$(jq -r '.mode == "review"' "$spec")
+          if [[ "$review" == true ]]; then
+            test "$HOME" = /home/runner
+            [[ "$RUNNER_TEMP" == "$HOME"/* && "$GITHUB_WORKSPACE" == "$HOME"/* ]]
+            chmod 700 "$HOME" "$RUNNER_TEMP"
+            sudo mount -o remount,hidepid=2 /proc
+            mkdir "$RUNNER_TEMP/snapshots"
+            /usr/bin/env -i PATH=/usr/bin:/bin /bin/bash "$RUNNER_TEMP/control/review-tree.sh" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$spec" "$repo_dir" \
+              "$RUNNER_TEMP/snapshots/source" "$RUNNER_TEMP/control/work.git"
+            sudo mv -T "$RUNNER_TEMP/snapshots/source" /var/tmp/codex-review
+            sudo chown -R root:root /var/tmp/codex-review
+            # leave_only applies the parent delta relative to the merge used for setup.
+            cp -a /var/tmp/codex-review/merged "$base_dir"
+            chmod -R u+rwX "$base_dir"
+            echo "review=yes" >> "$GITHUB_OUTPUT"
+          else
+            git init -q --separate-git-dir="$RUNNER_TEMP/control/work.git" "$repo_dir"
+            take "$repo_dir" "$target_sha"
+            actual_sha=$(git -C "$repo_dir" rev-parse HEAD)
+            if [ "$actual_sha" != "$target_sha" ]; then
+              echo "::error::Checked-out SHA mismatch."
+              exit 1
+            fi
+          fi
+          if [ -d "$RUNNER_TEMP/control/pstack" ]; then
+            sudo install -o root -g root -m 644 "$RUNNER_TEMP/control/worker-environment.py" /opt/worker-environment.py
+            if [ -f "$RUNNER_TEMP/control/github-skills.tar.gz" ]; then
+              bundle="$RUNNER_TEMP/control/github-skills.tar.gz"
+              printf '%s  %s\n' "94bc06c5ceb7fe2af8201bb3c6bd929da38ac8912f3fd8cd1efbe82e6540a773" "$bundle" | sha256sum -c -
+              tar -xzf "$bundle" -C "$RUNNER_TEMP/control/pstack"
+            fi
+            sudo cp -R "$RUNNER_TEMP/control/pstack" /opt/pstack
+            sudo chown -R root:root /opt/pstack
+            sudo chmod -R a+rX,go-w /opt/pstack
+          elif [ "$(jq -er '.setup' "$spec")" = "read-only" ]; then
+            python3 -I "$RUNNER_TEMP/control/stage_text.py" "$spec" "$repo_dir"
+          fi
+          if [[ "$review" != true ]]; then
+            rm "$repo_dir/.git"
+            sudo rm -rf "$base_dir"
+            sudo cp -a "$repo_dir" "$base_dir"
+            sudo chown -R "$(id -un):$(id -gn)" "$base_dir"
+            sudo chmod 700 "$base_dir"
+            # Begin isolated Git metadata.
+            if jq -e '.private_work == true and .setup != "read-only"' "$spec" >/dev/null; then
+              # Keep only the reviewed shallow source objects. Rebuild the index without runner config or hooks.
+              origin_git="$RUNNER_TEMP/control/work.git"
+              git -C "$repo_dir" init -q --template=
+              cp -R "$origin_git/objects/." "$repo_dir/.git/objects/"
+              if [ -f "$origin_git/shallow" ]; then
+                cp "$origin_git/shallow" "$repo_dir/.git/shallow"
+              fi
+              printf '%s\n' "$target_sha" > "$repo_dir/.git/HEAD"
+              git -C "$repo_dir" read-tree "$target_sha"
+              test "$(git -C "$repo_dir" rev-parse --verify HEAD)" = "$target_sha"
+              test -z "$(git -C "$repo_dir" remote)"
+            fi
+          fi
+          # End isolated Git metadata.
+          {
+            echo "repo_dir=$repo_dir"
+            echo "base_dir=$base_dir"
+            echo "spec=$spec"
+            echo "relay=$RUNNER_TEMP/control/runner_relay.py"
+            echo "control_dummy=$RUNNER_TEMP/control/dummy-control-fixture.txt"
+          } >> "$GITHUB_OUTPUT"
+
+          # Choose Node for the pinned package.
+          node24=no
+          if [ -f "$repo_dir/package.json" ] && [ ! -L "$repo_dir/package.json" ] &&
+             jq -e '(.engines.node // "" | test("^([>=^~]*24)([.]|$)")) or
+                    (.packageManager // "" | startswith("pnpm@12.")) or
+                    ((.engines.node // "") == "" and (.packageManager // "" | startswith("pnpm@10.")))' "$repo_dir/package.json" >/dev/null; then
+            node24=yes
+            pin=$(jq -r '.engines.node // ""' "$repo_dir/package.json")
+            native="$repo_dir/test/native-workspace"
+            if [[ ! "$pin" =~ ^24[.][0-9]+[.][0-9]+$ && ! -L "$repo_dir/test" && ! -L "$native" &&
+                  -f "$native/package.json" && ! -L "$native/package.json" &&
+                  -f "$native/package-lock.json" && ! -L "$native/package-lock.json" ]]; then
+              pin=$(jq -r '.engines.node // ""' "$native/package.json")
+            fi
+            if [[ "$pin" =~ ^24[.][0-9]+[.][0-9]+$ ]]; then
+              echo "node_pin=$pin" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          ci="$repo_dir/.github/workflows/ci.yml"
+          if [[ ! -e "$repo_dir/package.json" && ! -L "$repo_dir/.github" &&
+                ! -L "$repo_dir/.github/workflows" && -f "$ci" && ! -L "$ci" ]] &&
+             grep -qx '  NODE_VERSION: "24"' "$ci" &&
+             grep -Eq '^ +cache-dependency-path: apps/web/pnpm-lock.yaml$' "$ci"; then
+            node24=yes
+          fi
+          echo "node24=$node24" >> "$GITHUB_OUTPUT"
+          # End Node selection.
+          if jq -e '.private_work == true and .setup != "read-only"' "$spec" >/dev/null; then
+            echo "tools=yes" >> "$GITHUB_OUTPUT"
+            if [[ -f "$repo_dir/uv.lock" && -f "$repo_dir/pyproject.toml" ]]; then
+              echo "uv=yes" >> "$GITHUB_OUTPUT"
+            fi
+            if { [[ -f "$repo_dir/go.mod" && ! -L "$repo_dir/go.mod" &&
+                    -f "$repo_dir/go.sum" && ! -L "$repo_dir/go.sum" ]]; } ||
+               { [[ ! -L "$repo_dir/sdk" && ! -L "$repo_dir/sdk/go" &&
+                    -f "$repo_dir/sdk/go/go.mod" && ! -L "$repo_dir/sdk/go/go.mod" &&
+                    -f "$repo_dir/sdk/go/go.sum" && ! -L "$repo_dir/sdk/go/go.sum" ]]; }; then
+              echo "go=yes" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Prepare PostgreSQL 17 for TWO Web patch checks
+        id: webpg
+        if: github.repository == 'TogetherWeOwn/two-web-next'
+        env:
+          JOB_FILE: ${{ steps.admit.outputs.spec }}
+        run: |
+          set -euo pipefail
+          target=$(jq -er '.repo + "/" + .mode' "$JOB_FILE")
+          if [[ "$target" != TogetherWeOwn/two-web-next/patch && "$target" != TogetherWeOwn/two-web-next/review ]]; then
+            exit 0
+          fi
+          pg=/usr/lib/postgresql/17/bin
+          if ! test -x "$pg/postgres"; then
+            key="$RUNNER_TEMP/pgdg.asc"
+            curl -fsSL --retry 3 --max-time 30 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+            fingerprint=$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="pub"{n++} $1=="fpr" && !f{f=$10} END{if(n!=1)exit 1;print f}')
+            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            sudo install -m 0644 "$key" /usr/share/keyrings/web-pgdg.asc
+            if ! grep -qsE "^(deb |URIs:).*apt[.]postgresql[.]org" /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; then
+              echo 'deb [signed-by=/usr/share/keyrings/web-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' |
+                sudo tee /etc/apt/sources.list.d/web-pgdg.list >/dev/null
+            fi
+            printf "\ncreate_main_cluster = false\n" | sudo tee -a /etc/postgresql-common/createcluster.conf >/dev/null
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17
+          fi
+          "$pg"/postgres --version | grep -E '^postgres \(PostgreSQL\) 17\.'
+          test -x "$pg/initdb" && test -x "$pg/psql" && test -x "$pg/pg_ctl"
+
+      - name: Install the audio tools that the companion's documentation asks for
+        if: github.repository == 'TogetherWeOwn/nntune-ingest-companion'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends flac ffmpeg
+          flac --version && metaflac --version && ffmpeg -version | head -1
+
+      - name: Match the project's Node 24 runtime
+        if: steps.admit.outputs.node24 == 'yes'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ steps.admit.outputs.node_pin || '24' }}
+          package-manager-cache: false
+
+      - name: Stage offline dependencies and pinned Codex binaries (trusted step)
+        id: stage
+        env:
+          REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+          SPEC_PATH: ${{ steps.admit.outputs.spec }}
+          NODE24: ${{ steps.admit.outputs.node24 }}
+        run: |
+          set -euo pipefail
+          setup=$(jq -er '.setup | select(. == "full" or . == "read-only" or . == "verify")' "$SPEC_PATH")
+          review=$(jq -r '.mode == "review"' "$SPEC_PATH")
+          echo "Preparing $setup run"
+          case "$NODE24" in
+            yes)
+              [[ "$(node --version)" == v24.* ]]
+              for program in node npm npx; do
+                tool=$(command -v "$program")
+                if [ "$tool" != "/usr/local/bin/$program" ]; then
+                  sudo ln -sfn "$tool" "/usr/local/bin/$program"
+                fi
+              done
+              ;;
+          esac
+          # Keep the compiler read-only and the offline crate cache writable.
+          sudo install -d -m 755 /opt/codex-bin
+          sudo rm -rf /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          sudo install -d -m 755 /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          if [ "$setup" != "read-only" ]; then
+            if [ -f "$REPO_DIR/Cargo.lock" ] && command -v cargo >/dev/null 2>&1; then
+              sudo chown "$(id -un):$(id -gn)" /var/tmp/codex-cargo-home
+              tc_name=""
+              if [[ "$review" != true ]] && jq -e '.private_work == true' "$SPEC_PATH" >/dev/null && command -v rustup >/dev/null 2>&1; then
+                if [[ -f "$REPO_DIR/rust-toolchain.toml" || -f "$REPO_DIR/rust-toolchain" ]]; then
+                  (cd "$REPO_DIR" && rustup toolchain install --no-self-update)
+                fi
+                selected=$(cd "$REPO_DIR" && rustup show active-toolchain)
+                tc_name=$(cut -d' ' -f1 <<< "$selected")
+                [[ "$tc_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]
+                export RUSTUP_TOOLCHAIN="$tc_name"
+              fi
+              if [[ "$review" != true ]]; then
+                CARGO_HOME=/var/tmp/codex-cargo-home cargo fetch --locked --manifest-path "$REPO_DIR/Cargo.toml"
+              fi
+              if command -v rustup >/dev/null 2>&1; then
+                need_wasm=no
+                if [[ ! -L "$REPO_DIR/Cargo.lock" ]] && grep -qx 'name = "worker"' "$REPO_DIR/Cargo.lock"; then
+                  need_wasm=yes
+                elif [[ -d "$REPO_DIR/workers" && ! -L "$REPO_DIR/workers" ]]; then
+                  for worker in "$REPO_DIR"/workers/*; do
+                    if [[ -d "$worker" && ! -L "$worker" && -f "$worker/Cargo.lock" && ! -L "$worker/Cargo.lock" ]] &&
+                       grep -qx 'name = "worker"' "$worker/Cargo.lock"; then
+                      need_wasm=yes
+                      break
+                    fi
+                  done
+                fi
+                if [[ "$need_wasm" == yes ]] && ! rustup target list --installed | grep -qx 'wasm32-unknown-unknown'; then
+                  rustup target add wasm32-unknown-unknown
+                fi
+                # A toolchain that a project pins comes without these two, unless the project names them. Its own checks need them.
+                rustup component add rustfmt clippy || echo "This toolchain has no rustfmt or clippy"
+                real_cargo=$(rustup which cargo 2>/dev/null || true)
+                if [ -n "$real_cargo" ] && [ -x "$real_cargo" ]; then
+                  tc_root=$(dirname "$(dirname "$real_cargo")")
+                  sudo rm -rf /opt/rust-toolchain
+                  sudo cp -a "$tc_root" /opt/rust-toolchain
+                  sudo chown -R root:root /opt/rust-toolchain
+                  sudo chmod -R a+rX /opt/rust-toolchain
+                  if [[ -n "$tc_name" && ! "$(command -v rustup)" -ef /usr/local/bin/rustup ]]; then
+                    sudo install -m 755 "$(command -v rustup)" /usr/local/bin/rustup
+                  fi
+                  for bin in cargo rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy; do
+                    if [ -x "/opt/rust-toolchain/bin/$bin" ]; then
+                      sudo ln -sf "/opt/rust-toolchain/bin/$bin" "/usr/local/bin/$bin"
+                    fi
+                  done
+                fi
+              fi
+            fi
+            # Legacy JS checks.
+            if ! jq -e '.private_work == true' "$SPEC_PATH" >/dev/null; then
+            for pkg_dir in "$REPO_DIR" "$REPO_DIR/web" "$REPO_DIR/apps/web"; do
+              if [ -f "$pkg_dir/package.json" ] && [ ! -d "$pkg_dir/node_modules" ]; then
+                if [ -f "$pkg_dir/pnpm-lock.yaml" ] && command -v pnpm >/dev/null 2>&1; then
+                  (cd "$pkg_dir" && pnpm install --frozen-lockfile --ignore-scripts --silent) || true
+                elif [ -f "$pkg_dir/package-lock.json" ] && command -v npm >/dev/null 2>&1; then
+                  (cd "$pkg_dir" && npm ci --ignore-scripts --no-audit --no-fund --silent) || true
+                fi
+              fi
+            done
+            fi
+          fi
+          if [ "$setup" != "verify" ]; then
+            # 2. Download and SHA256-verify pinned codex, codex-code-mode-host, and bwrap
+            tmp_dl=$(mktemp -d)
+            curl --parallel --parallel-immediate --parallel-max 3 --fail-early --proto '=https' --proto-redir '=https' -fsSL \
+              "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/codex.tar.gz" \
+              "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/codex-host.tar.gz" \
+              "https://github.com/openai/codex/releases/download/rust-v0.180.0/bwrap-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/bwrap.tar.gz"
+            printf '%s  %s\n' "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008" "$tmp_dl/codex.tar.gz" | sha256sum -c -
+            printf '%s  %s\n' "2de8c46ca180946201e04e0ccbdadc595c859b95a4530310ae07b9e6a9636c98" "$tmp_dl/codex-host.tar.gz" | sha256sum -c -
+            printf '%s  %s\n' "505798bc98cc19272b7b6cac10d298d16ca21f642514cb6fbfbdfd0f18b9e5a8" "$tmp_dl/bwrap.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp_dl/codex.tar.gz" -C "$tmp_dl"
+            tar -xzf "$tmp_dl/codex-host.tar.gz" -C "$tmp_dl"
+            tar -xzf "$tmp_dl/bwrap.tar.gz" -C "$tmp_dl"
+            codex_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'codex-x86_64-*' | head -1)
+            host_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'codex-code-mode-host*' | head -1)
+            bwrap_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'bwrap*' | head -1)
+            sudo install -o root -g root -m 755 "$codex_bin" /opt/codex-bin/codex
+            sudo install -o root -g root -m 755 "$host_bin" /opt/codex-bin/codex-code-mode-host
+            sudo install -o root -g root -m 755 "$bwrap_bin" /opt/codex-bin/bwrap
+            if [ ! -e /usr/bin/rg ]; then
+              if curl --proto '=https' --proto-redir '=https' --max-time 15 --retry 1 -fsSL "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/rg.tar.gz" &&
+                 printf '%s  %s\n' "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0" "$tmp_dl/rg.tar.gz" | sha256sum -c - &&
+                 tar -xzf "$tmp_dl/rg.tar.gz" -C "$tmp_dl" --strip-components=1 ripgrep-16.0.0-x86_64-unknown-linux-musl/rg &&
+                 sudo install -o root -g root -m 755 "$tmp_dl/rg" /usr/bin/rg; then
+                /usr/bin/rg --version
+              else
+                echo "::warning::Optional source search unavailable. Worker will use grep."
+              fi
+            fi
+            rm -rf "$tmp_dl"
+            # Only the verified, root-owned binaries get user namespaces.
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile codex-bwrap /opt/codex-bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/codex-bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/codex-bwrap || true
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile codex-cli /opt/codex-bin/codex flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/codex-cli >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/codex-cli || true
+            /opt/codex-bin/codex --version
+          fi
+          # 3. Create unprivileged OS user `codexagent` with zero sudo/docker/runner groups
+          sudo useradd -m -s /bin/bash -G "" codexagent
+          # Remove any /etc/skel .cargo rustup proxy so codexagent always uses /usr/local/bin/cargo
+          sudo rm -rf /home/codexagent/.cargo /home/codexagent/.rustup
+          sudo chown -R codexagent:codexagent "$REPO_DIR" /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          sudo chmod 700 /home/codexagent
+          case "$NODE24" in
+            yes)
+              tested=$(sudo -u codexagent env -i HOME=/home/codexagent PATH=/usr/local/bin:/usr/bin:/bin /bin/bash -lc 'node --version')
+              [[ "$tested" == "$(node --version)" ]]
+              echo "Worker and verifier Node $tested"
+              ;;
+          esac
+          if [[ "$review" != true ]]; then
+            sudo chgrp -R codexagent /var/tmp/codex-base-repo
+            sudo chmod -R g+rX,go-w /var/tmp/codex-base-repo
+          fi
+          if [ "$setup" != "read-only" ] && [ -f "$REPO_DIR/Cargo.lock" ]; then
+            if [ -n "${tc_name:-}" ]; then
+              # BEGIN offline rustup home
+              sudo install -d -m 755 /home/codexagent/.rustup/toolchains /home/codexagent/.rustup/update-hashes /home/codexagent/.rustup/tmp
+              sudo ln -s /opt/rust-toolchain "/home/codexagent/.rustup/toolchains/$tc_name"
+              printf 'version = "12"\ndefault_toolchain = "%s"\nprofile = "minimal"\n' "$tc_name" | sudo tee /home/codexagent/.rustup/settings.toml > /dev/null
+              # END offline rustup home
+              sudo -u codexagent env -i HOME=/home/codexagent PATH=/usr/local/bin:/usr/bin:/bin CARGO_HOME=/var/tmp/codex-cargo-home CARGO_NET_OFFLINE=true rustup which rustc
+            fi
+            sudo -u codexagent env -i HOME=/home/codexagent PATH=/usr/local/bin:/usr/bin:/bin CARGO_HOME=/var/tmp/codex-cargo-home CARGO_NET_OFFLINE=true /bin/bash -lc 'cargo --version && rustc --version'
+          fi
+          # Hide other users' PIDs in /proc
+          sudo mount -o remount,hidepid=2 /proc
+          # Make sure runner temp parent is 700 runner:runner so codexagent cannot traverse control dir
+          chmod 700 "$RUNNER_TEMP"
+          {
+            echo "bin=/opt/codex-bin/codex"
+            echo "cargo_home=/var/tmp/codex-cargo-home"
+            echo "agent_user=codexagent"
+            echo "agent_home=/home/codexagent"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch locked crates for standalone Rust workers
+        id: worker_crates
+        if: steps.admit.outputs.tools == 'yes' && steps.admit.outputs.review != 'yes'
+        env:
+          REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+        run: |
+          set -euo pipefail
+          cd /
+          [[ -f "$REPO_DIR/Cargo.lock" && ! -L "$REPO_DIR/Cargo.lock" && ! -L "$REPO_DIR/workers" ]] || exit 0
+          shopt -s nullglob
+          for worker in "$REPO_DIR"/workers/*; do
+            [[ -d "$worker" && ! -L "$worker" &&
+               -f "$worker/Cargo.lock" && ! -L "$worker/Cargo.lock" &&
+               -f "$worker/Cargo.toml" && ! -L "$worker/Cargo.toml" ]] || continue
+            if ! sudo -u codexagent -- env -i HOME=/home/codexagent PATH=/usr/local/bin:/usr/bin:/bin \
+              CARGO_HOME=/var/tmp/codex-cargo-home timeout 300 cargo fetch --locked --manifest-path "$worker/Cargo.toml" >/dev/null 2>&1; then
+              echo "::warning::Could not stage a standalone Rust worker lockfile"
+            fi
+          done
+
+      - name: Select the Python package manager for locked projects
+        if: steps.admit.outputs.uv == 'yes'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: "0.13.6"
+          enable-cache: false
+          prune-cache: false
+
+      - name: Select the Go toolchain for locked projects
+        if: steps.admit.outputs.go == 'yes'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      - name: Prepare locked development dependencies without runner permissions
+        id: deps
+        if: steps.admit.outputs.tools == 'yes'
+        env:
+          REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+          REVIEW: ${{ steps.admit.outputs.review }}
+          WITH_GO: ${{ steps.admit.outputs.go }}
+          WITH_UV: ${{ steps.admit.outputs.uv }}
+        run: |
+          set -euo pipefail
+          if [[ "$WITH_GO" == yes ]]; then
+            for tool in go gofmt; do
+              src=$(command -v "$tool")
+              if ! [[ "$src" -ef "/usr/local/bin/$tool" ]]; then
+                sudo ln -sfn "$src" "/usr/local/bin/$tool"
+              fi
+            done
+          fi
+          if [[ "$WITH_UV" == yes && ! "$(command -v uv)" -ef /usr/local/bin/uv ]]; then
+            sudo install -m 755 "$(command -v uv)" /usr/local/bin/uv
+          fi
+          sudo useradd --system -U -m -s /bin/false codexdeps
+          sudo install -d -o codexdeps -g codexdeps -m 755 /opt/gh-deps
+          sudo mkdir /tmp/gh-pnpm-home
+          sudo chown codexdeps:codexdeps /tmp/gh-pnpm-home
+          sudo chown -R codexdeps:codexdeps "$REPO_DIR"
+          cd /
+          deps=(sudo -H -u codexdeps --)
+          if [[ "$REVIEW" == yes ]]; then
+            for user in codexdeps codexagent; do
+              sudo -u "$user" -- env -i PATH=/usr/bin:/bin /bin/bash -eu -c '
+                test ! -x /home/runner
+                test ! -r "$1/control/dummy-control-fixture.txt"
+                test ! -r "/proc/$2/environ"
+                test ! -w /var/run/docker.sock
+                test ! -w /var/tmp/codex-review
+              ' check "$RUNNER_TEMP" "$$"
+            done
+            sudo chown -R codexdeps:codexdeps /var/tmp/codex-cargo-home
+            sudo iptables -I OUTPUT -m owner --uid-owner codexdeps -m addrtype --dst-type LOCAL -j REJECT
+            sudo iptables -I OUTPUT -m owner --uid-owner codexdeps -d 169.254.0.0/16 -j REJECT
+            sudo iptables -I OUTPUT -m owner --uid-owner codexdeps -d 168.63.129.16 -j REJECT
+            for proto in tcp udp; do
+              sudo iptables -I OUTPUT -m owner --uid-owner codexdeps -p "$proto" --dport 53 -j ACCEPT
+            done
+            sudo ip6tables -I OUTPUT -m owner --uid-owner codexdeps -j REJECT
+            deps=(sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/unshare --pid --mount-proc --fork --kill-child --
+                  /usr/bin/setpriv --reuid=codexdeps --regid=codexdeps --clear-groups --no-new-privs --)
+          fi
+          # An install can run code of a pull request. GitHub's machines let every user write in /opt, /usr/share and /usr/local/bin,
+          # so it gets the machine read-only, except for its own folders.
+          stage() {
+            sudo unshare --mount -- /bin/sh -euc '
+              for place in /tmp /var/tmp /home/codexdeps "$1"; do mount --bind "$place" "$place"; done
+              mount -o remount,bind,ro /
+              shift; exec "$@"' stage "$2" "${deps[@]}" env -i HOME=/home/codexdeps PATH=/usr/local/bin:/usr/bin:/bin REVIEW="$REVIEW" \
+              /usr/bin/python3 -I - "$@" <<'STAGE'
+          import hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, tomllib, venv
+          from pathlib import Path
+          phase = sys.argv[1]
+          deps, repo, *others = map(Path, sys.argv[2:])
+          def unavailable():
+              if os.environ.get('REVIEW') == 'yes':
+                  raise SystemExit('Review dependency setup failed')
+              return False
+
+          def run(tool, cwd, args, **extra):
+              try:
+                  with tempfile.TemporaryFile() as log:
+                      result = subprocess.run(args, cwd=cwd, env=dict(os.environ, **extra),
+                                              timeout=300, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL, stderr=log)
+                      if result.returncode:
+                          log.seek(0)
+                          code = re.search(rb'(?m)^npm (?:error|ERR!) code (EBADENGINE|EUSAGE|ERESOLVE|EINTEGRITY|ENOTCACHED|ETIMEDOUT|E404|E403|EACCES)\s*$',log.read(65536))
+                          print("::warning::Locked setup unavailable for",tool,"CalledProcessError",result.returncode,
+                                code[1].decode() if code else '')
+                          return unavailable()
+              except (OSError, subprocess.SubprocessError) as err:
+                  print("::warning::Locked setup unavailable for", tool, type(err).__name__, getattr(err, 'returncode', ''))
+                  return unavailable()
+              print("Prepared", tool)
+              return True
+
+          def has(folder, *names):
+              return (folder.resolve() == folder and folder.is_dir() and
+                      all((folder/n).is_file() and not (folder/n).is_symlink() for n in names))
+
+          def fetch_verified(tool, url, digest, dest):
+              if not run(tool, deps, ['curl', '--proto', '=https', '--proto-redir', '=https',
+                                      '--retry', '3', '--max-time', '60', '-fsSL', url, '-o', str(dest)]):
+                  return False
+              actual = hashlib.sha256(dest.read_bytes()).hexdigest()
+              if actual != digest:
+                  dest.unlink(missing_ok=True)
+                  print("::warning::Locked setup unavailable for", tool, "checksum mismatch")
+                  return unavailable()
+              return True
+
+          def fetch_pinned(source, version_line, digest_line, url, place, program=None):
+              # The folder or file in the cache, or nothing when it isn't there.
+              text = source.read_text(errors='replace')
+              versions = set(re.findall('(?m)^'+version_line+'(.*)$',text))
+              if not versions:
+                  return None
+              digests = set(re.findall(digest_line+'"([0-9a-f]{64})"',text))
+              version = re.fullmatch('"([0-9]+[.][0-9]+[.][0-9]+)"',versions.pop())
+              if versions or not version or len(digests) != 1:
+                  print("::warning::Locked setup unavailable for",version_line.strip(' ='),"no single version and SHA-256")
+                  return unavailable()
+              dest = deps/place.replace('@',version[1])
+              if dest.exists():
+                  return dest
+              work = Path(tempfile.mkdtemp(prefix='.',dir=deps))
+              try:
+                  if not fetch_verified(dest.name,url.replace('@',version[1]),digests.pop(),work/'download'):
+                      return None
+                  found = work/'download'
+                  if program:
+                      with tarfile.open(found) as tf:
+                          tf.extractall(work/'files',filter='data')
+                      if not (work/'files'/program).is_file():
+                          raise ValueError(program)
+                      found = (work/'files'/program).parent
+                  else:
+                      found.chmod(0o755)
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  return found.rename(dest)
+              except (OSError, tarfile.TarError, ValueError) as err:
+                  print("::warning::Locked setup unavailable for",dest.name,type(err).__name__)
+                  return unavailable()
+              finally:
+                  shutil.rmtree(work,ignore_errors=True)
+
+          def shared_checks(tree):
+              # The commit of mausbot-tools that scripts/shared-check names.
+              if not has(tree/'scripts','shared-check'):
+                  return None
+              pin = re.search(r'(?m)^pin=([0-9a-f]{40})$',(tree/'scripts/shared-check').read_text(errors='replace'))
+              return pin and pin[1]
+
+          def python_tools(tools):
+              # What checks/python/tools.py keeps in its cache, in folders with the names that it gives them.
+              linux = '-x86_64-unknown-linux-gnu'
+              for tool in ('ruff','uv'):
+                  fetch_pinned(tools,tool.upper()+' = ','"'+tool+linux+'": ',
+                               'https://github.com/astral-sh/'+tool+'/releases/download/@/'+tool+linux+'.tar.gz',
+                               'python-check/'+tool+'-@',tool+linux+'/'+tool)
+              fetch_pinned(tools,'BASEDPYRIGHT = ','"basedpyright": ','https://registry.npmjs.org/basedpyright/-/basedpyright-@.tgz',
+                           'python-check/basedpyright-@','package/index.js')
+              bare = deps/'python-check'/('stdlib-%d.%d' % sys.version_info[:2])
+              if not bare.exists():
+                  try:
+                      venv.create(bare,with_pip=False)
+                  except (OSError, subprocess.SubprocessError) as err:
+                      shutil.rmtree(bare,ignore_errors=True)
+                      print("::warning::Locked setup unavailable for",bare.name,type(err).__name__)
+                      unavailable()
+
+          def lock_is_plain(lock):
+              # Whether uv gets every package of this lock file as a wheel from PyPI. uv has other names for some keys, so an unknown one says no.
+              return (lock.keys() <= {'version','revision','requires-python','resolution-markers','package'} and all(
+                  p.keys() <= {'name','version','source','resolution-markers','dependencies','optional-dependencies','dev-dependencies','metadata','sdist','wheels'} and
+                  (p['source'] in ({'editable':'.'},{'virtual':'.'}) or
+                   p['source'] == {'registry':'https://pypi.org/simple'} and p['wheels'] and
+                   all(w.keys() <= {'url','hash','size','upload-time'} and w['url'].startswith('https://files.pythonhosted.org/') for w in p['wheels']))
+                  for p in lock['package']))
+
+          def python_environments(tree, uv):
+              # The locked packages of each project that .python-check.toml names, in the folder that tools.py looks for.
+              try:
+                  groups = tomllib.loads((tree/'.python-check.toml').read_text()).get('group',[])
+                  projects = {tree/g['uv'] for g in groups if 'uv' in g}
+              except (ValueError, TypeError, AttributeError):
+                  return  # The check itself reports its broken settings.
+              for project in sorted(projects):
+                  if not project.is_relative_to(tree) or not has(project,'uv.lock','pyproject.toml'):
+                      continue
+                  lock, settings = ((project/n).read_bytes() for n in ('uv.lock','pyproject.toml'))
+                  dest = deps/'python-check'/('uv-'+hashlib.sha256(lock+settings).hexdigest()[:32])
+                  if dest.exists():
+                      continue
+                  try:
+                      plain = lock_is_plain(tomllib.loads(lock.decode()))
+                  except (ValueError, TypeError, AttributeError, KeyError):
+                      plain = False
+                  if not plain:
+                      print("::warning::Locked setup unavailable for",dest.name,"uv.lock names something else than wheels from PyPI")
+                      unavailable()
+                      continue
+                  # Only these two files, so that no other file of the project chooses a Python or an address.
+                  # No "uv lock" here: it builds what pyproject.toml names, which runs code of a pull request.
+                  with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as copy:
+                      (Path(copy)/'uv.lock').write_bytes(lock)
+                      (Path(copy)/'pyproject.toml').write_bytes(settings)
+                      # uv builds a local package despite --no-build, with a helper that pyproject.toml names. The project's name alone doesn't say which one is local.
+                      if not run(dest.name,copy,[str(uv),'sync','--frozen','--no-build','--no-install-project','--no-install-local','--no-config'],
+                                 UV_PROJECT_ENVIRONMENT=str(dest),UV_NO_CACHE='1',UV_PYTHON=sys.executable,UV_PYTHON_DOWNLOADS='never'):
+                          shutil.rmtree(dest,ignore_errors=True)
+
+          if phase == 'tools':
+              # The tools that a project's own scripts pin, laid out as those scripts keep them in the user's cache.
+              # Each version and SHA-256 is read from the project. The addresses are only the ones written here, "@" is the version.
+              for tree in (repo, *others):
+                  if has(tree/'scripts','lint-workflows.sh'):
+                      script = tree/'scripts/lint-workflows.sh'
+                      fetch_pinned(script,'ACTIONLINT_VERSION=','linux_amd64[)] +sha=',
+                                   'https://github.com/rhysd/actionlint/releases/download/v@/actionlint_@_linux_amd64.tar.gz',
+                                   'workflow-lint/actionlint-@','actionlint')
+                      fetch_pinned(script,'ZIZMOR_VERSION=','target="x86_64-unknown-linux-gnu"; +sha=',
+                                   'https://github.com/zizmorcore/zizmor/releases/download/v@/zizmor-x86_64-unknown-linux-gnu.tar.gz',
+                                   'workflow-lint/zizmor-@','zizmor')
+                  if has(tree/'scripts','lint_migrations.py'):
+                      fetch_pinned(tree/'scripts/lint_migrations.py','SQUAWK_VERSION = ',r'"squawk-linux-x64",\s+',
+                                   'https://github.com/sbdchd/squawk/releases/download/v@/squawk-linux-x64','squawk/@/squawk-linux-x64')
+                  pin = shared_checks(tree)
+                  if not pin:
+                      continue
+                  named = deps/'shared-check'/pin
+                  if not named.exists():
+                      work = Path(tempfile.mkdtemp(prefix='.',dir=deps))
+                      if run('shared check '+pin[:8],work,['/bin/sh','-ec','git init -q; '
+                             'get() { git fetch -q --depth 1 https://github.com/TogetherWeOwn/mausbot-tools "$1"; }; get "$1" || { sleep 5; get "$1"; }; '
+                             'git -c advice.detachedHead=false checkout -q "$1"','sh',pin],
+                             GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_TERMINAL_PROMPT='0'):
+                          named.parent.mkdir(exist_ok=True)
+                          work.rename(named)
+                      else:
+                          # After a timeout Git can still be writing here.
+                          shutil.rmtree(work,ignore_errors=True)
+                  if has(tree,'.python-check.toml') and has(named/'checks/python','tools.py'):
+                      python_tools(named/'checks/python/tools.py')
+              raise SystemExit
+
+          if phase == 'environments':
+              tools = deps.parent/'tools'
+              for tree in (repo, *others):
+                  pin = shared_checks(tree)
+                  if not pin or not has(tree,'.python-check.toml') or not has(tools/'shared-check'/pin/'checks/python','tools.py'):
+                      continue
+                  version = re.search('(?m)^UV = "([0-9.]+)"$',(tools/'shared-check'/pin/'checks/python/tools.py').read_text(errors='replace'))
+                  uv = version and tools/'python-check'/('uv-'+version[1])/'uv'
+                  if uv and uv.is_file():
+                      python_environments(tree,uv)
+              raise SystemExit
+
+          def extract_files(tool, archive, mapping):
+              try:
+                  with tarfile.open(archive, 'r:gz') as tf:
+                      members = {m.name: m for m in tf.getmembers()}
+                      for src_name, out_path in mapping.items():
+                          member = members.get(src_name)
+                          if member is None or not member.isreg():
+                              raise ValueError(src_name)
+                          stream = tf.extractfile(member)
+                          if stream is None:
+                              raise ValueError(src_name)
+                          out_path.parent.mkdir(parents=True, exist_ok=True)
+                          out_path.write_bytes(stream.read())
+                          out_path.chmod(0o755)
+              except (OSError, tarfile.TarError, ValueError) as err:
+                  print("::warning::Locked setup unavailable for", tool, type(err).__name__)
+                  return unavailable()
+              return True
+
+          def needs_wasm_opt(root):
+              workers = root / 'workers'
+              if not has(workers):
+                  return False
+              for worker in sorted(workers.iterdir()):
+                  if not has(worker):
+                      continue
+                  for candidate in [worker / 'wrangler.toml', *sorted(worker.glob('*.sh'))]:
+                      if not candidate.is_file() or candidate.is_symlink():
+                          continue
+                      for raw in candidate.read_text(errors='replace').splitlines():
+                          line = raw.strip()
+                          if not line or line.startswith('#'):
+                              continue
+                          if 'wasm-opt' in line:
+                              return True
+                          if (re.search(r'(?:worker[-_]build)["\x27]?\s+(?!--version\b|-v\b)', line)
+                                  and '--no-opt' not in line and '--no-optimization' not in line):
+                              return True
+              return False
+
+          WASM_BINDGEN = {
+              '0.2.129': '82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e',
+              '0.2.130': '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f',
+          }
+          WORKER_BUILD = {
+              '0.8.7': ('1051c05ef088889a30ad3bad40c22a716ba8ca8d02a3fb01cef8c143ba952222', '132'),
+              '0.9.0': ('bdcd75703783317d833b09c6724d5e4f642ad23804d8d14e3ac362e990c7cab7', '133'),
+          }
+          WASM_OPT = {
+              '132': '195ddc94f9bc89f45abdabb0b9eea86023d727ba90eac8b35b80f2544fc30572',
+              '133': '2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489',
+          }
+          ESBUILD = ('0.28.2', '9573bb2233aab0f9ea7647d5cca9726113cc1768de61d66b17267f4db84488f6')
+
+          if os.environ.get('REVIEW') == 'yes' and has(repo, 'Cargo.toml', 'Cargo.lock'):
+              for module in [repo, *sorted(repo.glob('workers/*'))]:
+                  if has(module, 'Cargo.toml', 'Cargo.lock'):
+                      run('cargo', module, ['/usr/local/bin/cargo', 'fetch', '--locked'],
+                          CARGO_HOME='/var/tmp/codex-cargo-home')
+
+          worker_versions, bindgen_versions = [], []
+          for module in [repo, *sorted(repo.glob('workers/*'))]:
+              if not has(module, 'Cargo.toml', 'Cargo.lock'):
+                  continue
+              try:
+                  lock = tomllib.loads((module / 'Cargo.lock').read_bytes().decode('utf-8'))
+              except (OSError, UnicodeDecodeError, ValueError) as err:
+                  print("::warning::Locked setup unavailable for Cargo.lock", type(err).__name__)
+                  unavailable()
+                  continue
+              by_name = {}
+              for pkg in lock.get('package', ()):
+                  if isinstance(pkg, dict) and isinstance(pkg.get('name'), str) and isinstance(pkg.get('version'), str):
+                      by_name.setdefault(pkg['name'], []).append(pkg['version'])
+              if 'worker' not in by_name:
+                  continue
+              for ver in by_name['worker']:
+                  if ver not in worker_versions:
+                      worker_versions.append(ver)
+              for ver in by_name.get('wasm-bindgen', ()):
+                  if ver not in bindgen_versions:
+                      bindgen_versions.append(ver)
+
+          if worker_versions or bindgen_versions:
+              manifest = {'wasm_bindgen': {}, 'worker_build': {}, 'wasm_opt': {}}
+              with tempfile.TemporaryDirectory(prefix='worker-dl-') as dl_root:
+                  dl_dir = Path(dl_root)
+                  for ver in bindgen_versions:
+                      digest = WASM_BINDGEN.get(ver)
+                      if not digest:
+                          print(f"::warning::Unpinned wasm-bindgen version {ver}")
+                          unavailable()
+                          continue
+                      archive = dl_dir / f'wasm-bindgen-{ver}.tar.gz'
+                      prefix = f'wasm-bindgen-{ver}-x86_64-unknown-linux-musl'
+                      url = f'https://github.com/wasm-bindgen/wasm-bindgen/releases/download/{ver}/{prefix}.tar.gz'
+                      dest = deps / 'wasm-bindgen' / ver
+                      if (fetch_verified(f'wasm-bindgen {ver}', url, digest, archive)
+                              and extract_files(f'wasm-bindgen {ver}', archive, {
+                                  f'{prefix}/wasm-bindgen': dest / 'wasm-bindgen',
+                                  f'{prefix}/wasm-bindgen-test-runner': dest / 'wasm-bindgen-test-runner',
+                                  f'{prefix}/wasm2es6js': dest / 'wasm2es6js',
+                              })):
+                          manifest['wasm_bindgen'][ver] = str(dest)
+                          manifest.setdefault('default_wasm_bindgen', ver)
+                      archive.unlink(missing_ok=True)
+                  opt_versions = []
+                  for ver in worker_versions:
+                      entry = WORKER_BUILD.get(ver)
+                      if not entry:
+                          print(f"::warning::Unpinned worker-build version {ver}")
+                          unavailable()
+                          continue
+                      digest, opt_ver = entry
+                      archive = dl_dir / f'worker-build-{ver}.crate'
+                      url = f'https://static.crates.io/crates/worker-build/worker-build-{ver}.crate'
+                      dest = deps / 'worker-build' / ver
+                      if not fetch_verified(f'worker-build {ver}', url, digest, archive):
+                          continue
+                      try:
+                          dest.mkdir(parents=True, exist_ok=True)
+                          with tarfile.open(archive, 'r:gz') as tf:
+                              tf.extractall(dest, filter='data')
+                          src = dest / f'worker-build-{ver}'
+                          if not has(src, 'Cargo.toml', 'Cargo.lock'):
+                              raise ValueError('missing manifest')
+                      except (OSError, tarfile.TarError, ValueError) as err:
+                          shutil.rmtree(dest, ignore_errors=True)
+                          print("::warning::Locked setup unavailable for", f'worker-build {ver}', type(err).__name__)
+                          unavailable()
+                          continue
+                      finally:
+                          archive.unlink(missing_ok=True)
+                      vendor = dest / 'vendor'
+                      with tempfile.TemporaryDirectory(prefix='wb-cargo-') as wb_home:
+                          ok = run(f'worker-build {ver} vendor', dest,
+                                   ['cargo', 'vendor', '--locked', '--manifest-path', str(src / 'Cargo.toml'), str(vendor)],
+                                   HOME=wb_home, CARGO_HOME=wb_home)
+                      if not ok:
+                          shutil.rmtree(dest, ignore_errors=True)
+                          continue
+                      cfg = dest / 'config.toml'
+                      cfg.write_text(f'[source.crates-io]\nreplace-with = "vendored-sources"\n'
+                                     f'[source.vendored-sources]\ndirectory = "{vendor}"\n')
+                      manifest['worker_build'][ver] = {'src': str(src), 'config': str(cfg), 'wasm_opt': opt_ver}
+                      manifest.setdefault('default_worker_build', ver)
+                      if opt_ver not in opt_versions:
+                          opt_versions.append(opt_ver)
+                  if manifest['worker_build']:
+                      eb_ver, eb_sha = ESBUILD
+                      eb_archive = dl_dir / f'esbuild-{eb_ver}.tgz'
+                      eb_url = f'https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-{eb_ver}.tgz'
+                      eb_bin = deps / 'esbuild' / eb_ver / 'esbuild'
+                      if (fetch_verified(f'esbuild {eb_ver}', eb_url, eb_sha, eb_archive)
+                              and extract_files(f'esbuild {eb_ver}', eb_archive, {'package/bin/esbuild': eb_bin})):
+                          manifest['esbuild'] = str(eb_bin)
+                      eb_archive.unlink(missing_ok=True)
+                      if needs_wasm_opt(repo):
+                          for opt_ver in opt_versions:
+                              opt_sha = WASM_OPT.get(opt_ver)
+                              if not opt_sha:
+                                  print(f"::warning::Unpinned wasm-opt version {opt_ver}")
+                                  unavailable()
+                                  continue
+                              opt_archive = dl_dir / f'binaryen-{opt_ver}.tar.gz'
+                              opt_url = f'https://github.com/WebAssembly/binaryen/releases/download/version_{opt_ver}/binaryen-version_{opt_ver}-x86_64-linux.tar.gz'
+                              opt_bin = deps / 'wasm-opt' / opt_ver / 'wasm-opt'
+                              if (fetch_verified(f'wasm-opt {opt_ver}', opt_url, opt_sha, opt_archive)
+                                      and extract_files(f'wasm-opt {opt_ver}', opt_archive,
+                                                        {f'binaryen-version_{opt_ver}/bin/wasm-opt': opt_bin})):
+                                  manifest['wasm_opt'][opt_ver] = str(opt_bin)
+                                  manifest.setdefault('default_wasm_opt', opt_ver)
+                              opt_archive.unlink(missing_ok=True)
+              if manifest['wasm_bindgen'] or manifest['worker_build'] or manifest['wasm_opt']:
+                  (deps / 'worker-tools.json').write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n')
+
+          for module in (repo, repo / 'integration/hostcompat', repo / 'sdk/go'):
+              if not has(module, 'go.mod', 'go.sum'):
+                  continue
+              source = deps / 'go-meta' / module.relative_to(repo)
+              source.mkdir(parents=True, exist_ok=True)
+              for f in ('go.mod', 'go.sum'):
+                  (source / f).write_bytes((module / f).read_bytes())
+              run('go', source, ['go', 'mod', 'download'], GOMODCACHE=str(deps / 'go'),
+                  GOPROXY='https://proxy.golang.org', GOTOOLCHAIN='local', GOWORK='off')
+          if has(repo, 'pyproject.toml', 'uv.lock'):
+              def metadata():
+                  return set(p for parent in (repo,repo/'src') if has(parent)
+                             for p in parent.glob('*.egg-info'))
+              existing = metadata()
+              if run('uv',repo,['uv','sync','--frozen','--all-extras','--no-build','--python','3.12'],
+                     UV_PROJECT_ENVIRONMENT=str(deps/'venv'), UV_CACHE_DIR=str(deps/'uv-cache'),
+                     UV_PYTHON_INSTALL_DIR=str(deps/'python')):
+                  (deps/'uv-ready').touch()
+              for p in metadata() - existing:
+                  if not has(p,'PKG-INFO'):
+                      continue
+                  dest = deps/'build-metadata'/p.relative_to(repo)
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  p.rename(dest)
+          native = repo/'test/native-workspace'
+          npm = ['npm']
+          for scope in (native,repo):
+              if not has(scope,'package.json','package-lock.json'):
+                  continue
+              manifest = json.loads((scope/'package.json').read_bytes())
+              version = (manifest.get('engines') or {}).get('npm','')
+              manager = manifest.get('packageManager','')
+              if isinstance(manager,str) and manager.startswith('npm@'):
+                  version = manager[4:].split('+')[0]
+              elif isinstance(version,str):
+                  version = version.removeprefix('>=')
+              if not isinstance(version,str) or not re.fullmatch(r'11[.][0-9]+[.][0-9]+',version):
+                  continue
+              tool = deps/'npm-tools'
+              if not run('npm '+version,deps,
+                      ['npm','install','--prefix',str(tool),'--ignore-scripts','--no-save',
+                       '--no-fund','--no-audit','npm@'+version]):
+                  raise SystemExit('Exact npm version unavailable')
+              npm = ['node',str(tool/'node_modules/npm/bin/npm-cli.js')]
+              break
+          installed = None
+          for folder in (repo,repo/'web',repo/'apps/web',repo/'e2e',repo/'workers/mail-backend',repo/'workers/s3-bridge',repo/'wrangler',native):
+              if not has(folder,'package.json') or (folder/'node_modules').exists():
+                  continue
+              if has(folder,'pnpm-lock.yaml'):
+                  manager = json.loads((folder/'package.json').read_bytes()).get('packageManager','')
+                  ci = repo/'.github/workflows'
+                  if manager == '' and folder == repo/'apps/web' and has(ci,'ci.yml'):
+                      lines = (ci/'ci.yml').read_text(errors='replace').splitlines()
+                      pins = [s.removeprefix('  PNPM_VERSION: ') for s in lines if s.startswith('  PNPM_VERSION: ')]
+                      if (len(pins) == 1 and any(s.strip() == 'cache-dependency-path: apps/web/pnpm-lock.yaml' for s in lines)
+                              and any(s.strip() == 'version: $' + '{{ env.PNPM_VERSION }}' for s in lines)):
+                          manager = 'pnpm@' + pins[0]
+                  match = re.fullmatch(r'pnpm@([0-9]+[.][0-9]+[.][0-9]+)(?:[+]sha[0-9]+[.][a-f0-9]+)?',manager)
+                  if not match:
+                      print('::warning::Missing exact pnpm version')
+                      unavailable()
+                      continue
+                  version = match.group(1)
+                  dest = deps/('pnpm-'+version)
+                  binpath = dest/'node_modules/.bin/pnpm'
+                  if not binpath.exists() and not run('pnpm '+version,deps,
+                          ['npm','install','--prefix',str(dest),'--ignore-scripts','--no-save',
+                           '--no-fund','--no-audit','pnpm@'+version]):
+                      continue
+                  if installed is None:
+                      (deps/'pnpm').symlink_to(binpath)
+                      installed = version
+                  run('pnpm install',folder,['/bin/bash','-c','exec "$@"','pnpm',str(binpath),
+                                             'install','--frozen-lockfile','--ignore-scripts'],
+                      CI='true', PNPM_HOME='/tmp/gh-pnpm-home', XDG_CACHE_HOME='/tmp/gh-pnpm-home/cache',
+                      pnpm_config_store_dir='/tmp/gh-pnpm-home/store',
+                      npm_config_manage_package_manager_versions='false')
+              elif has(folder,'package-lock.json'):
+                  args = npm + ['ci','--ignore-scripts','--no-audit','--no-fund']
+                  if folder == native:
+                      args.append('--workspaces=false')
+                  run('npm ci',folder,args)
+          STAGE
+          }
+          # What a pull request names can run its code. So each phase ends and its folder goes to root before the next one starts:
+          # first the tools, which only need text of the project, then its Python packages, then its installs.
+          # Not below /opt, where GitHub's machines let every user rename a folder.
+          checks=/var/lib/gh-checks
+          for phase in tools environments; do
+            sudo install -d -o codexdeps -g codexdeps -m 755 "$checks/$phase"
+            stage "$phase" "$checks/$phase" "$REPO_DIR" /var/tmp/codex-review/base
+            sudo pkill -KILL -u codexdeps || [[ $? == 1 ]]
+            sudo chown -R root:root "$checks/$phase"
+            sudo chmod -R a+rX,go-w "$checks/$phase"
+          done
+          for found in "$checks"/*/*/*; do
+            [[ -e "$found" ]] || continue
+            # A link for each one leaves room for another one beside it.
+            cache=/home/codexagent/.cache/$(basename "$(dirname "$found")")
+            sudo -u codexagent -- mkdir -p "$cache"
+            sudo -u codexagent -- ln -s -t "$cache" "$found"
+          done
+          stage packages /opt/gh-deps "$REPO_DIR"
+          sudo pkill -KILL -u codexdeps || [[ $? == 1 ]]
+          sudo chown -R codexagent:codexagent "$REPO_DIR" /tmp/gh-pnpm-home
+          if [[ "$REVIEW" == yes ]]; then
+            sudo chown -R codexagent:codexagent /var/tmp/codex-cargo-home
+          fi
+          sudo chown -R root:root /opt/gh-deps
+          sudo chmod -R a+rX,go-w /opt/gh-deps
+          if [[ -f /opt/gh-deps/uv-ready && -x /opt/gh-deps/venv/bin/python ]]; then
+            sudo -u codexagent -- cp -RT /opt/gh-deps/uv-cache /tmp/gh-uv-cache
+            sudo -u codexagent tee /home/codexagent/.bash_profile >/dev/null <<'PROFILE'
+          export PATH="/opt/gh-deps/venv/bin:$PATH"
+          PROFILE
+          fi
+          if [[ -f /opt/gh-deps/npm-tools/node_modules/npm/bin/npm-cli.js ]]; then
+            cat > "$RUNNER_TEMP/worker-npm" <<'NPM'
+          #!/bin/sh
+          [ "$(/usr/bin/id -un)" = codexagent ] || exit 126
+          exec /usr/local/bin/node /opt/gh-deps/npm-tools/node_modules/npm/bin/npm-cli.js "$@"
+          NPM
+            sudo install -m 755 "$RUNNER_TEMP/worker-npm" /usr/local/bin/npm
+          fi
+          if [[ -x /opt/gh-deps/pnpm ]]; then
+            cat > "$RUNNER_TEMP/worker-pnpm" <<'PNPM'
+          #!/bin/sh
+          [ "$(/usr/bin/id -un)" = codexagent ] || exit 126
+          export PNPM_HOME=/tmp/gh-pnpm-home XDG_CACHE_HOME=/tmp/gh-pnpm-home/cache
+          export pnpm_config_store_dir=/tmp/gh-pnpm-home/store
+          exec /opt/gh-deps/pnpm "$@"
+          PNPM
+            sudo install -m 755 "$RUNNER_TEMP/worker-pnpm" /usr/local/bin/pnpm
+          fi
+          if [[ -x "$REPO_DIR/node_modules/.bin/vp" ]]; then
+            cat > "$RUNNER_TEMP/worker-vp" <<'VP'
+          #!/bin/sh
+          [ "$(/usr/bin/id -un)" = codexagent ] || exit 126
+          exec /var/tmp/codex-work-repo/node_modules/.bin/vp "$@"
+          VP
+            sudo install -m 755 "$RUNNER_TEMP/worker-vp" /usr/local/bin/vp
+          fi
+          if [[ -f /opt/gh-deps/worker-tools.json ]]; then
+            cat > "$RUNNER_TEMP/worker-tool" <<'WORKER_TOOL'
+          #!/usr/bin/python3 -I
+          import fcntl, json, os, pwd, subprocess, sys, tempfile, tomllib
+          from pathlib import Path
+
+          MANIFEST = Path('/opt/gh-deps/worker-tools.json')
+          CACHE_DIR = Path('/tmp/gh-worker-build')
+
+          if pwd.getpwuid(os.geteuid()).pw_name != 'codexagent':
+              raise SystemExit(126)
+
+          def lock_versions():
+              cur = Path.cwd()
+              for parent in (cur, *cur.parents):
+                  lock = parent / 'Cargo.lock'
+                  try:
+                      if lock.is_symlink() or not lock.is_file() or lock.stat().st_size > 8 * 1024 * 1024:
+                          continue
+                      data = tomllib.loads(lock.read_bytes().decode('utf-8'))
+                  except (OSError, UnicodeDecodeError, ValueError):
+                      continue
+                  found = {}
+                  for pkg in data.get('package', ()):
+                      if isinstance(pkg, dict) and pkg.get('name') in ('worker', 'wasm-bindgen') and isinstance(pkg.get('version'), str):
+                          found.setdefault(pkg['name'], pkg['version'])
+                  if found:
+                      return found
+              return {}
+
+          def build_worker_build(version, entry):
+              CACHE_DIR.mkdir(mode=0o700, exist_ok=True)
+              if CACHE_DIR.is_symlink() or not CACHE_DIR.is_dir() or CACHE_DIR.stat().st_uid != os.geteuid():
+                  raise SystemExit('worker-build: unsafe cache directory')
+              binary = CACHE_DIR / f'worker-build-{version}'
+              with (CACHE_DIR / f'{version}.lock').open('a+') as lock:
+                  fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                  if binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK):
+                      return str(binary)
+                  with tempfile.TemporaryDirectory(prefix='build-', dir=str(CACHE_DIR)) as tmp:
+                      env = {
+                          'PATH': '/usr/local/bin:/usr/bin:/bin',
+                          'HOME': tmp,
+                          'CARGO_HOME': f'{tmp}/cargo',
+                          'CARGO_TARGET_DIR': f'{tmp}/target',
+                          'CARGO_NET_OFFLINE': 'true',
+                          'CARGO_INCREMENTAL': '0',
+                          'CARGO_PROFILE_DEV_DEBUG': '0',
+                      }
+                      if os.path.exists('/usr/local/bin/rustc'):
+                          env['RUSTC'] = '/usr/local/bin/rustc'
+                      res = subprocess.run(
+                          ['/usr/local/bin/cargo', 'build', '--offline', '--locked', '--bin', 'worker-build',
+                           '--manifest-path', f"{entry['src']}/Cargo.toml", '--config', entry['config']],
+                          cwd=entry['src'], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                      if res.returncode != 0:
+                          sys.stderr.buffer.write(res.stderr)
+                          raise SystemExit(res.returncode)
+                      built = Path(tmp) / 'target/debug/worker-build'
+                      staged = CACHE_DIR / f'.worker-build-{version}.{os.getpid()}'
+                      staged.write_bytes(built.read_bytes())
+                      staged.chmod(0o755)
+                      os.replace(staged, binary)
+              return str(binary)
+
+          def main():
+              tool = os.path.basename(sys.argv[0])
+              if tool not in ('wasm-bindgen', 'wasm-bindgen-test-runner', 'wasm-opt', 'worker-build'):
+                  raise SystemExit(127)
+              manifest = json.loads(MANIFEST.read_bytes())
+              found = lock_versions()
+              if tool in ('wasm-bindgen', 'wasm-bindgen-test-runner'):
+                  versions = manifest.get('wasm_bindgen') or {}
+                  ver = found.get('wasm-bindgen')
+                  if ver not in versions:
+                      ver = manifest.get('default_wasm_bindgen')
+                  if not ver or ver not in versions:
+                      raise SystemExit(f'{tool}: no pinned version staged')
+                  target = str(Path(versions[ver]) / tool)
+                  os.execv(target, [tool, *sys.argv[1:]])
+              if tool == 'wasm-opt':
+                  wb_map = manifest.get('worker_build') or {}
+                  opt_map = manifest.get('wasm_opt') or {}
+                  wb_ver = found.get('worker')
+                  opt_ver = (wb_map.get(wb_ver) or {}).get('wasm_opt') if wb_ver in wb_map else manifest.get('default_wasm_opt')
+                  if not opt_ver or opt_ver not in opt_map:
+                      opt_ver = manifest.get('default_wasm_opt')
+                  if not opt_ver or opt_ver not in opt_map:
+                      raise SystemExit('wasm-opt: no pinned version staged')
+                  os.execv(opt_map[opt_ver], ['wasm-opt', *sys.argv[1:]])
+              wb_map = manifest.get('worker_build') or {}
+              wb_ver = found.get('worker')
+              if wb_ver not in wb_map:
+                  wb_ver = manifest.get('default_worker_build')
+              if not wb_ver or wb_ver not in wb_map:
+                  raise SystemExit('worker-build: no pinned version staged')
+              if len(sys.argv) > 1 and sys.argv[1] in ('--version', '-v'):
+                  print(wb_ver)
+                  return
+              entry = wb_map[wb_ver]
+              binary = build_worker_build(wb_ver, entry)
+              env = dict(os.environ)
+              if not env.get('WASM_BINDGEN_BIN'):
+                  bg_map = manifest.get('wasm_bindgen') or {}
+                  bg_ver = found.get('wasm-bindgen')
+                  if bg_ver not in bg_map:
+                      bg_ver = manifest.get('default_wasm_bindgen')
+                  if bg_ver and bg_ver in bg_map:
+                      env['WASM_BINDGEN_BIN'] = str(Path(bg_map[bg_ver]) / 'wasm-bindgen')
+              if not env.get('ESBUILD_BIN') and manifest.get('esbuild'):
+                  env['ESBUILD_BIN'] = manifest['esbuild']
+              if not env.get('WASM_OPT_BIN'):
+                  opt_map = manifest.get('wasm_opt') or {}
+                  opt_ver = entry.get('wasm_opt')
+                  if opt_ver and opt_ver in opt_map:
+                      env['WASM_OPT_BIN'] = opt_map[opt_ver]
+              os.execve(binary, ['worker-build', *sys.argv[1:]], env)
+
+          if __name__ == '__main__':
+              main()
+          WORKER_TOOL
+            sudo install -o root -g root -m 755 "$RUNNER_TEMP/worker-tool" /opt/gh-deps/worker-tool
+            if jq -e '(.wasm_bindgen | length) > 0' /opt/gh-deps/worker-tools.json >/dev/null; then
+              sudo ln -sfn /opt/gh-deps/worker-tool /usr/local/bin/wasm-bindgen
+              sudo ln -sfn /opt/gh-deps/worker-tool /usr/local/bin/wasm-bindgen-test-runner
+            fi
+            if jq -e '(.worker_build | length) > 0' /opt/gh-deps/worker-tools.json >/dev/null; then
+              sudo ln -sfn /opt/gh-deps/worker-tool /usr/local/bin/worker-build
+            fi
+            if jq -e '(.wasm_opt | length) > 0' /opt/gh-deps/worker-tools.json >/dev/null; then
+              sudo ln -sfn /opt/gh-deps/worker-tool /usr/local/bin/wasm-opt
+            fi
+          fi
+
+      - name: Run OS-isolated Codex agent via OIDC loopback relay
+        env:
+          GH_CODEX_GATEWAY_URL: "https://maus.infextion.net/gh-codex-old"
+          GH_CODEX_JOB_SPEC: ${{ steps.admit.outputs.spec }}
+          GH_CODEX_STARTED: ${{ steps.admit.outputs.started }}
+          GH_CODEX_REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+          GH_CODEX_BASE_DIR: ${{ steps.admit.outputs.base_dir }}
+          GH_CODEX_BIN: ${{ steps.stage.outputs.bin }}
+          GH_CODEX_AGENT_USER: ${{ steps.stage.outputs.agent_user }}
+          GH_CODEX_AGENT_HOME: ${{ steps.stage.outputs.agent_home }}
+          GH_CODEX_CARGO_HOME: ${{ steps.stage.outputs.cargo_home }}
+          GH_CODEX_CONTROL_DUMMY: ${{ steps.admit.outputs.control_dummy }}
+          GH_CODEX_RELAY: ${{ steps.admit.outputs.relay }}
+        run: |
+          set -euo pipefail
+          if jq -e '.mode == "review"' "$GH_CODEX_JOB_SPEC" >/dev/null; then
+            cd /
+            trap 'sudo pkill -KILL -u codexagent || true; sudo rm -rf -- /var/tmp/codex-work-repo' EXIT
+          fi
+          python3 -I "$GH_CODEX_RELAY"
