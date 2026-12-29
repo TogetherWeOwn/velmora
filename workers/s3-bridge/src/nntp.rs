@@ -94,7 +94,7 @@ async fn after_ms(_ms: u32) {
 /// The runtime's clock. It moves on with I/O, which is what a probe times.
 #[cfg(target_arch = "wasm32")]
 fn now() -> UnixMs {
-    UnixMs(worker::Date::now().as_millis() as i64)
+    crate::unix_ms_from_u64(worker::Date::now().as_millis())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

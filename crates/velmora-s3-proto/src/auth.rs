@@ -214,10 +214,11 @@ pub fn verify(
         if ttl == 0 || ttl > u64::from(policy.limits.presign_seconds) {
             return Err(ErrorCode::InvalidArgument);
         }
-        if now < time.saturating_sub(skew) || now >= time.saturating_add(ttl as i64) {
+        let ttl_secs = i64::try_from(ttl).unwrap_or(i64::MAX);
+        if now < time.saturating_sub(skew) || now >= time.saturating_add(ttl_secs) {
             return Err(ErrorCode::AccessDenied);
         }
-    } else if now.abs_diff(time) > skew as u64 {
+    } else if now.abs_diff(time) > u64::from(policy.limits.clock_skew_seconds) {
         return Err(ErrorCode::RequestTimeTooSkewed);
     }
 

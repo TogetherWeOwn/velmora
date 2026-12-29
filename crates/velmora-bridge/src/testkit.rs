@@ -181,7 +181,11 @@ impl TestSql {
     /// test has put on record itself stays there.
     pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
         let armed = "SELECT 1 FROM restore_state WHERE state = 'replaying' AND started_at = 0";
-        if !self.fixture_query_now(armed, &[]).unwrap().is_empty() {
+        if !self
+            .fixture_query_now(armed, &[])
+            .expect("the state is read")
+            .is_empty()
+        {
             return step.await;
         }
         self.fixture_script(REPLAY_BEGINS)
