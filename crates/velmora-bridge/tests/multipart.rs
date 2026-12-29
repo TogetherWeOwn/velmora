@@ -98,6 +98,8 @@ struct Probe {
     simulate_large_once: Cell<bool>,
     recorded: RefCell<Option<Vec<Recorded>>>,
     overload: Cell<Option<(&'static str, Option<&'static str>)>>,
+    lose_complete_ack: Cell<bool>,
+    fail_complete_after_gate: Cell<bool>,
 }
 
 impl Probe {
@@ -164,6 +166,9 @@ impl Sql for Probe {
             })
             .ok()
             .flatten();
+        let is_complete = stmts
+            .iter()
+            .any(|(sql, _)| RaceWrite::Complete.matches(sql));
         if let Some(BatchPause {
             arrived,
             release,
@@ -172,11 +177,18 @@ impl Sql for Probe {
         {
             arrived.send(()).expect("race controller watches arrivals");
             release.await.expect("race controller releases the batch");
-            let result = self.db.batch(stmts).await;
+            let result = if is_complete && self.fail_complete_after_gate.take() {
+                Err(BridgeError::Sql("connection lost".into()))
+            } else {
+                self.db.batch(stmts).await
+            };
             finished
                 .send(())
                 .expect("race controller watches database results");
             result
+        } else if is_complete && self.lose_complete_ack.take() {
+            self.db.batch(stmts).await?;
+            Err(BridgeError::Sql("connection lost".into()))
         } else {
             self.db.batch(stmts).await
         }
@@ -482,6 +494,8 @@ impl Rig {
             simulate_large_once: Cell::new(false),
             recorded: RefCell::new(None),
             overload: Cell::new(None),
+            lose_complete_ack: Cell::new(false),
+            fail_complete_after_gate: Cell::new(false),
         });
         let mut buckets = Vec::new();
         for (name, seed) in [("alpha", 0xa1u8), ("beta", 0xb2)] {
@@ -1956,6 +1970,79 @@ async fn sha256_composite_survives_part_replacement_and_completion_retry() {
     assert_eq!(rig.object(&rig.alpha, KEY).await.unwrap().1, b"overwrite");
 }
 
+/// The CRT client, aws-cli's default, sends each part with a checksum
+/// trailer and names that checksum again when it completes the upload.
+#[tokio::test]
+async fn complete_compares_the_part_checksums_the_client_names() {
+    let mut cfg = config("off");
+    cfg.max_put_bytes = 32 * MIB as u64;
+    let rig = Rig::with_config(cfg).await;
+    let created = rig
+        .send(create_req(
+            RW_KEY,
+            "alpha",
+            KEY,
+            &[("x-amz-checksum-algorithm", "CRC32C")],
+        ))
+        .await;
+    assert_eq!(created.outcome(), "200");
+    let id = xml_value(&created.body, "UploadId").unwrap();
+    let path = object_path("alpha", KEY);
+    // The first part is above one extent, so it is stored in slices.
+    let first = test_bytes(1, 16 * MIB + 1);
+    let last = test_bytes(2, 1000);
+    let part = |number: &'static str, data: &[u8]| {
+        let (request, _) = chunked_req(
+            &path,
+            &[("partNumber", number), ("uploadId", &id)],
+            UNSIGNED_TRAILER,
+            data.len(),
+            &[("x-amz-trailer", "x-amz-checksum-crc32c")],
+        );
+        let trailer = format!("x-amz-checksum-crc32c:{}", b64(&crc32c(data)));
+        with_body(request, unsigned_chunks(data, 64 * 1024, &trailer), false)
+    };
+    let mut etags = Vec::new();
+    for sent in [
+        part("1", &first),
+        part("2", b"replaced below"),
+        part("2", &last),
+    ] {
+        let resp = rig.send(sent).await;
+        assert_eq!(resp.outcome(), "200", "{}", resp.body);
+        etags.push(resp.header("etag").unwrap().to_owned());
+    }
+    let complete = |name: &str, sum: &[u8]| {
+        let xml = format!(
+            "<CompleteMultipartUpload><Part><ETag>{}</ETag><PartNumber>1</PartNumber>\
+             <ChecksumCRC32C>{}</ChecksumCRC32C></Part><Part><ETag>{}</ETag>\
+             <PartNumber>2</PartNumber><{name}>{}</{name}></Part></CompleteMultipartUpload>",
+            etags[0],
+            b64(&crc32c(&first)),
+            etags[2],
+            b64(sum),
+        );
+        let query = [("uploadId", id.as_str())];
+        sign(RW_KEY, Method::Post, &path, &query, &[], xml.into_bytes())
+    };
+    let sum = crc32c(&last);
+    let other = crc32c(b"replaced below");
+    for (name, sum) in [("ChecksumCRC32C", other), ("ChecksumCRC32", sum)] {
+        let refused = rig.send(complete(name, &sum)).await;
+        assert_eq!(refused.outcome(), "400 InvalidPart", "{name}");
+    }
+    let done = rig.send(complete("ChecksumCRC32C", &sum)).await;
+    assert_eq!(done.outcome(), "200", "{}", done.body);
+    let (generation, plain) = rig.object(&rig.alpha, KEY).await.unwrap();
+    assert!(plain == [first.as_slice(), &last].concat());
+    assert_eq!(generation.checksum_json, None);
+
+    let retry = rig.send(complete("ChecksumCRC32C", &sum)).await;
+    assert_eq!((retry.outcome(), retry.body), (done.outcome(), done.body));
+    let changed = rig.send(complete("ChecksumCRC32C", &other)).await;
+    assert_eq!(changed.outcome(), "404 NoSuchUpload");
+}
+
 #[tokio::test]
 async fn sparse_legacy_completion_accepts_sha256_on_an_individual_part() {
     let rig = Rig::new().await;
@@ -2472,6 +2559,36 @@ async fn pg_overload_during_write_preflight_is_consistent() {
     }
 }
 
+/// Issue #412: `large` takes the completion that writes a segmented
+/// record and answers after its headers.
+#[tokio::test]
+async fn a_complete_of_a_part_whose_bytes_are_gone_publishes_nothing() {
+    for (large, refusal) in [(false, "400 InvalidPart"), (true, "200 InvalidPart")] {
+        let mut cfg = config("off");
+        cfg.max_object_extents = velmora_bridge::config::SINGLE_RECORD_EXTENTS + 1;
+        cfg.records = velmora_bridge::recovery::Layout::default_tenant();
+        let rig = Rig::with_config(cfg).await;
+        let id = rig.create("alpha", KEY).await;
+        let first = test_bytes(1, 5 * MIB);
+        let one = rig.part("alpha", KEY, &id, 1, &first).await;
+        let two = rig.part("alpha", KEY, &id, 2, b"two").await;
+        let sql = &rig.bridge.catalog.sql;
+        let lose = "UPDATE extents SET safety_state = 'deleted' WHERE id = \
+                    (SELECT extent_id FROM upload_parts WHERE part_number = 2)";
+        assert_ne!(sql.db.fixture_exec(lose, &[]).await.unwrap(), 0);
+
+        sql.simulate_large_upload.set(large);
+        let both = [(1, one.as_str()), (2, two.as_str())];
+        let refused = rig.complete("alpha", KEY, &id, &both).await;
+        assert_eq!(refused.outcome(), refusal, "{}", refused.body);
+        assert!(rig.object(&rig.alpha, KEY).await.is_none(), "{large}");
+
+        let whole = rig.complete("alpha", KEY, &id, &both[..1]).await;
+        assert_eq!(whole.outcome(), "200", "{}", whole.body);
+        assert!(rig.object(&rig.alpha, KEY).await.unwrap().1 == first);
+    }
+}
+
 #[tokio::test]
 async fn a_deferred_complete_refused_by_versioning_leaves_the_upload_open() {
     let mut cfg = config("off");
@@ -2568,4 +2685,139 @@ async fn a_deferred_complete_refuses_a_versioned_receipt() {
     assert_eq!(retry.outcome(), "200");
     assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
     assert_eq!(retry.body, won.body);
+}
+
+#[tokio::test]
+async fn complete_retry_reads_upload_row_without_scanning_parts() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let body1 = vec![b'a'; 5 * MIB];
+    let etag1 = rig.part("alpha", KEY, &id, 1, &body1).await;
+    let etag2 = rig.part("alpha", KEY, &id, 2, b"part two").await;
+    let parts = [(1, etag1.as_str()), (2, etag2.as_str())];
+    let first = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &parts, &[]))
+        .await;
+    assert_eq!(first.outcome(), "200", "{}", first.body);
+
+    rig.bridge.catalog.sql.recorded.replace(Some(Vec::new()));
+    let retry = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &parts, &[]))
+        .await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    assert_eq!(retry.body, first.body);
+    let queries = rig.bridge.catalog.sql.recorded.take().unwrap();
+    assert!(
+        !queries
+            .iter()
+            .any(|(sql, _)| sql.contains("FROM upload_parts")),
+        "completed retry scanned upload_parts: {queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn complete_settles_applied_commit_after_lost_ack_and_wakes_outbox() {
+    let rig = Rig::new().await;
+    rig.bridge
+        .catalog
+        .sql
+        .db
+        .fixture_exec(
+            "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) VALUES (?1, 'Enabled', 1)",
+            &[SqlValue::Text(rig.alpha.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"applied payload").await;
+    let jobs_before = rig.bridge.jobs.take().len();
+    rig.bridge.catalog.sql.lose_complete_ack.set(true);
+
+    let first = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]))
+        .await;
+    assert_eq!(first.outcome(), "200", "{}", first.body);
+    let version = first.header("x-amz-version-id").unwrap().to_owned();
+    assert_ne!(version, "null");
+    let jobs_after_first = rig.bridge.jobs.take();
+    assert_eq!(jobs_after_first.len(), jobs_before + 1);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        1
+    );
+
+    let retry = rig
+        .send(complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]))
+        .await;
+    assert_eq!(retry.outcome(), "200", "{}", retry.body);
+    assert_eq!(retry.header("x-amz-version-id"), Some(version.as_str()));
+    assert_eq!(retry.body, first.body);
+    assert!(rig.bridge.jobs.take().is_empty());
+}
+
+#[tokio::test]
+async fn ambiguous_complete_discards_record_when_concurrent_op_moved_upload() {
+    let rig = Rig::new().await;
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"aborted payload").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.fail_complete_after_gate.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let inflight = RACE_BATCH.scope(gate, rig.send(complete()));
+    let abort = async {
+        control.arrived.await.expect("Complete reached batch");
+        let aborted = rig.send(abort_req(RW_KEY, "alpha", KEY, &id)).await;
+        assert_eq!(aborted.outcome(), "204", "{}", aborted.body);
+        control.release.send(()).expect("Complete waits");
+        control.finished.await.expect("Complete finished");
+    };
+    let (res, ()) = tokio::time::timeout(Duration::from_secs(20), join(inflight, abort))
+        .await
+        .expect("race completed");
+    assert_eq!(res.outcome(), "404 NoSuchUpload", "{}", res.body);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        0,
+        "orphan recovery record remained after concurrent Abort"
+    );
+
+    let rig = Rig::new().await;
+    rig.bridge
+        .catalog
+        .sql
+        .db
+        .fixture_exec(
+            "INSERT INTO bucket_versioning(bucket_id, status, updated_at_ms) VALUES (?1, 'Enabled', 1)",
+            &[SqlValue::Text(rig.alpha.id.as_str().into())],
+        )
+        .await
+        .unwrap();
+    let id = rig.create("alpha", KEY).await;
+    let etag = rig.part("alpha", KEY, &id, 1, b"winner payload").await;
+    let complete = || complete_req(RW_KEY, "alpha", KEY, &id, &[(1, &etag)], &[]);
+    rig.bridge.catalog.sql.fail_complete_after_gate.set(true);
+    let (gate, control) = batch_gate(RaceWrite::Complete);
+    let loser = RACE_BATCH.scope(gate, rig.send(complete()));
+    let winner = async {
+        control.arrived.await.expect("loser reached batch");
+        let won = rig.send(complete()).await;
+        control.release.send(()).expect("loser waits");
+        control.finished.await.expect("loser finished");
+        won
+    };
+    let (lost, won) = tokio::time::timeout(Duration::from_secs(20), join(loser, winner))
+        .await
+        .expect("race completed");
+    assert_eq!(won.outcome(), "200", "{}", won.body);
+    assert_eq!(lost.outcome(), "200", "{}", lost.body);
+    assert_eq!(
+        lost.header("x-amz-version-id"),
+        won.header("x-amz-version-id")
+    );
+    assert_eq!(lost.body, won.body);
+    assert_eq!(
+        rig.bridge.safety.list("m/", "", 100).await.unwrap().len(),
+        1,
+        "orphan recovery record remained after concurrent identical Complete"
+    );
 }

@@ -65,7 +65,6 @@ rustls-pki-types = { version = "1", optional = true, features = ["web"] }
 tokio = { version = "1", features = ["full"] }
 criterion = "0.8"
 miniz_oxide = "0.8"
-chacha20 = "=0.10.2"
 
 # Pinned to the locked wasm-bindgen 0.2.129 (the Worker build's), so the test
 # does not move it; CI runs it with wasm-bindgen-test-runner 0.2.129.

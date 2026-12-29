@@ -13,7 +13,7 @@ use velmora::rng::SystemRng;
 use velmora_s3_proto::UploadValidator;
 
 use crate::config::{BridgeConfig, Maintenance, REAL_DATA_READY};
-use crate::crypto::{unwrap_secret, DataKey, ExtentSealer};
+use crate::crypto::{open_key, DataKey, ExtentSealer};
 use crate::entry::Entry;
 use crate::ingress::{
     seal_upload, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -331,8 +331,8 @@ pub(super) struct Authed {
     pub verified: VerifiedRequest,
     pub bucket: Option<Bucket>,
     /// Whether a replay of the recovery records is under way, as read
-    /// with the authority of a write ([`authenticate_write_observed`]).
-    /// `None`: not read ([`restore_gate_authed`] then asks).
+    /// with the authority. `None`: not read ([`restore_gate_authed`] then
+    /// asks).
     pub replaying: Option<bool>,
 }
 
@@ -403,10 +403,11 @@ const VERIFIED_KEYS: usize = 1024;
 /// A key whose signature this isolate verified: its wrapped secret, as
 /// the catalogue held it then, and its principal. The secret stays
 /// wrapped; it is unwrapped per request, like the catalogue's.
+#[derive(Clone)]
 struct VerifiedKey {
-    principal: String,
-    secret_wrapped: Vec<u8>,
-    kek_version: u32,
+    row: AccessKeyRow,
+    // Prefixes are keyed by id. Only speculate for the last known binding.
+    restricted_bucket: Option<(String, BucketId)>,
     until: i64,
 }
 
@@ -419,7 +420,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
+fn remember_verified(row: &AccessKeyRow, restricted: Option<&Bucket>, now: UnixMs) {
     VERIFIED.with(|keys| {
         let mut keys = keys.borrow_mut();
         if keys.len() >= VERIFIED_KEYS && !keys.contains_key(&row.access_key_id) {
@@ -428,9 +429,8 @@ fn remember_verified(row: &AccessKeyRow, now: UnixMs) {
         keys.insert(
             row.access_key_id.clone(),
             VerifiedKey {
-                principal: row.principal.clone(),
-                secret_wrapped: row.secret_wrapped.clone(),
-                kek_version: row.kek_version,
+                row: row.clone(),
+                restricted_bucket: restricted.map(|b| (b.name.clone(), b.id.clone())),
                 until: now.0.saturating_add(VERIFIED_KEY_MS),
             },
         );
@@ -469,6 +469,7 @@ impl Authority for SignedBy<'_> {
 fn signed_by_verified<K: Kek>(
     kek: &K,
     akid: &str,
+    target: &Target,
     now: UnixMs,
     check: impl FnOnce(&SignedBy<'_>) -> bool,
 ) -> bool {
@@ -476,24 +477,31 @@ fn signed_by_verified<K: Kek>(
         keys.borrow()
             .get(akid)
             .filter(|key| now.0 < key.until)
-            .map(|key| {
-                (
-                    key.principal.clone(),
-                    key.secret_wrapped.clone(),
-                    key.kek_version,
-                )
-            })
+            .cloned()
     });
-    let Some((principal, wrapped, kek_version)) = known else {
+    let Some(known) = known else {
         return false;
     };
-    let Ok(secret) = unwrap_secret(kek, kek_version, akid, &wrapped) else {
+    let Ok(opened) = open_key(kek, &known.row) else {
         return false;
     };
+    if !opened.prefixes.is_empty() {
+        let Some((name, id)) = known.restricted_bucket else {
+            return false;
+        };
+        if target.bucket != name
+            || opened
+                .prefixes
+                .get(id.as_str())
+                .is_some_and(|p| target.key.as_deref().is_none_or(|key| !key.starts_with(p)))
+        {
+            return false;
+        }
+    }
     check(&SignedBy {
         akid,
-        principal: &principal,
-        secret: &secret,
+        principal: &known.row.principal,
+        secret: &opened.secret,
     })
 }
 
@@ -612,26 +620,6 @@ where
     authenticate_read_observed(bridge, req, None, observed).await
 }
 
-/// [`authenticate_observed`] of a request that writes: the replay flag
-/// ([`Catalog::restore_pending`]) is read in the same catalogue statement
-/// as the authority and kept in [`Authed::replaying`], for
-/// [`restore_gate_authed`].
-pub(super) async fn authenticate_write_observed<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-    observed: &mut RequestObservation,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
-    authenticate_ask(bridge, req, None, true, observed).await
-}
-
 pub(super) struct ReadAsk {
     pub head: bool,
     pub max_len: u64,
@@ -652,26 +640,8 @@ where
     K: Kek,
     T: Clock,
 {
-    authenticate_ask(bridge, req, read, false, observed).await
-}
-
-async fn authenticate_ask<C, B, N, J, K, T>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    req: &S3Request,
-    read: Option<&mut ReadAsk>,
-    write: bool,
-    observed: &mut RequestObservation,
-) -> Result<Authed, S3Response>
-where
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
-{
     let fault = Cell::new(None);
-    let authed = authenticate_inner(bridge, req, &fault, read, write).await;
+    let authed = authenticate_inner(bridge, req, &fault, read).await;
     match &authed {
         Ok(auth) => {
             observed.record_principal(&auth.verified.principal);
@@ -695,12 +665,26 @@ pub(super) fn noted(fault: &Cell<Option<Fault>>, error: BridgeError) -> S3Respon
     catalog_error(error)
 }
 
+/// `key`, unless its revocation is on record.
+async fn unless_revoked<B: BlobStore>(
+    safety: &B,
+    key: Option<AccessKeyRow>,
+    fault: &Cell<Option<Fault>>,
+) -> Result<Option<AccessKeyRow>, S3Response> {
+    let Some(row) = key else {
+        return Ok(None);
+    };
+    let revoked = revocation_recorded(safety, &row.access_key_id)
+        .await
+        .map_err(|e| noted_internal(fault, &e))?;
+    Ok((!revoked).then_some(row))
+}
+
 async fn authenticate_inner<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     req: &S3Request,
     fault: &Cell<Option<Fault>>,
     mut read: Option<&mut ReadAsk>,
-    write: bool,
 ) -> Result<Authed, S3Response>
 where
     C: Catalog,
@@ -763,16 +747,16 @@ where
     };
     let mut bucket = None;
     let mut verified_row = None;
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut replaying = None;
     if !authority.akid.is_empty() {
         // Under maintenance the catalogue may be a restored copy that
         // still holds a key revoked after it was taken, until the first
         // replay step deletes it; reads are served meanwhile. Its
-        // revocation record is the authority then (one head per request,
-        // in this mode only). In this mode the key is read once and alone,
-        // its record checked, and only that row authenticates: the bucket
-        // and grant follow it in turn. Multipart refuses every request
-        // earlier.
+        // revocation record is the authority then (one head per request).
+        // In this mode the key is read once and alone, its record checked,
+        // and only that row authenticates: the bucket and grant follow it
+        // in turn. Multipart refuses every request earlier.
         let found = if bridge.cfg.maintenance == Maintenance::Restore {
             let key = bridge
                 .catalog
@@ -780,15 +764,7 @@ where
                 .await
                 .map_err(|e| noted(fault, e))?
                 .filter(|row| row.status == KeyStatus::Active);
-            let key = match key {
-                Some(row) => {
-                    let revoked = revocation_recorded(&bridge.safety, &row.access_key_id)
-                        .await
-                        .map_err(|e| noted_internal(fault, &e))?;
-                    (!revoked).then_some(row)
-                }
-                None => None,
-            };
+            let key = unless_revoked(&bridge.safety, key, fault).await?;
             let bucket = match &key {
                 Some(_) if !target.bucket.is_empty() => bridge
                     .catalog
@@ -805,7 +781,12 @@ where
                     .map_err(|e| noted(fault, e))?,
                 None => None,
             };
-            crate::ports::Authority { key, bucket, perm }
+            crate::ports::Authority {
+                key,
+                bucket,
+                perm,
+                replaying: true,
+            }
         } else {
             // The key, the bucket and the grant in one catalogue read. Each
             // part is used exactly as the lookup in turn would have
@@ -818,33 +799,39 @@ where
             let key = target.key.as_deref().filter(|key| !key.is_empty());
             let signed = key.is_some()
                 && read.is_some()
-                && signed_by_verified(&bridge.kek, &authority.akid, bridge.clock.now(), |by| {
-                    // Do not fetch a peer object's metadata even speculatively.
-                    // Check the fresh row and bucket id again after the lookup.
-                    if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
-                        && super::scope::allowed_bucket(
-                            by.secret,
-                            req,
+                && signed_by_verified(
+                    &bridge.kek,
+                    &authority.akid,
+                    &target,
+                    bridge.clock.now(),
+                    |by| {
+                        // Do not fetch a peer object's metadata even speculatively.
+                        // Check the fresh row and bucket id again after the lookup.
+                        if by.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX)
+                            && super::scope::allowed_bucket(
+                                by.secret,
+                                req,
+                                &target,
+                                &headers,
+                                bridge.clock.now(),
+                            )
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        verify(
+                            req.method.as_str(),
                             &target,
                             &headers,
-                            bridge.clock.now(),
+                            true,
+                            bridge.clock.now().secs().0,
+                            &policy,
+                            by,
                         )
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    verify(
-                        req.method.as_str(),
-                        &target,
-                        &headers,
-                        true,
-                        bridge.clock.now().secs().0,
-                        &policy,
-                        by,
-                    )
-                    .is_ok()
-                });
-            match (read.as_deref_mut().filter(|_| signed), key) {
+                        .is_ok()
+                    },
+                );
+            let mut found = match (read.as_deref_mut().filter(|_| signed), key) {
                 (Some(read), Some(key)) => {
                     let q = ReadQuery {
                         key,
@@ -862,38 +849,29 @@ where
                     read.found = found.live;
                     found.authority
                 }
-                // A write reads the replay flag with its authority. It is
-                // judged only once the request is ([`restore_gate_authed`]).
-                _ if write => {
-                    let (found, flag) = bridge
-                        .catalog
-                        .write_authority(&authority.akid, &target.bucket)
-                        .await
-                        .map_err(|e| noted(fault, e))?;
-                    replaying = Some(flag);
-                    found
-                }
                 _ => bridge
                     .catalog
                     .authority(&authority.akid, &target.bucket)
                     .await
                     .map_err(|e| noted(fault, e))?,
+            };
+            // Closed for a replay, it is such a copy without maintenance too.
+            if found.replaying {
+                found.key = unless_revoked(&bridge.safety, found.key, fault).await?;
             }
+            // Judged only once the request is ([`restore_gate_authed`]).
+            replaying = Some(found.replaying);
+            found
         };
         let row = found
             .key
             .filter(|row| row.status == KeyStatus::Active && row.access_key_id == authority.akid);
         if let Some(row) = row {
             verified_row = Some(row.clone());
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .map_err(|e| noted_internal(fault, &e))?;
+            let opened = open_key(&bridge.kek, &row).map_err(|e| noted_internal(fault, &e))?;
             authority.principal = row.principal;
-            authority.secret = Some(secret);
+            authority.secret = Some(opened.secret);
+            prefixes = opened.prefixes;
             if !target.bucket.is_empty() {
                 bucket = found.bucket.filter(|b| b.name == target.bucket);
             }
@@ -928,6 +906,8 @@ where
             auth_refused(code, &policy, &headers, &target)
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)
+        .map_err(s3_error)?;
     if authority.akid.starts_with(crate::entry::SCOPED_KEY_PREFIX) {
         super::scope::check(
             authority.secret.as_deref().ok_or_else(internal)?,
@@ -941,7 +921,11 @@ where
     }
     // Only the row the signature verified under is remembered.
     if let Some(row) = &verified_row {
-        remember_verified(row, bridge.clock.now());
+        remember_verified(
+            row,
+            bucket.as_ref().filter(|_| !prefixes.is_empty()),
+            bridge.clock.now(),
+        );
     }
     if !target.bucket.is_empty() && bucket.is_none() {
         return Err(s3_error(ErrorCode::NoSuchBucket));
@@ -1027,26 +1011,30 @@ pub(super) fn precondition(headers: &Headers) -> Result<Option<Precondition>, S3
     match (headers.get("if-none-match"), headers.get("if-match")) {
         (None, None) => Ok(None),
         (Some(none), None) if none.trim() == "*" => Ok(Some(Precondition::Absent)),
-        (None, Some(tag)) => {
-            let tag = tag.trim();
-            if tag == "*" {
-                return Ok(Some(Precondition::Exists));
-            }
-            let bare = tag
-                .strip_prefix('"')
-                .and_then(|t| t.strip_suffix('"'))
-                .unwrap_or(tag);
-            let opaque = !bare.is_empty()
-                && bare
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b',');
-            if !opaque {
-                return Err(refused());
-            }
-            Ok(Some(Precondition::Etag(format!("\"{bare}\""))))
-        }
+        (None, Some(tag)) => if_match(tag).map(Some),
         _ => Err(refused()),
     }
+}
+
+/// The condition of an `If-Match` value, or of the `ETag` of a
+/// DeleteObjects entry: `*` or one strong ETag, quoted or bare.
+pub(super) fn if_match(tag: &str) -> Result<Precondition, S3Response> {
+    let tag = tag.trim();
+    if tag == "*" {
+        return Ok(Precondition::Exists);
+    }
+    let bare = tag
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(tag);
+    let opaque = !bare.is_empty()
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b',');
+    if !opaque {
+        return Err(S3Response::not_implemented());
+    }
+    Ok(Precondition::Etag(format!("\"{bare}\"")))
 }
 
 pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
@@ -1054,32 +1042,6 @@ pub(super) fn precondition_error(e: PreconditionError) -> S3Response {
         PreconditionError::Failed => ErrorCode::PreconditionFailed,
         PreconditionError::NoSuchKey => ErrorCode::NoSuchKey,
     })
-}
-
-/// Judges `condition` against the live object of the key as the
-/// catalogue has it now. A write is refused on this answer; it is never
-/// accepted on it, only by the guard of its batch.
-pub(super) async fn check_precondition<
-    C: Catalog,
-    B: BlobStore,
-    N: NntpConnector,
-    J: JobSink,
-    K: Kek,
-    T: Clock,
->(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    bucket: &BucketId,
-    key: &str,
-    condition: &Precondition,
-) -> Result<(), S3Response> {
-    let live = bridge
-        .catalog
-        .live_generation(bucket, key)
-        .await
-        .map_err(catalog_error)?;
-    condition
-        .check(live.as_ref().map(|g| g.etag.as_str()))
-        .map_err(precondition_error)
 }
 
 pub(super) fn mark_noted(
@@ -1093,6 +1055,9 @@ pub(super) fn mark_noted(
     }
 }
 
+/// Judges `condition` against the live object of the key as the
+/// catalogue has it now. A write is refused on this answer; it is never
+/// accepted on it, only by the guard of its batch.
 pub(super) async fn check_precondition_observed<
     C: Catalog,
     B: BlobStore,

@@ -384,7 +384,7 @@ function lifecycle(st) {
   if (!xs.length) return ["empty", "good"];
   if (xs.some((x) => x.stage === "dead")) return ["failed: a job is dead", "warn"];
   if (xs.every((x) => x.safety_state === "released" || x.safety_state === "deleted")) {
-    return ["stored (archived + cached)", "good"];
+    return xs.every((x) => x.cache === "present") ? ["stored (archived + cached)", "good"] : ["stored (archived)", "good"];
   }
   if (xs.some((x) => x.stage === "post")) return ["archiving", "warn"];
   if (xs.some((x) => x.stage === "verify")) return ["archived, verifying", "warn"];
@@ -455,7 +455,7 @@ async function listAll(bucket, prefix) {
   do {
     const out = await api("/list", { query: { bucket, prefix, recursive: "1", ...(token ? { token } : {}) } });
     keys.push(...out.files.map((f) => f.key));
-    token = out.truncated ? out.next : null;
+    token = out.next;
   } while (token);
   return keys;
 }
@@ -495,16 +495,19 @@ async function renameFolder(prefix) {
   const t = transfer(`Move ${prefix} → ${to}`, keys.length);
   let done = 0;
   let failed = 0;
+  let copied = 0;
   for (const k of keys) {
     if (t.cancelled) break;
     try {
       await api("/move", { method: "POST", body: { bucket, from: k, to: to + k.slice(prefix.length) } });
-    } catch {
+    } catch (e) {
       failed++;
+      if (e.code === "SourceNotRemoved") copied++;
     }
     t.progress(++done, `${done}/${keys.length}`);
   }
-  t.finish(failed ? `${failed} failed` : t.cancelled ? "stopped" : "done");
+  const kept = copied ? `, ${copied} of them copied with the original kept` : "";
+  t.finish(failed ? `${failed} failed${kept}` : t.cancelled ? "stopped" : "done");
   loadPage(false);
 }
 

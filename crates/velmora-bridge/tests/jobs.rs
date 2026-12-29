@@ -92,21 +92,38 @@ impl GuardedBlob {
             self.check();
         }
     }
+    fn check_put(&self, key: &str) -> Result<()> {
+        self.calls.set(self.calls.get() + 1);
+        self.check_unless_stamp(key);
+        match self.no_put.borrow().as_deref() {
+            Some(p) if key.starts_with(p) => Err(BridgeError::Blob("put failed".to_string())),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl BlobStore for GuardedBlob {
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
-        self.calls.set(self.calls.get() + 1);
-        self.check_unless_stamp(key);
-        if self
-            .no_put
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p))
-        {
-            return Err(BridgeError::Blob("put failed".to_string()));
-        }
+        self.check_put(key)?;
         self.inner.put(key, bytes, meta).await
+    }
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        self.check_put(key)?;
+        self.inner.put_new(key, bytes, meta).await
+    }
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        self.check();
+        self.inner.tag(key).await
+    }
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        self.check_put(key)?;
+        self.inner.put_over(key, bytes, meta, seen).await
     }
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         self.check();
@@ -254,6 +271,7 @@ impl Fx {
             defer_part_stamps: false,
             records: velmora_bridge::recovery::Layout::flat(),
             replay_read_ahead: false,
+            safety_read_only: false,
             packed_plans: false,
             parity: false,
             required_backbones: 1,
@@ -599,16 +617,11 @@ async fn no_post_before_the_article_plan_record() {
         JobOutcome::Ack
     );
     assert_eq!(fx.server.posted_count().await, 3);
-    let record = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .expect("the record exists");
+    let record = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .expect("the record exists");
     assert_eq!(fx.extent(&o, "plan_rev").await, "1");
     assert_eq!(record.plan_rev, 1);
     let rows = record.rows(ArticleState::Planned).unwrap();
@@ -632,14 +645,9 @@ async fn no_post_before_the_article_plan_record() {
 
     let name = article_key(&o.extent);
     assert!(fx.bridge.safety.inner.corrupt(&name, |b| b[8] ^= 1));
-    let broken = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap();
+    let broken = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap();
     assert!(broken.record.is_none());
     assert_eq!(broken.unreadable, std::slice::from_ref(&name));
     let (_, extents) = fx
@@ -649,25 +657,23 @@ async fn no_post_before_the_article_plan_record() {
         .await
         .unwrap()
         .unwrap();
-    write_article_plan(
+    let seen = fx.bridge.safety.tag(&name).await.unwrap();
+    let written = write_article_plan(
         &fx.bridge.safety,
         &fx.bridge.kek,
         &Layout::flat(),
         &extents[0],
         &planned,
+        seen.as_deref(),
     )
     .await
     .unwrap();
-    let again = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .unwrap();
+    assert!(written);
+    let again = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .unwrap();
     assert_eq!(again.rows(ArticleState::Planned).unwrap().len(), 3);
 }
 
@@ -1140,6 +1146,7 @@ async fn dispatch_does_no_blob_or_nntp_io() {
             redrive_failed: false,
             evict_failed: false,
             rolled_back: false,
+            write_fence: false,
             stamp_failed: false,
             sweeps_enqueued: 0,
             sweep_failed: false,

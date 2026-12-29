@@ -40,7 +40,7 @@ END = "PY"
 # The keys of the step, in this order. No `shell:`, no
 # `continue-on-error:`: the default shell stops at the first failure
 # and a failed step fails the job.
-STEP_KEYS = ["if", "working-directory", "env", "run"]
+STEP_KEYS = ["working-directory", "env", "run"]
 
 HOST = "s3.generator-test.example"
 DBID = "0f0e0d0c-0b0a-4908-8706-050403020100"
@@ -91,7 +91,6 @@ class Step:
     The step must have this shape and no other, or nothing is run:
 
         - name: Generate the production wrangler config
-          if: ...
           working-directory: ...
           env:
             NAME: ${{ vars.NAME }}      (one line for each variable)
@@ -105,7 +104,7 @@ class Step:
     and not in the tests, so there is none.
     """
 
-    def __init__(self, ci_text):
+    def __init__(self, ci_text, older=False):
         lines = ci_text.split("\n")
         at = [i for i, line in enumerate(lines) if line.strip() == STEP]
         if len(at) != 1:
@@ -127,6 +126,9 @@ class Step:
             if i and line.startswith(key_pad) and not line[len(key_pad):].startswith((" ", "#"))
         ]
         self.keys = [name for _, name in keys]
+        # Only a baseline: before deploys started by hand, the step had an `if:` first.
+        if older and self.keys[:1] == ["if"]:
+            self.keys = self.keys[1:]
         if self.keys != STEP_KEYS:
             raise AssertionError(f"the step has the keys {self.keys}, expected {STEP_KEYS}")
         where = dict((name, i) for i, name in keys)
@@ -530,6 +532,7 @@ class RecordLayoutTest(GeneratorCase):
             "the script moved right of the call": "\n".join(
                 lines[:call] + [pad + "{"] + ["  " + line if line.strip() else line for line in lines[call:end + 1]]
                 + [pad + "} || true"] + lines[end + 1:]),
+            "a condition": put(step.line + 1, key_pad + "if: always()"),
             "continue-on-error": put(run, key_pad + "continue-on-error: true"),
             "another shell": put(run, key_pad + "shell: bash {0}"),
             "a literal in env": put(run, key_pad + f"  {SWITCH}_DEFAULT: tenant"),
@@ -539,6 +542,7 @@ class RecordLayoutTest(GeneratorCase):
             self.assertNotEqual(text, self.ci, name)
             with self.assertRaises(AssertionError, msg=name):
                 Step(text)
+        Step(put(step.line + 1, key_pad + "if: always()"), older=True)
 
 
 class LargeObjectProfileTest(GeneratorCase):
@@ -803,11 +807,12 @@ NUMBERS = (
     "SCRUB_FULL_INTERVAL_DAYS",
     "SCRUB_AGE_SAMPLE_PER_WEEK",
     "SCRUB_REPAIRS_PER_RUN",
+    "SCRUB_REPLAN_RECOVERY",
 )
 
 
 class ScrubSettingsTest(GeneratorCase):
-    """The scrub and its durability fence: seven production variables,
+    """The scrub and its durability fence: nine production variables,
     each one line in the prod [vars] table when set, nothing otherwise."""
 
     names = {
@@ -817,15 +822,19 @@ class ScrubSettingsTest(GeneratorCase):
         "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "SCRUB_FULL_INTERVAL_DAYS",
         "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "SCRUB_AGE_SAMPLE_PER_WEEK",
         "VELMORA_SCRUB_REPAIRS_PER_RUN": "SCRUB_REPAIRS_PER_RUN",
+        "VELMORA_SCRUB_REPLAN": "SCRUB_REPLAN",
+        "VELMORA_SCRUB_REPLAN_RECOVERY": "SCRUB_REPLAN_RECOVERY",
         "VELMORA_D1_ROLLBACK_RETIRED": "D1_ROLLBACK_RETIRED",
     }
     log = "scrub and fence settings in the generated config: "
     on = {
         "VELMORA_SCRUB": "on",
+        "VELMORA_SCRUB_REPLAN": "on",
         "VELMORA_SCRUB_INTERVAL_DAYS": "90",
         "VELMORA_SCRUB_FULL_INTERVAL_DAYS": "off",
         "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": "16",
         "VELMORA_SCRUB_REPAIRS_PER_RUN": "8",
+        "VELMORA_SCRUB_REPLAN_RECOVERY": "1",
         "VELMORA_D1_ROLLBACK_RETIRED": "1",
     }
 
@@ -845,7 +854,7 @@ class ScrubSettingsTest(GeneratorCase):
             self.assertNotIn(name, prod)
 
     def test_unset_empty_and_the_defaults_write_the_file_from_before(self):
-        defaults = {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "on"}
+        defaults = {"VELMORA_SCRUB": "off", "VELMORA_EVICTION": "on", "VELMORA_SCRUB_REPLAN": "off"}
         for name in self.names:
             for value in (None, "", defaults.get(name, "")):
                 with self.subTest(name=name, value=value):
@@ -892,6 +901,7 @@ class ScrubSettingsTest(GeneratorCase):
             "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("1", "90", "3650", "off"),
             "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("0", "16", "1000"),
             "VELMORA_SCRUB_REPAIRS_PER_RUN": ("0", "8", "10000"),
+            "VELMORA_SCRUB_REPLAN_RECOVERY": ("0", "1", "8"),
         }
         for name, values in accepted.items():
             for value in values:
@@ -903,6 +913,7 @@ class ScrubSettingsTest(GeneratorCase):
             "VELMORA_SCRUB_FULL_INTERVAL_DAYS": ("0", "3651", "never", "OFF"),
             "VELMORA_SCRUB_AGE_SAMPLE_PER_WEEK": ("1001", "off"),
             "VELMORA_SCRUB_REPAIRS_PER_RUN": ("10001",),
+            "VELMORA_SCRUB_REPLAN_RECOVERY": ("9", "on"),
         }
         malformed = ("-1", "+5", "090", " 90", "90 ", "9e1", "1.5", "90\n", "x")
         for name, values in refused.items():
@@ -911,6 +922,7 @@ class ScrubSettingsTest(GeneratorCase):
                     self.refused({name: value}, f"{name} must be unset, or a whole number from")
         for name, values, message in (
             ("VELMORA_SCRUB", ("ON", "true", " on", "on\n", "1"), "VELMORA_SCRUB must be unset, off or on"),
+            ("VELMORA_SCRUB_REPLAN", ("ON", "true", "on ", "1"), "VELMORA_SCRUB_REPLAN must be unset, off or on"),
             ("VELMORA_EVICTION", ("off", "PAUSED", "paused "), "VELMORA_EVICTION must be unset, on or paused"),
             ("VELMORA_D1_ROLLBACK_RETIRED", ("0", "true", "yes", " 1"), "VELMORA_D1_ROLLBACK_RETIRED must be unset or 1"),
         ):
@@ -1192,7 +1204,7 @@ class BaselineTest(GeneratorCase):
     log line apart from the release-at-verify summary suffix."""
 
     def test_same_bytes_as_the_baseline_when_the_layout_is_not_asked_for(self):
-        baseline = Step(read(os.environ["DEPLOY_CONFIG_BASELINE"]))
+        baseline = Step(read(os.environ["DEPLOY_CONFIG_BASELINE"]), older=True)
         self.assertNotEqual(baseline.script, self.step.script, "the baseline is this very generator")
         compared = 0
         suffix = ", release-at-verify off"

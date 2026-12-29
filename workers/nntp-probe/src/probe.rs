@@ -231,6 +231,10 @@ fn json_response(body: &Value, status: u16) -> Result<Response> {
 }
 
 fn query_param(req: &Request, name: &str) -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe query parsing has no SigV4 request target"
+    )]
     let url = req.url().ok()?;
     url.query_pairs()
         .find(|(k, _)| k == name)
@@ -931,6 +935,10 @@ async fn probe_head(req: &Request, env: &Env) -> Result<Response> {
         Ok(cfg) => cfg,
         Err(e) => return config_error(e),
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe query parsing has no SigV4 request target"
+    )]
     let mids: Vec<String> = req
         .url()
         .map(|u| {
@@ -1339,6 +1347,10 @@ fn echo_value(name: &str) -> bool {
 
 async fn raw(req: Request) -> Result<Response> {
     let inner_url = req.inner().url();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "/raw echoes parsed url() beside raw inner().url()"
+    )]
     let parsed = req.url();
     let headers: Vec<Value> = req
         .headers()

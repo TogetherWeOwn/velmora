@@ -20,7 +20,10 @@ use crate::{
     crypto::{wrap_bdk, DataKey},
     idem::{self, Admit, Once, OnceOutcome, Scope, StoredAnswer, SWEEP_LIMIT},
     ports::{BlobStore, Catalog, Guard, Kek, Sql},
-    sql::{mgmt::OwnedBucket, SqlCatalog},
+    sql::{
+        mgmt::{BucketIdentity, OwnedBucket},
+        SqlCatalog,
+    },
     tenancy,
     types::{
         BridgeError, Bucket, BucketId, ListQuery, Result as CatalogueResult, Tenant, TenantCreate,
@@ -183,7 +186,9 @@ async fn run<S: Sql, B: BlobStore, K: Kek>(
             json(200, &wire::Page { items, next })
         }
         Call::BucketRead { bucket, .. } => {
-            json(200, &bucket_answer(owned(catalog, owner, &bucket).await?)?)
+            let row = from_store(catalog.mgmt_bucket_by_id(owner, &bucket).await)?
+                .ok_or(Code::BucketNotFound)?;
+            json(200, &bucket_answer(row)?)
         }
         Call::BucketDelete { bucket, .. } => {
             let row = owned(catalog, owner, &bucket).await?;
@@ -407,8 +412,8 @@ pub(super) async fn owned<S: Sql>(
     catalog: &SqlCatalog<S>,
     owner: &str,
     id: &str,
-) -> Result<OwnedBucket, Code> {
-    from_store(catalog.mgmt_bucket_by_id(owner, id).await)?.ok_or(Code::BucketNotFound)
+) -> Result<BucketIdentity, Code> {
+    from_store(catalog.mgmt_bucket_identity(owner, id).await)?.ok_or(Code::BucketNotFound)
 }
 
 async fn bucket_page<S: Sql>(

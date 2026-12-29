@@ -30,7 +30,7 @@ if [ -z "${T3CODE_PROJECT_ROOT:-}" ]; then
 fi
 
 cd "$worktree"
-git config core.hooksPath .githooks
+git config --get core.hooksPath >/dev/null || git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
 # Worktrees link main-checkout env files; replace only symlinks so real files always survive.

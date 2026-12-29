@@ -220,6 +220,20 @@ async fn a_read_counts_on_a_renewal_only_for_the_renewal_window() {
 }
 
 #[tokio::test]
+async fn a_read_renews_before_every_call_while_the_clock_goes_back() {
+    let rig = simple_rig().await;
+    let (s, plan) = rig.posted_cold(8).await;
+    rig.bridge.nntp.slow(&rig.bridge.clock, -1_000);
+    rig.bridge.catalog.permit_renewed_at.borrow_mut().clear();
+
+    assert_eq!(rig.fetch(&s).await, ColdFetch::Filled(s.cipher.clone()));
+
+    let began: Vec<UnixMs> = rig.bridge.nntp.calls().iter().map(|c| c.1).collect();
+    assert_eq!(began.len(), 1 + plan.len());
+    assert_eq!(*rig.bridge.catalog.permit_renewed_at.borrow(), began);
+}
+
+#[tokio::test]
 async fn a_read_that_lost_its_slot_while_connecting_reads_nothing() {
     let rig = simple_rig().await;
     let (s, _) = rig.posted_cold(9).await;

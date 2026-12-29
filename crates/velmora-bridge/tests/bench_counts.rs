@@ -325,6 +325,16 @@ impl BlobStore for MeterBlobs {
         self.inner.put(key, bytes, meta).await
     }
 
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        let len = bytes.len() as u64;
+        self.charge(|c| {
+            c.r2_class_a += 1;
+            c.r2_puts += 1;
+            c.r2_bytes_in += len;
+        });
+        self.inner.put_new(key, bytes, meta).await
+    }
+
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         let out = self.inner.get(key, span).await;
         let len = match &out {
@@ -1593,7 +1603,8 @@ async fn bench_trace_switches_the_counters_on_first() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_smoke() {
-    let b = scenario(&SMOKE, None, false, &[]).await;
+    let set = [("SAFETY_MIN_AGE_SECS", "0")];
+    let b = scenario(&SMOKE, None, false, &set).await;
     sanity(&b);
     let json = report(&b, "smoke");
     let calls = if json["backend"] == "pg" {
@@ -1650,7 +1661,8 @@ async fn bench_counts_smoke_release_at_verify() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bench_counts_late_queue_smoke() {
-    let b = scenario(&SMOKE, None, true, &[("GC_ORPHANS", "on")]).await;
+    let set = [("SAFETY_MIN_AGE_SECS", "0"), ("GC_ORPHANS", "on")];
+    let b = scenario(&SMOKE, None, true, &set).await;
     sanity(&b);
     assert_no_duplicate_dispatch(&b);
 }

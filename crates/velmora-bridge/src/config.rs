@@ -358,6 +358,10 @@ pub struct BridgeConfig {
     pub hot_cap_bytes: u64,
     pub hot_ctl: HotCtlConfig,
     pub maintenance: Maintenance,
+    /// This Worker only reads the safety bucket (`SAFETY_READ_ONLY`), for a
+    /// recovery drill on production's. Its replay ends no held record, so it
+    /// never opens the catalogue for writes. Needs `MAINTENANCE=restore`.
+    pub safety_read_only: bool,
     /// Names this catalogue in the keys of its rollback stamp
     /// (`rs/<catalogue id>/<counter>`). Two catalogues over one safety
     /// bucket need two ids. Never change it for a catalogue in use: its
@@ -447,6 +451,8 @@ pub const DEFAULT_SCRUB_CONFIRM_SECS: u32 = 3600;
 /// under the 300 s between cron runs, so runs never overlap.
 pub const DEFAULT_SCRUB_RUN_SECS: u32 = 240;
 pub const DEFAULT_SCRUB_REPAIRS_PER_RUN: u32 = 8;
+/// The most rows one call of `POST /_admin/replan` may name.
+pub const MAX_SCRUB_REPLAN_ROWS: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScrubConfig {
@@ -459,6 +465,13 @@ pub struct ScrubConfig {
     pub confirm_secs: u32,
     pub run_secs: u32,
     pub repairs_per_run: u32,
+    /// `SCRUB_REPLAN`: a repair that no provider can post gets a fresh
+    /// article plan ([`crate::replan`]).
+    pub replan: bool,
+    /// `SCRUB_REPLAN_RECOVERY`: how many dead rows an operator may arm for
+    /// that in one call; 0: none. A row armed before goes on only while
+    /// this is above 0 or `replan` is on.
+    pub replan_recovery: u32,
 }
 
 impl Default for ScrubConfig {
@@ -473,6 +486,8 @@ impl Default for ScrubConfig {
             confirm_secs: DEFAULT_SCRUB_CONFIRM_SECS,
             run_secs: DEFAULT_SCRUB_RUN_SECS,
             repairs_per_run: DEFAULT_SCRUB_REPAIRS_PER_RUN,
+            replan: false,
+            replan_recovery: 0,
         }
     }
 }
@@ -483,6 +498,11 @@ impl ScrubConfig {
             None | Some("") | Some("off") => false,
             Some("on") => true,
             Some(_) => return Err(ConfigError::Invalid("SCRUB".into())),
+        };
+        let replan = match get("SCRUB_REPLAN").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err(ConfigError::Invalid("SCRUB_REPLAN".into())),
         };
         let d = ScrubConfig::default();
         Ok(ScrubConfig {
@@ -528,6 +548,13 @@ impl ScrubConfig {
                 "SCRUB_REPAIRS_PER_RUN",
                 d.repairs_per_run,
                 (0, 10_000),
+            )?,
+            replan,
+            replan_recovery: number_or(
+                get,
+                "SCRUB_REPLAN_RECOVERY",
+                d.replan_recovery,
+                (0, MAX_SCRUB_REPLAN_ROWS),
             )?,
         })
     }
@@ -1073,6 +1100,17 @@ impl BridgeConfig {
             _ => return Err(ConfigError::Invalid("MAINTENANCE".into())),
         };
 
+        let safety_read_only = match get("SAFETY_READ_ONLY").as_deref().map(str::trim) {
+            None | Some("") | Some("off") => false,
+            Some("on") if maintenance == Maintenance::Restore => true,
+            Some("on") => {
+                return Err(ConfigError::Refused(
+                    "SAFETY_READ_ONLY without MAINTENANCE=restore",
+                ))
+            }
+            Some(_) => return Err(ConfigError::Invalid("SAFETY_READ_ONLY".into())),
+        };
+
         let catalogue_id = match get("CATALOGUE_ID") {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => DEFAULT_CATALOGUE_ID.to_string(),
@@ -1189,6 +1227,7 @@ impl BridgeConfig {
             hot_cap_bytes,
             hot_ctl: HotCtlConfig::from_vars(&get)?,
             maintenance,
+            safety_read_only,
             catalogue_id,
             server_side_copy,
             get_fanout_bytes,

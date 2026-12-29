@@ -22,20 +22,19 @@ APP = Path(__file__).resolve().parents[1]
 WRANGLER = APP.parents[1] / "workers/s3-bridge/node_modules/.bin/wrangler"
 COLLECTOR = "velmora-telemetry"
 COLLECTOR_COMMAND = [sys.executable, "-I", str(APP.parents[1] / "workers/telemetry/deploy.py")]
-# The collector tool talks to Cloudflare and runs Wrangler. It gets these
-# variables and nothing else, so the smoke service token and the Web Analytics
-# token in this job's environment never reach it.
-COLLECTOR_ENVIRONMENT = (
+# Wrangler and the collector tool, which runs Wrangler too, get these variables
+# and nothing else, so no other secret in this job's environment reaches them.
+CHILD_ENVIRONMENT = (
     "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
     "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CI",
     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
 )
 PRODUCTION = "velmora-console"
-SMOKE_SECRETS = ("CONSOLE_SMOKE_ACCESS_CLIENT_ID", "CONSOLE_SMOKE_ACCESS_CLIENT_SECRET")
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
 ANALYTICS_BINDING = "VELMORA_WEB_ANALYTICS_TOKEN"
 VERSION_BINDING = "CF_VERSION_METADATA"
+RELEASE_BINDING = "RELEASE_SHA"
 VERSION_HEADER = "x-console-version"
 # The job is stopped after 15 minutes. A release promotes only while there is still
 # time to verify the new version and then to restore the previous one.
@@ -55,9 +54,12 @@ def require(condition, message):
         raise DeployError(message)
 
 
+def child_environment(**settings):
+    return {**{key: os.environ[key] for key in CHILD_ENVIRONMENT if key in os.environ}, **settings}
+
+
 def run_collector(action, name, timeout):
-    environment = {key: os.environ[key] for key in COLLECTOR_ENVIRONMENT if key in os.environ}
-    subprocess.run([*COLLECTOR_COMMAND, action, name], env=environment, check=True, timeout=timeout)
+    subprocess.run([*COLLECTOR_COMMAND, action, name], env=child_environment(), check=True, timeout=timeout)
 
 
 def interrupted(signum, _frame):
@@ -93,16 +95,13 @@ def cloudflare(path, method="GET", missing_ok=False):
 def wrangler(*args, output_type=None, config=APP / "wrangler.toml", analytics_token=None, timeout=300):
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "wrangler.jsonl"
-        environment = {**os.environ, "WRANGLER_OUTPUT_FILE_PATH": str(output), "CI": "true"}
-        for name in (*SMOKE_SECRETS, "CONSOLE_SMOKE_ACCESS_JWT", ANALYTICS_BINDING):
-            environment.pop(name, None)
         if analytics_token is not None:
             secrets = Path(directory) / "secrets.json"
             secrets.write_text(json.dumps({ANALYTICS_BINDING: analytics_token}))
             args = (*args, "--secrets-file", str(secrets))
         result = subprocess.run(
             [str(WRANGLER), *args, "--config", str(config)],
-            env=environment,
+            env=child_environment(WRANGLER_OUTPUT_FILE_PATH=str(output), WRANGLER_SEND_METRICS="false", CI="true"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -311,6 +310,8 @@ def production():
     print(f"Previous production version: {previous}.", flush=True)
     version = wrangler(
         "versions", "upload", "--env", "", "--keep-vars",
+        # The next deploy reads both to know which commit serves.
+        "--var", f"{RELEASE_BINDING}:{os.environ['GITHUB_SHA']}", "--tag", os.environ["GITHUB_SHA"],
         output_type="version-upload", analytics_token=analytics_token,
     )
     require(active_version(script) == previous, "Production changed while uploading the release.")
@@ -332,14 +333,19 @@ def production():
             promoted_bindings.pop(VERSION_BINDING, {}).get("type") == "version_metadata",
             "The promoted console cannot report its version.",
         )
+        require(
+            promoted_bindings.pop(RELEASE_BINDING, {}).get("text") == os.environ["GITHUB_SHA"],
+            "The promoted console does not name its commit.",
+        )
         bindings.pop(ANALYTICS_BINDING, None)
+        bindings.pop(RELEASE_BINDING, None)
         bindings.pop(VERSION_BINDING, None)
         require(
             relay.get("type") == "service" and relay.get("service") == COLLECTOR
             and {k: v for k, v in promoted_bindings.items() if k != "TELEMETRY"}
             == {k: v for k, v in bindings.items() if k != "TELEMETRY"},
-            "Production bindings did not match the previous configuration plus the private collector, analytics token "
-            "and version.",
+            "Production bindings did not match the previous configuration plus the private collector, analytics token, "
+            "version and commit.",
         )
         require(cloudflare(f"{script}/subdomain") == subdomain, "Production preview settings changed.")
         # The control plane reports 100% before every request reaches the new version.

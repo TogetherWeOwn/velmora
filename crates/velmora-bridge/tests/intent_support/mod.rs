@@ -306,11 +306,11 @@ pub async fn get(rig: &Rig, signer: &Signer, key: &str) -> Resp {
         .await
 }
 
-pub fn sql(rig: &Rig, script: &str) {
+pub fn sql<N: NntpConnector + 'static>(rig: &Rig<N>, script: &str) {
     rig.bridge.catalog.sql.inner.fixture_script(script).unwrap();
 }
 
-pub fn column(rig: &Rig, query: &str) -> Vec<String> {
+pub fn column<N: NntpConnector + 'static>(rig: &Rig<N>, query: &str) -> Vec<String> {
     rig.bridge
         .catalog
         .sql
@@ -508,7 +508,7 @@ pub fn sweep_job(write: &str) -> Job {
     }
 }
 
-fn tables(rig: &Rig) -> Vec<String> {
+fn tables<N: NntpConnector + 'static>(rig: &Rig<N>) -> Vec<String> {
     let db = &rig.bridge.catalog.sql.inner;
     column(rig, db.fixture(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'snap\\_%' ESCAPE '\\' \
@@ -519,7 +519,7 @@ fn tables(rig: &Rig) -> Vec<String> {
     ))
 }
 
-pub fn snapshot(rig: &Rig) {
+pub fn snapshot<N: NntpConnector + 'static>(rig: &Rig<N>) {
     for t in tables(rig) {
         sql(
             rig,
@@ -528,7 +528,7 @@ pub fn snapshot(rig: &Rig) {
     }
 }
 
-pub fn rollback(rig: &Rig) {
+pub fn rollback<N: NntpConnector + 'static>(rig: &Rig<N>) {
     if rig.bridge.catalog.sql.dialect() == Dialect::Postgres {
         rollback_postgres(rig);
         return;
@@ -543,7 +543,7 @@ pub fn rollback(rig: &Rig) {
     sql(rig, "PRAGMA foreign_keys = ON;");
 }
 
-fn rollback_postgres(rig: &Rig) {
+fn rollback_postgres<N: NntpConnector + 'static>(rig: &Rig<N>) {
     use std::fmt::Write as _;
     let all = tables(rig);
     let db = &rig.bridge.catalog.sql.inner;
@@ -600,7 +600,12 @@ fn rollback_postgres(rig: &Rig) {
     sql(rig, &script);
 }
 
-pub async fn admin(rig: &Rig, method: Method, path: &str, body: &[u8]) -> Resp {
+pub async fn admin<N: NntpConnector + 'static>(
+    rig: &Rig<N>,
+    method: Method,
+    path: &str,
+    body: &[u8],
+) -> Resp {
     let mut req = Req {
         method,
         target: format!("/_admin{path}"),
@@ -626,7 +631,7 @@ pub async fn intent_status(rig: &Rig) -> Value {
     status(rig).await["write_intents"].clone()
 }
 
-fn maintenance(rig: &mut Rig, mode: Maintenance) {
+fn maintenance<N: NntpConnector + 'static>(rig: &mut Rig<N>, mode: Maintenance) {
     Rc::get_mut(&mut rig.bridge)
         .expect("no request is running")
         .cfg
@@ -637,7 +642,7 @@ pub async fn restore(rig: &mut Rig) {
     restore_from(rig, 0).await;
 }
 
-pub async fn restore_from(rig: &mut Rig, since_ms: i64) {
+pub async fn restore_from<N: NntpConnector + 'static>(rig: &mut Rig<N>, since_ms: i64) {
     maintenance(rig, Maintenance::Restore);
     let mut body = json!({ "since_ms": since_ms, "margin_ms": 0 });
     loop {

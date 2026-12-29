@@ -1189,6 +1189,34 @@ async fn a_stale_hold_cannot_erase_a_competing_grows_cooldown() {
     );
 }
 
+/// Two dispatches read separate clocks, so the later one can read a little less.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dispatch_whose_clock_is_a_moment_behind_does_not_decide_again() {
+    use velmora_bridge::config::HotCtlMode;
+    let hot = hot_with(|cfg| {
+        cfg.hot_ctl.mode = HotCtlMode::Adaptive;
+        cfg.hot_cap_bytes = 100 * GIB;
+    })
+    .await;
+    hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    hot.bridge().clock.advance_secs(3600);
+    let stepped = hot.dispatch_and_evict().await.0.hot_ctl.unwrap();
+    assert_eq!((stepped.cap_after, stepped.step), (90 * GIB, "shrink"));
+    let state = [
+        "hot_cap_target",
+        "hot_ctl_at",
+        "hot_ctl_sample_at",
+        "hot_ctl_shrink_at",
+    ];
+    let cat = &hot.bridge().catalog;
+    let stored = cat.hot_ctl_load(&state).await.unwrap();
+
+    hot.bridge().clock.advance_ms(-5);
+    let again = hot.dispatch_and_evict().await.0.hot_ctl;
+    assert_eq!(cat.hot_ctl_load(&state).await.unwrap(), stored);
+    assert!(again.is_none(), "one decision an hour: {again:?}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn adaptive_ten_gib_minimum_drains_then_reads_back_byte_exact_from_fake_nntp() {
     use velmora_bridge::config::HotCtlMode;
@@ -3998,4 +4026,161 @@ async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
     assert_eq!(run.stored().await, run.counted(2, 2, 1));
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
     assert_eq!(alerts("hot-counters-late"), 1);
+}
+
+mod sweep {
+    use super::*;
+    use velmora_bridge::jobs::EVICT_WINDOW;
+
+    #[derive(Debug, PartialEq)]
+    struct Sweep {
+        continuation: JobOutcome,
+        replay: JobOutcome,
+        protected: bool,
+        rule_seen: bool,
+    }
+
+    const FINISHED: Sweep = Sweep {
+        continuation: JobOutcome::Ack,
+        replay: JobOutcome::Ack,
+        protected: true,
+        rule_seen: true,
+    };
+
+    fn next_eviction(rig: &Rig) -> Job {
+        let mut jobs = rig
+            .bridge
+            .jobs
+            .inner
+            .take()
+            .into_iter()
+            .map(|sent| sent.job)
+            .filter(|job| matches!(job, Job::Evict { .. }));
+        let next = jobs.next().expect("expected an eviction job");
+        assert!(jobs.next().is_none());
+        next
+    }
+
+    async fn sweep(read_boundary: bool) -> Sweep {
+        let provider = serde_json::from_value(serde_json::json!({
+            "id": "p", "backbone": "new", "host": "fixture.invalid",
+            "port": 563, "tls": true, "user": "fixture", "pass": "fixture",
+            "post": true, "read": true, "max_conns": 2
+        }))
+        .unwrap();
+        let mut cfg = config(vec![provider]);
+        cfg.max_extent_bytes = 1;
+        cfg.slice_bytes = 1;
+        let rig = rig_with_selected(NoNntp, cfg);
+        let (bucket, signer) = rig.standard("sweep").await;
+        let bridge = &rig.bridge;
+        let catalog = &bridge.catalog;
+        let data = vec![7; EVICT_WINDOW as usize + 1];
+        rig.put(&signer, "sweep", "object", &data).await.expect(200);
+        let (_, extents) = rig.live(&bucket, "object").await.unwrap();
+        let (tail, first) = extents.split_last().unwrap();
+        assert_eq!(first.len(), EVICT_WINDOW as usize);
+
+        // Migration 0004 leaves earlier releases unstamped. A cold fill that
+        // needs protection counts its safety copy without stamping a cache read.
+        let release = r#"UPDATE extents SET safety_state = 'released',
+            evict_seq = evict_seq + 1, released_at = created_at,
+            release_evidence = '[{"backbone":"old","kind":"body","plan_rev":0}]'"#;
+        catalog.sql.inner.fixture_script(release).unwrap();
+        for extent in first {
+            catalog.safety_copy_written(&extent.id).await.unwrap();
+        }
+        if read_boundary {
+            rig.call(
+                &signer,
+                Method::Get,
+                &path("sweep", "object"),
+                &[],
+                &[("range", "bytes=0-0")],
+                b"",
+            )
+            .await
+            .expect(206);
+        }
+
+        // Only the newest extent still needs its cache fill copied to safety.
+        bridge.clock.advance_secs(1);
+        let key = tail.id.safety_key();
+        let cipher = bridge.safety.stored(&key).unwrap().bytes;
+        let meta = BlobMeta {
+            bucket: &bucket.id,
+            extent: &tail.id,
+            cipher_sha256: &tail.cipher_sha256,
+        };
+        bridge
+            .cache
+            .put(&tail.id.cache_key(), cipher.clone(), &meta)
+            .await
+            .unwrap();
+        catalog
+            .record_cache_fill(&tail.id, rig.now())
+            .await
+            .unwrap();
+        assert!(bridge.safety.lose(&key));
+        let unread = EVICT_WINDOW - u32::from(read_boundary);
+        assert_eq!(
+            catalog.hot_shape().await.unwrap().never_read_bytes,
+            u64::from(unread) * tail.cipher_size
+        );
+
+        if !read_boundary {
+            let mut ids: Vec<_> = first.iter().map(|x| x.id.as_str()).collect();
+            ids.sort_unstable();
+            let last = ids.pop().unwrap();
+            let cursor = EvictCursor::AfterUnread(ids.pop().unwrap().to_owned());
+            for scrub in [false, true] {
+                let rule = EvictRule {
+                    counting: vec!["new".into()],
+                    required: 1,
+                    mode: bridge.cfg.verify.mode,
+                    scrub,
+                };
+                let page = catalog.evict_window(&cursor, 3, 3, &rule).await.unwrap();
+                let kept: Vec<_> = page
+                    .unproven
+                    .iter()
+                    .map(|x| x.row.extent.as_str())
+                    .collect();
+                assert_eq!(kept, [last, tail.id.as_str()]);
+                assert!(!page.more);
+            }
+        }
+
+        assert!(bridge.dispatch().await.unwrap().evict_enqueued);
+        assert_eq!(bridge.run_job(&next_eviction(&rig)).await, JobOutcome::Ack);
+        assert!(!bridge.safety.contains(&key));
+        assert!(bridge.cache.contains(&tail.id.cache_key()));
+        assert_eq!(catalog.evict_rule_seen().await.unwrap(), None);
+
+        let job = next_eviction(&rig);
+        let continuation = bridge.run_job(&job).await;
+        if let JobOutcome::Retry { delay_secs } = continuation {
+            bridge.clock.advance_secs(delay_secs);
+        }
+        let replay = bridge.run_job(&job).await;
+        Sweep {
+            continuation,
+            replay,
+            protected: bridge
+                .safety
+                .stored(&key)
+                .is_some_and(|blob| blob.bytes == cipher),
+            rule_seen: catalog.evict_rule_seen().await.unwrap() == Some(bridge.rule_fingerprint()),
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_protects_the_next_fill_after_a_read_extent() {
+        assert_eq!(sweep(true).await, FINISHED);
+    }
+
+    #[tokio::test]
+    async fn sweep_protects_the_next_fill_after_a_full_window_of_unread_extents() {
+        assert_eq!(sweep(false).await, FINISHED);
+    }
 }
