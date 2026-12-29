@@ -415,7 +415,8 @@ def cmd_rollback_floor(args: argparse.Namespace) -> int:
         vid = ctx["oldest_safe"].get("id", "<version-id>")
         return RollbackPlan(
             command=f"npx wrangler rollback {vid}",
-            notes="Never roll back past this version; roll forward via CI deploy to restore main." + held_note,
+            notes="First run the check in 'The permit pool guard' in pg/README.md. "
+            "Never roll back past this version; roll forward via CI deploy to restore main." + held_note,
         )
 
     code, report = run_procedure(
