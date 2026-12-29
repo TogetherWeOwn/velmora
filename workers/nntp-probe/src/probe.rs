@@ -326,16 +326,18 @@ fn make_payload(kind: &str, size: Option<u64>) -> velmora::Result<Vec<u8>> {
     let mut rng = SystemRng;
     match kind {
         "random" => {
-            let len = size.unwrap_or(velmora::article::ARTICLE_ZERO_PAYLOAD_BYTES) as usize;
+            let len = usize::try_from(size.unwrap_or(velmora::article::ARTICLE_ZERO_PAYLOAD_BYTES))
+                .map_err(|_| velmora::Error::Malformed("probe size overflows usize".into()))?;
             let mut buf = vec![0u8; len];
             rng.fill_bytes(&mut buf)?;
             Ok(buf)
         }
         _ => {
-            let plain_len = match size {
+            let plain_len = usize::try_from(match size {
                 Some(s) => plaintext_for_ciphertext(s),
                 None => ARTICLE_PLAINTEXT_BYTES,
-            } as usize;
+            })
+            .map_err(|_| velmora::Error::Malformed("probe size overflows usize".into()))?;
             let mut plain = vec![0u8; plain_len];
             rng.fill_bytes(&mut plain)?;
             let key = FileKey::generate(&mut rng)?;
@@ -397,7 +399,7 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
         }
     };
     let payload_sha = sha256_hex(&payload);
-    let now_secs = (now_ms() / 1000) as i64;
+    let now_secs = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
     let ob = match obfuscate_article(&mut SystemRng, now_secs, &groups) {
         Ok(ob) => ob,
         Err(e) => {
@@ -1154,7 +1156,8 @@ struct RunShared {
 fn build_random_article(shared: &RunShared) -> velmora::Result<(String, Vec<u8>)> {
     let payload = make_payload("random", Some(shared.size))?;
     let groups: Vec<&str> = shared.groups.iter().map(String::as_str).collect();
-    let ob = obfuscate_article(&mut SystemRng, (now_ms() / 1000) as i64, &groups)?;
+    let now_secs = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
+    let ob = obfuscate_article(&mut SystemRng, now_secs, &groups)?;
     let mut body = Vec::with_capacity(payload.len() + payload.len() / 32 + 256);
     encode_segment(
         &mut body,
@@ -1181,7 +1184,7 @@ async fn run_socket(cfg: &NntpConfig, idx: u32, shared: Rc<RunShared>) -> Value 
     let mut last_reply = None;
     let mut lingered = false;
     loop {
-        if shared.arts > 0 && post_ms.len() as u32 >= shared.arts {
+        if shared.arts > 0 && u32::try_from(post_ms.len()).unwrap_or(u32::MAX) >= shared.arts {
             if lingered {
                 break;
             }
@@ -1260,7 +1263,9 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
         Some(v) => v.parse::<u64>().ok(),
     };
     let n = match num("n", 1) {
-        Some(n) if (1..=u64::from(MAX_RUN_SOCKETS)).contains(&n) => n as u32,
+        Some(n) if (1..=u64::from(MAX_RUN_SOCKETS)).contains(&n) => {
+            u32::try_from(n).expect("validated socket count fits in u32")
+        }
         _ => return bad_request("n must be 1-30"),
     };
     let secs = match num("secs", 10) {
@@ -1276,7 +1281,7 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
         _ => return bad_request("max_mb must be 1-400"),
     };
     let arts = match num("arts", 0) {
-        Some(a) if a <= 1000 => a as u32,
+        Some(a) if a <= 1000 => u32::try_from(a).expect("validated article count fits in u32"),
         _ => return bad_request("arts must be 0-1000"),
     };
     if u64::from(n) * size > MAX_RUN_INFLIGHT_BYTES {

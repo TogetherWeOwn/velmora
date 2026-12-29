@@ -1,6 +1,17 @@
 //! Native-only codecs for the Velmora recovery kit. No network access or
 //! key discovery; callers supply the key ring and a destination explicitly.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 mod builder;
 mod index;
 mod packs;
