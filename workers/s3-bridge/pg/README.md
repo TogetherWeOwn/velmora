@@ -257,7 +257,7 @@ so do not deploy by hand while the job runs.
 
 - **The deploy is refused.** The S3 Worker and D1 are as they were. The
   telemetry receiver, which comes first, can be new. Follow the reason in the
-  log, then run the job again.
+  log, then start a new run.
 - **The lease times of a version are not known.** Its commit could not be
   fetched, or its message names no commit because it was deployed by hand. See
   the next part.
@@ -289,20 +289,29 @@ names that serving version, run `wrangler rollback "$TARGET_VERSION"`.
 
 ### A version that was deployed by hand
 
-CI writes the commit into the message of each version. Do the same by hand, from
-a clean checkout of a pushed commit, and the next deploy can read it:
-`--message "ci 0.0 $(git rev-parse HEAD)"`.
+CI marks each version with its commit: in the message for this check, and in the
+variable `RELEASE_SHA` and the version tag for "Check the pending migrations
+against production", which comes first in the deploy job. Do the same by hand,
+from a clean checkout of a commit on `main`, and the next deploy can read it.
+Set `commit=$(git rev-parse HEAD)` and add this to `wrangler deploy`:
+`--message "ci 0.0 $commit" --var "RELEASE_SHA:$commit" --tag "$commit"`.
 
 If the serving version has no such message, find out which commit it was built
 from. `wrangler versions view` shows when and by whom. Then set the variable
 `VELMORA_WORKER_SOURCE` of the GitHub environment `production`, or of your shell
-for the check by hand, to the version id, a space and the full commit. Run the
-job again. The check then reads the lease times of that commit, for this one
-version only.
+for the check by hand, to the version id, a space and the full commit. The check
+then reads the lease times of that commit, for this one version only.
+
+The deploy job stops earlier when the serving version lacks the other two marks.
+Name it there too, in a pull request that adds `--known <version id>=<commit>` to
+"Check the pending migrations against production". That takes only a commit on
+`main`. Then start a new run. With any other commit, roll back by hand as above
+to a version from a deploy.
 
 The variable names one version. If the serving version and the target both have
 no commit, the check refuses a rollback between them. Fix forward instead: name
-the serving version, and let the job deploy a repaired commit over it.
+the serving version in both places, and let the job deploy a repaired commit
+over it.
 
 Nothing can prove that the commit is right, so do not guess. If nobody knows it,
 or the build had changes that were never committed, no check can tell whether a

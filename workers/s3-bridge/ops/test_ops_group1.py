@@ -3838,6 +3838,7 @@ class Group1OpsTest(unittest.TestCase):
                 rc_rf_ok, rep_rf_ok = _run_cli("ops_deploy.py", ["rollback-floor", "--repo", str(repo), "--floor-commit", c1, "--versions-json", str(ver_f), *base])
                 self.assertEqual(rc_rf_ok, 0, rep_rf_ok)
                 self.assertIn("GC_MODE", rep_rf_ok["rollback"]["notes"])
+                self.assertIn("The permit pool guard", rep_rf_ok["rollback"]["notes"])
                 self.assertIn("held", rep_rf_ok["rollback"]["notes"].lower())
                 p_rf_help = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_deploy.py"), "rollback-floor", "--help"], capture_output=True, text=True, check=False)
                 self.assertIn("GC_MODE", p_rf_help.stdout)

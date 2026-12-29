@@ -188,7 +188,9 @@ When the check stops the deploy, nothing has changed. What to do depends on its 
   it out, then deploy.
 - **A version that no deploy marked:** a deploy uploads each version with its commit, as
   the variable `RELEASE_SHA` and as the version tag. An upload by hand has no such mark.
-  Roll that Worker back to a version from a deploy, then start again.
+  Roll that Worker back to a version from a deploy, then start again. For `velmora-s3`,
+  first run the check in
+  [The permit pool guard](../../workers/s3-bridge/pg/README.md#before-a-deploy-and-a-rollback).
 - **A file that had several versions on `main`:** the database records only names.
   Compare its schema and data with each version of the file (`git log -p -- FILE`), then
   add `--applied FILE=BLOB` to the step in a pull request, with the blob from

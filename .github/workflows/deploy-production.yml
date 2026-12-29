@@ -709,7 +709,7 @@ jobs:
       # the database that both use. Without it the S3 Worker stays as it is.
       - id: permit-guard
         name: Check the permit pool guard for this deploy and its rollback
-        if: steps.fresh.outputs.fresh == 'true' && steps.prev.outputs.version != ''
+        if: steps.prev.outputs.version != ''
         working-directory: workers/s3-bridge
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -727,7 +727,7 @@ jobs:
           now=$(./node_modules/.bin/wrangler deployments status --json -c wrangler.deploy.toml --env="" \
             | jq -r '[.versions[].version_id] | join(" ")')
           if [ "$now" != "$PREV_VERSION" ]; then
-            echo "::error::version ${now} went live during the check of ${PREV_VERSION}; the S3 Worker and D1 are left as they are. Run the job again"
+            echo "::error::version ${now} went live during the check of ${PREV_VERSION}; the S3 Worker and D1 are left as they are. Start a new run"
             exit 1
           fi
           echo "needed=${needed}" >> "$GITHUB_OUTPUT"

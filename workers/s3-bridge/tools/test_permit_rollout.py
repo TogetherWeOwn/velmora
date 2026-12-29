@@ -96,7 +96,7 @@ def worker_source(rule, permit_secs=120):
 
 
 def deploy_steps():
-    """The deploy job's steps from the record of the active version to the rollback."""
+    """The ids of the deploy job's steps, and the steps from the record of the active version to the rollback."""
     job = WORKFLOW.read_text().split("\n  deploy:\n", 1)[1].split("\n  deploy-alerts:\n", 1)[0]
     steps = []
     for block in re.split(r"^      - ", job.split("\n    steps:\n", 1)[1], flags=re.M)[1:]:
@@ -108,7 +108,7 @@ def deploy_steps():
         env = dict(re.findall(r"^          ([A-Z0-9_]+): (.+)$", head, re.M))
         steps.append({**fields, "run": body, "env": env})
     names = [s.get("name") for s in steps]
-    return steps[names.index("Record the active Worker version"):names.index("Roll back to the recorded version") + 1]
+    return [s["id"] for s in steps if "id" in s], steps[names.index("Record the active Worker version"):names.index("Roll back to the recorded version") + 1]
 
 
 class Rehearsal:
@@ -128,7 +128,7 @@ class Rehearsal:
         self.commits = {(rule, secs): self.commit(origin, worker_source(rule, secs))
                         for secs in (120, 180) for rule in (False, True)}
         self.head = self.commits[build, permit_secs]
-        # CI's checkout has the built commit and no other.
+        # Only the built commit is here, so the check has to fetch the others, as for one that is not on main.
         self.git("init", "-q", str(self.root / "repo"))
         self.git("-C", str(self.root / "repo"), "fetch", "-q", "--depth=1", f"file://{origin}", self.head)
         self.git("-C", str(self.root / "repo"), "checkout", "-q", "FETCH_HEAD")
@@ -205,7 +205,8 @@ class Rehearsal:
         """Runs the job's steps as GitHub does. Returns (job result, ids of the steps that ran)."""
         (self.root / "cloud.json").write_text(json.dumps(self.cloud))
         (self.root / "summary").touch()
-        outputs = {"fresh": {"fresh": "true"}, "d1-migrations": {"apply": d1}}
+        ids, steps = deploy_steps()
+        outputs = {**{name: {} for name in ids}, "d1-migrations": {"apply": d1}}
         known = {"secrets.CLOUDFLARE_API_TOKEN": "token", "secrets.CLOUDFLARE_ACCOUNT_ID": "account",
                  "secrets.VELMORA_PG_CHECK_CONNECTION": self.connection, "vars.VELMORA_S3_HOST": "s3.example.invalid",
                  "vars.VELMORA_WORKER_SOURCE": self.by_hand,
@@ -214,10 +215,11 @@ class Rehearsal:
 
         def value(name):
             step = re.fullmatch(r"steps\.([\w-]+)\.outputs\.([\w-]+)", name)
-            return outputs.get(step[1], {}).get(step[2], "") if step else known[name]
+            # GitHub reads a step that the job does not have as empty, so its condition would skip a check in silence.
+            return outputs[step[1]].get(step[2], "") if step else known[name]
 
-        for step in deploy_steps():
-            condition = re.sub(r"^\$\{\{ | \}\}$", "", step["if"])
+        for step in steps:
+            condition = re.sub(r"^\$\{\{ | \}\}$", "", step.get("if", "True"))
             always = re.search(r"\b(failure|cancelled)\(\)", condition)
             for name, state in (("failure", "failure"), ("cancelled", "cancelled")):
                 condition = condition.replace(f"{name}()", str(result == state))
