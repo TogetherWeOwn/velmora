@@ -15,10 +15,19 @@ pub fn pass_at(scheduled: UnixMs) -> Option<UnixMs> {
 
 fn random_start(now: UnixMs, slot: usize, fraction: f64) -> String {
     let layout = &Layout::all()[slot / 4];
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "fraction in [0, 1) scales into u32"
+    )]
     let tail = (fraction * 4_294_967_296.0) as u32;
     const HOUR: i64 = 3_600_000;
     let cutoff = (now.0 - 48 * HOUR).max(0);
     let hours = (cutoff / HOUR + 1) as f64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded probe age in milliseconds fits in i64"
+    )]
     let age = ((hours.powf(fraction) - 1.0) * HOUR as f64) as i64;
     let at = UnixMs((cutoff - age).max(0));
     match slot % 4 {
@@ -37,6 +46,11 @@ pub async fn run(env: Env, pass: UnixMs, remote: S3Remote<FetchHttp>) {
     let now = WorkerClock.now();
     let counts = match env.bucket("SAFETY") {
         Ok(bucket) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Math::random() * 8.0 lies in 0..8"
+            )]
             let slot = (Math::random() * 8.0) as usize;
             audit(
                 &R2Blobs::new(bucket, velmora_bridge::metrics::download::Tier::Safety),
@@ -45,7 +59,15 @@ pub async fn run(env: Env, pass: UnixMs, remote: S3Remote<FetchHttp>) {
                 now,
                 &random_start(now, slot, Math::random()),
                 &random_start(now, slot % 4, Math::random()),
-                |remaining| (Math::random() * remaining as f64) as usize,
+                |remaining| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "Math::random() * remaining lies in 0..remaining"
+                    )]
+                    let pick = (Math::random() * remaining as f64) as usize;
+                    pick
+                },
             )
             .await
         }

@@ -84,6 +84,7 @@ impl Fx {
             catalog: &self.cat,
             safety: &self.safety,
             maintenance: *self.maintenance.borrow(),
+            grant_prefix_writes: false,
             presign: None,
             meter: None,
         }

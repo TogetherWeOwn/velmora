@@ -69,7 +69,8 @@ pub fn select_newsgroup<R: FillRandom>(rng: &mut R, allow_list: &[&str]) -> Resu
             )));
         }
     }
-    let index = uniform_below(rng, allow_list.len() as u64)? as usize;
+    let index = usize::try_from(uniform_below(rng, allow_list.len() as u64)?)
+        .map_err(|_| Error::Malformed("newsgroup index overflows usize".into()))?;
     Ok(allow_list[index].to_string())
 }
 
@@ -155,8 +156,10 @@ pub fn obfuscate_article<R: FillRandom>(
         .expect("alphabet is ASCII")
         .to_string();
 
-    let jitter_span = DATE_JITTER_SECS * 2 + 1;
-    let offset = uniform_below(rng, jitter_span as u64)? as i64 - DATE_JITTER_SECS;
+    let jitter_span =
+        u64::try_from(DATE_JITTER_SECS * 2 + 1).expect("date jitter span is positive");
+    let draw = i64::try_from(uniform_below(rng, jitter_span)?).expect("jitter draw fits in i64");
+    let offset = draw - DATE_JITTER_SECS;
     let date = format_nntp_date(
         now_unix_secs
             .checked_add(offset)
@@ -413,11 +416,13 @@ pub fn format_nntp_date(unix_secs: i64) -> Result<String> {
     }
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
-    let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
+    let weekday =
+        WEEKDAYS[usize::try_from((days + 3).rem_euclid(7)).expect("weekday index in 0..7")];
     let (year, month, day) = civil_from_days(days);
+    let month_index = usize::try_from(month - 1).expect("month index in 0..12");
     Ok(format!(
         "{weekday}, {day:02} {} {year:04} {:02}:{:02}:{:02} +0000",
-        MONTHS[(month - 1) as usize],
+        MONTHS[month_index],
         secs_of_day / 3600,
         (secs_of_day % 3600) / 60,
         secs_of_day % 60,

@@ -38,7 +38,7 @@ use super::objects::{
     successor, text, uint, Cols, Stmt, GENERATION_WIDTH, SHRED_GRACE_MS,
 };
 use super::recovery::{DELETE_POINTER, RAISE_TOMBSTONE, RAISE_TOMBSTONE_PG};
-use super::replay::guard_no_replay;
+use super::replay::{guard_no_replay, replay_batch};
 use super::uploads::guarded;
 use super::SqlCatalog;
 use crate::ports::{Guard, Sql, SqlValue};
@@ -313,7 +313,7 @@ const VERSIONS_FROM: &str = listed!("key >= ?2 AND key > ?3 ORDER BY key, id DES
 const VERSIONS_FROM_BELOW: &str =
     listed!("key >= ?2 AND key > ?3 AND key < ?5 ORDER BY key, id DESC LIMIT ?4");
 
-fn status_text(status: Option<String>) -> Result<Option<VersioningStatus>> {
+pub(super) fn status_text(status: Option<String>) -> Result<Option<VersioningStatus>> {
     status
         .map(|s| VersioningStatus::parse(&s).ok_or_else(|| bad("versioning status")))
         .transpose()
@@ -583,9 +583,10 @@ pub(super) async fn generation_stamp<S: Sql>(
 /// `null` twice. `true` when a marker was put.
 pub(super) async fn replay_marker<S: Sql>(
     c: &SqlCatalog<S>,
+    run: UnixMs,
     bucket: &BucketId,
     key: &str,
-    marker: &GenerationId,
+    (marker, deleted_at): (&GenerationId, UnixMs),
     now: UnixMs,
 ) -> Result<bool> {
     unsupported_unless(c)?;
@@ -613,15 +614,12 @@ pub(super) async fn replay_marker<S: Sql>(
     stmts.extend(replaced_in(bucket, key, marker, now));
     stmts.push((
         INSERT_MARKER,
-        vec![text(marker.as_str()), b(), text(key), ms(now)],
+        vec![text(marker.as_str()), b(), text(key), ms(deleted_at)],
     ));
     stmts.push((DELETE_POINTER, vec![b(), text(key)]));
     stmts.extend(stamp_stmts(bucket, marker));
-    match c.sql.batch(stmts).await {
-        Ok(_) => Ok(true),
-        Err(BridgeError::GuardFailed) => Ok(false),
-        Err(e) => Err(e),
-    }
+    let put = replay_batch(c, run, stmts).await?;
+    Ok(matches!(put, Guard::Applied(())))
 }
 
 /// DELETE without `versionId` in a bucket with versioning configured:

@@ -28,14 +28,14 @@ fn log_table() -> &'static [u16; 65_536] {
     LOG.get_or_init(|| {
         let mut log = [0u16; 65_536];
         let mut b: u32 = 1;
-        for l in 0..FIELD_ORDER {
-            log[b as usize] = l as u16;
+        for l in 0..u16::MAX {
+            log[usize::try_from(b).expect("GF16 element fits in table")] = l;
             b <<= 1;
             if b & 0x1_0000 != 0 {
                 b ^= FIELD_GENERATOR;
             }
         }
-        log[0] = (FIELD_ORDER) as u16;
+        log[0] = u16::MAX;
         log
     })
 }
@@ -45,14 +45,14 @@ fn alog_table() -> &'static [u16; 65_536] {
     ALOG.get_or_init(|| {
         let mut alog = [0u16; 65_536];
         let mut b: u32 = 1;
-        for l in 0..FIELD_ORDER {
-            alog[l as usize] = b as u16;
+        for l in 0..u16::MAX {
+            alog[usize::from(l)] = u16::try_from(b).expect("GF16 element fits in u16");
             b <<= 1;
             if b & 0x1_0000 != 0 {
                 b ^= FIELD_GENERATOR;
             }
         }
-        alog[FIELD_ORDER as usize] = 0;
+        alog[usize::from(u16::MAX)] = 0;
         alog
     })
 }
@@ -84,8 +84,8 @@ pub fn pow(base: u16, exp: u32) -> u16 {
     }
     let log = log_table();
     let alog = alog_table();
-    let e = (u64::from(log[base as usize]) * u64::from(exp)) % u64::from(FIELD_ORDER);
-    alog[e as usize]
+    let e = (u64::from(log[usize::from(base)]) * u64::from(exp)) % u64::from(FIELD_ORDER);
+    alog[usize::try_from(e).expect("GF16 exponent fits in table")]
 }
 
 pub fn inv(a: u16) -> Option<u16> {
@@ -94,8 +94,8 @@ pub fn inv(a: u16) -> Option<u16> {
     }
     let log = log_table();
     let alog = alog_table();
-    let e = (u64::from(FIELD_ORDER) - u64::from(log[a as usize])) % u64::from(FIELD_ORDER);
-    Some(alog[e as usize])
+    let e = (u64::from(FIELD_ORDER) - u64::from(log[usize::from(a)])) % u64::from(FIELD_ORDER);
+    Some(alog[usize::try_from(e).expect("GF16 exponent fits in table")])
 }
 
 pub fn div(a: u16, b: u16) -> Option<u16> {
@@ -107,9 +107,10 @@ pub fn div(a: u16, b: u16) -> Option<u16> {
     }
     let log = log_table();
     let alog = alog_table();
-    let e = (u64::from(log[a as usize]) + u64::from(FIELD_ORDER) - u64::from(log[b as usize]))
+    let e = (u64::from(log[usize::from(a)]) + u64::from(FIELD_ORDER)
+        - u64::from(log[usize::from(b)]))
         % u64::from(FIELD_ORDER);
-    Some(alog[e as usize])
+    Some(alog[usize::try_from(e).expect("GF16 exponent fits in table")])
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -147,7 +148,7 @@ pub fn input_bases(count: usize) -> Option<Vec<u16>> {
                 return None;
             }
         }
-        bases.push(alog[logbase as usize]);
+        bases.push(alog[usize::try_from(logbase).expect("GF16 logbase fits in table")]);
         logbase += 1;
     }
     Some(bases)
@@ -165,11 +166,12 @@ pub fn nibble_tables(factor: u16) -> NibbleMul {
         lo: [[0; 16]; 4],
         hi: [[0; 16]; 4],
     };
-    for k in 0..4 {
+    for k in 0..4usize {
         for n in 0..16u16 {
             let p = mul(n << (4 * k), factor);
-            t.lo[k as usize][n as usize] = p as u8;
-            t.hi[k as usize][n as usize] = (p >> 8) as u8;
+            let [lo, hi] = p.to_le_bytes();
+            t.lo[k][usize::from(n)] = lo;
+            t.hi[k][usize::from(n)] = hi;
         }
     }
     t

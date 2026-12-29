@@ -175,18 +175,22 @@ struct World {
     usenet: TestNntpServer,
 }
 
+async fn usenet_without_articles() -> TestNntpServer {
+    let mut server = ServerConfig::for_test();
+    server.articles.clear();
+    server.missing_ids.clear();
+    server.require_auth = false;
+    let login = UserConfig {
+        password: POSTER.1.to_owned(),
+        max_connections: 16,
+    };
+    server.users.insert(POSTER.0.to_owned(), login);
+    TestNntpServer::spawn(server).await
+}
+
 impl World {
     async fn empty() -> World {
-        let mut server = ServerConfig::for_test();
-        server.articles.clear();
-        server.missing_ids.clear();
-        server.require_auth = false;
-        let login = UserConfig {
-            password: POSTER.1.to_owned(),
-            max_connections: 16,
-        };
-        server.users.insert(POSTER.0.to_owned(), login);
-        let usenet = TestNntpServer::spawn(server).await;
+        let usenet = usenet_without_articles().await;
         let mut cfg = config(vec![ProviderConfig {
             id: "p0".to_owned(),
             host: usenet.addr().ip().to_string(),
@@ -462,13 +466,69 @@ impl World {
         self.bridge().kek = TestKek::with_versions(active, versions);
     }
 
-    /// Says what `ops/catalog-replay.sh` would call damage.
+    /// The runbook's steps from the replay on: names what is damaged or
+    /// lost, each file once.
     async fn replay_and_reopen(&mut self) -> String {
+        let (damage, unchecked) = self.replay(0).await;
+        let mut found: Vec<String> = damage.split("; ").map(str::to_owned).collect();
+        let checked = self.check().await;
+        assert_eq!(checked.total, unchecked.unwrap());
+        assert_eq!(checked.unresolved, [""; 0]);
+        for lost in checked.lost {
+            found.retain(|f| f != "no damage");
+            if !found.contains(&lost) {
+                found.push(lost);
+            }
+        }
+        self.bridge().cfg.maintenance = Maintenance::Off;
+        found.join("; ")
+    }
+
+    async fn check_step(&self, request: Value) -> Value {
+        let resp = self.admin(Method::Post, "/restore/check", request).await;
+        serde_json::from_slice(&resp.expect(200).body).unwrap()
+    }
+
+    /// Says what one pass of `ops/catalog-check.sh` would.
+    async fn check(&self) -> Checked {
+        let mut request = json!({});
+        let mut said = Checked::default();
+        let mut seen = 0;
+        loop {
+            let step = self.check_step(request).await;
+            said.whole += step["whole"].as_u64().unwrap();
+            seen += step["whole"].as_u64().unwrap();
+            for (list, files) in [
+                ("lost", &mut said.lost),
+                ("unresolved", &mut said.unresolved),
+            ] {
+                for extent in step[list].as_array().unwrap() {
+                    seen += 1;
+                    for file in extent["files"].as_array().unwrap() {
+                        let part = |name: &str| file[name].as_str().unwrap();
+                        files.push(format!("no bytes for /{}/{}", part("bucket"), part("key")));
+                    }
+                }
+            }
+            if step["next"].is_null() {
+                said.total = step["unchecked_total"].as_u64().unwrap();
+                assert_eq!(seen, said.total);
+                said.lost.dedup();
+                said.unresolved.dedup();
+                return said;
+            }
+            request = json!({ "cursor": step["next"] });
+        }
+    }
+
+    /// Says what `ops/catalog-replay.sh` would call damage, and how many
+    /// extents it would call unchecked.
+    async fn replay(&mut self, since_ms: i64) -> (String, Option<u64>) {
         self.bridge().cfg.maintenance = Maintenance::Restore;
-        let mut request = json!({ "since_ms": 0 });
+        let mut request = json!({ "since_ms": since_ms, "margin_ms": 0 });
         let mut found = Vec::new();
         let mut unreadable = 0;
-        loop {
+        let unchecked = loop {
             let resp = self.admin(Method::Post, "/restore", request).await;
             resp.expect(200);
             let step: Value = serde_json::from_slice(&resp.body).unwrap();
@@ -488,20 +548,27 @@ impl World {
                          JOIN buckets b ON b.id = g.bucket_id WHERE g.id = '{id}'"
                     )));
                 }
-                break;
+                break step["unchecked_total"].as_u64();
             }
+            assert_eq!(step.get("unchecked_total"), None, "only the end knows");
             request = json!({ "cursor": step["next"] });
-        }
+        };
         if unreadable > 0 {
             found.push(format!("{unreadable} unreadable records"));
         }
-        self.bridge().cfg.maintenance = Maintenance::Off;
         if found.is_empty() {
-            "no damage".to_owned()
-        } else {
-            found.join("; ")
+            found.push("no damage".to_owned());
         }
+        (found.join("; "), unchecked)
     }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Checked {
+    total: u64,
+    whole: u64,
+    lost: Vec<String>,
+    unresolved: Vec<String>,
 }
 
 struct Offline(PathBuf);
@@ -759,12 +826,295 @@ async fn a_file_lost_partway_through_posting_never_reads_as_whole() {
     assert_eq!(tool.files(), "600 unfinished, 1048576 bytes\n");
 }
 
+/// Case 1.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fails until #546"]
+async fn a_replay_never_ends_clean_with_an_extent_unchecked() {
+    let unchecked = |n| ("no damage".to_owned(), Some(n));
+    let mut w = album_lost_partway_through_posting().await;
+    w.lose_catalogue().await;
+    assert_eq!(w.replay(0).await, unchecked(3));
+
+    // From here on no record of the album is read again.
+    let later = w.rig.bridge.clock.now().0;
+    assert_eq!(w.replay(later).await, unchecked(3));
+
+    let mut w = World::unarchived().await;
+    w.lose_catalogue().await;
+    assert_eq!(w.replay(0).await, unchecked(0));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_counts_missing_held_copies_of_live_extents_as_unchecked() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.posts_left(2);
+    w.post().await;
+    let point = w.rig.bridge.clock.now().0 + 1_000;
+    w.lose_protected_copies();
+    w.bridge().cfg.maintenance = Maintenance::Restore;
+
+    let mut req = json!({ "since_ms": point, "margin_ms": 0 });
+    let mut held_missing = 0u64;
+    let unchecked = loop {
+        let resp = w.admin(Method::Post, "/restore", req).await;
+        let step: Value = serde_json::from_slice(&resp.expect(200).body).unwrap();
+        held_missing += step["held_missing_total"].as_u64().unwrap();
+        if step["next"].is_null() {
+            break step["unchecked_total"].as_u64();
+        }
+        req = json!({ "cursor": step["next"] });
+    };
+    assert_eq!((held_missing, unchecked), (3, Some(3)));
+    assert_eq!(
+        w.get("/vault/album.bin").await,
+        "cut off after 1048576 bytes"
+    );
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(3)));
+}
+
+/// Case 1.
+#[tokio::test(flavor = "current_thread")]
 async fn a_replay_reports_a_file_lost_partway_through_posting() {
     let mut w = album_lost_partway_through_posting().await;
     w.lose_catalogue().await;
     assert_eq!(w.replay_and_reopen().await, "no bytes for /vault/album.bin");
+}
+
+/// Case 1.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_file_is_named_before_reopening_also_after_a_later_cutoff() {
+    let mut w = album_lost_partway_through_posting().await;
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    w.replay(w.rig.bridge.clock.now().0).await;
+    let named = Checked {
+        total: 3,
+        whole: 1,
+        lost: vec!["no bytes for /vault/album.bin".to_owned()],
+        unresolved: Vec::new(),
+    };
+    assert_eq!(w.check().await, named);
+    assert_eq!(w.check().await, named);
+    w.issue(OWNER, &[("vault", Perm::Rw)]).await;
+    let put = w.call(Method::Put, "/vault/new", &[], &[], b"new").await;
+    assert_eq!(put.status, 503);
+}
+
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn only_bytes_that_were_read_count_as_whole() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(3)));
+    let album = || vec!["no bytes for /vault/album.bin".to_owned()];
+    let found = |whole, lost, unresolved| Checked {
+        total: 3,
+        whole,
+        lost,
+        unresolved,
+    };
+    assert_eq!(w.check().await, found(3, vec![], vec![]));
+
+    // The server still says that it has every article.
+    w.usenet.set_body_gone(true).await;
+    assert_eq!(w.check().await, found(0, album(), vec![]));
+
+    // A second provider that never had them.
+    let other = usenet_without_articles().await;
+    let mut second = w.rig.bridge.cfg.providers[0].clone();
+    second.id = "p1".to_owned();
+    second.backbone = "beta".to_owned();
+    second.port = other.addr().port();
+    w.bridge().cfg.providers.push(second);
+    w.seed_permits().await;
+    assert_eq!(w.check().await, found(0, album(), vec![]));
+    w.usenet.set_body_gone(false).await;
+    assert_eq!(w.check().await, found(3, vec![], vec![]));
+
+    // Until every provider has answered, nothing is a loss.
+    w.usenet.set_body_gone(true).await;
+    w.bridge().cfg.providers[1].enabled = false;
+    assert_eq!(w.check().await, found(0, vec![], album()));
+    w.bridge().cfg.providers[1].enabled = true;
+    w.bridge().cfg.providers[1].port = 1;
+    assert_eq!(w.check().await, found(0, vec![], album()));
+    w.bridge().cfg.providers.clear();
+    assert_eq!(w.check().await, found(0, vec![], album()));
+}
+
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_no_provider_could_be_asked_for_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let db = &w.rig.bridge.catalog.sql.inner;
+    db.fixture_script("UPDATE articles SET idx = idx + 100;")
+        .unwrap();
+    let unasked = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unasked);
+}
+
+/// Case 2.
+#[tokio::test(flavor = "current_thread")]
+async fn a_posted_file_whose_plan_record_does_not_open_is_not_called_lost() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    let safety = &w.rig.bridge.safety.inner;
+    let plans: Vec<String> = safety.keys();
+    let plans = plans.iter().filter(|key| key.contains("m/art/"));
+    let mut torn = 0;
+    for key in plans {
+        let was = safety.stored(key).unwrap();
+        let garbage = b"not a sealed record".to_vec();
+        let meta = BlobMeta {
+            bucket: &was.bucket,
+            extent: &was.extent,
+            cipher_sha256: &sha256(&garbage),
+        };
+        safety.put(key, garbage.clone(), &meta).await.unwrap();
+        torn += 1;
+    }
+    assert_ne!(torn, 0, "there were plans to tear");
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let unknown = Checked {
+        total: 3,
+        unresolved: vec!["no bytes for /vault/album.bin".to_owned()],
+        ..Checked::default()
+    };
+    assert_eq!(w.check().await, unknown);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_started_during_a_check_ends_it() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let again = json!({ "since_ms": 0, "margin_ms": 0 });
+    let (check, replay) = tokio::join!(
+        w.admin(Method::Post, "/restore/check", json!({})),
+        w.admin(Method::Post, "/restore", again),
+    );
+    replay.expect(200);
+    let said: Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(check.status, 409, "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("during this check"), "{why}");
+}
+
+/// #642. The other extents would read as lost if they were read again.
+#[tokio::test(flavor = "current_thread")]
+async fn after_an_outage_only_the_unresolved_extents_are_read_again() {
+    let mut w = World::empty().await;
+    w.put("/vault/album.bin", "album").await;
+    w.post().await;
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    w.replay(0).await;
+    let other = usenet_without_articles().await;
+    let mut second = w.rig.bridge.cfg.providers[0].clone();
+    second.id = "p1".to_owned();
+    second.backbone = "beta".to_owned();
+    second.port = 1;
+    w.bridge().cfg.providers.push(second);
+    w.seed_permits().await;
+
+    let mut hidden = w.album_articles(1);
+    w.usenet.set_hidden(hidden.clone()).await;
+    let first = w.check_step(json!({})).await;
+    assert_eq!((&first["whole"], &first["lost"]), (&json!(2), &json!([])));
+    let left = first["unresolved"][0]["extent"].as_str().unwrap();
+    assert_eq!(first["again"]["only"], json!([left]));
+
+    hidden = w.album_articles(0);
+    hidden.extend(w.album_articles(2));
+    w.usenet.set_hidden(hidden).await;
+    w.bridge().cfg.providers[1].port = other.addr().port();
+    w.rig.bridge.clock.advance_secs(3_600);
+    let again = json!({ "cursor": first["again"] });
+    let whole = json!({ "unchecked_total": 3, "whole": 1, "lost": [], "unresolved": [],
+        "next": null, "again": null });
+    assert_eq!(w.check_step(again.clone()).await, whole);
+    let all = w.check_step(json!({})).await;
+    assert_eq!(all["lost"].as_array().unwrap().len(), 2);
+
+    // Reading again does not help while a provider is switched off.
+    w.bridge().cfg.providers[1].enabled = false;
+    let off = w.check_step(json!({})).await;
+    assert_eq!(off["unresolved"].as_array().unwrap().len(), 2);
+    assert_eq!(off["again"], Value::Null);
+
+    // Nor for an extent whose plan is not whole.
+    w.bridge().cfg.providers[1].enabled = true;
+    let db = &w.rig.bridge.catalog.sql.inner;
+    db.fixture_script("UPDATE articles SET idx = idx + 100;")
+        .unwrap();
+    let no_plan = w.check_step(json!({})).await;
+    assert_eq!(no_plan["unresolved"].as_array().unwrap().len(), 3);
+    assert_eq!(no_plan["again"], Value::Null);
+
+    let many = json!({ "cursor": { "run_ms": again["cursor"]["run_ms"], "only": vec!["x"; 17] } });
+    let many = w.admin(Method::Post, "/restore/check", many).await;
+    assert_eq!(many.status, 400);
+    w.replay(0).await;
+    let late = w.admin(Method::Post, "/restore/check", again).await;
+    assert_eq!(late.status, 409);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_belongs_to_the_last_replay_and_runs_only_after_it() {
+    let mut w = World::empty().await;
+    // More than one page.
+    for n in 0..17 {
+        w.put(&format!("/shelf/{n}"), "note-1").await;
+    }
+    w.post().await;
+    let refused = |resp: &Resp, code: &str| {
+        let said: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!((resp.status, &said["error"]), (409, &json!(code)));
+    };
+    let early = w.admin(Method::Post, "/restore/check", json!({})).await;
+    refused(&early, "NotInMaintenance");
+    w.lose_protected_copies();
+    w.lose_catalogue().await;
+    let early = w.admin(Method::Post, "/restore/check", json!({})).await;
+    refused(&early, "OperationAborted");
+
+    w.replay(0).await;
+    let first = w.admin(Method::Post, "/restore/check", json!({})).await;
+    let first: Value = serde_json::from_slice(&first.expect(200).body).unwrap();
+    assert_eq!(
+        (&first["unchecked_total"], &first["whole"]),
+        (&json!(17), &json!(16))
+    );
+    let next = json!({ "cursor": first["next"] });
+    let last = w.admin(Method::Post, "/restore/check", next.clone()).await;
+    let last: Value = serde_json::from_slice(&last.expect(200).body).unwrap();
+    assert_eq!(
+        (&last["unchecked_total"], &last["whole"]),
+        (&json!(17), &json!(1))
+    );
+    assert_eq!(last["next"], Value::Null);
+
+    w.replay(0).await;
+    let late = w.admin(Method::Post, "/restore/check", next).await;
+    refused(&late, "OperationAborted");
 }
 
 /// Case 1.
@@ -1026,7 +1376,7 @@ revoked: vault refused, shelf refused, empty refused
 "
     );
     let sealed = Offline::beside(&w).seal(&w);
-    assert_eq!(sealed.err(), Some(kit::Error::Authentication));
+    assert_eq!(sealed.err(), Some(kit::Error::MissingKek(2)));
 
     w.hold(&[KEK_1, KEK_2]);
     assert_eq!(w.replay_and_reopen().await, "no damage");
@@ -1071,15 +1421,23 @@ async fn the_tool_restores_nothing_until_it_has_every_key() {
     );
 }
 
+/// Case 4.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fails until #547"]
 async fn the_tool_names_the_key_version_it_lacks() {
     let w = changed_after_key_rotation().await;
     let tool = Offline::beside(&w);
     tool.seal(&w).unwrap();
-    tool.hold(&[KEK_2]);
-    let refused = tool.restore("vault").await;
-    assert!(refused.contains("KEK version 1"), "{refused}");
+    for (keys, why) in [
+        (&[KEK_2][..], "the key file has no KEK version 1"),
+        (&[WRONG_KEK, KEK_2], "bucket data key authentication failed"),
+    ] {
+        tool.hold(keys);
+        assert_eq!(
+            tool.restore("vault").await,
+            format!("/vault/album.bin: {why}\n/vault/plan.txt: {why}\nexit 1 {SOME_FAILED}")
+        );
+        assert_eq!(tool.files(), "");
+    }
 }
 
 async fn world_and_catalogue_from_before_its_files() -> (World, TestSql) {
@@ -1143,7 +1501,9 @@ revoked: vault refused, shelf refused, empty refused
     );
 
     w.hold(&[KEK_1]);
-    assert_eq!(w.replay_and_reopen().await, "no damage");
+    // Three of the album, one of each other listed version, kept ones too.
+    assert_eq!(w.replay(0).await, ("no damage".to_owned(), Some(7)));
+    w.bridge().cfg.maintenance = Maintenance::Off;
     assert_eq!(w.view().await, EVERYTHING);
 }
 

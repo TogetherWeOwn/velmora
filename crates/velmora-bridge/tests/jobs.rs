@@ -3,7 +3,7 @@ mod nntp_support;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nntp_support::{DeadPort, TcpConnector, PASS, USER};
+use nntp_support::{DeadPort, MemCatalog, TcpConnector, PASS, USER};
 use sha2::Digest as _;
 use velmora::rng::SystemRng;
 use velmora_bridge::config::{Environment, GcMode, Maintenance};
@@ -271,6 +271,7 @@ impl Fx {
             defer_part_stamps: false,
             records: velmora_bridge::recovery::Layout::flat(),
             replay_read_ahead: false,
+            safety_read_only: false,
             packed_plans: false,
             parity: false,
             required_backbones: 1,
@@ -779,6 +780,61 @@ async fn pool_limit_on_the_sql_catalogue() {
     assert_ne!(fx.scalar(pooled, &[]).await, "0");
 }
 
+/// `q` only renews, `later` ms after the lease of `p` ended. The renewal of
+/// `p` arrives after it, with a time 1 ms before that end. Does it succeed?
+async fn late_renewal(
+    c: &impl Catalog,
+    [p, q]: &[ProviderConfig; 2],
+    [first, second]: [PermitClass; 2],
+    later: i64,
+) -> bool {
+    let ends = T0.plus_secs(first.permit_secs());
+    let a = c.acquire_permit(p, first, "a", T0).await;
+    let b = c.acquire_permit(q, second, "b", ends.plus_ms(-2)).await;
+    let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
+    assert!(c.renew_permit(&b, ends.plus_ms(later)).await.unwrap());
+    let renewed = c.renew_permit(&a, ends.plus_ms(-1)).await.unwrap();
+    for permit in [&a, &b] {
+        c.release_permit(permit).await.unwrap();
+    }
+    renewed
+}
+
+#[tokio::test]
+async fn both_catalogues_refuse_a_renewal_after_a_later_one_in_its_pool() {
+    use PermitClass::{Background, Read};
+    let fx = Fx::new().await;
+    let memory = MemCatalog::default();
+    let pair = |pool: Option<&str>| {
+        ["p", "q"].map(|id| ProviderConfig {
+            id: id.to_string(),
+            pool: pool.map(str::to_string),
+            pool_max_conns: pool.map(|_| 3),
+            ..fx.bridge.cfg.providers[0].clone()
+        })
+    };
+    let (shared, apart) = (pair(Some("bundle")), pair(None));
+    for classes in [
+        [Read, Read],
+        [Read, Background],
+        [Background, Read],
+        [Background, Background],
+    ] {
+        for (providers, later, renews) in
+            [(&shared, 0, true), (&shared, 1, false), (&apart, 1, true)]
+        {
+            let sql = late_renewal(&fx.bridge.catalog, providers, classes, later).await;
+            let memory = late_renewal(&memory, providers, classes, later).await;
+            let pool = &providers[0].pool;
+            assert_eq!(
+                [sql, memory],
+                [renews; 2],
+                "{classes:?}, {later} ms after the end, pool {pool:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn duplicate_and_stale_jobs_are_noops() {
     let fx = Fx::new().await;
@@ -1145,6 +1201,7 @@ async fn dispatch_does_no_blob_or_nntp_io() {
             redrive_failed: false,
             evict_failed: false,
             rolled_back: false,
+            write_fence: false,
             stamp_failed: false,
             sweeps_enqueued: 0,
             sweep_failed: false,

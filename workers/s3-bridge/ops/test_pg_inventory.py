@@ -601,6 +601,38 @@ class Compare(unittest.TestCase):
             path.write_text("\n".join([json.dumps(late), *self.lines[1:]]) + "\n")
             self.assertEqual(pg_inventory.read_ledger(path)[0], self.expected)
 
+    def test_refuses_held_tombstone_with_invalid_generation_id(self):
+        """recovery.rs TombstoneRecord::parse checks GenerationId::parse on v2 records, void or not."""
+        name, first = next((n, r) for n, r in self.world.records.items() if "/del/" in n)
+        prefix = name.rsplit("del/", 1)[0]
+        tid = self.world.generation_id(first["deleted_at"])
+        held_name = f"{prefix}del/{tid}"
+        actual = copy.deepcopy(self.expected)
+        actual.update(self.world.snapshot())
+
+        def listing_for(generation, void):
+            records = copy.deepcopy(self.world.records)
+            records[held_name] = {**first, "v": 2, "id": tid, "generation": generation, "void": void}
+            return self.world.record_lines(records)
+
+        for void in (False, True):
+            for valid in (self.world.generation_id(1), "g_" + "0" * 29):
+                with self.subTest(valid=valid, void=void):
+                    report = pg_inventory.compare(self.expected, actual, read_listing(listing_for(valid, void))[0])
+                    self.assertEqual((report["result"], report["findings"]), ("confirmed", {}))
+            for case, bad in {
+                "wrong prefix and length": "bad-gen",
+                "empty": "",
+                "uppercase hex": "g_" + "A" * 29,
+                "too short": "g_" + "0" * 28,
+                "too long": "g_" + "0" * 30,
+                "trailing newline": "g_" + "0" * 29 + "\n",
+            }.items():
+                with self.subTest(case=case, void=void):
+                    with self.assertRaises(Failure) as raised:
+                        read_listing(listing_for(bad, void))
+                    self.assertFalse(self.world.names & set(str(raised.exception).split()))
+
 
 class Segments(unittest.TestCase):
     """Format-2 records against the facts they record; no database."""

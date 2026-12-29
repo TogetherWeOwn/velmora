@@ -1,5 +1,5 @@
 use velmora::error::Error;
-use velmora::par2::RecoverySet;
+use velmora::par2::{BlockSize, RecoverySet};
 
 const TRUNCATED_MSG: &str = "par2: malformed recovery set: truncated packet header at offset 0";
 const BAD_MAGIC_MSG: &str = "par2: malformed recovery set: bad magic at offset 0";
@@ -96,7 +96,8 @@ fn minimal_well_formed_single_packet_set_parses() {
     let bytes = main_only_bytes(256, &[0x42u8; 16]);
     let set = RecoverySet::parse(&bytes).expect("lone well-formed Main packet must parse");
     assert_eq!(
-        set.block_size, 256,
+        set.block_size,
+        BlockSize::new(256).unwrap(),
         "framing must preserve the Main slice size"
     );
     assert_eq!(
