@@ -1515,27 +1515,34 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     /// Ends `rest` while the other sessions sit open. Those are read next,
     /// so the first time their idle time ends they are renewed, not ended.
     /// Only once: a goodbye is over long before their idle time ends again.
-    async fn close_rest(&mut self, rest: Vec<ProviderSession<'a, C, N, T>>) {
+    fn close_rest<'s>(
+        &'s mut self,
+        rest: Vec<ProviderSession<'a, C, N, T>>,
+    ) -> LocalBoxFuture<'s, ()> {
         if rest.is_empty() {
-            return;
+            return Box::pin(core::future::ready(()));
         }
-        let mut closing = core::pin::pin!(maybe_done(ProviderSession::close_all(rest)));
-        let mut lost = Vec::new();
-        // The renewal of a background permit has no time limit.
-        let timer = self.timer.clone().filter(|_| !self.background);
-        if let (Some(timer), Some(ms)) = (timer, self.idle_ms()) {
-            let idled = matches!(select(closing.as_mut(), timer(ms)).await, Either::Right(_));
-            if idled || self.idle_ms() == Some(0) {
-                lost = match select(Box::pin(self.renew_open()), closing.as_mut()).await {
-                    Either::Left((lost, _)) => lost,
-                    Either::Right(((), renewing)) => renewing.await,
-                };
+        // Boxed here, not by its callers: by value it is 9 KB in the future of
+        // every read, and unoptimized code copies that in each frame above it.
+        Box::pin(async move {
+            let mut closing = core::pin::pin!(maybe_done(ProviderSession::close_all(rest)));
+            let mut lost = Vec::new();
+            // The renewal of a background permit has no time limit.
+            let timer = self.timer.clone().filter(|_| !self.background);
+            if let (Some(timer), Some(ms)) = (timer, self.idle_ms()) {
+                let idled = matches!(select(closing.as_mut(), timer(ms)).await, Either::Right(_));
+                if idled || self.idle_ms() == Some(0) {
+                    lost = match select(Box::pin(self.renew_open()), closing.as_mut()).await {
+                        Either::Left((lost, _)) => lost,
+                        Either::Right(((), renewing)) => renewing.await,
+                    };
+                }
             }
-        }
-        self.stats.borrow_mut().broken += lost.len() as u32;
-        let lost = lost.into_iter().map(|(session, _)| session).collect();
-        self.between_reads(join(closing, ProviderSession::close_all(lost)))
-            .await;
+            self.stats.borrow_mut().broken += lost.len() as u32;
+            let lost = lost.into_iter().map(|(session, _)| session).collect();
+            self.between_reads(join(closing, ProviderSession::close_all(lost)))
+                .await;
+        })
     }
 
     /// Renews every open session and takes out those that lost their slot.
