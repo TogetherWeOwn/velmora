@@ -2,6 +2,7 @@ mod nntp_support;
 
 use nntp_support::*;
 use velmora_bridge::fetch::ColdFetch;
+use velmora_bridge::ingress::ByteBudget;
 use velmora_bridge::*;
 
 const PLAIN_LEN: usize = 6_000_000;
@@ -159,6 +160,27 @@ async fn a_lower_tier_kept_from_the_extent_before_reads_nothing_the_tier_above_h
     };
     assert_eq!(articles("p1"), plan.len(), "the first extent only");
     assert_eq!(articles("p0"), plan.len(), "all of the second");
+    assert_eq!(rig.bridge.nntp.live(), 0);
+}
+
+#[tokio::test]
+async fn a_read_ends_while_every_slot_request_outlasts_its_connections() {
+    let mut rig = rig_of(&[3], 3).await;
+    let (first, _) = rig.posted_cold(10, 300_000).await;
+    let (second, _) = rig.posted_cold(11, PLAIN_LEN).await;
+    rig.bridge.budget = ByteBudget::new(48 * 1024 * 1024)
+        .with_sleeper(std::rc::Rc::new(|_| Box::pin(std::future::pending())));
+    let slow_ms = i64::from(READ_PERMIT_SECS - QUIT_SECS) * 1000;
+    *rig.bridge.catalog.acquire_takes.borrow_mut() = Some((rig.bridge.clock.clone(), slow_ms));
+    rig.bridge.catalog.acquire_takes_a_turn.set(true);
+
+    let extents = [
+        rig.bridge.catalog.extent(&first.extent),
+        rig.bridge.catalog.extent(&second.extent),
+    ];
+    let run = tokio::time::timeout(WAIT_TIMEOUT, rig.bridge.fetch_cold_run(&extents));
+    let (read, _) = run.await.expect("the read ends").unwrap();
+    assert_eq!(read[1], ColdFetch::Filled(second.cipher.clone()));
     assert_eq!(rig.bridge.nntp.live(), 0);
 }
 
