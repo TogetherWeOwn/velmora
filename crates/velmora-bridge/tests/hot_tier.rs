@@ -3405,7 +3405,7 @@ mod open_write {
     /// Cold GETs while an unrelated catalogue write holds the writer lock.
     /// They end before it does, so no time limit is involved: each serves its
     /// bytes, or its own error, and everything it records is there.
-    async fn cold_gets_beside_an_open_write(fills: bool, gated: bool) {
+    async fn cold_gets_beside_an_open_write(fills: bool, gated: bool, pool: Option<&str>) {
         if !TestSql::postgres_selected() {
             return;
         }
@@ -3414,6 +3414,10 @@ mod open_write {
             cfg.slice_bytes = cfg.max_extent_bytes;
             if !fills {
                 cfg.cold_fill = config::ColdFill::Reread;
+            }
+            for p in &mut cfg.providers {
+                p.pool = pool.map(Into::into);
+                p.pool_max_conns = pool.map(|_| p.max_conns);
             }
         })
         .await;
@@ -3500,21 +3504,23 @@ mod open_write {
     }
 
     macro_rules! beside_an_open_write {
-        ($($name:ident: $fills:literal, $gated:literal;)*) => {$(
+        ($($name:ident: $fills:literal, $gated:literal, $pool:expr;)*) => {$(
             #[tokio::test(flavor = "current_thread")]
             async fn $name() {
                 tokio::task::LocalSet::new()
-                    .run_until(cold_gets_beside_an_open_write($fills, $gated))
+                    .run_until(cold_gets_beside_an_open_write($fills, $gated, $pool))
                     .await;
             }
         )*};
     }
 
     beside_an_open_write! {
-        an_open_write_fails_no_filled_get_with_gate_permits: true, true;
-        an_open_write_fails_no_direct_get_with_gate_permits: false, true;
-        an_open_write_fails_no_filled_get_with_catalogue_permits: true, false;
-        an_open_write_fails_no_direct_get_with_catalogue_permits: false, false;
+        an_open_write_fails_no_filled_get_with_gate_permits: true, true, Some("bundle");
+        an_open_write_fails_no_direct_get_with_gate_permits: false, true, Some("bundle");
+        an_open_write_fails_no_filled_get_with_catalogue_permits: true, false, Some("bundle");
+        an_open_write_fails_no_direct_get_with_catalogue_permits: false, false, Some("bundle");
+        an_open_write_fails_no_filled_get_with_unpooled_catalogue_permits: true, false, None;
+        an_open_write_fails_no_direct_get_with_unpooled_catalogue_permits: false, false, None;
     }
 }
 
