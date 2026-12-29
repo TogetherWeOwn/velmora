@@ -20,6 +20,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 BRIDGE = Path(__file__).resolve().parents[1]
 WORKFLOW = BRIDGE.parents[1] / ".github" / "workflows" / "deploy-production.yml"
@@ -643,6 +644,89 @@ class DecisionTest(unittest.TestCase):
                 for leases in ((times, changed), (changed, times), (unread, unread)):
                     with self.subTest(rule=rule, leases=leases):
                         self.assert_refused("lease times", move, rule, *leases)
+
+
+class ProgramTest(unittest.TestCase):
+    """How the check starts wrangler, git and the migration runner, with one stand-in for all three."""
+
+    # Line n of the plan is what call n does: an exit code, or "hang".
+    STAND_IN = """#!/bin/sh
+echo "${0##*/} in $PWD, token ${CLOUDFLARE_API_TOKEN:-no}, login ${VELMORA_PG_CHECK_CONNECTION:-no}" >> "$FAKE/calls"
+{ printf '<%s>' "$@"; echo; } >> "$FAKE/args"
+answer=$(sed -n "$(wc -l < "$FAKE/calls")p" "$FAKE/plan")
+[ "$answer" != hang ] || exec tail -f /dev/null
+echo "{}"; exit "$answer"
+"""
+    COMMIT = "a" * 40
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.bridge, elsewhere = self.root / "bridge", self.root / "elsewhere"
+        for path in (self.bridge / "node_modules/.bin/wrangler", self.root / "bin/git", self.root / "bin/bash"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.STAND_IN)
+            path.chmod(0o755)
+        # The check starts in another folder, which has a wrangler of its own.
+        shutil.copytree(self.bridge, elsewhere)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(elsewhere)
+        for patch in (mock.patch.object(permit_rollout, "BRIDGE", self.bridge), mock.patch.object(permit_rollout.time, "sleep"),
+                      mock.patch.dict(os.environ, {"PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "FAKE": str(self.root),
+                                                   "CLOUDFLARE_API_TOKEN": "t", permit_rollout.CONNECTION: "l"})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def read(self, program, plan, seconds=60, config="wrangler.toml"):
+        """Runs one read. Returns the reason of its refusal, or None, and what the program was called with."""
+        (self.root / "plan").write_text("\n".join(str(step) for step in plan) + "\n")
+        for name in ("calls", "args"):
+            (self.root / name).write_text("")
+        production = permit_rollout.Production(config, seconds)
+        reads = {"wrangler": lambda: production.view(OLD), "git": lambda: production.source(self.COMMIT),
+                 "bash": lambda: permit_rollout.require_live_guard(production, ())}
+        try:
+            with permit_rollout.readable():
+                reads[program]()
+            refused = None
+        except permit_rollout.Failure as failure:
+            refused = str(failure)
+        return refused, (self.root / "calls").read_text().splitlines(), (self.root / "args").read_text().splitlines()
+
+    def test_each_program_gets_plain_arguments_and_no_secret_but_its_own(self):
+        config = 'a.toml; touch "$FAKE/shell" $(touch "$FAKE/shell") `touch "$FAKE/shell"`'
+        self.assertEqual(self.read("wrangler", [0], config=config),
+                         (None, [f"wrangler in {self.bridge}, token t, login no"], [f"<versions><view><{OLD}><--json><-c><{config}><--env=>"]))
+        refused, calls, args = self.read("git", [128, 0, 0, 128])
+        self.assertEqual((refused, set(calls)), (f"git show failed for commit {self.COMMIT[:12]}",
+                                                 {f"git in {self.root}/elsewhere, token no, login no"}))
+        self.assertRegex("\n".join(args), f"^<-C><{self.bridge}><show><{self.COMMIT}:[^>]+>\n<-C><([^>]+)><init><-q><--bare>\n"
+                         rf"<-C><\1><fetch><-q><--depth=1><--no-tags><{permit_rollout.REPOSITORY}><{self.COMMIT}>\n<-C><\1><show><[^>]+>$")
+        refused, calls, args = self.read("bash", [0])
+        self.assertEqual((refused, calls), (None, [f"bash in {self.root}/elsewhere, token no, login no"]))
+        self.assertRegex(args[0], f"^<{self.bridge}/ops/pg-migrate.sh><[^>]+/pg.env><--permit-guard><check>$")
+        self.assertFalse((self.root / "shell").exists())
+
+    def test_a_failed_program_is_tried_three_times_and_a_final_answer_counts_at_once(self):
+        fetch = [128, 0]  # Not in this checkout, then a new repository.
+        for program, plan, reason, calls in (
+                ("wrangler", [1, 1, 0], None, 3), ("wrangler", [1, 1, 1, 0], "wrangler versions view failed (exit 1)", 3),
+                ("git", [*fetch, 1, 1, 0, 128], "git show failed", 6), ("git", [*fetch, 1, 1, 1, 0], "git fetch failed", 5),
+                ("bash", [1, 1, 0], None, 3), ("bash", [1, 1, 1, 0], "{}", 3), ("bash", [3, 0], "{}", 1)):
+            with self.subTest(program=program, plan=plan):
+                refused, called, _ = self.read(program, plan)
+                self.assertEqual(len(called), calls)
+                self.assertTrue(refused is None if reason is None else refused and refused.startswith(reason), refused)
+
+    def test_a_program_without_an_answer_is_a_refusal(self):
+        for program, plan in (("wrangler", ["hang", 0]), ("git", [128, 0, "hang", 0]), ("bash", ["hang", 0])):
+            with self.subTest(program=program):
+                refused, calls, _ = self.read(program, plan, seconds=2)
+                self.assertEqual((refused, len(calls)), (f"{program} did not answer in time", len(plan) - 1))
+                self.assertEqual(self.read(program, [0], seconds=0), ("the checks took too long", [], []))
+        (self.bridge / "node_modules/.bin/wrangler").unlink()
+        self.assertEqual(self.read("wrangler", [0]), ("an answer could not be read (FileNotFoundError)", [], []))
 
 
 @unittest.skipUnless(os.environ.get("VELMORA_TEST_PG_MIGRATE") == "1", "needs the cluster of test_pg_migrate.py")

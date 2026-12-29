@@ -66,6 +66,11 @@ def readable():
         raise Failure(f"an answer could not be read ({type(error).__name__})") from None
 
 
+def environment(secret=None):
+    """For a child process: only a named secret reaches it."""
+    return {k: v for k, v in os.environ.items() if k not in SECRETS or k == secret}
+
+
 class Production:
     """Reads the live Worker through wrangler, and nothing else. All reads share one time limit."""
 
@@ -73,26 +78,26 @@ class Production:
         self.config, self.end = config, time.monotonic() + seconds
         self.views, self.sources = {}, {}
 
-    def run(self, command, seconds, *, final=(0,), secret=None, cwd=None):
-        """Up to three tries until the exit code is a final one. Only a named secret reaches the child."""
-        env = {k: v for k, v in os.environ.items() if k not in SECRETS or k == secret}
+    def tries(self, program, start, seconds, final=(0,)):
+        """Up to three tries until the exit code is a final one. `start` runs its program within the seconds it gets."""
         for attempt in range(3):
             if attempt:
                 time.sleep(1)
             left = min(seconds, self.end - time.monotonic())
             require(left > 0, "the checks took too long")
             try:
-                done = subprocess.run(command, capture_output=True, text=True, timeout=left, stdin=subprocess.DEVNULL,
-                                      check=False, env=env, cwd=cwd)
+                done = start(left)
             except subprocess.TimeoutExpired:
-                raise Failure(f"{Path(command[0]).name} did not answer in time") from None
+                raise Failure(f"{program} did not answer in time") from None
             if done.returncode in final:
                 break
         return done
 
     def wrangler(self, *args):
-        done = self.run([str(BRIDGE / "node_modules/.bin/wrangler"), *args, "-c", self.config, "--env="], 30,
-                        secret="CLOUDFLARE_API_TOKEN", cwd=BRIDGE)
+        done = self.tries("wrangler", lambda left: subprocess.run(
+            ["node_modules/.bin/wrangler", *args, "-c", self.config, "--env="], cwd=BRIDGE,  # The child looks it up from cwd.
+            env=environment("CLOUDFLARE_API_TOKEN"), timeout=left,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False), 30)
         # Only the API's code is shown: the text can name the account and the database.
         codes = re.findall(r"\[code: ([0-9]+)\]", done.stderr + done.stdout)
         require(done.returncode == 0, f"wrangler {args[0]} {args[1]} failed (exit {done.returncode}"
@@ -136,7 +141,9 @@ class Production:
     def source(self, commit):
         """(rule, leases) in the Worker's source at a commit of the public repository, or of this checkout."""
         def git(repository, *args, final=(0,)):
-            done = self.run(["git", "-C", str(repository), *args], 60, final=final)
+            done = self.tries("git", lambda left: subprocess.run(
+                ["git", "-C", str(repository), *args], env=environment(), timeout=left,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False), 60, final)
             require(done.returncode == 0, f"git {args[0]} failed for commit {commit[:12]}")
             return done.stdout
 
@@ -241,8 +248,9 @@ def require_live_guard(production, workers):
         connection_file.write_text(text, encoding="utf-8")
         for worker in {w.hyperdrive: w for w in workers}.values():
             production.require_same_database(worker, connection_file, "kofra_ro")
-        done = production.run(["bash", str(BRIDGE / "ops/pg-migrate.sh"), str(connection_file), "--permit-guard", "check"],
-                              30, final=(0, 3))
+        done = production.tries("bash", lambda left: subprocess.run(
+            ["bash", str(BRIDGE / "ops/pg-migrate.sh"), str(connection_file), "--permit-guard", "check"], env=environment(), timeout=left,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False), 30, (0, 3))
         # The runner's own words only: it never passes on what the server or libpq said.
         said = (done.stderr or done.stdout).strip().splitlines() or ["the check of the guard gave no answer"]
         require(done.returncode == 0, said[-1])
