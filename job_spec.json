@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-velmora-723-skipped-count-ch-a1-2a5de1ae131c",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-velmora-723-skipped-count-check2-r1",
+  "repo": "TogetherWeOwn/velmora",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "4e4b3a440ce454930273ca8532e6e56a2a6a4ad2",
+  "setup": "full",
+  "start_by": 1798535725,
+  "task": "job-velmora-723-skipped-count-check2-r1",
+  "timeout_seconds": 3600
+}
