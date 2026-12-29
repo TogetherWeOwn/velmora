@@ -29,7 +29,7 @@ import permit_guard
 import permit_rollout
 
 SOURCES = ("sql/permits.rs", "ports.rs", "gate.rs")
-OLD, NEW, HAND, SECRET_PUT, OLD_180, NEW_180 = (f"{n}0000000-0000-4000-8000-000000000000" for n in "123456")
+OLD, NEW, HAND, SECRET_PUT, OLD_180, NEW_180, OTHER_WORDS = (f"{n}0000000-0000-4000-8000-000000000000" for n in "1234567")
 CONNECTION = "PGHOST=db.example.invalid\nPGDATABASE=catalogue\nPGUSER=kofra_ro.branch1\nPGBRANCHID=branch1\nPGSSLMODE=verify-full\n"
 ORIGIN = {"host": "db.example.invalid", "port": 5432, "database": "catalogue", "user": "kofra_app.branch1"}
 
@@ -88,9 +88,35 @@ cat > /dev/null; cat "$facts"
 '''
 
 
+# As in the Workers before #538 and since.
+RENEW_STMT = r"""pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {
+    let mut params = permit_params(p)?;
+    params.extend([
+        SqlValue::Int(ttl_ms(PermitClass::Background)),
+        ms(now),
+        SqlValue::Int(ttl_ms(PermitClass::Read)),
+    ]);
+    Ok((RENEW_PERMIT, params))
+}
+
+const RENEW_PERMIT: &str = "UPDATE provider_permits \
+         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
+         WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5";
+"""
+WITH_THE_RULE = r"""lease_until >= ?5 \
+           AND NOT EXISTS (SELECT 1 FROM provider_permits AS other \
+             WHERE other.pool = provider_permits.pool AND other.lease_until < ?7 \
+               AND other.lease_until - CASE other.background WHEN 1 THEN ?4 ELSE ?6 END \
+                 > provider_permits.lease_until)";
+"""
+
+
 def worker_source(rule, permit_secs=120):
-    pool = " AND NOT EXISTS (SELECT 1 FROM provider_permits AS other WHERE other.pool = provider_permits.pool)" if rule else ""
-    return {"sql/permits.rs": f'const RENEW_PERMIT: &str = "UPDATE provider_permits SET lease_until = ?5{pool}";\n',
+    """rule: whether the Worker has the pool rule, or "other words": it has, with another alias."""
+    permits = RENEW_STMT.replace('lease_until >= ?5";\n', WITH_THE_RULE) if rule else RENEW_STMT
+    if rule == "other words":
+        permits = permits.replace("AS other", "AS peer").replace("other.", "peer.")
+    return {"sql/permits.rs": permits,
             "ports.rs": f"pub const PERMIT_SECS: u32 = {permit_secs};\npub const READ_PERMIT_SECS: u32 = 35;\n",
             "gate.rs": "pub const SEIZED_UNTIL_MS: i64 = 4_102_444_800_000;\n"}
 
@@ -126,7 +152,7 @@ class Rehearsal:
         origin = self.root / "origin"
         self.git("init", "-q", str(origin))
         self.commits = {(rule, secs): self.commit(origin, worker_source(rule, secs))
-                        for secs in (120, 180) for rule in (False, True)}
+                        for secs in (120, 180) for rule in (False, True, "other words")}
         self.head = self.commits[build, permit_secs]
         # Only the built commit is here, so the check has to fetch the others, as for one that is not on main.
         self.git("init", "-q", str(self.root / "repo"))
@@ -154,6 +180,7 @@ class Rehearsal:
                       "versions": {OLD: version(False, "old"), NEW: version(True, "rule"),
                                    HAND: version(False, "hand", message=False),
                                    SECRET_PUT: version(False, "old", message=False),
+                                   OTHER_WORDS: version("other words", "words"),
                                    OLD_180: version(False, "old180", secs=180), NEW_180: version(True, "rule180", secs=180)}}
         self.served = serving if isinstance(serving, list) else [(48, serving)] if serving else []
         for hours, served in self.served:
@@ -400,6 +427,25 @@ class DeployJobTest(unittest.TestCase):
             self.assertEqual((refused.returncode, refused.stdout), (1, ""), refused.stderr)
             self.assertIn(f"the lease times of version {HAND} are not known", refused.stderr)
 
+    def test_a_renewal_statement_that_the_check_does_not_know_is_refused_in_both_directions(self):
+        # Read as "no rule", each of these would go ahead without the guard, or count as proven with it.
+        unknown = "a statement that this check does not know"
+        for facts, connection in (("live", CONNECTION), (None, "")):
+            for serving, build in ((OLD, "other words"), (NEW, "other words"), (OTHER_WORDS, False), (OTHER_WORDS, True),
+                                   (OTHER_WORDS, "other words")):
+                with self.subTest(serving=serving, build=build, facts=facts):
+                    self.assert_refused_before_the_deploy(self.rehearse(serving, build, facts=facts, connection=connection), unknown)
+            for versions in ((OLD, OTHER_WORDS), (OTHER_WORDS, OLD), (NEW, OTHER_WORDS), (OTHER_WORDS, NEW)):
+                with self.subTest(by_hand=versions, facts=facts):
+                    by_hand = Rehearsal(self, OLD, False, facts=facts, connection=connection).check(*versions)
+                    self.assertEqual((by_hand.returncode, by_hand.stdout), (1, ""), by_hand.stderr)
+                    self.assertIn(unknown, by_hand.stderr)
+        for serving, build in ((OLD, "other words"), (OTHER_WORDS, False)):  # D1 has no guard and needs no answer.
+            for smoke in (True, False):
+                with self.subTest(d1=True, serving=serving, smoke=smoke):
+                    r = self.rehearse(serving, build, smoke=smoke, backend="d1", facts=None, connection="")
+                    self.assertEqual((r.result, r.active), ("success", r.cloud["new"]) if smoke else ("failure", serving), r.log)
+
     def test_a_version_whose_commit_is_named_by_hand_is_checked_like_any_other(self):
         for build, facts, connection in ((True, "live", CONNECTION), (False, None, "")):
             for ending, result in (({}, "success"), ({"smoke": False}, "failure"), ({"deploy": "cancelled"}, "cancelled")):
@@ -544,6 +590,38 @@ class DecisionTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 self.assert_refused("invalid CATALOG_BACKEND", permit_rollout.on_postgres, "version", backend)
 
+    def test_only_the_statements_of_known_workers_say_whether_a_worker_has_the_rule(self):
+        def rule(text):
+            files = {**worker_source(False), "sql/permits.rs": text}
+            return permit_rollout.read_source(lambda path: files[path.removeprefix(permit_rollout.CRATE + "/")])[0]
+
+        old, new = (worker_source(has)["sql/permits.rs"] for has in (False, True))
+        for text, has in ((old, False), (new, True)):
+            self.assertIs(rule(text), has)
+            self.assertIs(rule(text.replace("\n         ", "\n    ")), has, "rustfmt can move the lines")
+            changes = {
+                "another alias": (("AS other", "AS peer"), ("other.", "peer.")), "another comparison": (("until >= ?5", "until > ?5"),),
+                "a later limit": (("until >= ?5", "until + 1000 >= ?5"),), "one condition less": ((" AND token = ?3", ""),),
+                "one condition more": (("WHERE provider_id", "WHERE pool IS NULL AND provider_id"),),
+                "the rule in a WITH": (('"UPDATE', '"WITH late AS (SELECT 1) UPDATE'),),
+                "a statement for PostgreSQL only": (("const RENEW_PERMIT:", 'const RENEW_PERMIT_PG: &str = "UPDATE";\nconst RENEW_PERMIT:'),),
+                "the old text in a comment": (("const RENEW_PERMIT:", '// const RENEW_PERMIT: &str = "";\nconst RENEW_PERMIT:'),),
+                "a text put together": (('= "UPDATE provider_permits', '= concat!("UPDATE provider_permits'),),
+                "no text": (("const RENEW_PERMIT:", "const RENEWAL:"),),
+                "another text is sent": (("Ok((RENEW_PERMIT, params))", "// Ok((RENEW_PERMIT, params))\n    Ok((POOLED, params))"),),
+                "another text is sent at times": (("    Ok((", "    if p.pooled() {\n        return Ok((POOLED, params));\n    }\n    Ok(("),),
+            }
+            for name, pairs in changes.items():
+                changed = text
+                for before, after in pairs:
+                    changed = changed.replace(before, after)
+                with self.subTest(has=has, change=name):
+                    if name == "another alias" and not has:
+                        self.assertEqual(changed, text)
+                        continue
+                    self.assertNotEqual(changed, text)
+                    self.assert_refused("does not know", rule, changed)
+
     def test_every_lease_time_must_be_known_and_equal(self):
         times = permit_guard.lease_times()
 
@@ -658,6 +736,7 @@ class RemovalTest(unittest.TestCase):
             ("is from before the pool rule", [(48, OLD)], {}),
             ("is from before the pool rule", [(48, OLD), (3, NEW)], {}),
             ("its source is not known", [(48, HAND)], {}),
+            ("its source is not known", [(48, OTHER_WORDS), (3, NEW)], {}),
             ("does not list every version", [(n / 10, NEW) for n in range(10, 0, -1)], {}),
             ("names another database", [(48, NEW)], {"origin": elsewhere}),
             ("names another database", [(48, NEW)], {"origin": other_port}),

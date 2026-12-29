@@ -228,6 +228,12 @@ deploy check therefore refuses every move between two PostgreSQL Workers with
 different numbers, in both directions, also when both have the pool rule or
 neither has it. That PR must bring a safe order and change the check for it.
 
+The check knows the statements that Workers renew a permit with, word for word,
+and which of them has the pool rule. With any other one a version counts as
+unknown. A PR that changes `RENEW_PERMIT` fails a test until it adds the new
+statement to `RENEWALS` in `ops/permit_rollout.py`. Compare it with the guard
+first. The check cannot see a rule that is written somewhere else in the Worker.
+
 ### Before a deploy and a rollback
 
 Ship the guard in this order:
@@ -258,9 +264,11 @@ so do not deploy by hand while the job runs.
 - **The deploy is refused.** The S3 Worker and D1 are as they were. The
   telemetry receiver, which comes first, can be new. Follow the reason in the
   log, then start a new run.
-- **The lease times of a version are not known.** Its commit could not be
-  fetched, or its message names no commit because it was deployed by hand. See
-  the next part.
+- **The lease times of a version are not known.** The log names the reason above
+  that line. Its commit could not be fetched, or its message names no commit
+  because it was deployed by hand: see the next part. Or it renews a permit with
+  a statement that the check does not know: add that statement as above, then
+  start a new run.
 - **The rollback is refused.** The job replaced nothing. Repair the guard
   first, then roll back by hand as below. If the reason is another database, set
   the secret to the one that the Worker uses and install the guard there. If the

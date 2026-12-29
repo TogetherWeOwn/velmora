@@ -35,7 +35,14 @@ BRIDGE = Path(__file__).resolve().parent.parent
 REPOSITORY = "https://github.com/TogetherWeOwn/velmora"
 CONNECTION = "VELMORA_PG_CHECK_CONNECTION"
 BY_HAND = "VELMORA_WORKER_SOURCE"  # "<version id> <commit>" of a version that was deployed by hand.
-RULE = "other.pool = provider_permits.pool"
+# Every statement that Workers renew a permit with, and whether it has the pool rule. Any other one counts as unknown.
+# The PR that changes the statement adds it here, once somebody has compared it with the guard.
+RENEWAL = ("UPDATE provider_permits SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END "
+           "WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5")
+RENEWALS = {RENEWAL: False, RENEWAL + (
+    " AND NOT EXISTS (SELECT 1 FROM provider_permits AS other WHERE other.pool = provider_permits.pool "
+    "AND other.lease_until < ?7 AND other.lease_until - CASE other.background WHEN 1 THEN ?4 ELSE ?6 END "
+    "> provider_permits.lease_until)"): True}
 CRATE = "crates/velmora-bridge/src"
 CI_MESSAGE = re.compile(r"ci [0-9]+\.[0-9]+ ([0-9a-f]{40})")
 LISTED = 10  # `wrangler deployments list` shows no more than this.
@@ -176,7 +183,11 @@ class Production:
     def built(self):
         with open(BRIDGE / self.config, "rb") as config_file:
             config = tomllib.load(config_file)
-        rule, leases = read_source(lambda path: (BRIDGE.parent.parent / path).read_text(encoding="utf-8"))
+        try:
+            rule, leases = read_source(lambda path: (BRIDGE.parent.parent / path).read_text(encoding="utf-8"))
+        except Failure as unread:
+            say(f"{unread}; this build counts as unknown")
+            rule = leases = None
         return Worker("this build", rule, leases, on_postgres("this build", config.get("vars", {}).get("CATALOG_BACKEND")),
                       next((h["id"] for h in config.get("hyperdrive", ()) if h["binding"] == "CATALOG_PG_W"), None))
 
@@ -204,15 +215,20 @@ def on_postgres(whose, backend):
 
 
 def read_source(read):
-    statement = re.search(r'\bconst RENEW_PERMIT: &str = "(.*?)";', read(f"{CRATE}/sql/permits.rs"), re.S)
-    require(statement, "the Worker source has no RENEW_PERMIT statement")
+    permits = read(f"{CRATE}/sql/permits.rs")
+    # One plain text, no second one such as RENEW_PERMIT_PG, and a function without branches that ends with it.
+    texts = re.findall(r'\bconst RENEW_PERMIT\w*\b(?:: &str = "(.*?)";)?', permits, re.S)
+    statement = " ".join(re.sub(r"\\\n\s*", "", "".join(texts)).split())
+    sent = re.search(r"\bfn renew_stmt\([^{}]*\{[^{}]*\n    Ok\(\(RENEW_PERMIT, params\)\)\n\}", permits)
+    require(len(texts) == 1 and statement in RENEWALS and sent,
+            "the Worker source renews a permit with a statement that this check does not know")
     ports, gate = read(f"{CRATE}/ports.rs"), read(f"{CRATE}/gate.rs")
 
     def number(name, text):
         found = re.search(rf"\bconst {name}: \w+ = ([0-9_]+);", text)
         return int(found[1]) if found else 0
 
-    return RULE in statement[1], (number("PERMIT_SECS", ports) * 1000, number("READ_PERMIT_SECS", ports) * 1000,
+    return RENEWALS[statement], (number("PERMIT_SECS", ports) * 1000, number("READ_PERMIT_SECS", ports) * 1000,
                                   number("SEIZED_UNTIL_MS", gate))
 
 
