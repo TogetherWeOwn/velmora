@@ -69,6 +69,9 @@ async fn serve(req: Request, env: &Env, ctx: &Context) -> Served {
         catalog: &bridge.catalog,
         safety: &bridge.safety,
         maintenance: bridge.cfg.maintenance,
+        grant_prefix_writes: env
+            .var("MGMT_GRANT_PREFIXES")
+            .is_ok_and(|v| v.to_string() == "on"),
         presign: gate::presign_enabled(
             env.var(PRESIGN_SWITCH)
                 .ok()

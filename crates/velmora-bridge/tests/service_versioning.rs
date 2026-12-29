@@ -422,6 +422,125 @@ async fn list_object_versions_pages_with_markers() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn deleting_each_page_of_versions_empties_the_bucket() {
+    let (rig, _, signer) = enabled_rig().await;
+    for key in ["a", "b"] {
+        put(&rig, &signer, key, b"one").await;
+        put(&rig, &signer, key, b"two").await;
+    }
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    delete(&rig, &signer, "a", &[]).await.expect(204);
+    put(&rig, &signer, "b", b"null").await;
+    let mut markers: Vec<(&str, String)> = Vec::new();
+    for _ in 0..10 {
+        let mut query = vec![("max-keys", "1")];
+        query.extend(markers.iter().map(|(name, v)| (*name, v.as_str())));
+        let page = list(&rig, &signer, &query).await;
+        for (key, id, _, _) in listed(&page) {
+            delete(&rig, &signer, &key, &[("versionId", &id)])
+                .await
+                .expect(204);
+        }
+        if page.values("IsTruncated") != ["true"] {
+            break;
+        }
+        markers = vec![
+            ("key-marker", page.values("NextKeyMarker").remove(0)),
+            (
+                "version-id-marker",
+                page.values("NextVersionIdMarker").remove(0),
+            ),
+        ];
+    }
+    assert_eq!(listed(&list(&rig, &signer, &[]).await), []);
+    for key in ["a", "b"] {
+        get(&rig, &signer, key, &[]).await.expect(404);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resuming_after_deleting_the_current_null_version_lists_the_new_latest() {
+    let (rig, _, signer) = enabled_rig().await;
+    let oldest = version(&put(&rig, &signer, "k", b"one").await);
+    let newest = version(&put(&rig, &signer, "k", b"two").await);
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    assert_eq!(version(&put(&rig, &signer, "k", b"current").await), "null");
+
+    let first = list(&rig, &signer, &[("max-keys", "1")]).await;
+    assert_eq!(listed(&first), [("k".into(), "null".into(), true, false)]);
+    assert_eq!(first.values("IsTruncated"), ["true"]);
+    let key = first.values("NextKeyMarker").remove(0);
+    let id = first.values("NextVersionIdMarker").remove(0);
+    let resume = [
+        ("key-marker", key.as_str()),
+        ("version-id-marker", id.as_str()),
+    ];
+    assert_eq!(
+        listed(&list(&rig, &signer, &resume).await),
+        [
+            ("k".into(), newest.clone(), false, false),
+            ("k".into(), oldest.clone(), false, false),
+        ]
+    );
+
+    delete(&rig, &signer, "k", &[("versionId", "null")])
+        .await
+        .expect(204);
+    let current = get(&rig, &signer, "k", &[]).await;
+    current.expect(200);
+    assert_eq!(version(&current), newest);
+    assert_eq!(current.body, b"two");
+    let survivors = [
+        ("k".into(), newest, true, false),
+        ("k".into(), oldest, false, false),
+    ];
+    assert_eq!(listed(&list(&rig, &signer, &[]).await), survivors);
+    for _ in 0..2 {
+        let next = list(&rig, &signer, &resume).await;
+        assert_eq!(listed(&next), survivors);
+        assert_eq!(next.values("IsTruncated"), ["false"]);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_goes_on_below_a_null_version_deleted_since() {
+    let (rig, _, signer) = enabled_rig().await;
+    let oldest = version(&put(&rig, &signer, "k", b"oldest").await);
+    set_versioning(&rig, &signer, &doc("Suspended"))
+        .await
+        .expect(200);
+    put(&rig, &signer, "k", b"null").await;
+    set_versioning(&rig, &signer, &doc("Enabled"))
+        .await
+        .expect(200);
+    let newest = version(&put(&rig, &signer, "k", b"newest").await);
+    let first = list(&rig, &signer, &[("max-keys", "2")]).await;
+    assert_eq!(
+        listed(&first),
+        [
+            ("k".into(), newest, true, false),
+            ("k".into(), "null".into(), false, false),
+        ]
+    );
+    delete(&rig, &signer, "k", &[("versionId", "null")])
+        .await
+        .expect(204);
+    let key = first.values("NextKeyMarker").remove(0);
+    let id = first.values("NextVersionIdMarker").remove(0);
+    let next = list(
+        &rig,
+        &signer,
+        &[("key-marker", &key), ("version-id-marker", &id)],
+    )
+    .await;
+    assert_eq!(listed(&next), [("k".into(), oldest, false, false)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn copy_reads_a_version_by_id() {
     let (rig, _, signer) = enabled_rig().await;
     let v1 = version(&put(&rig, &signer, "src", b"old bytes").await);
@@ -678,11 +797,33 @@ async fn a_catalogue_without_versioning_does_not_serve_it() {
     let body = delete_body(&[("k", Some("null"))]);
     let resp = delete_objects(&rig, &signer, &body).await;
     assert_eq!(resp.status, 400, "{}", resp.text());
+    let held =
+        b"<Delete><Object><Key>k</Key><VersionId>null</VersionId><ETag>*</ETag></Object></Delete>";
+    let resp = delete_objects(&rig, &signer, held).await;
+    assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
     assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"x");
     delete(&rig, &signer, "k", &[]).await.expect(204);
     let gone = get(&rig, &signer, "k", &[]).await;
     gone.expect(404);
     assert_eq!(gone.code(), "NoSuchKey");
+
+    // A conditional delete reads the newest id in a statement of its own.
+    let kept = put(&rig, &signer, "held", b"y").await;
+    let etag = kept.header("etag").unwrap();
+    for (tag, status, left) in [("\"other\"", 412, 200), (etag, 204, 404)] {
+        let resp = rig
+            .call(
+                &signer,
+                Method::Delete,
+                &path(BUCKET, "held"),
+                &[],
+                &[("if-match", tag)],
+                b"",
+            )
+            .await;
+        resp.expect(status);
+        get(&rig, &signer, "held", &[]).await.expect(left);
+    }
     assert_eq!(rig.count("bucket_versioning"), 0);
 }
 
@@ -890,11 +1031,14 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
 
     let tomb = velmora_bridge::recovery::id_after(rig.now(), Some(&id), [5; 8]);
     assert!(rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, "k", &tomb, rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &tomb,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let gone = get(&rig, &signer, "k", &[]).await;
@@ -905,13 +1049,45 @@ async fn a_replay_keeps_the_versions_of_a_bucket_with_versioning() {
         b"first"
     );
     assert!(!rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, "k", &tomb, rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &tomb,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replayed_marker_keeps_the_time_of_its_delete() {
+    let (rig, _, signer) = enabled_rig().await;
+    put(&rig, &signer, "k", b"one").await;
+    rig.bridge.clock.advance_secs(60);
+    let marker = version(&delete(&rig, &signer, "k", &[]).await);
+    let before = list(&rig, &signer, &[]).await.text();
+
+    let older = "DELETE FROM generations WHERE delete_marker = 1; \
+                 INSERT INTO objects(bucket_id, key, generation_id) \
+                 SELECT bucket_id, key, id FROM generations;";
+    rig.bridge.catalog.sql.inner.fixture_script(older).unwrap();
+    assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"one");
+    rig.bridge.clock.advance_secs(86_400);
+    let mut next = Some(velmora_bridge::replay::ReplayCursor::start(UnixMs(0)));
+    while let Some(at) = next {
+        next = rig
+            .in_replay(rig.bridge.replay_step(at))
+            .await
+            .unwrap()
+            .next;
+    }
+
+    assert_eq!(list(&rig, &signer, &[]).await.text(), before);
+    let read = get(&rig, &signer, "k", &[("versionId", &marker)]).await;
+    let deleted = "Fri, 15 Jan 2027 08:01:00 GMT";
+    assert_eq!(read.header("last-modified"), Some(deleted));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1023,6 +1199,12 @@ fn enable_before_newest_id(rig: &Rig, bucket: &Bucket) {
     enable_before(rig, bucket, "UNION ALL SELECT max(id) FROM generations");
 }
 
+/// A DeleteObject without a condition reads the newest id with the status,
+/// so the change has to land before its first write.
+fn enable_before_tombstone(rig: &Rig, bucket: &Bucket) {
+    enable_before(rig, bucket, "INSERT INTO key_floors");
+}
+
 fn enable_before(rig: &Rig, bucket: &Bucket, read: &'static str) {
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         read,
@@ -1113,11 +1295,14 @@ async fn an_older_replayed_tombstone_changes_nothing() {
     assert_eq!(before, [("k".into(), "null".into(), true, false)]);
     let old = velmora_bridge::recovery::id_after(UnixMs(1), None, [3; 8]);
     assert!(!rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, "k", &old, rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &old,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     assert_eq!(listed(&list(&rig, &signer, &[]).await), before);
@@ -1128,11 +1313,14 @@ async fn an_older_replayed_tombstone_changes_nothing() {
     let v = version(&put(&rig, &signer, "k", b"two").await);
     let old = velmora_bridge::recovery::id_after(UnixMs(2), None, [4; 8]);
     assert!(!rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, "k", &old, rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &old,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let after = listed(&list(&rig, &signer, &[]).await);
@@ -1276,11 +1464,14 @@ async fn a_kept_record_replays_as_a_marker(rig: &Rig, signer: &Signer, b: &Bucke
     assert_eq!(ids.len(), 1, "the refused delete's record stays");
     let (live, _) = rig.live(b, key).await.unwrap();
     assert!(rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, key, &ids[0], rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            key,
+            &ids[0],
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     let gone = get(rig, signer, key, &[]).await;
@@ -1309,7 +1500,7 @@ async fn a_refused_unversioned_delete_keeps_its_record() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     let resp = delete(&rig, &signer, "k", &[]).await;
     assert_eq!(resp.code(), "SlowDown");
     assert_eq!(rig.count("bucket_versioning"), 1);
@@ -1344,6 +1535,39 @@ async fn a_refused_conditional_delete_keeps_its_record() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn delete_objects_takes_no_etag_beside_versions() {
+    let rig = rig_selected();
+    let (b, signer) = rig.standard(BUCKET).await;
+    let etag = put(&rig, &signer, "k", b"one")
+        .await
+        .header("etag")
+        .unwrap()
+        .to_owned();
+    let held = format!("<Object><Key>k</Key><ETag>{etag}</ETag></Object>");
+    let objects = [
+        format!("<Object><Key>k</Key><VersionId>null</VersionId><ETag>{etag}</ETag></Object>"),
+        format!("<Object><Key>a</Key><VersionId>null</VersionId></Object>{held}"),
+    ];
+    for objects in &objects {
+        let body = format!("<Delete>{objects}</Delete>");
+        let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+        assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
+    }
+    let body = format!("<Delete>{held}</Delete>");
+
+    enable_before_newest_id(&rig, &b);
+    let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+    resp.expect(200);
+    assert_eq!(resp.values("Code"), ["NotImplemented"], "{}", resp.text());
+    assert_eq!(rig.count("bucket_versioning"), 1);
+    get(&rig, &signer, "k", &[]).await.expect(200);
+
+    let resp = delete_objects(&rig, &signer, body.as_bytes()).await;
+    assert_eq!((resp.status, resp.code()), (501, "NotImplemented".into()));
+    assert_eq!(get(&rig, &signer, "k", &[]).await.body, b"one");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_refused_unversioned_delete_objects_keeps_its_records() {
     let rig = rig_selected();
     let (b, signer) = rig.standard(BUCKET).await;
@@ -1363,7 +1587,7 @@ async fn replaying_the_same_records_twice_lists_the_same() {
     let (b, signer) = rig.standard(BUCKET).await;
     put(&rig, &signer, "k", b"one").await.expect(200);
     put(&rig, &signer, "j", b"jay").await.expect(200);
-    enable_before_newest_id(&rig, &b);
+    enable_before_tombstone(&rig, &b);
     assert_eq!(delete(&rig, &signer, "k", &[]).await.code(), "SlowDown");
     let j_marker = delete(&rig, &signer, "j", &[]).await;
     j_marker.expect(204);
@@ -1391,6 +1615,7 @@ async fn replaying_the_same_records_twice_lists_the_same() {
                 &b.id,
                 key,
                 id,
+                rig.now(),
                 rig.now(),
             ))
             .await
@@ -1423,11 +1648,14 @@ async fn a_replayed_marker_put_meanwhile_is_refused_in_the_batch() {
         ),
     ));
     assert!(!rig
-        .in_replay(
-            rig.bridge
-                .catalog
-                .replay_tombstone(UnixMs(0), &b.id, "k", &marker, rig.now())
-        )
+        .in_replay(rig.bridge.catalog.replay_tombstone(
+            UnixMs(0),
+            &b.id,
+            "k",
+            &marker,
+            rig.now(),
+            rig.now()
+        ))
         .await
         .unwrap());
     assert!(rig.bridge.catalog.sql.before_matching.borrow().is_none());

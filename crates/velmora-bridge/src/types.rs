@@ -230,6 +230,26 @@ impl GenerationId {
     }
 }
 
+/// `len` lowercase hexadecimal digits, as every id is minted with.
+fn hex_digits(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl GenerationId {
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s.strip_prefix("g_")?, 29).then(|| GenerationId(s.to_owned()))
+    }
+
+    /// `g_` and 29 zeros. No delete held to it deletes anything: a client
+    /// asks with it whether the copy of an upload is in its place.
+    pub fn is_zero(&self) -> bool {
+        self.0.bytes().skip(2).all(|b| b == b'0')
+    }
+}
+
 impl ExtentId {
     pub fn mint(rand: [u8; 13]) -> Self {
         let mut s = String::with_capacity(28);
@@ -261,6 +281,11 @@ impl UploadId {
         let mut s = String::with_capacity(32);
         push_hex(&mut s, &rand);
         UploadId(s)
+    }
+
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s, 32).then(|| UploadId(s.to_owned()))
     }
 }
 
@@ -1135,6 +1160,38 @@ impl Precondition {
     }
 }
 
+/// A delete of one generation and no other. With `copy` it is the end of
+/// a move: held as well to the object that upload left at its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDelete {
+    pub bucket: BucketId,
+    pub key: String,
+    pub generation: GenerationId,
+    pub copy: Option<CompletedCopy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedCopy {
+    pub bucket: BucketId,
+    pub key: String,
+    pub upload: UploadId,
+}
+
+/// What one read of the catalogue says about a [`GenerationDelete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDeleteState {
+    /// The upload is completed and its generation is the live object of
+    /// its key. True where the delete names no copy.
+    pub copied: bool,
+    pub live: Option<GenerationId>,
+    /// The live generation or the floor of the key, the later of the two.
+    pub newest: Option<GenerationId>,
+    /// The tombstone the generation was deleted under, and when.
+    pub deleted: Option<(GenerationId, UnixMs)>,
+    /// The key carries the mark of a record that may be missing.
+    pub unrecorded: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitGeneration {
     pub generation: GenerationRow,
@@ -1343,6 +1400,7 @@ pub struct HotShape {
 pub enum EvictCursor {
     Start,
     After(i64, String),
+    AfterUnread(String),
     /// Kept fills from this cursor on are still to be written to the
     /// safety store: the next step does that first, even when the tier is
     /// no longer over its cap.
@@ -1360,7 +1418,9 @@ impl EvictCursor {
         if let Some(rest) = v.strip_prefix("sweep:") {
             return match rest.split_once(':') {
                 Some((fp, inner)) if !fp.is_empty() => match EvictCursor::parse(inner) {
-                    inner @ (EvictCursor::Start | EvictCursor::After(..)) => {
+                    inner @ (EvictCursor::Start
+                    | EvictCursor::After(..)
+                    | EvictCursor::AfterUnread(_)) => {
                         EvictCursor::Sweep(fp.to_owned(), Box::new(inner))
                     }
                     _ => EvictCursor::Start,
@@ -1376,12 +1436,13 @@ impl EvictCursor {
             };
         }
         match v.split_once(':') {
+            Some(("unread", id)) if !id.is_empty() => EvictCursor::AfterUnread(id.to_owned()),
             Some(("after", rest)) => match rest.split_once(':') {
-                Some((read, id)) => read
+                Some((read, id)) if !id.is_empty() => read
                     .parse()
                     .map(|read| EvictCursor::After(read, id.to_owned()))
                     .unwrap_or(EvictCursor::Start),
-                None => EvictCursor::Start,
+                _ => EvictCursor::Start,
             },
             _ => EvictCursor::Start,
         }
@@ -1390,6 +1451,7 @@ impl EvictCursor {
     pub fn encode(&self) -> String {
         match self {
             EvictCursor::Start => "start".to_owned(),
+            EvictCursor::AfterUnread(id) => format!("unread:{id}"),
             EvictCursor::After(read, id) => format!("after:{read}:{id}"),
             EvictCursor::Promote(inner) => format!("promote:{}", inner.encode()),
             EvictCursor::Sweep(fp, inner) => format!("sweep:{fp}:{}", inner.encode()),
@@ -1660,8 +1722,7 @@ impl Job {
 
 impl Job {
     pub fn to_json(&self) -> String {
-        // Serializing plain strings and integers cannot fail.
-        serde_json::to_string(self).unwrap_or_default()
+        serde_json::to_string(self).expect("jobs contain only strings and integers")
     }
 
     pub fn from_json(s: &str) -> Result<Job> {

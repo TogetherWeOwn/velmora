@@ -8,7 +8,10 @@ use postgres_native_tls::MakeTlsConnector;
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder, Handle, Id};
 use tokio::task::JoinHandle;
-use tokio_postgres::{config::SslMode, Client, Config, NoTls};
+use tokio_postgres::{
+    config::{Host, SslMode},
+    Client, Config, NoTls,
+};
 
 use crate::pg::{PgConfig, PgConnect, PgConnection, PgSql, ProbeOutcome, WriteTx};
 use crate::ports::{Row, Sql, SqlValue};
@@ -131,6 +134,9 @@ static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 pub const URL_VAR: &str = "VELMORA_TEST_PG_URL";
 
+/// Optional: the server of [`URL_VAR`] by its Unix socket, which answers sooner.
+pub const SOCKET_URL_VAR: &str = "VELMORA_TEST_PG_SOCKET_URL";
+
 pub const WRITE_TX_VAR: &str = "VELMORA_TEST_PG_WRITE_TX";
 
 pub const DIFFERENTIAL_VAR: &str = "VELMORA_TEST_PG_DIFFERENTIAL";
@@ -159,12 +165,18 @@ fn pg_error(context: &str, error: tokio_postgres::Error) -> BridgeError {
 fn prepare_config(config: &Config) -> Result<Config> {
     let mut config = config.clone();
     if config.get_ssl_mode() == SslMode::Disable {
-        let loopback = matches!(config.get_hosts(),
-            [tokio_postgres::config::Host::Tcp(host)]
-                if host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-        if !loopback || !config.get_hostaddrs().is_empty() {
+        let local = match config.get_hosts() {
+            [Host::Tcp(host)] => host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            #[cfg(unix)]
+            [Host::Unix(_)] => true,
+            _ => false,
+        };
+        if !local || !config.get_hostaddrs().is_empty() {
             return Err(BridgeError::Sql(
-                "pg testkit: cleartext requires a single numeric loopback host without hostaddr"
+                "pg testkit: cleartext requires a single numeric loopback host or socket directory \
+                 without hostaddr"
                     .into(),
             ));
         }
@@ -347,11 +359,15 @@ impl TestPostgres {
     fn through(last: &str, armed: bool, _record: bool, catalog_write_tx: WriteTx) -> Result<Self> {
         let script = schema_script(last)?;
         let fixture_write_tx = write_tx();
-        let url = std::env::var(URL_VAR)
-            .map_err(|_| BridgeError::Sql(format!("pg testkit: {URL_VAR} must be UTF-8")))?;
+        let var = match std::env::var_os(SOCKET_URL_VAR) {
+            Some(_) => SOCKET_URL_VAR,
+            None => URL_VAR,
+        };
+        let url = std::env::var(var)
+            .map_err(|_| BridgeError::Sql(format!("pg testkit: {var} must be UTF-8")))?;
         let base: Config = url
             .parse()
-            .map_err(|_| BridgeError::Sql(format!("pg testkit: invalid {URL_VAR}")))?;
+            .map_err(|_| BridgeError::Sql(format!("pg testkit: invalid {var}")))?;
         let serial = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -401,12 +417,11 @@ impl TestPostgres {
         let setup_config = base.clone();
         let setup_schema = schema.clone();
         management(move || async move {
-            let (client, _) = connect(&setup_config).await?;
             let arm = if armed { ARM_USAGE } else { "" };
-            client.batch_execute(&format!(
+            run_script(&setup_config, "apply baseline", &format!(
                 "BEGIN; CREATE SCHEMA {setup_schema}; SET LOCAL search_path = {setup_schema}, pg_temp; \
                  {script}{arm}; COMMIT;"
-            )).await.map_err(|error| pg_error("apply baseline", error))
+            )).await
         })?;
         Ok(Self {
             base,
@@ -421,6 +436,10 @@ impl TestPostgres {
 
     pub fn lock_key(&self) -> i64 {
         self.lock_key
+    }
+
+    pub fn disable_lock_timeout_for_test(&mut self) {
+        self.sql.disable_lock_timeout_for_test();
     }
 
     pub async fn compare_transports(
@@ -484,6 +503,7 @@ impl TestPostgres {
     }
 
     pub(super) fn fixture_query_now(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        // Use a one-shot session so the writer lock cannot outlive this runtime.
         let connector = self.connector.clone();
         let lock_key = self.lock_key;
         let sql = sql.to_owned();
@@ -510,13 +530,9 @@ impl TestPostgres {
         let config = self.connector.config.clone();
         let script = script.to_owned();
         management(move || async move {
-            let (client, _) = connect(&config).await?;
-            client
-                .batch_execute(&format!(
-                    "SET lock_timeout = '3s'; SET statement_timeout = '20s'; {script}"
-                ))
-                .await
-                .map_err(|error| pg_error("run fixture script", error))
+            let script =
+                format!("SET lock_timeout = '3s'; SET statement_timeout = '20s'; {script}");
+            run_script(&config, "run fixture script", &script).await
         })
     }
 }
@@ -526,13 +542,8 @@ impl Drop for TestPostgres {
         let config = self.base.clone();
         let schema = self.schema.clone();
         let result = management(move || async move {
-            let (client, _) = connect(&config).await?;
-            client
-                .batch_execute(&format!(
-                    "SET lock_timeout = '3s'; DROP SCHEMA {schema} CASCADE"
-                ))
-                .await
-                .map_err(|error| pg_error("drop isolated schema", error))
+            let script = format!("SET lock_timeout = '3s'; DROP SCHEMA {schema} CASCADE");
+            run_script(&config, "drop isolated schema", &script).await
         });
         if let Err(error) = result {
             if std::thread::panicking() {
@@ -542,6 +553,15 @@ impl Drop for TestPostgres {
             }
         }
     }
+}
+
+/// Runs `script` in a session of its own, which has ended when this returns.
+async fn run_script(config: &Config, context: &str, script: &str) -> Result<()> {
+    let (client, driver) = connect(config).await?;
+    let ran = client.batch_execute(script).await;
+    drop(client);
+    let _ = driver.await;
+    ran.map_err(|error| pg_error(context, error))
 }
 
 // Existing native test constructors and destructors are synchronous and run
@@ -605,15 +625,34 @@ mod tests {
     }
 
     #[test]
-    fn cleartext_requires_a_single_numeric_loopback_without_hostaddr() {
+    fn cleartext_requires_a_single_local_host_without_hostaddr() {
         for input in [
             "host=192.0.2.1 sslmode=disable",
             "host=localhost sslmode=disable",
             "host=127.0.0.1,127.0.0.2 sslmode=disable",
             "host=127.0.0.1 hostaddr=127.0.0.1 sslmode=disable",
+            "host=/run/postgresql,192.0.2.1 sslmode=disable",
         ] {
             let config = input.parse::<Config>().unwrap();
             assert!(prepare_config(&config).is_err(), "accepted {input}");
+        }
+        for input in [
+            "host=127.0.0.1 sslmode=disable",
+            #[cfg(unix)]
+            "host=/run/postgresql sslmode=disable",
+        ] {
+            let config = input.parse::<Config>().unwrap();
+            assert!(prepare_config(&config).is_ok(), "refused {input}");
+        }
+        #[cfg(not(unix))]
+        {
+            let config = "host=/run/postgresql sslmode=disable"
+                .parse::<Config>()
+                .unwrap();
+            assert!(
+                prepare_config(&config).is_err(),
+                "accepted Unix socket on non-Unix target"
+            );
         }
     }
 

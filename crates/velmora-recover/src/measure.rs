@@ -6,7 +6,7 @@ use crate::extent::{Article, BodySource, FetchError, Placement};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Requests for an article, also those that never reached a provider.
+    /// Tries to get an article, also those that never reached a provider.
     pub attempts: u64,
     /// The attempts that asked again for an article that had just failed.
     pub retries: u64,

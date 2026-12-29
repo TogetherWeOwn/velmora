@@ -1707,13 +1707,27 @@ impl Catalog for MemCatalog {
     ) -> Result<Vec<ExtentId>> {
         unused()
     }
-    async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<velmora_bridge::replay::HeldExtent>> {
+        unused()
+    }
+    async fn lost_parts(&self, _: u32) -> Result<(u32, Vec<ExtentId>)> {
         unused()
     }
     async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
         unused()
     }
     async fn restore_begin(
+        &self,
+        _: UnixMs,
+        _: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        unused()
+    }
+    async fn restore_begin_read_only(
         &self,
         _: UnixMs,
         _: UnixMs,
@@ -1758,6 +1772,7 @@ impl Catalog for MemCatalog {
         &self,
         _: UnixMs,
         _: &velmora_bridge::replay::ReplayMark,
+        _: bool,
     ) -> Result<()> {
         unused()
     }
@@ -1768,6 +1783,7 @@ impl Catalog for MemCatalog {
         _: &str,
         _: &GenerationId,
         _: UnixMs,
+        _: UnixMs,
     ) -> Result<bool> {
         unused()
     }
@@ -1775,6 +1791,25 @@ impl Catalog for MemCatalog {
         unused()
     }
     async fn replay_damaged(&self, _: u32) -> Result<(u64, Vec<GenerationId>)> {
+        unused()
+    }
+    async fn replay_unchecked(&self) -> Result<u64> {
+        unused()
+    }
+    async fn replay_unchecked_page(&self, _: &str, _: u32) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
+    async fn replay_unchecked_among(&self, _: &[String]) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
+    async fn extent_files(
+        &self,
+        _: &ExtentId,
+        _: u32,
+    ) -> Result<(u64, Vec<velmora_bridge::replay::RecordRef>)> {
+        unused()
+    }
+    async fn replay_ended(&self) -> Result<Option<UnixMs>> {
         unused()
     }
     async fn replay_publish(
@@ -1812,6 +1847,9 @@ impl Catalog for MemCatalog {
         &self,
         _: &UploadTarget<'_>,
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
+        unused()
+    }
+    async fn upload_parts(&self, _: &velmora_bridge::UploadId) -> Result<Vec<UploadPartRow>> {
         unused()
     }
     async fn upload_status(&self, _: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
@@ -2135,6 +2173,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,

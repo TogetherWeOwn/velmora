@@ -53,7 +53,7 @@ use crate::config::{BridgeConfig, Maintenance};
 use velmora::media::HEADER_SIZE;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
-use crate::crypto::{seal_extent, unwrap_bdk, unwrap_secret, WrappedKey};
+use crate::crypto::{seal_extent, unwrap_bdk, WrappedKey};
 use crate::ingress::{
     body_is_empty, declared_length, part_stream_charge, read_upload, upload_lengths,
     upload_part_lengths, IngressError, SealedUpload, UploadLengths, UploadReadError,
@@ -439,6 +439,7 @@ where
         .map_err(|refusal| header_refused(&refusal))?;
 
     let mut authority = OneKey::default();
+    let mut prefixes = crate::crypto::GrantPrefixes::new();
     let mut bucket = None;
     let mut replaying = None;
     let mut upload_status = None;
@@ -478,13 +479,8 @@ where
             .key
             .filter(|r| r.status == KeyStatus::Active && r.access_key_id == akid)
         {
-            let secret = unwrap_secret(
-                &bridge.kek,
-                row.kek_version,
-                &row.access_key_id,
-                &row.secret_wrapped,
-            )
-            .inspect_err(observed.on_error(Stage::Auth))?;
+            let opened = crate::crypto::open_key(&bridge.kek, &row)
+                .inspect_err(observed.on_error(Stage::Auth))?;
             bucket = found.bucket.filter(|b| b.name == target.bucket);
             let perm = match &bucket {
                 Some(_) => found.perm,
@@ -499,10 +495,11 @@ where
             authority.granted = perm.is_some();
             authority.writable_bucket =
                 (perm == Some(Perm::Rw) && own).then(|| target.bucket.clone());
+            prefixes = opened.prefixes;
             authority.key = Some(KeyMaterial {
                 access_key_id: row.access_key_id,
                 principal: row.principal,
-                secret,
+                secret: opened.secret,
             });
         }
     }
@@ -527,6 +524,7 @@ where
             Fail::Response(auth_refused(code, &policy, &headers, &target))
         }
     })?;
+    super::scope::check_grant(&prefixes, bucket.as_ref(), req, &target, &headers)?;
     if let Some(key) = authority.key.filter(|key| {
         key.access_key_id
             .starts_with(crate::entry::SCOPED_KEY_PREFIX)
@@ -1533,6 +1531,7 @@ fn place(
     first_seq: u32,
     mut offset: u64,
 ) -> Option<(Vec<ExtentRow>, Vec<PartPlacement>)> {
+    let mut out = Vec::with_capacity(staged.len());
     let mut by_part: HashMap<u16, Vec<ExtentRow>> = HashMap::new();
     for PartExtent {
         part_number,
@@ -1540,17 +1539,22 @@ fn place(
         extent,
     } in staged
     {
-        let rows = by_part.entry(part_number).or_default();
+        // Most parts are one extent. A `Vec` left to grow makes room for
+        // four rows at once, and an upload has up to 10,000 parts.
+        let rows = by_part
+            .entry(part_number)
+            .or_insert_with(|| Vec::with_capacity(1));
         if usize::try_from(piece).ok() != Some(rows.len()) {
             return None;
         }
         rows.push(extent);
     }
-    let mut out = Vec::new();
     let mut starts = Vec::with_capacity(parts.len());
     for part in parts {
         let rows = by_part.remove(&part.number)?;
-        if rows.first().map(|e| &e.id) != Some(&part.first) {
+        if rows.first().map(|e| &e.id) != Some(&part.first)
+            || rows.iter().any(|e| e.safety_state == SafetyState::Deleted)
+        {
             return None;
         }
         let start = offset;
@@ -1620,9 +1624,9 @@ where
     K: Kek,
     T: Clock,
 {
-    if let Some((upload, _)) = bridge
+    if let Some(upload) = bridge
         .catalog
-        .upload(target)
+        .upload_row(target)
         .await
         .inspect_err(observed.on_error(Stage::Lookup))?
     {
@@ -1710,6 +1714,12 @@ struct CompletionRequest {
     condition: Option<Precondition>,
     listed: Vec<PartEvidence>,
     deferred: bool,
+}
+
+enum InitialUpload {
+    Unloaded,
+    Row(UploadRow),
+    Loaded(UploadRow, Vec<UploadPartRow>),
 }
 
 /// Loads and validates only one window of selected parts at a time.
@@ -1817,35 +1827,49 @@ where
         key: &a.key,
         id: &id,
     };
-    let large = bridge.cfg.max_object_extents > SINGLE_RECORD_EXTENTS
-        && bridge
+    let (large, initial) = if bridge.cfg.max_object_extents > SINGLE_RECORD_EXTENTS {
+        let Some(upload) = bridge
             .catalog
-            .upload_state(&target)
+            .upload_row(&target)
             .await
             .inspect_err(observed.on_error(Stage::Lookup))?
-            == Some(UploadState::Open)
-        && bridge
-            .catalog
-            .upload_extents_held(&id, 0)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
-            > u64::from(SINGLE_RECORD_EXTENTS);
-    let initial = if large && sha256_enabled {
-        bridge
-            .catalog
-            .upload(&target)
-            .await
-            .inspect_err(observed.on_error(Stage::Lookup))?
+        else {
+            return Err(ErrorCode::NoSuchUpload.into());
+        };
+        let large = upload.state == UploadState::Open
+            && bridge
+                .catalog
+                .upload_extents_held(&id, 0)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?
+                > u64::from(SINGLE_RECORD_EXTENTS);
+        let initial = if large && sha256_enabled {
+            let parts = bridge
+                .catalog
+                .upload_parts(&id)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?;
+            InitialUpload::Loaded(upload, parts)
+        } else {
+            InitialUpload::Row(upload)
+        };
+        (large, initial)
     } else {
-        None
+        (false, InitialUpload::Unloaded)
     };
     let sha256_response = checksum_type.is_some()
         || listed.iter().any(names_sha256)
-        || initial.as_ref().is_some_and(|(upload, parts)| {
-            upload.sha256_composite
-                || upload.result_checksum_json.is_some()
-                || parts.iter().any(|part| part.checksum_sha256.is_some())
-        });
+        || match &initial {
+            InitialUpload::Loaded(upload, parts) => {
+                upload.sha256_composite
+                    || upload.result_checksum_json.is_some()
+                    || parts.iter().any(|part| part.checksum_sha256.is_some())
+            }
+            InitialUpload::Row(upload) => {
+                upload.sha256_composite || upload.result_checksum_json.is_some()
+            }
+            InitialUpload::Unloaded => false,
+        };
     let deferred = large
         && !sha256_response
         && !(bridge.catalog.bucket_versioning_enabled()
@@ -1904,7 +1928,7 @@ fn complete_document(response: S3Response) -> Vec<u8> {
 async fn publish_complete<C, B, N, J, K, T>(
     bridge: &Bridge<C, B, N, J, K, T>,
     request: &CompletionRequest,
-    mut initial: Option<(UploadRow, Vec<UploadPartRow>)>,
+    mut initial: InitialUpload,
     observed: &mut RequestObservation,
 ) -> Outcome<S3Response>
 where
@@ -1931,16 +1955,21 @@ where
 
     let mut lost_at: Option<u64> = None;
     for _ in 0..COMPLETE_ATTEMPTS {
-        let loaded = match initial.take() {
-            Some(upload) => Some(upload),
-            None => bridge
-                .catalog
-                .upload(&target)
-                .await
-                .inspect_err(observed.on_error(Stage::Lookup))?,
-        };
-        let Some((upload, parts)) = loaded else {
-            return Err(ErrorCode::NoSuchUpload.into());
+        let (upload, loaded_parts) = match std::mem::replace(&mut initial, InitialUpload::Unloaded)
+        {
+            InitialUpload::Loaded(upload, parts) => (upload, Some(parts)),
+            InitialUpload::Row(upload) => (upload, None),
+            InitialUpload::Unloaded => {
+                let Some(upload) = bridge
+                    .catalog
+                    .upload_row(&target)
+                    .await
+                    .inspect_err(observed.on_error(Stage::Lookup))?
+                else {
+                    return Err(ErrorCode::NoSuchUpload.into());
+                };
+                (upload, None)
+            }
         };
         match upload.state {
             UploadState::Open => {}
@@ -1973,6 +2002,14 @@ where
                 .await;
             }
         }
+        let parts = match loaded_parts {
+            Some(parts) => parts,
+            None => bridge
+                .catalog
+                .upload_parts(id)
+                .await
+                .inspect_err(observed.on_error(Stage::Lookup))?,
+        };
         let publication = plan(
             listed,
             &parts,
@@ -2204,10 +2241,8 @@ where
             }
             PublishOutcome::Refused(record) => {
                 // Nothing was published under this id, so its record
-                // must not publish it in a replay either. Best effort: a
-                // record left behind replays as a PUT that failed, and
-                // under everything that follows it on the key, which
-                // the floor raised for it holds to a later id.
+                // must not publish it in a replay either. While the record
+                // stays, the answer is `500` and never a refusal.
                 let discarded = discard_unless_present(bridge, &generation, record).await;
                 // Refused as well when a replay started after this
                 // request passed the gate.
@@ -2229,18 +2264,13 @@ where
                 {
                     return Err(ErrorCode::SlowDown.into());
                 }
+                if !discarded
+                    .inspect_err(|error| observed.mark_error(discard_failure(error), error))?
+                {
+                    observed.mark_fault(Stage::Commit, Fault::named("RecordKept"));
+                    return Err(Fail::Internal);
+                }
                 if let Some(condition) = &condition {
-                    // A conditional Complete says `412` or `404` only
-                    // when no record of it is left: with one, a replay
-                    // could publish what the answer says was refused.
-                    // The same for a record that was kept because a row
-                    // exists under its id: a replay may have published it.
-                    if !discarded
-                        .inspect_err(|error| observed.mark_error(discard_failure(error), error))?
-                    {
-                        observed.mark_stage(Stage::Commit);
-                        return Err(Fail::Internal);
-                    }
                     if let Err(refusal) = check_precondition_observed(
                         bridge,
                         &a.bucket.id,
@@ -2282,6 +2312,25 @@ where
                 return Err(ErrorCode::SlowDown.into());
             }
         }
+    }
+    if let Some(upload) = bridge
+        .catalog
+        .upload_row(&target)
+        .await
+        .inspect_err(observed.on_error(Stage::Lookup))?
+    {
+        match upload.state {
+            UploadState::Completed if upload.complete_digest == Some(digest) => {
+                let version = receipt_version(bridge, &upload, observed).await?;
+                return complete_from_receipt(request, upload, bridge.clock.now().0, &version);
+            }
+            UploadState::Completed | UploadState::Aborted => {
+                return Err(ErrorCode::NoSuchUpload.into());
+            }
+            UploadState::Open => {}
+        }
+    } else {
+        return Err(ErrorCode::NoSuchUpload.into());
     }
     observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
     Err(ErrorCode::SlowDown.into())
@@ -2345,4 +2394,65 @@ where
         }
     }
     Err(ErrorCode::SlowDown.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::types::{BucketId, UnixMs};
+
+    fn staged(part_number: u16, piece: u32) -> PartExtent {
+        PartExtent {
+            part_number,
+            piece,
+            extent: ExtentRow {
+                id: ExtentId::new(format!("x_{part_number:016x}{piece:016x}")),
+                bucket_id: BucketId::new("b_0123456789abcdef"),
+                generation_id: None,
+                state: ExtentState::Staged,
+                seq: None,
+                plain_offset: None,
+                plain_size: 10,
+                cipher_size: 50,
+                media_header: vec![1; 56],
+                key_mode: 1,
+                wrapped_file_key: Some(vec![2; 73]),
+                plain_md5: [3; 16],
+                plain_sha256: [4; 32],
+                cipher_sha256: [5; 32],
+                safety_state: SafetyState::Held,
+                article_count: None,
+                plan_rev: 0,
+                last_verified_at: None,
+                release_evidence: None,
+                released_at: None,
+                created_at: UnixMs(0),
+            },
+        }
+    }
+
+    #[test]
+    fn placing_ten_thousand_parts_holds_their_rows_twice_at_most() {
+        let rows: Vec<PartExtent> = (1..=10_000).map(|part| staged(part, 0)).collect();
+        let listed: Vec<ListedPart> = rows
+            .iter()
+            .map(|row| ListedPart {
+                number: row.part_number,
+                first: row.extent.id.clone(),
+                size: row.extent.plain_size,
+            })
+            .collect();
+        let held = rows.len() * size_of::<PartExtent>();
+
+        let before = heap::mark();
+        let (extents, _) = place(&listed, rows, 0, 0).unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        assert!(extents.iter().map(|e| e.seq).eq((0..10_000).map(Some)));
+        assert!(
+            grew < held * 5 / 2,
+            "placing rows of {held} bytes took {grew} more bytes of heap"
+        );
+    }
 }
