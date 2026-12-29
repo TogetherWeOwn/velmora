@@ -189,9 +189,7 @@ pub async fn audit(
                 });
             }
             Err(RemoteError::Mismatch) => counts.different += 1,
-            Err(RemoteError::Refused(status)) if (400..500).contains(&status) => {
-                counts.refused += 1
-            }
+            Err(RemoteError::Refused(400..=499)) => counts.refused += 1,
             Err(_) => counts.unavailable += 1,
         }
     }

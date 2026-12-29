@@ -430,16 +430,16 @@ impl<H: HttpSend> S3Remote<H> {
                     }
                     None
                 }
-                Ok(r) if (500..600).contains(&r.status) || r.status == 429 => Some(r),
+                Ok(r) if matches!(r.status, 429 | 500..=599) => Some(r),
                 Ok(r)
                     if op == Operation::Get
-                        && (400..500).contains(&r.status)
+                        && matches!(r.status, 400..=499)
                         && r.status != 404
                         && s3_error_code(&r) == Some("SlowDown") =>
                 {
                     Some(r)
                 }
-                Ok(r) if (200..300).contains(&r.status) || r.status == 404 => return Ok(r),
+                Ok(r) if matches!(r.status, 200..=299 | 404) => return Ok(r),
                 Ok(r) => return Err(self.refused(op, &r)),
             };
             if attempt < tries {

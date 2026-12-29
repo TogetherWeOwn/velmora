@@ -136,6 +136,7 @@ fn add(total: &mut ReplayReport, step: ReplayReport) {
     total.twins.extend(step.twins);
     total.damaged_total = step.damaged_total;
     total.damaged = step.damaged;
+    total.unchecked_total = step.unchecked_total;
 }
 
 async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport, u32) {
@@ -145,7 +146,10 @@ async fn replay(rig: &Rig, since: UnixMs, limits: ReplayLimits) -> (ReplayReport
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         add(&mut total, step);
     }
@@ -642,8 +646,10 @@ async fn a_read_that_fails_ahead_is_asked_again_by_the_step() {
     wipe(&rig);
     *store.fail_gets.borrow_mut() = Some((record, 2));
     let failed = rig
-        .bridge
-        .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default())
+        .in_replay(
+            rig.bridge
+                .replay_step_within(ReplayCursor::start(UnixMs(0)), ReplayLimits::default()),
+        )
         .await;
     assert!(matches!(failed, Err(BridgeError::Blob(_))), "{failed:?}");
 }
@@ -684,15 +690,13 @@ async fn a_failed_presence_head_fails_the_step_only_when_it_is_needed() {
     let name = Layout::flat().generation_key(&generation.id);
     *rig.bridge.safety.fail_head.borrow_mut() = Some(name);
     let report = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap();
     assert_eq!((report.manifests, report.published), (1, 0), "{report:?}");
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)), "{error:?}");
@@ -711,8 +715,7 @@ async fn a_failed_pinned_head_does_not_wait_for_a_plan_read() {
     *rig.bridge.safety.fail_head.borrow_mut() = Some(extent.safety_key());
     wipe(&rig);
     let error = rig
-        .bridge
-        .replay_step(ReplayCursor::start(UnixMs(0)))
+        .in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))))
         .await
         .unwrap_err();
     assert!(matches!(error, BridgeError::Blob(_)));
@@ -839,7 +842,7 @@ async fn removal_during_the_prior_record(case: Removed) {
             tokio::task::yield_now().await;
         };
         let (step, ()) = futures_util::future::join(
-            rig.bridge.replay_step(ReplayCursor::start(UnixMs(0))),
+            rig.in_replay(rig.bridge.replay_step(ReplayCursor::start(UnixMs(0)))),
             remove,
         )
         .await;
@@ -1934,6 +1937,7 @@ async fn restore_route_runs_only_in_maintenance() {
     }
 
     let mut body = json!({ "since_ms": 0 });
+    let mut passed = Value::Null;
     let (mut published, mut deleted, mut calls) = (0, 0, 0);
     loop {
         calls += 1;
@@ -1945,13 +1949,23 @@ async fn restore_route_runs_only_in_maintenance() {
         assert!(!r.text().contains("\"key\""));
         if report["next"].is_null() {
             assert_eq!(report["damaged_total"], 0);
+            assert_eq!(report["unchecked_total"], 0);
             break;
         }
+        assert_eq!(report.get("unchecked_total"), None);
         assert_eq!(restore_state(&restoring), ["replaying"]);
         body = json!({ "cursor": report["next"] });
+        if passed.is_null() {
+            passed = body.clone();
+        }
     }
     assert_eq!(restore_state(&restoring), ["complete"]);
     assert_eq!((published, deleted, calls), (2, 1, 3));
+
+    let late = admin(&restoring, "/restore", passed).await;
+    let late: Value = serde_json::from_slice(&late.expect(200).body).unwrap();
+    assert_eq!(late["next"], Value::Null);
+    assert_eq!(late.get("unchecked_total"), None, "it counted nothing");
 
     let first = admin(&restoring, "/restore", json!({ "since_ms": 0 })).await;
     first.expect(200);
@@ -2291,7 +2305,7 @@ async fn a_complete_that_applied_without_an_answer_keeps_its_record() {
         .set(Some(PublishFault::Applied));
     complete(&rig, &signer, "big", &id, &etags)
         .await
-        .expect(500);
+        .expect(200);
     assert_eq!(records(&rig).len(), before + 1);
     assert_eq!(get(&rig, &signer, "big").await.expect(200).body, whole);
     tick(&rig);
@@ -2650,7 +2664,13 @@ async fn the_runbook_statement_closes_a_restored_catalogue() {
         .await
         .unwrap()
         .unwrap();
-    replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    let mut next = Some(ReplayCursor {
+        run_ms: run.0,
+        ..ReplayCursor::start(UnixMs(0))
+    });
+    while let Some(at) = next {
+        next = rig.bridge.replay_step(at).await.unwrap().next;
+    }
     assert!(catalog
         .restore_finish(run, rig.now(), 0, stamp_seen(&rig).await, "main")
         .await
@@ -2805,7 +2825,7 @@ async fn a_cursor_ahead_of_the_replay_is_refused() {
         after: "m/gen/zzzz".into(),
         extent: 9,
     };
-    catalog.restore_advance(run, &back).await.unwrap();
+    catalog.restore_advance(run, &back, false).await.unwrap();
     assert_eq!(catalog.restore_progress(run).await.unwrap(), Some(reached));
 
     let mut body = json!({ "cursor": next });
@@ -2849,6 +2869,7 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     assert_eq!(report.held_checked, 2, "{report:?}");
     assert_eq!(report.held_missing_total, 1, "{report:?}");
     assert_eq!(report.held_missing, [extents[0].id.as_str()]);
+    assert_eq!(report.unchecked_total, Some(1), "{report:?}");
 
     let (report, _) = replay(
         &rig,
@@ -2862,6 +2883,7 @@ async fn a_pinned_copy_released_after_the_export_is_found() {
     assert_eq!(report.held_checked, 1, "{report:?}");
     assert_eq!(report.held_missing_total, 0, "{report:?}");
     assert_eq!(report.safety_missing, 1, "{report:?}");
+    assert_eq!(report.unchecked_total, Some(1), "{report:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2881,7 +2903,7 @@ async fn a_failed_held_listing_falls_back_to_point_heads() {
     let mut cursor = ReplayCursor::start(UnixMs(0));
     cursor.phase = ReplayPhase::Held;
     cursor.after.clear();
-    let report = rig.bridge.replay_step(cursor).await.unwrap();
+    let report = rig.in_replay(rig.bridge.replay_step(cursor)).await.unwrap();
     assert_eq!(report.held_checked, 2);
     assert_eq!(report.held_missing, [missing.as_str()]);
 }
@@ -2965,7 +2987,61 @@ async fn copies_the_catalogue_does_not_hold_hide_no_missing_one() {
         assert_eq!(report.held_checked, 12, "{extents}: {report:?}");
         assert_eq!(report.held_missing_total, 1, "{extents}: {report:?}");
         assert_eq!(report.held_missing, [lost.as_str()], "{extents}");
+        assert_eq!(report.unchecked_total, Some(1), "{extents}: {report:?}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn missing_held_copies_count_live_extents_only_across_pages() {
+    let rig = rig_selected();
+    let (bucket, signer) = rig.standard(BUCKET).await;
+    for key in ["deleted-unpinned", "live-a", "live-b", "retired", "intact"] {
+        rig.put(&signer, BUCKET, key, key.as_bytes())
+            .await
+            .expect(200);
+        tick(&rig);
+    }
+    let ext = |key: &'static str| {
+        let rig = &rig;
+        let bucket = &bucket;
+        async move { rig.live(bucket, key).await.unwrap().1[0].id.clone() }
+    };
+    let deleted_unpinned = ext("deleted-unpinned").await;
+    let live_a = ext("live-a").await;
+    let live_b = ext("live-b").await;
+    let retired = ext("retired").await;
+    // Retire one object before losing its copy: held_missing counts it, unchecked_total does not.
+    delete(&rig, &signer, "retired").await.expect(204);
+    tick(&rig);
+    rig.bridge
+        .safety
+        .inner
+        .delete(&deleted_unpinned.safety_key())
+        .await
+        .unwrap();
+    // Replay from 0 marks deleted-unpinned as safety_state='deleted'.
+    let (before, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
+    assert_eq!(before.unchecked_total, Some(1), "{before:?}");
+
+    tick(&rig);
+    let point = rig.now();
+    tick(&rig);
+    for id in [&live_a, &live_b, &retired] {
+        rig.bridge
+            .safety
+            .inner
+            .delete(&id.safety_key())
+            .await
+            .unwrap();
+    }
+    let limits = ReplayLimits {
+        records: 10,
+        extents: 1,
+    };
+    let (report, _) = replay(&rig, point, limits).await;
+    assert_eq!(report.held_checked, 4, "{report:?}");
+    assert_eq!(report.held_missing_total, 3, "{report:?}");
+    assert_eq!(report.unchecked_total, Some(3), "{report:?}");
 }
 
 struct Dice(u64);
@@ -3708,15 +3784,17 @@ async fn plan_record(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &Layout::flat(),
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 
@@ -3752,7 +3830,7 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
         .safety
         .inner
         .lose(&layout.article_key(&extent.id));
-    velmora_bridge::recovery::write_stored_plan(
+    let written = velmora_bridge::recovery::write_stored_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         &layout,
@@ -3762,9 +3840,11 @@ async fn opt_in_replay_restores_packed_plan_and_its_parity_addendum() {
             packed: Some(packed.clone()),
             parity: Some(parity.clone()),
         },
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     wipe(&rig);
     let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
     assert_eq!((report.published, report.article_plans), (1, 1));
@@ -3964,15 +4044,17 @@ async fn plan_record_in(
             reposted_at: None,
         })
         .collect();
-    velmora_bridge::recovery::write_article_plan(
+    let written = velmora_bridge::recovery::write_article_plan(
         &rig.bridge.safety,
         &rig.bridge.kek,
         layout,
         &extent,
         &plan,
+        None,
     )
     .await
     .unwrap();
+    assert!(written);
     (extent, plan)
 }
 
@@ -3994,7 +4076,10 @@ async fn answers_of_a_replay(
     while let Some(at) = cursor {
         calls += 1;
         assert!(calls < 10_000, "the replay does not end");
-        let mut step = rig.bridge.replay_step_within(at, limits).await.unwrap();
+        let mut step = rig
+            .in_replay(rig.bridge.replay_step_within(at, limits))
+            .await
+            .unwrap();
         cursor = step.next.take();
         if let Some(next) = &cursor {
             let text = serde_json::to_string(next).unwrap();
@@ -4170,7 +4255,9 @@ async fn an_article_plan_is_found_in_the_other_layout_than_its_record() {
         wipe(&rig);
         let (report, _) = replay(&rig, UnixMs(0), ReplayLimits::default()).await;
         assert_eq!(report.article_plans, 1, "{report:?}");
-        assert_eq!(report.unreadable, [broken]);
+        // The flat record is read first, and the other one only after it.
+        let read = plan != Layout::flat();
+        assert_eq!(report.unreadable == [broken], read, "{report:?}");
     }
 }
 
@@ -4371,4 +4458,71 @@ async fn plan_keys_are_named_in_the_layout_asked_for() {
     ] {
         assert_eq!(other_plan_key(none), None, "{none}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unconditional_refused_complete_fails_closed_when_record_delete_fails() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let id = create_upload(&rig, &signer, "big").await;
+    let etag = upload_part(&rig, &signer, "big", &id, 1, b"part one").await;
+    tick(&rig);
+
+    let bridge = rig.bridge.clone();
+    let upload = id.clone();
+    let hook = move |key: &str| {
+        bridge
+            .catalog
+            .sql
+            .inner
+            .fixture_script(&format!(
+                "UPDATE uploads SET state = 'aborted', revision = revision + 1 WHERE id = '{upload}'"
+            ))
+            .unwrap();
+        *bridge.safety.fail_delete.borrow_mut() = Some(key.to_owned());
+    };
+    rig.bridge.safety.before_put.replace(Some(Box::new(hook)));
+    complete(&rig, &signer, "big", &id, std::slice::from_ref(&etag))
+        .await
+        .expect_error(500, "InternalError");
+    *rig.bridge.safety.fail_delete.borrow_mut() = None;
+    assert_eq!(records(&rig).len(), 1);
+    get(&rig, &signer, "big").await.expect(404);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_complete_settles_after_final_attempt_when_aborted_concurrently() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let (id, etags, _) = two_parts(&rig, &signer, "big").await;
+    tick(&rig);
+
+    fn arm<N: 'static + velmora_bridge::NntpConnector>(
+        bridge: std::rc::Rc<TestBridge<N>>,
+        upload: String,
+        step: u8,
+    ) {
+        let next = std::rc::Rc::clone(&bridge);
+        bridge
+            .safety
+            .before_put
+            .replace(Some(Box::new(move |_: &str| {
+                let sql = if step < 3 {
+                    format!("UPDATE uploads SET revision = revision + 1 WHERE id = '{upload}'")
+                } else {
+                    format!(
+                        "UPDATE uploads SET state = 'aborted', revision = revision + 1 WHERE id = '{upload}'"
+                    )
+                };
+                next.catalog.sql.inner.fixture_script(&sql).unwrap();
+                if step < 3 {
+                    arm(next, upload, step + 1);
+                }
+            })));
+    }
+    arm(rig.bridge.clone(), id.clone(), 1);
+    complete(&rig, &signer, "big", &id, &etags)
+        .await
+        .expect_error(404, "NoSuchUpload");
+    assert!(records(&rig).is_empty());
 }

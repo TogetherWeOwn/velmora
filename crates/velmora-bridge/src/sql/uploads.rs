@@ -7,6 +7,8 @@
 //! `uploads.revision`, so `revision = R` pins the exact part set a Complete
 //! validated. Statements are fixed-shape and bind at most 21 parameters.
 
+use velmora_s3_proto::ChecksumAlgorithm;
+
 use super::intents::{part_intents_close, part_intents_open};
 use super::objects::{
     before_nul, clear_floor, guard_newest, guard_precondition, skip_prefix_bound, successor,
@@ -292,21 +294,21 @@ pub(super) async fn upload_status<S: Sql>(
     }
 }
 
-pub(super) async fn upload<S: Sql>(
+pub(super) async fn upload_row<S: Sql>(
     c: &SqlCatalog<S>,
     t: &UploadTarget<'_>,
-) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
-    let (upload_stmt, parts_stmt) = if c.sql.supports_multipart_sha256() {
-        (READ_UPLOAD, READ_PARTS)
+) -> Result<Option<UploadRow>> {
+    let upload_stmt = if c.sql.supports_multipart_sha256() {
+        READ_UPLOAD
     } else {
-        (READ_UPLOAD_D1, READ_PARTS_D1)
+        READ_UPLOAD_D1
     };
     let rows = c.sql.query(upload_stmt, &target(t)).await?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
     let mut r = Cols::new(row);
-    let upload = UploadRow {
+    Ok(Some(UploadRow {
         id: UploadId::new(r.text()?),
         bucket_id: BucketId::new(r.text()?),
         key: r.text()?,
@@ -323,8 +325,19 @@ pub(super) async fn upload<S: Sql>(
         initiated_at: UnixMs(r.num()?),
         result_checksum_json: r.opt_text()?,
         sha256_composite: r.num::<i64>()? != 0,
+    }))
+}
+
+pub(super) async fn upload_parts<S: Sql>(
+    c: &SqlCatalog<S>,
+    id: &UploadId,
+) -> Result<Vec<UploadPartRow>> {
+    let parts_stmt = if c.sql.supports_multipart_sha256() {
+        READ_PARTS
+    } else {
+        READ_PARTS_D1
     };
-    let rows = c.sql.query(parts_stmt, &[text(t.id.as_str())]).await?;
+    let rows = c.sql.query(parts_stmt, &[text(id.as_str())]).await?;
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
         let mut r = Cols::new(row);
@@ -336,14 +349,54 @@ pub(super) async fn upload<S: Sql>(
             etag: r.text()?,
             uploaded_at: UnixMs(r.num()?),
             checksum_sha256: None,
+            checksum_other: None,
         };
-        part.checksum_sha256 = r.opt_text()?.and_then(|value| {
-            let (extent, checksum) = value.split_once(':')?;
-            (extent == part.extent_id.as_str()).then(|| checksum.to_owned())
-        });
+        if let Some(evidence) = r.opt_text()? {
+            read_evidence(&mut part, &evidence);
+        }
         parts.push(part);
     }
+    Ok(parts)
+}
+
+pub(super) async fn upload<S: Sql>(
+    c: &SqlCatalog<S>,
+    t: &UploadTarget<'_>,
+) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
+    let Some(upload) = upload_row(c, t).await? else {
+        return Ok(None);
+    };
+    let parts = upload_parts(c, t.id).await?;
     Ok(Some((upload, parts)))
+}
+
+/// `sha256_evidence` of a part: `<extent>:<SHA-256>`, or
+/// `<algorithm>:<extent>:<checksum>`, which a Worker that knows only the
+/// first form reads as evidence of another extent, so as none.
+fn evidence(part: &UploadPartRow) -> Option<String> {
+    let extent = &part.extent_id;
+    match (&part.checksum_sha256, &part.checksum_other) {
+        (Some(sum), _) => Some(format!("{extent}:{sum}")),
+        (None, Some((algorithm, sum))) => Some(format!("{}:{extent}:{sum}", algorithm.name())),
+        (None, None) => None,
+    }
+}
+
+fn read_evidence(part: &mut UploadPartRow, evidence: &str) {
+    let mut fields = evidence.rsplitn(3, ':');
+    let (Some(sum), Some(extent)) = (fields.next(), fields.next()) else {
+        return;
+    };
+    if extent != part.extent_id.as_str() {
+        return;
+    }
+    match fields.next() {
+        None => part.checksum_sha256 = Some(sum.to_owned()),
+        Some(name) => {
+            part.checksum_other =
+                ChecksumAlgorithm::from_name(name).map(|algorithm| (algorithm, sum.to_owned()));
+        }
+    }
 }
 
 fn staged_extent(e: &ExtentRow) -> Result<Stmt> {
@@ -411,10 +464,7 @@ fn part_statements(
         ms(part.uploaded_at),
     ];
     let stmt = if sql.supports_multipart_sha256() {
-        let evidence = part
-            .checksum_sha256
-            .as_ref()
-            .map(|sum| format!("{}:{sum}", part.extent_id));
+        let evidence = evidence(part);
         args.push(opt(evidence.as_deref(), text));
         UPSERT_PART
     } else {
@@ -511,28 +561,6 @@ pub(super) async fn abort_upload<S: Sql>(
         (ABORT, target(t)),
     ];
     guarded(c, stmts).await
-}
-
-/// The extents generation `?1` adopted, as `e`: its references, kept to
-/// the extents first published in it. Every adopted extent has its
-/// reference by the time this is read, so these are the rows of
-/// `extents WHERE generation_id = ?1`, each found by its primary key.
-/// `CROSS JOIN` and the unary `+` fix that order. The trigger copies
-/// `seq` into the reference; `+e.seq = ge.seq` holds that, so the walk
-/// in `ge.seq` order is the extents' order, read from the primary key of
-/// `generation_extents` with no sort.
-macro_rules! adopted {
-    () => {
-        "generation_extents ge CROSS JOIN extents e ON e.id = ge.extent_id \
-          WHERE ge.generation_id = ?1 AND +e.generation_id = ?1 AND +e.seq = ge.seq"
-    };
-}
-
-macro_rules! adopted_pg {
-    () => {
-        "generation_extents ge JOIN extents e ON e.id = ge.extent_id \
-          WHERE ge.generation_id = ?1 AND e.generation_id = ?1 AND e.seq = ge.seq"
-    };
 }
 
 /// Publishes the upload as one generation, in one batch.
@@ -702,10 +730,8 @@ pub(super) async fn complete_upload<S: Sql>(
         vec![text(t.id.as_str()), gen_id()],
     ));
     let sent = matches!(commit, Completion::Extents(_)).then_some(now);
-    stmts.push((
-        c.sql.dialect().pick(POST_ADOPTED, POST_ADOPTED_PG),
-        vec![gen_id(), ms(now), sent.map_or(SqlValue::Null, ms)],
-    ));
+    let post_params = vec![gen_id(), ms(now), sent.map_or(SqlValue::Null, ms)];
+    stmts.push((POST_ADOPTED, post_params));
     stmts.push(gc_staged_parts(c.sql.dialect(), t.id, None, now));
     stmts.push(drop_pieces(t.id));
     // Retire the generation the live pointer names, before moving it
@@ -781,7 +807,39 @@ pub(super) async fn complete_upload<S: Sql>(
             };
             Ok((outcome, VersionStamp::Unversioned))
         }
-        // Still unknown, or it had applied: the record stays.
+        Err(BridgeError::GuardFailed) => match upload_row(c, t).await {
+            Ok(Some(row))
+                if row.state == UploadState::Completed
+                    && row.completed_generation_id.as_ref() == Some(&g.id) =>
+            {
+                let stamp = if versioning {
+                    match super::versioning::generation_stamp(c, t.bucket, &g.id).await {
+                        Ok(stamp) => stamp,
+                        Err(_) => return Err(failed),
+                    }
+                } else {
+                    VersionStamp::Unversioned
+                };
+                Ok((PublishOutcome::Applied, stamp))
+            }
+            Ok(Some(row)) if row.state != UploadState::Open || row.revision != revision => {
+                let unpublished = record.refused(super::GuardRefused(()));
+                let outcome = if failed.is_pg_overloaded() && row.state == UploadState::Open {
+                    PublishOutcome::FencedOverloaded(unpublished)
+                } else {
+                    PublishOutcome::Refused(unpublished)
+                };
+                Ok((outcome, VersionStamp::Unversioned))
+            }
+            Ok(None) => {
+                let unpublished = record.refused(super::GuardRefused(()));
+                Ok((
+                    PublishOutcome::Refused(unpublished),
+                    VersionStamp::Unversioned,
+                ))
+            }
+            Ok(Some(_)) | Err(_) => Err(failed),
+        },
         Err(_) => Err(failed),
     }
 }
@@ -878,7 +936,8 @@ const ADOPTED_REFERENCES_PG: &str =
          SELECT e.generation_id, e.seq, e.id, e.plain_offset \
            FROM (SELECT extent_id FROM upload_parts WHERE upload_id = ?2 \
                  UNION SELECT extent_id FROM upload_part_extents WHERE upload_id = ?2) p \
-          JOIN extents e ON e.id = p.extent_id \
+          CROSS JOIN LATERAL (SELECT id, generation_id, seq, plain_offset FROM extents \
+                               WHERE id = p.extent_id OFFSET 0) e \
           WHERE e.generation_id = ?1 \
           ON CONFLICT (generation_id, seq) DO NOTHING";
 
@@ -963,51 +1022,44 @@ const LIST_UPLOADS_BELOW: &str = "SELECT key, id, initiated_at FROM uploads \
            AND (key > ?3 OR (key = ?3 AND id > ?4)) AND key < ?6 \
          ORDER BY key, id LIMIT ?5";
 
-const GUARD_ADOPTED_LAYOUT: &str = concat!(
-    "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
-               (SELECT COUNT(*) FROM generation_extents WHERE generation_id = ?1) <> ?2 \
-               OR (SELECT MAX(seq) FROM generation_extents WHERE generation_id = ?1) <> ?2 - 1 \
-               OR (SELECT COUNT(*) FROM ",
-    adopted!(),
-    ") <> ?2 \
-               OR (SELECT COALESCE(SUM(e.plain_size), 0) FROM ",
-    adopted!(),
-    ") <> ?3 \
-               OR EXISTS (SELECT 1 FROM (SELECT e.plain_offset AS plain_offset, \
-                    SUM(e.plain_size) OVER (ORDER BY ge.seq \
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS expected FROM ",
-    adopted!(),
-    ") WHERE plain_offset <> COALESCE(expected, 0))"
-);
+const GUARD_ADOPTED_LAYOUT: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 FROM (SELECT COUNT(*) AS cnt, \
+         COALESCE(SUM(s.ok), 0) AS good, COALESCE(SUM(s.plain_size), 0) AS total \
+       FROM (SELECT e.plain_size, \
+         CASE WHEN ge.seq = COUNT(*) OVER (ORDER BY ge.seq \
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) \
+               AND e.generation_id = ?1 AND e.seq = ge.seq \
+               AND ge.plain_offset = e.plain_offset \
+               AND e.plain_offset = COALESCE(SUM(e.plain_size) OVER (ORDER BY ge.seq \
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) \
+              THEN 1 ELSE 0 END AS ok \
+         FROM generation_extents ge CROSS JOIN extents e ON e.id = ge.extent_id \
+        WHERE ge.generation_id = ?1) s) t \
+     WHERE t.cnt <> ?2 OR t.good <> ?2 OR t.total <> ?3";
 
-const GUARD_ADOPTED_LAYOUT_PG: &str = concat!(
-    "INSERT INTO tx_guard(ok) SELECT 0 WHERE \
-               (SELECT COUNT(*) FROM generation_extents WHERE generation_id = ?1) <> ?2 \
-               OR (SELECT MAX(seq) FROM generation_extents WHERE generation_id = ?1) <> ?2 - 1 \
-               OR (SELECT COUNT(*) FROM ",
-    adopted_pg!(),
-    ") <> ?2 \
-               OR (SELECT COALESCE(SUM(e.plain_size), 0) FROM ",
-    adopted_pg!(),
-    ") <> ?3 \
-               OR EXISTS (SELECT 1 FROM (SELECT e.plain_offset AS plain_offset, \
-                    SUM(e.plain_size) OVER (ORDER BY ge.seq \
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS expected FROM ",
-    adopted_pg!(),
-    ") WHERE plain_offset <> COALESCE(expected, 0))"
-);
+// Keep e.generation_id outside the LATERAL OFFSET 0 boundary so PostgreSQL
+// probes extents_pkey by ge.extent_id instead of extents_by_generation.
+const GUARD_ADOPTED_LAYOUT_PG: &str =
+    "INSERT INTO tx_guard(ok) SELECT 0 FROM (SELECT COUNT(*) AS cnt, \
+         COALESCE(SUM(s.ok), 0) AS good, COALESCE(SUM(s.plain_size), 0) AS total \
+       FROM (SELECT e.plain_size, \
+         CASE WHEN ge.seq = COUNT(*) OVER (ORDER BY ge.seq \
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) \
+               AND e.generation_id = ?1 AND e.seq = ge.seq \
+               AND ge.plain_offset = e.plain_offset \
+               AND e.plain_offset = COALESCE(SUM(e.plain_size) OVER (ORDER BY ge.seq \
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) \
+              THEN 1 ELSE 0 END AS ok \
+         FROM generation_extents ge CROSS JOIN LATERAL \
+           (SELECT generation_id, seq, plain_offset, plain_size FROM extents \
+             WHERE id = ge.extent_id OFFSET 0) e \
+        WHERE ge.generation_id = ?1) s) t \
+     WHERE t.cnt <> ?2 OR t.good <> ?2 OR t.total <> ?3";
 
-const POST_ADOPTED: &str = concat!(
+const POST_ADOPTED: &str =
     "INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at, sent_at) \
-             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?3 FROM ",
-    adopted!()
-);
-
-const POST_ADOPTED_PG: &str = concat!(
-    "INSERT INTO outbox(extent_id, generation_id, stage, next_at, updated_at, sent_at) \
-             SELECT e.id, e.generation_id, 'post', ?2, ?2, ?3 FROM ",
-    adopted_pg!()
-);
+         SELECT extent_id, generation_id, 'post', ?2, ?2, ?3 \
+           FROM generation_extents WHERE generation_id = ?1";
 
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<Stmt> {
@@ -1041,7 +1093,7 @@ pub(super) fn pg_statements() -> Vec<Stmt> {
         (LIST_UPLOADS, "TTTTI"),
         (LIST_UPLOADS_BELOW, "TTTTIT"),
         (GUARD_ADOPTED_LAYOUT_PG, "TII"),
-        (POST_ADOPTED_PG, "TII"),
+        (POST_ADOPTED, "TII"),
     ])
 }
 
@@ -1157,6 +1209,7 @@ mod complete_fence_tests {
                 etag: format!("part-{part_number}"),
                 uploaded_at: now,
                 checksum_sha256: None,
+                checksum_other: None,
             };
             assert!(matches!(
                 cat.put_upload_part(&target, &part, &extent, now)

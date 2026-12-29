@@ -32,6 +32,18 @@ async fn mgmt(
     idem: &str,
     body: Option<Value>,
 ) -> Answer {
+    request(rig, method, path, token, idem, body, true).await
+}
+
+async fn request(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    token: &str,
+    idem: &str,
+    body: Option<Value>,
+    grant_prefix_writes: bool,
+) -> Answer {
     let config = MgmtConfig::from_vars(|name| match name {
         gate::SWITCH => Some("on".into()),
         STANDARD_HASHES => Some(digest(STD)),
@@ -62,6 +74,7 @@ async fn mgmt(
             catalog: &b.catalog,
             safety: &b.safety,
             maintenance: Maintenance::Off,
+            grant_prefix_writes,
             presign: None,
             meter: None,
         },
@@ -316,4 +329,224 @@ async fn scoped_key_limits_survive_cached_reads_and_presigning() {
     rig.put(&signer, BUCKET, OBJECT, b"late")
         .await
         .expect_error(403, "AccessDenied");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prefix_changes_apply_to_live_signatures_and_only_the_named_grant() {
+    let rig = rig_selected();
+    seed_tenant(&rig).await;
+    let photos = rig.bucket_owned(BUCKET, true, T).await;
+    let notes = rig.bucket_owned(OTHER_BUCKET, true, T).await;
+    let endpoint = format!("/v1/tenants/{T}/keys");
+    let mut grants = json!([
+        {"bucket_id": photos.id.as_str(), "access":"rw", "prefix":"2026/"},
+        {"bucket_id": notes.id.as_str(), "access":"rw"}
+    ]);
+    let create = || Some(json!({"kind":"s3", "grants":grants}));
+    let off = request(&rig, "POST", &endpoint, CONF, "create", create(), false).await;
+    assert_eq!(off.code, "grant_limits_not_served");
+    let made = mgmt(&rig, "POST", &endpoint, CONF, "create", create()).await;
+    assert_eq!(made.status, 201);
+    let made: Value = serde_json::from_slice(&made.body).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let signer = Signer::new(id, made["secret_access_key"].as_str().unwrap());
+    rig.put(&signer, OTHER_BUCKET, "peer/a", b"note")
+        .await
+        .expect(200);
+    rig.put(&signer, BUCKET, OBJECT, b"photo").await.expect(200);
+    let object = path(BUCKET, OBJECT);
+    let pending = presign(&signer, rig.now(), &object);
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
+    let root = format!("/{BUCKET}");
+    // SigV4 rejects duplicate names before grant authorization.
+    for bucket in [BUCKET, OTHER_BUCKET] {
+        rig.call(
+            &signer,
+            Method::Get,
+            &format!("/{bucket}"),
+            &[("prefix", "2026/"), ("prefix", "peer/")],
+            &[],
+            b"",
+        )
+        .await
+        .expect_error(400, "InvalidRequest");
+    }
+    for query in [
+        vec![],
+        vec![("prefix", "2026")],
+        vec![("prefix", "2026-peer/"), ("list-type", "2")],
+        vec![("uploads", ""), ("prefix", "peer/")],
+    ] {
+        rig.call(&signer, Method::Get, &root, &query, &[], b"")
+            .await
+            .expect_error(403, "AccessDenied");
+    }
+    rig.call(
+        &signer,
+        Method::Put,
+        &object,
+        &[],
+        &[("x-amz-copy-source", "/tenant-photos/peer/a")],
+        b"",
+    )
+    .await
+    .expect_error(403, "AccessDenied");
+    let key = format!("{endpoint}/{id}");
+    let update = |seq, grants: &Value| Some(json!({"if_seq":seq, "grants":grants}));
+    grants[0]["prefix"] = json!("2026/private/");
+    grants[1]["access"] = json!("ro");
+    let off = request(&rig, "PATCH", &key, STD, "limit", update(1, &grants), false).await;
+    assert_eq!(off.code, "grant_limits_not_served");
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
+    let narrowed = mgmt(&rig, "PATCH", &key, STD, "limit", update(1, &grants)).await;
+    assert_eq!(narrowed.status, 200);
+    rig.send(pending).await.expect_error(403, "AccessDenied");
+    rig.call(&signer, Method::Post, &object, &[("uploads", "")], &[], b"")
+        .await
+        .expect_error(403, "AccessDenied");
+    rig.call(&signer, Method::Delete, &object, &[], &[], b"")
+        .await
+        .expect_error(403, "AccessDenied");
+    // The path is judged before the upload is read.
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some(("FROM uploads", 0));
+    let part = [("partNumber", "1"), ("uploadId", &"0".repeat(32))];
+    for (name, status, code) in [
+        (OBJECT, 403, "AccessDenied"),
+        ("2026/private/a", 500, "InternalError"),
+    ] {
+        rig.call(&signer, Method::Put, &path(BUCKET, name), &part, &[], b"p")
+            .await
+            .expect_error(status, code);
+    }
+    *rig.bridge.catalog.sql.fail_matching.borrow_mut() = None;
+    grants[0]["prefix"] = json!("2026/");
+    let refused = mgmt(&rig, "PATCH", &key, STD, "parent", update(2, &grants)).await;
+    assert_eq!(refused.status, 403);
+    grants[0].as_object_mut().unwrap().remove("prefix");
+    let refused = mgmt(&rig, "PATCH", &key, STD, "remove", update(2, &grants)).await;
+    assert_eq!(refused.status, 403);
+    // A legacy client rebuilds the entire list to edit the other bucket.
+    grants[1]["access"] = json!("rw");
+    let legacy = mgmt(&rig, "PATCH", &key, CONF, "legacy", update(2, &grants)).await;
+    assert_eq!(legacy.code, "bad_request");
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect_error(403, "AccessDenied");
+    rig.put(&signer, OTHER_BUCKET, "peer/b", b"note")
+        .await
+        .expect_error(403, "AccessDenied");
+    grants[0]["prefix"] = json!("2026/");
+    let widened = mgmt(&rig, "PATCH", &key, CONF, "approved", update(2, &grants)).await;
+    assert_eq!(widened.status, 200);
+    rig.send(presign(&signer, rig.now(), &object))
+        .await
+        .expect(200);
+}
+
+async fn admin(rig: &Rig, target: &str, body: Value) {
+    let body = body.to_string().into_bytes();
+    let token = "Bearer admin-token-fixture-admin-token-fixture";
+    rig.send(Req {
+        method: Method::Post,
+        target: target.into(),
+        headers: vec![
+            ("authorization".into(), token.into()),
+            ("content-type".into(), "application/json".into()),
+            ("content-length".into(), body.len().to_string()),
+        ],
+        body,
+    })
+    .await
+    .expect(200);
+}
+
+/// A bucket's move drops its grants and leaves their limits in the wrap.
+#[tokio::test(flavor = "current_thread")]
+async fn a_grant_change_leaves_exactly_the_limits_it_names() {
+    let rig = rig_selected();
+    seed_tenant(&rig).await;
+    let photos = rig.bucket_owned(BUCKET, true, T).await;
+    let notes = rig.bucket_owned(OTHER_BUCKET, true, T).await;
+    let endpoint = format!("/v1/tenants/{T}/keys");
+    let other = json!({"bucket_id": notes.id.as_str(), "access": "rw"});
+    let whole = json!([{"bucket_id": photos.id.as_str(), "access": "rw"}, other]);
+    let mut limited = whole.clone();
+    limited[0]["prefix"] = json!("2026/");
+    let other = json!([other]);
+    let made = json!({"kind": "s3", "grants": limited});
+    let made = mgmt(&rig, "POST", &endpoint, CONF, "create", Some(made)).await;
+    let made: Value = serde_json::from_slice(&made.body).unwrap();
+    let id = made["id"].as_str().unwrap();
+    let signer = Signer::new(id, made["secret_access_key"].as_str().unwrap());
+    let (rig, key) = (&rig, &format!("{endpoint}/{id}"));
+    let patch = |seq: u64, token, grants: &Value, writes| {
+        let body = json!({"if_seq": seq, "grants": grants});
+        async move {
+            request(
+                rig,
+                "PATCH",
+                key,
+                token,
+                &format!("p{seq}"),
+                Some(body),
+                writes,
+            )
+            .await
+        }
+    };
+    let prefix = || async {
+        let key = mgmt(rig, "GET", key, STD, "read", None).await;
+        let key: Value = serde_json::from_slice(&key.body).unwrap();
+        let mut grants = key["grants"].as_array().unwrap().iter();
+        let grant = grants.find(|g| g["bucket_name"] == BUCKET).unwrap();
+        grant["prefix"].clone()
+    };
+    let put = || rig.put(&signer, BUCKET, "peer/a", b"peer");
+    let buckets = || rig.call(&signer, Method::Get, "/", &[], &[], b"");
+    let move_and_return = || async {
+        for owner in ["admin", T] {
+            let target = format!("/_admin/tenants/{owner}/assign");
+            admin(rig, &target, json!({"buckets": [BUCKET], "keys": []})).await;
+            rig.bridge.clock.advance_ms(1000);
+        }
+    };
+
+    // Dropping a leftover limit writes no prefix, so it needs no switch.
+    for (seq, writes) in [(1, true), (3, false)] {
+        move_and_return().await;
+        let refused = patch(seq, STD, &whole, writes).await;
+        assert_eq!(refused.code, "insufficient_scope");
+        let granted = patch(seq, CONF, &whole, writes).await;
+        assert_eq!(granted.status, 200, "{}", granted.code);
+        assert_eq!(prefix().await, Value::Null);
+        put().await.expect(200);
+        buckets().await.expect(200);
+        let narrowed = patch(seq + 1, STD, &limited, true).await;
+        assert_eq!(narrowed.status, 200);
+        put().await.expect_error(403, "AccessDenied");
+    }
+
+    // The grants left are unchanged, yet the limit goes.
+    move_and_return().await;
+    buckets().await.expect_error(403, "AccessDenied");
+    assert_eq!(patch(5, STD, &other, false).await.status, 200);
+    buckets().await.expect(200);
+
+    // A grant put back by the admin interface is under the old limit.
+    assert_eq!(patch(6, CONF, &limited, true).await.status, 200);
+    move_and_return().await;
+    let target = format!("/_admin/keys/{id}/grants");
+    admin(rig, &target, json!({"bucket": BUCKET, "perm": "rw"})).await;
+    assert_eq!(prefix().await, "2026/");
+    put().await.expect_error(403, "AccessDenied");
+    assert_eq!(patch(7, CONF, &whole, true).await.code, "bad_request");
+    let off = patch(7, CONF, &whole, false).await;
+    assert_eq!(off.code, "grant_limits_not_served");
+    assert_eq!(patch(7, STD, &other, true).await.status, 200);
+    assert_eq!(patch(8, CONF, &whole, true).await.status, 200);
+    put().await.expect(200);
 }

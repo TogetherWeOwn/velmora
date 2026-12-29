@@ -3,7 +3,7 @@ mod nntp_support;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nntp_support::{DeadPort, TcpConnector, PASS, USER};
+use nntp_support::{DeadPort, MemCatalog, TcpConnector, PASS, USER};
 use sha2::Digest as _;
 use velmora::rng::SystemRng;
 use velmora_bridge::config::{Environment, GcMode, Maintenance};
@@ -92,21 +92,38 @@ impl GuardedBlob {
             self.check();
         }
     }
+    fn check_put(&self, key: &str) -> Result<()> {
+        self.calls.set(self.calls.get() + 1);
+        self.check_unless_stamp(key);
+        match self.no_put.borrow().as_deref() {
+            Some(p) if key.starts_with(p) => Err(BridgeError::Blob("put failed".to_string())),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl BlobStore for GuardedBlob {
     async fn put(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<()> {
-        self.calls.set(self.calls.get() + 1);
-        self.check_unless_stamp(key);
-        if self
-            .no_put
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| key.starts_with(p))
-        {
-            return Err(BridgeError::Blob("put failed".to_string()));
-        }
+        self.check_put(key)?;
         self.inner.put(key, bytes, meta).await
+    }
+    async fn put_new(&self, key: &str, bytes: Vec<u8>, meta: &BlobMeta<'_>) -> Result<bool> {
+        self.check_put(key)?;
+        self.inner.put_new(key, bytes, meta).await
+    }
+    async fn tag(&self, key: &str) -> Result<Option<String>> {
+        self.check();
+        self.inner.tag(key).await
+    }
+    async fn put_over(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        meta: &BlobMeta<'_>,
+        seen: &str,
+    ) -> Result<bool> {
+        self.check_put(key)?;
+        self.inner.put_over(key, bytes, meta, seen).await
     }
     async fn get(&self, key: &str, span: Option<ByteSpan>) -> Result<Option<Vec<u8>>> {
         self.check();
@@ -254,6 +271,7 @@ impl Fx {
             defer_part_stamps: false,
             records: velmora_bridge::recovery::Layout::flat(),
             replay_read_ahead: false,
+            safety_read_only: false,
             packed_plans: false,
             parity: false,
             required_backbones: 1,
@@ -599,16 +617,11 @@ async fn no_post_before_the_article_plan_record() {
         JobOutcome::Ack
     );
     assert_eq!(fx.server.posted_count().await, 3);
-    let record = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .expect("the record exists");
+    let record = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .expect("the record exists");
     assert_eq!(fx.extent(&o, "plan_rev").await, "1");
     assert_eq!(record.plan_rev, 1);
     let rows = record.rows(ArticleState::Planned).unwrap();
@@ -632,14 +645,9 @@ async fn no_post_before_the_article_plan_record() {
 
     let name = article_key(&o.extent);
     assert!(fx.bridge.safety.inner.corrupt(&name, |b| b[8] ^= 1));
-    let broken = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap();
+    let broken = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap();
     assert!(broken.record.is_none());
     assert_eq!(broken.unreadable, std::slice::from_ref(&name));
     let (_, extents) = fx
@@ -649,25 +657,23 @@ async fn no_post_before_the_article_plan_record() {
         .await
         .unwrap()
         .unwrap();
-    write_article_plan(
+    let seen = fx.bridge.safety.tag(&name).await.unwrap();
+    let written = write_article_plan(
         &fx.bridge.safety,
         &fx.bridge.kek,
         &Layout::flat(),
         &extents[0],
         &planned,
+        seen.as_deref(),
     )
     .await
     .unwrap();
-    let again = read_article_plan(
-        &fx.bridge.safety,
-        &fx.bridge.kek,
-        &o.extent,
-        &Layout::flat(),
-    )
-    .await
-    .unwrap()
-    .record
-    .unwrap();
+    assert!(written);
+    let again = read_article_plan(&fx.bridge.safety, &fx.bridge.kek, &o.extent)
+        .await
+        .unwrap()
+        .record
+        .unwrap();
     assert_eq!(again.rows(ArticleState::Planned).unwrap().len(), 3);
 }
 
@@ -772,6 +778,61 @@ async fn pool_limit_on_the_sql_catalogue() {
     assert_eq!(fx.server.posted_count().await, 3);
     let pooled = "SELECT COUNT(*) FROM provider_permits WHERE pool = 'bundle'";
     assert_ne!(fx.scalar(pooled, &[]).await, "0");
+}
+
+/// `q` only renews, `later` ms after the lease of `p` ended. The renewal of
+/// `p` arrives after it, with a time 1 ms before that end. Does it succeed?
+async fn late_renewal(
+    c: &impl Catalog,
+    [p, q]: &[ProviderConfig; 2],
+    [first, second]: [PermitClass; 2],
+    later: i64,
+) -> bool {
+    let ends = T0.plus_secs(first.permit_secs());
+    let a = c.acquire_permit(p, first, "a", T0).await;
+    let b = c.acquire_permit(q, second, "b", ends.plus_ms(-2)).await;
+    let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
+    assert!(c.renew_permit(&b, ends.plus_ms(later)).await.unwrap());
+    let renewed = c.renew_permit(&a, ends.plus_ms(-1)).await.unwrap();
+    for permit in [&a, &b] {
+        c.release_permit(permit).await.unwrap();
+    }
+    renewed
+}
+
+#[tokio::test]
+async fn both_catalogues_refuse_a_renewal_after_a_later_one_in_its_pool() {
+    use PermitClass::{Background, Read};
+    let fx = Fx::new().await;
+    let memory = MemCatalog::default();
+    let pair = |pool: Option<&str>| {
+        ["p", "q"].map(|id| ProviderConfig {
+            id: id.to_string(),
+            pool: pool.map(str::to_string),
+            pool_max_conns: pool.map(|_| 3),
+            ..fx.bridge.cfg.providers[0].clone()
+        })
+    };
+    let (shared, apart) = (pair(Some("bundle")), pair(None));
+    for classes in [
+        [Read, Read],
+        [Read, Background],
+        [Background, Read],
+        [Background, Background],
+    ] {
+        for (providers, later, renews) in
+            [(&shared, 0, true), (&shared, 1, false), (&apart, 1, true)]
+        {
+            let sql = late_renewal(&fx.bridge.catalog, providers, classes, later).await;
+            let memory = late_renewal(&memory, providers, classes, later).await;
+            let pool = &providers[0].pool;
+            assert_eq!(
+                [sql, memory],
+                [renews; 2],
+                "{classes:?}, {later} ms after the end, pool {pool:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1140,6 +1201,7 @@ async fn dispatch_does_no_blob_or_nntp_io() {
             redrive_failed: false,
             evict_failed: false,
             rolled_back: false,
+            write_fence: false,
             stamp_failed: false,
             sweeps_enqueued: 0,
             sweep_failed: false,

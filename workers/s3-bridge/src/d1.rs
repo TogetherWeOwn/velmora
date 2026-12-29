@@ -190,7 +190,12 @@ fn number_to_int(f: f64) -> Result<i64> {
     if !f.is_finite() || f.fract() != 0.0 || f.abs() > safe {
         return Err(BridgeError::Sql("d1: non-integer or unsafe number".into()));
     }
-    Ok(f as i64)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked finite integer within JS MAX_SAFE_INTEGER"
+    )]
+    let int = f as i64;
+    Ok(int)
 }
 
 fn number_to_byte(f: f64) -> Result<u8> {

@@ -94,7 +94,9 @@ These figures apply to the default schedule. The opt-in queue-lag check adds up 
    and click the link in the verification email. The sender (`ALERT_FROM`)
    is any address on that zone.
 2. **State database.** `wrangler d1 create velmora-alerts`, then
-   `wrangler d1 migrations apply velmora-alerts --remote`.
+   `wrangler d1 migrations apply velmora-alerts --remote`. After this first setup the
+   production deploy applies each new migration. Don't do that by hand: `main` can be
+   ahead of the version that serves.
 3. **Production config.** The protected `deploy alerts (production)` job in
    `.github/workflows/deploy-production.yml` compares the checked-out alerts revision to
    the active version. It retains the active Worker's sender and state

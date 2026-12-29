@@ -1,5 +1,9 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod articles;
 pub mod audit;
+#[cfg(test)]
+mod bug_cb074345;
 pub mod config;
 pub mod copy;
 pub mod crypto;
@@ -28,9 +32,11 @@ mod pool;
 pub mod ports;
 pub mod post;
 pub mod probe;
+pub mod read_only;
 pub mod reassign;
 pub mod recovery;
 pub mod remote;
+pub mod replan;
 pub mod replay;
 pub mod scrub;
 pub mod service;

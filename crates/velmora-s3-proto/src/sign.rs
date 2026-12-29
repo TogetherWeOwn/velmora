@@ -104,7 +104,7 @@ fn valid_value(value: &str) -> bool {
     // Printable ASCII, not empty, without leading, trailing or repeated
     // spaces: the value is its own canonical form.
     !value.is_empty()
-        && value.bytes().all(|c| (0x20..0x7f).contains(&c))
+        && value.bytes().all(|c| matches!(c, 0x20..=0x7e))
         && value == value.trim()
         && !value.contains("  ")
 }

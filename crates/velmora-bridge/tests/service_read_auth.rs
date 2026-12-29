@@ -4,7 +4,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use service_support::*;
 use sha2::Sha256;
 use velmora_bridge::config::Maintenance;
-use velmora_bridge::recovery::write_key_revocation;
+use velmora_bridge::recovery::{write_key_revocation, REVOKED_KEY_PREFIX};
 use velmora_bridge::*;
 
 const BUCKET: &str = "bkt-read-auth";
@@ -130,7 +130,7 @@ fn request(
     req
 }
 
-async fn judged_alike(maintenance: Maintenance) {
+async fn judged_alike(maintenance: Maintenance, closed: bool) {
     let body = b"the stored body";
     let mut rig = rig();
     let (bucket, rw) = rig.standard(BUCKET).await;
@@ -163,7 +163,8 @@ async fn judged_alike(maintenance: Maintenance) {
         region: "us-west-2".to_owned(),
         ..rw.clone()
     };
-    if maintenance == Maintenance::Restore {
+    let restored = closed || maintenance == Maintenance::Restore;
+    if restored {
         write_key_revocation(
             &rig.bridge.safety,
             &rig.bridge.kek,
@@ -173,6 +174,9 @@ async fn judged_alike(maintenance: Maintenance) {
         .await
         .unwrap();
     }
+    if closed {
+        arm_restore_fixture(&rig);
+    }
 
     let caller = |name, signer, bucket, twist, refused| Caller {
         name,
@@ -181,10 +185,7 @@ async fn judged_alike(maintenance: Maintenance) {
         twist,
         refused,
     };
-    let revoked_answer = match maintenance {
-        Maintenance::Restore => Some((403, "InvalidAccessKeyId")),
-        _ => None,
-    };
+    let revoked_answer = restored.then_some((403, "InvalidAccessKeyId"));
     let callers = [
         caller("rw", &rw, BUCKET, Twist::None, None),
         caller("ro", &ro, BUCKET, Twist::None, None),
@@ -290,7 +291,7 @@ async fn judged_alike(maintenance: Maintenance) {
                 continue;
             }
             let how = format!(
-                "{} ({}, {maintenance:?})",
+                "{} ({}, {maintenance:?}, closed: {closed})",
                 c.name,
                 if presigned { "presigned" } else { "header" }
             );
@@ -360,12 +361,82 @@ async fn judged_alike(maintenance: Maintenance) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_is_judged_as_every_other_request() {
-    judged_alike(Maintenance::Off).await;
+    judged_alike(Maintenance::Off, false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_under_maintenance_is_judged_as_every_other_request() {
-    judged_alike(Maintenance::Restore).await;
+    judged_alike(Maintenance::Restore, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_of_a_closed_catalogue_is_judged_as_every_other_request() {
+    judged_alike(Maintenance::Off, true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_revoked_since_the_copy_is_refused_while_the_catalogue_is_closed() {
+    let rig = rig_selected();
+    let (bucket, kept) = rig.standard(BUCKET).await;
+    let body = b"the stored body";
+    rig.put(&kept, BUCKET, "k", body).await.expect(200);
+    let revoked = rig
+        .key("AKIDTESTKEY00REVOKED", secret(), KeyStatus::Active)
+        .await;
+    rig.grant(&revoked.akid, &bucket, Perm::Rw).await;
+    let object = path(BUCKET, "k");
+    let list = format!("/{BUCKET}");
+    // From here this isolate remembers the key, and asks for its object
+    // in the statement that reads the key.
+    rig.call(&revoked, Method::Get, &object, &[], &[], b"")
+        .await
+        .expect(200);
+    write_key_revocation(
+        &rig.bridge.safety,
+        &rig.bridge.kek,
+        &revoked.akid,
+        rig.now(),
+    )
+    .await
+    .unwrap();
+    arm_restore_fixture(&rig);
+
+    for (method, target, query) in [
+        (Method::Get, object.as_str(), None),
+        (Method::Head, &object, None),
+        (Method::Get, &list, None),
+        (Method::Get, &list, Some(("versions", ""))),
+        (Method::Get, &list, Some(("uploads", ""))),
+        (Method::Get, "/", None),
+        (Method::Put, &object, None),
+        (Method::Delete, &object, None),
+    ] {
+        let how = format!("{method:?} {target} {query:?}");
+        let head = method == Method::Head;
+        let resp = rig
+            .call(&revoked, method, target, query.as_slice(), &[], b"")
+            .await;
+        assert_eq!(resp.status, 403, "{how}");
+        if !head {
+            assert_eq!(resp.code(), "InvalidAccessKeyId", "{how}");
+        }
+    }
+    let read = || rig.call(&kept, Method::Get, &object, &[], &[], b"");
+    assert_eq!(read().await.expect(200).body, body);
+
+    *rig.bridge.safety.fail_head.borrow_mut() = Some(format!("{REVOKED_KEY_PREFIX}{}", kept.akid));
+    read().await.expect_error(500, "InternalError");
+    rig.bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_script("UPDATE restore_state SET state = 'complete', finished_at = 1")
+        .unwrap();
+    assert_eq!(
+        read().await.expect(200).body,
+        body,
+        "no record is asked for"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

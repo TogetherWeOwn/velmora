@@ -12,6 +12,17 @@
 //! closed). Logs carry method, bucket, key hash, status and request ID;
 //! never credentials, presigned queries, bodies or provider text.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 mod catalog_sql;
 mod d1;
 mod e2;
@@ -144,6 +155,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
     };
+    let sent = |out: &Response| request_log::bytes_out(&method, out.body(), length(out.headers()));
     let bytes_in = length(req.headers());
     let copy = req.headers().has("x-amz-copy-source").unwrap_or(false);
     // A sub-request of a large GET is this Worker calling itself: the
@@ -172,13 +184,19 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get("cf-ray")
         .ok()
         .flatten()
-        .filter(|ray| !ray.is_empty())
+        .and_then(|ray| velmora_bridge::ray_id(&ray).map(str::to_owned))
         .unwrap_or_else(|| {
             use worker::js_sys::{Date, Math};
-            velmora_bridge::local_request_id(
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "JS Date::now and Math::random*2^32 are non-negative in-range values"
+            )]
+            let (now_ms, salt) = (
                 Date::now() as u64,
                 (Math::random() * 4_294_967_296.0) as u32,
-            )
+            );
+            velmora_bridge::local_request_id(now_ms, salt)
         });
     let early = |resp: S3Response| {
         let mut resp = resp;
@@ -235,7 +253,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -277,7 +295,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     colo: &colo,
                     elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
                     bytes_in,
-                    bytes_out: length(out.headers()),
+                    bytes_out: sent(&out),
                     s3_code: s3_code.as_deref(),
                     copy,
                 },
@@ -352,7 +370,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             colo: &colo,
             elapsed_ms: worker::Date::now().as_millis().saturating_sub(started),
             bytes_in,
-            bytes_out: length(out.headers()),
+            bytes_out: sent(&out),
             s3_code: s3_code.as_deref().filter(|_| out.status_code() == status),
             copy,
         },
@@ -398,6 +416,29 @@ mod queue_export {
     }
 }
 
+// Keep malformed deliveries individually acknowledgeable in a mixed batch.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Delivery {
+    Valid(Job),
+    Malformed(serde::de::IgnoredAny),
+}
+
+#[test]
+fn a_malformed_message_does_not_discard_its_batch() {
+    let batch: Vec<Delivery> = serde_json::from_str(
+        r#"[{"t":"recovery_copy","v":1,"pass":1},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":7},
+            {"t":"recovery_copy","v":1,"pass":1,"cursor":""}]"#,
+    )
+    .unwrap();
+    assert!(matches!(batch.as_slice(), [
+        Delivery::Malformed(_),
+        Delivery::Malformed(_),
+        Delivery::Valid(Job::RecoveryCopy { pass: UnixMs(1), cursor, .. }),
+    ] if cursor.is_empty()));
+}
+
 async fn handle_queue(
     event: worker::worker_sys::MessageBatch,
     env: Env,
@@ -424,17 +465,17 @@ async fn handle_queue(
     } else {
         String::new()
     };
-    let batch = MessageBatch::<serde_json::Value>::from(event);
+    let batch = MessageBatch::<Delivery>::from(event);
     log_budget(&bridge);
     for msg in batch.messages()? {
-        let Ok(job) = serde_json::from_value::<Job>(msg.body().clone()) else {
+        let Delivery::Valid(job) = msg.body() else {
             // A job only names an outbox row; the dispatcher re-drives it.
             console_error!("malformed job message dropped");
             msg.ack();
             continue;
         };
         let outcome = bridge
-            .deliver_job(&job, started, |job, wakes| {
+            .deliver_job(job, started, |job, wakes| {
                 run_queue_job(&env, &ctx, &bridge, &queue, sample, job, wakes)
             })
             .await;
@@ -524,7 +565,13 @@ fn log_budget(bridge: &env::WorkerBridge) {
 fn copier<'a>(
     bridge: &'a env::WorkerBridge,
     remote: &'a velmora_bridge::remote::S3Remote<e2::FetchHttp>,
-) -> Copier<'a, r2::R2Blobs, velmora_bridge::KekRing, env::WorkerClock, e2::FetchHttp> {
+) -> Copier<
+    'a,
+    velmora_bridge::read_only::Guarded<r2::R2Blobs>,
+    velmora_bridge::KekRing,
+    env::WorkerClock,
+    e2::FetchHttp,
+> {
     Copier {
         safety: &bridge.safety,
         kek: &bridge.kek,
@@ -671,9 +718,22 @@ fn log_post_trace(job: &Job, outcome: &JobOutcome) {
     }
 }
 
+pub(crate) fn unix_ms_from_u64(ms: u64) -> UnixMs {
+    UnixMs(i64::try_from(ms).unwrap_or(i64::MAX))
+}
+
+pub(crate) fn unix_ms_from_f64(ms: f64) -> UnixMs {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JS millisecond timestamps lie inside f64 exact integer range"
+    )]
+    let raw = ms as i64;
+    UnixMs(raw)
+}
+
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
-    let scheduled = UnixMs(event.schedule() as i64);
+    let scheduled = unix_ms_from_f64(event.schedule());
     if velmora_bridge::copy::pass_due(scheduled) {
         let env = env.clone();
         ctx.wait_until(async move {
@@ -748,6 +808,11 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
                     "dispatch: the catalogue is behind its rollback stamp; writes are refused until a replay has ended"
                 );
             }
+            if report.write_fence {
+                console_error!(
+                    "dispatch: the write fence stands; writes are refused until it is lifted"
+                );
+            }
             if report.stamp_failed {
                 console_error!("dispatch: the rollback stamp was not raised");
             }
@@ -801,7 +866,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
         }
         Err(e) => console_error!("dispatch failed: {}", error_class(&e)),
     }
-    if velmora_bridge::probe::probe_tick(UnixMs(event.schedule() as i64)) {
+    if velmora_bridge::probe::probe_tick(scheduled) {
         match bridge.probe_providers().await {
             Ok(probed) => {
                 for (id, outcome) in probed {

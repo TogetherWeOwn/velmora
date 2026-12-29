@@ -181,6 +181,7 @@ impl Fault {
         let (variant, code) = match error {
             BridgeError::GuardFailed => ("GuardFailed", ProviderCode::None),
             BridgeError::CatalogueClosed => ("CatalogueClosed", ProviderCode::None),
+            BridgeError::ReplayOver => ("ReplayOver", ProviderCode::None),
             BridgeError::CustomerQuota(reason) => (
                 match reason {
                     CustomerQuotaRefusal::BucketLimit => "CustomerBucketLimit",
@@ -816,7 +817,7 @@ mod tests {
         let kept = (0..10_000)
             .filter_map(|i| weight(200, 10, &format!("ray-{i}")))
             .collect::<Vec<_>>();
-        assert!((800..1200).contains(&kept.len()), "{}", kept.len());
+        assert!(matches!(kept.len(), 800..=1199), "{}", kept.len());
         assert!(kept.iter().all(|w| *w == 10));
         assert_eq!(weight(200, 10, "ray-7"), weight(200, 10, "ray-7"));
     }

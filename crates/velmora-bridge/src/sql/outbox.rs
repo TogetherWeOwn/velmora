@@ -37,6 +37,8 @@ macro_rules! held {
     };
 }
 
+pub(super) use held;
+
 macro_rules! held_guard {
     () => {
         concat!(
@@ -52,6 +54,7 @@ macro_rules! unlease {
         "lease_token = lease_token + 1, lease_owner = NULL, lease_until = NULL"
     };
 }
+pub(super) use unlease;
 
 macro_rules! latest {
     () => {
@@ -1424,7 +1427,7 @@ const CLAIM: &str = "UPDATE outbox SET lease_token = lease_token + 1, lease_owne
                AND (lease_until IS NULL OR lease_until < ?6) \
              RETURNING lease_token, attempts, cursor";
 
-const ADVANCE: &str = concat!(
+pub(super) const ADVANCE: &str = concat!(
     "UPDATE outbox SET stage = ?5, next_at = ?6, updated_at = ?7, attempts = 0, cursor = 0, \
            last_error = NULL, \
            sent_at = CASE WHEN ?5 IN ('post', 'verify', 'release') THEN ?6 END, ",

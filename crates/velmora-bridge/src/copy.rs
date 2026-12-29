@@ -31,8 +31,9 @@
 //!
 //! - **An article plan is sent when its extent is posted.** A post job
 //!   that is done sends a hint ([`Copier::hint`]): a job of its own
-//!   that makes that one plan equal over there. A plan written long
-//!   after its generation record is so not left to the walk. A hint is
+//!   that makes that one plan equal over there, in both layouts. A plan
+//!   written long after its generation record is so not left to the
+//!   walk, nor one that was replaced ([`crate::replan`]). A hint is
 //!   only a hint: one that is lost, or that finds the store down for
 //!   longer than [`HINT_RETRY_MS`], leaves the plan to the walk and
 //!   asks for it to come soon. While the store is known to be down
@@ -81,7 +82,8 @@
 //!   (`extra`) and left alone.
 //! - **A record is copied only if it opens** under the KEK and its own
 //!   name. One that does not is counted (`source_unreadable`) and never
-//!   replaces a copy.
+//!   replaces a copy. For an article plan the one of the other layout is
+//!   sent under its name, as a rebuild of the safety bucket reads it.
 //! - **A generation record is copied once its id is two minutes old.**
 //!   The record of a refused publication is removed in the request that
 //!   wrote it ([`crate::recovery::discard_generation`]); the wait keeps
@@ -95,7 +97,8 @@
 //!   know. The sweep knows the flat layout and the one of the default
 //!   tenant. The article plan of an extent is looked for under the
 //!   name of either layout: a plan can be in the other one than the
-//!   generation record that names it, or than its hint says.
+//!   generation record that names it, or than its hint says. Where both
+//!   are written, the flat one is what a restore reads.
 //! - **Tenant keys (`m/tk/`) never leave**, and neither do their names.
 //! - **What something else wrote over there is counted (`foreign`) and
 //!   passed.** It is never a copy, and it does not stop the pass. (One
@@ -114,8 +117,8 @@
 //!   it at the latest: a value that is no time, or a time that has not
 //!   come yet, starts it at once. [`BEGAN_KEY`], [`WANT_KEY`] and
 //!   [`SWEPT_KEY`] can only bring a walk forward, and [`DOWN_KEY`] can
-//!   only hold the hints back for [`HINT_PAUSE_MS`]; none of them can
-//!   put a walk off. They count only for the store they were saved
+//!   only hold the hints back while it is less than [`HINT_PAUSE_MS`]
+//!   away; none of them can put a walk off. They count only for the store they were saved
 //!   about ([`STORE_KEY`]): a copy that is pointed at another bucket
 //!   or prefix is walked at once. The saved place counts only while a
 //!   walk is under
@@ -135,17 +138,19 @@
 
 mod held;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use futures_util::future::FutureExt;
 use futures_util::stream::{self, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use velmora::rng::SystemRng;
 use velmora_s3_proto::sign::Listed;
 
 use crate::config::Maintenance;
-use crate::crypto::open_manifest;
+use crate::crypto::{open_manifest, seal_manifest};
 use crate::ports::{BlobEntry, BlobMeta, BlobStore, Clock, JobSink, Kek, ReadAheadBlob};
 use crate::recovery::{
     article_key, extent_plan_id, other_plan_key, plan_keys, read_segment, record_name,
@@ -212,6 +217,7 @@ pub const JOB_COPIES: usize = 250;
 pub const JOB_PAGES: u32 = 40;
 pub const JOB_MS: i64 = 20_000;
 pub const CONCURRENCY: usize = 6;
+const PLAN_SENDS: u32 = 3;
 pub const HEAD_SEGMENTS: usize = JOB_COPIES - 2 * CONCURRENCY;
 const _: () = assert!(MAX_SEGMENTS <= HEAD_SEGMENTS);
 pub const PAGE: u32 = 1000;
@@ -306,34 +312,31 @@ impl JobReport {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 enum Phase {
+    #[serde(rename = "r")]
     Held,
+    #[serde(rename = "d")]
     Tombstones,
+    #[serde(rename = "g")]
     Generations,
+    #[serde(rename = "e")]
     TenantTombstones,
+    #[serde(rename = "h")]
     TenantGenerations,
+    #[serde(rename = "a")]
     Low,
+    #[serde(rename = "b")]
     High,
+    #[serde(rename = "c")]
     TenantLow,
+    #[serde(rename = "f")]
     TenantHigh,
+    #[serde(rename = "z")]
     Tail,
+    #[serde(rename = "x")]
     Plan,
 }
-
-const PHASES: [(Phase, &str); 11] = [
-    (Phase::Held, "r"),
-    (Phase::Tombstones, "d"),
-    (Phase::Generations, "g"),
-    (Phase::TenantTombstones, "e"),
-    (Phase::TenantGenerations, "h"),
-    (Phase::Low, "a"),
-    (Phase::High, "b"),
-    (Phase::TenantLow, "c"),
-    (Phase::TenantHigh, "f"),
-    (Phase::Tail, "z"),
-    (Phase::Plan, "x"),
-];
 
 impl Phase {
     fn walking(self) -> bool {
@@ -387,18 +390,30 @@ impl Phase {
 /// `d` (destination) and `t`, each left out when empty or zero. A member of another name
 /// is passed over; one of another type is no cursor, and neither is
 /// an object that is not plain JSON of small depth.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Place {
+    #[serde(rename = "p", deserialize_with = "phase_name")]
     phase: Phase,
+    #[serde(rename = "k")]
     key: String,
+    #[serde(rename = "g", default, skip_serializing_if = "String::is_empty")]
     generation: String,
+    #[serde(rename = "n", default, skip_serializing_if = "zero")]
     plans: u32,
-    destination: String,
+    #[serde(rename = "t", default, skip_serializing_if = "zero")]
     made: i64,
+    #[serde(rename = "d", default, skip_serializing_if = "String::is_empty")]
+    destination: String,
 }
 
-fn quoted(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_default()
+// Serde also accepts {"a":null} for a unit variant. Only a name is a phase.
+fn phase_name<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Phase, D::Error> {
+    use serde::de::IntoDeserializer;
+    Phase::deserialize(String::deserialize(d)?.into_deserializer())
+}
+
+fn zero<T: Into<i64> + Copy>(value: &T) -> bool {
+    (*value).into() == 0
 }
 
 impl Place {
@@ -413,59 +428,22 @@ impl Place {
         }
     }
 
-    /// Read through the JSON value, and written by hand, rather than
-    /// by derived code: the Worker has a size budget.
     fn parse(cursor: &str) -> Option<Place> {
-        let value: serde_json::Value = serde_json::from_str(cursor).ok()?;
-        let object = value.as_object()?;
-        let name = object.get("p")?.as_str()?;
-        let phase = PHASES.iter().find(|(_, p)| *p == name)?.0;
-        let key = object.get("k")?.as_str()?.to_string();
-        let generation = match object.get("g") {
-            Some(generation) => generation.as_str()?.to_string(),
-            None => String::new(),
-        };
-        let plans = match object.get("n") {
-            Some(plans) => u32::try_from(plans.as_u64()?).ok()?,
-            None => 0,
-        };
-        let made = match object.get("t") {
-            Some(made) => made.as_i64()?,
-            None => 0,
-        };
-        Some(Place {
-            phase,
-            key,
-            generation,
-            plans,
-            destination: object
-                .get("d")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            made,
-        })
+        if cursor.is_empty() {
+            return None;
+        }
+        // Serde also accepts a positional array for a struct.
+        if cursor.trim_start().starts_with('{') {
+            if let Ok(place) = serde_json::from_str(cursor) {
+                return Some(place);
+            }
+        }
+        crate::trace::alert(|| "recovery-copy: malformed cursor, restarting pass".into());
+        None
     }
 
     fn cursor(&self) -> String {
-        let name = PHASES.iter().find(|(p, _)| *p == self.phase);
-        let name = name.map_or("", |(_, name)| name);
-        let mut out = format!("{{\"p\":\"{name}\",\"k\":{}", quoted(&self.key));
-        if !self.generation.is_empty() {
-            out.push_str(",\"g\":");
-            out.push_str(&quoted(&self.generation));
-        }
-        for (name, number) in [("n", i64::from(self.plans)), ("t", self.made)] {
-            if number != 0 {
-                out.push_str(&format!(",\"{name}\":{number}"));
-            }
-        }
-        if !self.destination.is_empty() {
-            out.push_str(",\"d\":");
-            out.push_str(&quoted(&self.destination));
-        }
-        out.push('}');
-        out
+        serde_json::to_string(self).expect("a copy cursor contains only strings and integers")
     }
 
     fn walking(&self) -> bool {
@@ -816,6 +794,17 @@ struct Chunk {
     outage: bool,
 }
 
+/// The names the plan at `key` can have, in the order a restore reads them
+/// ([`crate::recovery::read_article_plan`]).
+fn plan_names(key: &str) -> Vec<String> {
+    let mut names = vec![key.to_owned()];
+    if let Some(other) = other_plan_key(key) {
+        let flat = record_name(&other).is_some_and(|n| n.layout.is_flat());
+        names.insert(usize::from(!flat), other);
+    }
+    names
+}
+
 fn all_down(asked: usize, down: usize) -> bool {
     asked >= OUTAGE_MIN && down == asked
 }
@@ -969,7 +958,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             return (outcome, report);
         }
         let started = self.clock.now();
-        let (outcome, counts, why) = self.run_step(jobs, pass, cursor, place, &mut report).await;
+        let (outcome, counts, why) = self.run_step(jobs, pass, place, &mut report).await;
         let undone = why.is_some() || counts.as_ref().is_some_and(|c| !c.clean());
         if undone && outcome == JobOutcome::Ack {
             self.want_walk().await;
@@ -984,7 +973,6 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         &self,
         jobs: &J,
         pass: UnixMs,
-        cursor: &str,
         place: Option<Place>,
         report: &mut JobReport,
     ) -> (JobOutcome, Option<CopyCounts>, Option<StepError>) {
@@ -1005,7 +993,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             let last = self.read_time(SWEPT_KEY).await;
             if !matches!(last, Ok(Some(at)) if (0..=PASS_INTERVAL_MS).contains(&(pass.0 - at))) {
                 let asked = self.read_time(WANT_KEY).await;
-                let later = pass.0..pass.0 + PASS_INTERVAL_MS;
+                let later = pass.0..=pass.0 + PASS_INTERVAL_MS - 1;
                 if !matches!(asked, Ok(Some(at)) if later.contains(&at)) {
                     let _ = self.save_time(WANT_KEY, UnixMs(pass.0 - 1)).await;
                 }
@@ -1013,7 +1001,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         }
         let mut counts = CopyCounts::default();
         let step = match self
-            .step_counted(pass, cursor, &mut counts, &mut report.timing)
+            .step_counted(pass, place, &mut counts, &mut report.timing)
             .await
         {
             Ok(step) => step,
@@ -1103,7 +1091,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     ) -> std::result::Result<CopyStep, StepError> {
         self.step_counted(
             pass,
-            cursor,
+            Place::parse(cursor),
             &mut CopyCounts::default(),
             &mut JobTiming::default(),
         )
@@ -1113,7 +1101,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     async fn step_counted(
         &self,
         pass: UnixMs,
-        cursor: &str,
+        cursor: Option<Place>,
         counts: &mut CopyCounts,
         timing: &mut JobTiming,
     ) -> std::result::Result<CopyStep, StepError> {
@@ -1126,11 +1114,11 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         };
         let mut known = Known::default();
         let parallel = self.remote.parallel_fresh();
-        if !parallel && cursor.is_empty() {
+        if !parallel && cursor.is_none() {
             self.load_known(&mut known, &span(Phase::Tombstones, pass))
                 .await;
         }
-        let place = Place::parse(cursor)
+        let place = cursor
             .filter(|place| parallel || place.phase != Phase::Held)
             .unwrap_or_else(|| {
                 if parallel {
@@ -1211,8 +1199,14 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             *slot = mark.map_err(|_| StepError::Source)?;
         }
         let [left, ended, start, store] = read;
-        let left = left.and_then(|bytes| String::from_utf8(bytes).ok());
-        let left = left.unwrap_or_default();
+        let left = match left.map(String::from_utf8).transpose() {
+            Ok(Some(key)) => key,
+            Ok(None) => String::new(),
+            Err(_) => {
+                crate::trace::alert(|| "recovery-copy: malformed walk key, restarting walk".into());
+                String::new()
+            }
+        };
         let stale = !left.is_empty();
         let place = walk_from(left, pass);
         let same = store == Some(here);
@@ -1320,46 +1314,35 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if !plan {
             return (JobOutcome::Ack, None, None);
         }
-        let now = self.clock.now().0;
-        let young = (0..HINT_RETRY_MS).contains(&now.saturating_sub(hint.made));
+        let now = self.clock.now();
+        let young = now.within(UnixMs(hint.made), HINT_RETRY_MS);
         let down = StepError::Store(RemoteError::Unavailable);
         let paused = matches!(
             self.read_time(DOWN_KEY).await,
-            Ok(Some(at)) if (0..HINT_PAUSE_MS).contains(&(now - at))
+            Ok(Some(at)) if now.within(UnixMs(at), HINT_PAUSE_MS)
         );
         let mut counts = CopyCounts::default();
-        let why = if paused {
-            Some(down)
-        } else {
-            match self.plan(key).await {
-                Plan::There => {
-                    counts.same = 1;
-                    None
-                }
-                Plan::Sent => {
-                    counts.copied = 1;
-                    None
-                }
-                Plan::Absent => None,
-                Plan::Unreadable => {
-                    counts.source_unreadable = 1;
-                    None
-                }
-                Plan::Refused => {
-                    counts.refused = 1;
-                    None
-                }
+        let mut why = paused.then_some(down);
+        // A plan that was replaced is stored again in both layouts.
+        for name in plan_names(key).into_iter().filter(|_| !paused) {
+            match self.plan_at(&name).await {
+                Plan::There => counts.same += 1,
+                Plan::Sent => counts.copied += 1,
+                Plan::Absent => {}
+                Plan::Unreadable => counts.source_unreadable += 1,
+                Plan::Refused => counts.refused += 1,
                 Plan::Failed => {
-                    counts.failed = 1;
-                    Some(StepError::Hint)
+                    counts.failed += 1;
+                    why = Some(StepError::Hint);
                 }
                 Plan::Down => {
-                    counts.failed = 1;
+                    counts.failed += 1;
                     let _ = self.save_time(DOWN_KEY, self.clock.now()).await;
-                    Some(down)
+                    why = Some(down);
+                    break;
                 }
             }
-        };
+        }
         let counts = (!paused).then_some(counts);
         if why.is_some() && young {
             let again = JobOutcome::Retry {
@@ -1383,7 +1366,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let mut saved: BTreeMap<String, u32> = match self.read_bounded(SWEEP_KEY, SWEEP_BYTES).await
         {
             Ok(Bounded::Over) => return,
-            Ok(Bounded::Body(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(Bounded::Body(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(saved) => saved,
+                Err(_) => {
+                    crate::trace::alert(|| {
+                        "recovery-copy: malformed sweep marker, rechecking plans".into()
+                    });
+                    return;
+                }
+            },
             Ok(Bounded::Absent) => BTreeMap::new(),
             Err(_) => {
                 known.unread = true;
@@ -1420,12 +1411,17 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         if let Some(tag) = known.destination_tag() {
             known.plans.insert(tag, 0);
         }
-        let mut body = serde_json::to_vec(&known.plans).unwrap_or_default();
+        let Ok(mut body) = serde_json::to_vec(&known.plans) else {
+            return false;
+        };
         if body.len() > SWEEP_BYTES {
             known
                 .plans
                 .retain(|entry, _| !entry.starts_with(WAIT_PREFIX));
-            body = serde_json::to_vec(&known.plans).unwrap_or_default();
+            let Ok(trimmed) = serde_json::to_vec(&known.plans) else {
+                return false;
+            };
+            body = trimmed;
         }
         put_mark(self.safety, SWEEP_KEY, body).await.is_ok()
     }
@@ -1777,10 +1773,9 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
                 if plans {
                     place.generation = key.clone();
                     place.plans = n as u32;
-                    place.destination = if n > 0 {
-                        known.destination.clone().unwrap_or_default()
-                    } else {
-                        String::new()
+                    place.destination = match &known.destination {
+                        Some(tag) if n > 0 => tag.clone(),
+                        _ => String::new(),
                     };
                 }
                 if parallel {
@@ -2103,17 +2098,15 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     }
 
     async fn plan(&self, key: &str) -> Plan {
-        let plan = self.plan_at(key).await;
-        if !matches!(plan, Plan::Absent | Plan::Unreadable) {
-            return plan;
+        let mut found = Plan::Absent;
+        for name in plan_names(key) {
+            match self.plan_at(&name).await {
+                Plan::Absent => {}
+                Plan::Unreadable => found = Plan::Unreadable,
+                plan => return plan,
+            }
         }
-        match other_plan_key(key) {
-            Some(other) => match self.plan_at(&other).await {
-                Plan::Absent => plan,
-                found => found,
-            },
-            None => plan,
-        }
+        found
     }
 
     async fn arrived(&self, key: &str) -> Option<bool> {
@@ -2133,20 +2126,21 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Ok(None) => return Plan::Absent,
             Err(_) => return Plan::Failed,
         };
-        if open_manifest(self.kek, key, &bytes).is_err() {
-            return Plan::Unreadable;
-        }
-        match self.remote.head(self.clock, key).await {
-            Ok(copy) if equal(copy.as_ref(), bytes.len() as u64, &md5_hex(&bytes)) => {
-                return Plan::There
+        let opens = open_manifest(self.kek, key, &bytes).is_ok();
+        if opens {
+            match self.remote.head(self.clock, key).await {
+                Ok(copy) if equal(copy.as_ref(), bytes.len() as u64, &md5_hex(&bytes)) => {
+                    return Plan::There
+                }
+                Ok(_) => {}
+                Err(RemoteError::Refused(_) | RemoteError::Unsignable) => return Plan::Refused,
+                Err(RemoteError::Unavailable) => return Plan::Down,
+                Err(_) => return Plan::Failed,
             }
-            Ok(_) => {}
-            Err(RemoteError::Refused(_) | RemoteError::Unsignable) => return Plan::Refused,
-            Err(RemoteError::Unavailable) => return Plan::Down,
-            Err(_) => return Plan::Failed,
         }
-        match self.send(key, &bytes).await {
-            Copied::Done => Plan::Sent,
+        match self.send_plan(key, bytes).await {
+            Copied::Done if opens => Plan::Sent,
+            Copied::Done | Copied::Unreadable => Plan::Unreadable,
             Copied::Refused => Plan::Refused,
             Copied::Down => Plan::Down,
             _ => Plan::Failed,
@@ -2159,15 +2153,66 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             Ok(None) => return Copied::Gone,
             Err(_) => return Copied::Failed,
         };
-        if open_manifest(self.kek, key, &bytes).is_err() {
-            return Copied::Unreadable;
-        }
+        let opens = open_manifest(self.kek, key, &bytes).is_ok();
         // The listing may name another digest than the MD5 of the bytes;
         // an equal copy is not sent again.
-        if equal(copy, bytes.len() as u64, &md5_hex(&bytes)) {
+        if opens && equal(copy, bytes.len() as u64, &md5_hex(&bytes)) {
             return Copied::Same;
         }
-        self.send(key, &bytes).await
+        let sent = match record_name(key).map(|n| n.kind) {
+            Some(RecordKind::ArticlePlan) => self.send_plan(key, bytes).await,
+            _ if opens => self.send(key, &bytes).await,
+            _ => Copied::Unreadable,
+        };
+        match sent {
+            Copied::Done if !opens => Copied::Unreadable,
+            sent => sent,
+        }
+    }
+
+    /// The plan may be replaced after it was read, and another job may have
+    /// sent the new one before this put arrived. So the record is read again
+    /// after the put, and sent again until it is the one that was sent.
+    async fn send_plan(&self, key: &str, mut read: Vec<u8>) -> Copied {
+        for _ in 0..PLAN_SENDS {
+            let bytes = match self.plan_for(key, &read).await {
+                Ok(bytes) => bytes,
+                Err(why) => return why,
+            };
+            let sent = self.send(key, &bytes).await;
+            if sent != Copied::Done {
+                return sent;
+            }
+            match self.safety.get(key, None).await {
+                Ok(Some(now)) if now == read => return Copied::Done,
+                Ok(Some(now)) => read = now,
+                _ => return Copied::Failed,
+            }
+        }
+        Copied::Failed
+    }
+
+    /// What the copy gets for the record `read` at `key`. Where one layout
+    /// does not open, a rebuild takes the plan of the other. An older plan
+    /// over there must not go before it, so it is sent under both names.
+    async fn plan_for<'r>(
+        &self,
+        key: &str,
+        read: &'r [u8],
+    ) -> std::result::Result<Cow<'r, [u8]>, Copied> {
+        if open_manifest(self.kek, key, read).is_ok() {
+            return Ok(Cow::Borrowed(read));
+        }
+        let other = other_plan_key(key).ok_or(Copied::Unreadable)?;
+        let sealed = match self.safety.get(&other, None).await {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => return Err(Copied::Unreadable),
+            Err(_) => return Err(Copied::Failed),
+        };
+        open_manifest(self.kek, &other, &sealed)
+            .and_then(|plain| seal_manifest(self.kek, key, &plain, &mut SystemRng))
+            .map(Cow::Owned)
+            .map_err(|_| Copied::Unreadable)
     }
 
     async fn send(&self, key: &str, bytes: &[u8]) -> Copied {

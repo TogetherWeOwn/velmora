@@ -13,6 +13,7 @@ use core::fmt;
 
 use futures_util::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
+use velmora_s3_proto::ChecksumAlgorithm;
 use zeroize::Zeroize;
 
 pub type Result<T> = core::result::Result<T, BridgeError>;
@@ -41,6 +42,9 @@ pub enum BridgeError {
     /// records is under way, and the batch wrote nothing. A distinct
     /// failure, so the caller knows the reason without reading it again.
     CatalogueClosed,
+    /// A write of a replay came after that replay had ended, or after a
+    /// later one had taken its place. Its batch wrote nothing.
+    ReplayOver,
     /// The customer quota check rejected the transaction.
     CustomerQuota(CustomerQuotaRefusal),
     NotImplemented(&'static str),
@@ -67,6 +71,9 @@ impl fmt::Display for BridgeError {
             BridgeError::GuardFailed => f.write_str("guarded batch lost its guard"),
             BridgeError::CatalogueClosed => {
                 f.write_str("the catalogue takes no create while a replay is under way")
+            }
+            BridgeError::ReplayOver => {
+                f.write_str("the replay this write belongs to is no longer under way")
             }
             BridgeError::CustomerQuota(reason) => f.write_str(match reason {
                 CustomerQuotaRefusal::BucketLimit => "customer bucket limit reached",
@@ -130,6 +137,14 @@ impl UnixMs {
     /// jumped, and counts as old, so it cannot be kept forever.
     pub fn within(self, at: UnixMs, window: i64) -> bool {
         self.0.saturating_sub(at.0).saturating_abs() < window
+    }
+
+    /// For a `since` this same invocation read from its own clock. A clock
+    /// that went back says nothing about how long the wait was, so a negative
+    /// age counts as too long. For any other time use [`Self::within`].
+    pub fn own_wait_under(self, since: UnixMs, limit: i64) -> bool {
+        let waited = self.0.saturating_sub(since.0);
+        waited >= 0 && waited < limit
     }
 }
 
@@ -215,6 +230,26 @@ impl GenerationId {
     }
 }
 
+/// `len` lowercase hexadecimal digits, as every id is minted with.
+fn hex_digits(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl GenerationId {
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s.strip_prefix("g_")?, 29).then(|| GenerationId(s.to_owned()))
+    }
+
+    /// `g_` and 29 zeros. No delete held to it deletes anything: a client
+    /// asks with it whether the copy of an upload is in its place.
+    pub fn is_zero(&self) -> bool {
+        self.0.bytes().skip(2).all(|b| b == b'0')
+    }
+}
+
 impl ExtentId {
     pub fn mint(rand: [u8; 13]) -> Self {
         let mut s = String::with_capacity(28);
@@ -246,6 +281,11 @@ impl UploadId {
         let mut s = String::with_capacity(32);
         push_hex(&mut s, &rand);
         UploadId(s)
+    }
+
+    /// An id a client names. Only the form is checked.
+    pub fn parse(s: &str) -> Option<Self> {
+        hex_digits(s, 32).then(|| UploadId(s.to_owned()))
     }
 }
 
@@ -1014,6 +1054,9 @@ pub struct UploadPartRow {
     pub etag: String,
     /// Base64 SHA-256, present only when validated against the upload body.
     pub checksum_sha256: Option<String>,
+    /// The checksum of another algorithm the upload body was validated
+    /// against. Only CompleteMultipartUpload compares it.
+    pub checksum_other: Option<(ChecksumAlgorithm, String)>,
     pub uploaded_at: UnixMs,
 }
 
@@ -1115,6 +1158,38 @@ impl Precondition {
             (Precondition::Etag(_), Some(_)) => Err(PreconditionError::Failed),
         }
     }
+}
+
+/// A delete of one generation and no other. With `copy` it is the end of
+/// a move: held as well to the object that upload left at its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDelete {
+    pub bucket: BucketId,
+    pub key: String,
+    pub generation: GenerationId,
+    pub copy: Option<CompletedCopy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedCopy {
+    pub bucket: BucketId,
+    pub key: String,
+    pub upload: UploadId,
+}
+
+/// What one read of the catalogue says about a [`GenerationDelete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationDeleteState {
+    /// The upload is completed and its generation is the live object of
+    /// its key. True where the delete names no copy.
+    pub copied: bool,
+    pub live: Option<GenerationId>,
+    /// The live generation or the floor of the key, the later of the two.
+    pub newest: Option<GenerationId>,
+    /// The tombstone the generation was deleted under, and when.
+    pub deleted: Option<(GenerationId, UnixMs)>,
+    /// The key carries the mark of a record that may be missing.
+    pub unrecorded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1325,6 +1400,7 @@ pub struct HotShape {
 pub enum EvictCursor {
     Start,
     After(i64, String),
+    AfterUnread(String),
     /// Kept fills from this cursor on are still to be written to the
     /// safety store: the next step does that first, even when the tier is
     /// no longer over its cap.
@@ -1342,7 +1418,9 @@ impl EvictCursor {
         if let Some(rest) = v.strip_prefix("sweep:") {
             return match rest.split_once(':') {
                 Some((fp, inner)) if !fp.is_empty() => match EvictCursor::parse(inner) {
-                    inner @ (EvictCursor::Start | EvictCursor::After(..)) => {
+                    inner @ (EvictCursor::Start
+                    | EvictCursor::After(..)
+                    | EvictCursor::AfterUnread(_)) => {
                         EvictCursor::Sweep(fp.to_owned(), Box::new(inner))
                     }
                     _ => EvictCursor::Start,
@@ -1358,12 +1436,13 @@ impl EvictCursor {
             };
         }
         match v.split_once(':') {
+            Some(("unread", id)) if !id.is_empty() => EvictCursor::AfterUnread(id.to_owned()),
             Some(("after", rest)) => match rest.split_once(':') {
-                Some((read, id)) => read
+                Some((read, id)) if !id.is_empty() => read
                     .parse()
                     .map(|read| EvictCursor::After(read, id.to_owned()))
                     .unwrap_or(EvictCursor::Start),
-                None => EvictCursor::Start,
+                _ => EvictCursor::Start,
             },
             _ => EvictCursor::Start,
         }
@@ -1372,6 +1451,7 @@ impl EvictCursor {
     pub fn encode(&self) -> String {
         match self {
             EvictCursor::Start => "start".to_owned(),
+            EvictCursor::AfterUnread(id) => format!("unread:{id}"),
             EvictCursor::After(read, id) => format!("after:{read}:{id}"),
             EvictCursor::Promote(inner) => format!("promote:{}", inner.encode()),
             EvictCursor::Sweep(fp, inner) => format!("sweep:{fp}:{}", inner.encode()),
@@ -1642,8 +1722,7 @@ impl Job {
 
 impl Job {
     pub fn to_json(&self) -> String {
-        // Serializing plain strings and integers cannot fail.
-        serde_json::to_string(self).unwrap_or_default()
+        serde_json::to_string(self).expect("jobs contain only strings and integers")
     }
 
     pub fn from_json(s: &str) -> Result<Job> {
@@ -1717,6 +1796,7 @@ pub struct DispatchReport {
     pub redrive_failed: bool,
     pub evict_failed: bool,
     pub rolled_back: bool,
+    pub write_fence: bool,
     pub stamp_failed: bool,
     pub sweeps_enqueued: u32,
     pub sweep_failed: bool,
@@ -2061,6 +2141,19 @@ pub fn safe_request_id(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
+/// The ray ID in a `cf-ray` value, without the data center suffix it has in
+/// answers (`<16 hex>-XXX`). `None` for any other value; `entry.mjs` reads
+/// the same two forms.
+pub fn ray_id(value: &str) -> Option<&str> {
+    let (id, colo) = match value.split_once('-') {
+        Some((id, colo)) => (id, Some(colo)),
+        None => (value, None),
+    };
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let is_colo = |c: &str| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase());
+    (id.len() == 16 && id.bytes().all(hex) && colo.is_none_or(is_colo)).then_some(id)
+}
+
 pub fn local_request_id(now_ms: u64, random: u32) -> String {
     format!("{now_ms:011x}{random:08x}-local")
 }
@@ -2317,5 +2410,13 @@ mod tests {
         assert!(!now.within(UnixMs(i64::MAX), 10_000));
         assert!(!UnixMs(i64::MIN).within(UnixMs(i64::MAX), 10_000));
         assert!(!UnixMs(i64::MAX).within(UnixMs(i64::MIN), 10_000));
+    }
+
+    #[test]
+    fn a_clock_that_went_back_ends_an_own_wait() {
+        let now = UnixMs(1_762_992_000_123);
+        for (since, under) in [(0, true), (-9_999, true), (-10_000, false), (1, false)] {
+            assert_eq!(now.own_wait_under(now.plus_ms(since), 10_000), under);
+        }
     }
 }

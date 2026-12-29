@@ -10,12 +10,6 @@ const DOC_RULES = [
     instructions:
       "Hold changed code to the architectural boundaries in docs/internals/01_architecture.md.",
   },
-  {
-    files: "AGENTS.md",
-    applyTo: "docs/internals/**/*.md",
-    instructions:
-      "Hold internal doc edits to the Documentation rules in AGENTS.md: keep only durable architectural decisions, trust boundaries, conventions, and cross-cutting traps. Flag single-feature walkthroughs, field/method catalogs, exact constants/timeouts/migration numbers, and PR appends.",
-  },
 ] as const;
 
 export default defineConfig((ctx) => ({

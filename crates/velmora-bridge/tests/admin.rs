@@ -195,6 +195,7 @@ impl Fx {
             defer_part_stamps: false,
             records: velmora_bridge::recovery::Layout::flat(),
             replay_read_ahead: false,
+            safety_read_only: false,
             packed_plans: false,
             parity: false,
             required_backbones: 1,
@@ -540,6 +541,11 @@ fn routes() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         ("POST", "/_admin/evict/scratch/k?include_safety=1", None),
         ("POST", "/_admin/drill/scratch/k", None),
         ("POST", "/_admin/pack-plans?limit=1", None),
+        (
+            "POST",
+            "/_admin/replan",
+            Some(r#"{"action":"inspect","extents":[]}"#),
+        ),
         ("GET", "/_admin/ops-snapshot", None),
         ("GET", "/_admin/usage/buckets", None),
         ("GET", "/_admin/cost", None),
@@ -1464,9 +1470,8 @@ async fn a_drill_waits_for_a_slot_then_slows_down() {
                 assert!(r.text().contains("SlowDown"));
                 let waited = fx.bridge.clock.now().0 - started.0;
                 assert!(
-                    (i64::from(COLD_WAIT_MS)
-                        ..i64::from(COLD_WAIT_MS + COLD_POLL_MS + COLD_JITTER_MS))
-                        .contains(&waited),
+                    waited >= i64::from(COLD_WAIT_MS)
+                        && waited < i64::from(COLD_WAIT_MS + COLD_POLL_MS + COLD_JITTER_MS),
                     "waited {waited} ms"
                 );
             }

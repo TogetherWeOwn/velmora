@@ -5,6 +5,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from botocore.response import StreamingBody
 from run import (
@@ -13,6 +15,10 @@ from run import (
     Account,
     BudgetExhausted,
     Run,
+    execute_fairness,
+    fairness_manifest,
+    fairness_summary,
+    fairness_teardown,
     manifest,
     payload,
     summarize,
@@ -183,3 +189,116 @@ class OpeningDayTest(unittest.TestCase):
             run.call("PutObject", 0, lambda: self.fail("request sent"), size=51)
         self.assertTrue(run.stop.is_set())
         self.assertEqual(run.offered_bytes, 0)
+
+    def test_fairness_manifest_requires_distinct_keys_grouped_into_tenants(self):
+        origin = "http://127.0.0.1:8787"
+        keys = [{"key_id": f"key-{i}", "secret": "fixture"} for i in range(4)]
+        tenants = [
+            {"bucket": "fixture-a", "keys": keys[:2]},
+            {"bucket": "fixture-b", "keys": keys[2:3]},
+            {"bucket": "fixture-c", "keys": keys[3:]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.json"
+            path.touch(mode=0o600)
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            groups = fairness_manifest(path, origin)
+            self.assertEqual(
+                [[a.index for a in row] for row in groups], [[0, 1], [2], [3]]
+            )
+            with self.assertRaises(ValueError):
+                fairness_manifest(path, "http://127.0.0.1:8788")
+            origin = "https://ts-velmora-fixture1-s3.example.workers.dev"
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            self.assertEqual(fairness_manifest(path, origin), groups)
+            origin = "https://velmora-s3.example.workers.dev"
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            with self.assertRaises(ValueError):
+                fairness_manifest(path, origin)
+            tenants[2]["keys"] = tenants[1]["keys"]
+            origin = "http://127.0.0.1:8787"
+            path.write_text(json.dumps({"origin": origin, "tenants": tenants}))
+            with self.assertRaisesRegex(ValueError, "distinct access key"):
+                fairness_manifest(path, origin)
+
+    def test_fairness_summary_counts_only_overlapping_bursts_with_backpressure(self):
+        accounts = [Account(i, None, "fixture", "key", "secret") for i in range(4)]
+        groups = [accounts[:2], accounts[2:3], accounts[3:]]
+
+        def point(burst, actor, status=200, *, start=1.0, end=2.0, retry=True):
+            return {
+                "burst": burst,
+                "actor": actor,
+                "start": start,
+                "end": end,
+                "status": status,
+                "bytes": 1000 if status == 200 else 0,
+                "code": "SlowDown" if status == 503 else "",
+                "retry_after": retry,
+            }
+
+        points = [
+            point(0, 0),
+            point(0, 1, 503),
+            point(0, 2),
+            point(0, 3, 503),
+            point(1, 0, 503),
+            point(1, 1),
+            point(1, 2, 503),
+            point(1, 3),
+            *[point(2, i) for i in range(4)],
+            point(3, 0),
+            point(3, 1, 503),
+            point(3, 2),
+            point(3, 3, start=3.0, end=4.0),
+            point(4, 0),
+            point(4, 1, 503, retry=False),
+            point(4, 2),
+            point(4, 3),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.jsonl"
+            path.write_text("\n".join(map(json.dumps, points)))
+            results = fairness_summary(path, groups)
+        self.assertEqual(results["contended_bursts"], [0, 1])
+        self.assertEqual(results["unexpected_put_results"], 1)
+        self.assertEqual(results["accepted_puts"], 14)
+        self.assertEqual(
+            [
+                (t["offered"], t["admitted"], t["accepted_bytes"], t["admission_share"])
+                for t in results["tenants"]
+            ],
+            [(4, 2, 2000, 0.5), (2, 1, 1000, 0.25), (2, 1, 1000, 0.25)],
+        )
+
+    def test_fairness_teardown_attempts_other_tenants_after_a_failure(self):
+        accounts = [Account(i, None, "fixture", "key", "secret") for i in range(4)]
+        groups = [accounts[:2], accounts[2:3], accounts[3:]]
+        clients = [Mock() for _ in accounts]
+        for client in clients:
+            client.get_bucket_versioning.return_value = {}
+        clients[2].get_bucket_versioning.return_value = {"Status": "Suspended"}
+        with patch("run.cleanup", side_effect=[OSError(), None]) as clean:
+            results = fairness_teardown(clients, groups, "fairness-prefix/")
+        self.assertEqual([call.args[1].index for call in clean.call_args_list], [0, 3])
+        self.assertEqual(
+            results,
+            [
+                {"tenant": 0, "error": "OSError"},
+                {"tenant": 1, "error": "ValueError"},
+                {"tenant": 2, "objects": 0, "multipart_uploads": 0},
+            ],
+        )
+
+    def test_fairness_preflight_leaves_no_receipt_or_writes_on_failure(self):
+        account = Account(0, None, "fixture", "key", "secret")
+        client = Mock()
+        client.get_bucket_versioning.return_value = {"Status": "Suspended"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.jsonl"
+            args = SimpleNamespace(action="fairness", receipt=path, put_mib=1)
+            with self.assertRaisesRegex(ValueError, "never been versioned"):
+                execute_fairness(args, [client], [account], [[account]], "fairness/")
+            self.assertFalse(path.exists())
+        client.put_object.assert_not_called()
+        client.delete_object.assert_not_called()
