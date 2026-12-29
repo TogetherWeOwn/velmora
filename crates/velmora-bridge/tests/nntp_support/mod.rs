@@ -391,6 +391,16 @@ struct Slot {
     background: bool,
 }
 
+impl Slot {
+    fn ttl_ms(&self) -> i64 {
+        let class = match self.background {
+            true => PermitClass::Background,
+            false => PermitClass::Read,
+        };
+        i64::from(class.permit_secs()) * 1000
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Health {
     failures: u32,
@@ -1269,6 +1279,11 @@ impl Catalog for MemCatalog {
         let mut all = self.slots.borrow_mut();
         let pool_full = match (&p.pool, p.pool_max_conns) {
             (Some(pool), Some(max)) => {
+                for s in all.values_mut().flatten() {
+                    if s.pool.as_ref() == Some(pool) && s.until < now.0 {
+                        s.until = 0;
+                    }
+                }
                 let held = all
                     .values()
                     .flatten()
@@ -1450,20 +1465,24 @@ impl Catalog for MemCatalog {
         if self.renew_hangs.get() {
             std::future::pending::<()>().await;
         }
-        let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots.get_mut(&slot_key(p)).expect("seeded")[p.slot as usize];
-        if slot.token != p.token || slot.until < now.0 {
+        let mut all = self.slots.borrow_mut();
+        let slot = &all.get(&slot_key(p)).expect("seeded")[p.slot as usize];
+        // The rule of the catalogue: another slot of the pool was taken or
+        // renewed after this lease ended.
+        let pool_moved_on = slot.pool.is_some()
+            && all
+                .values()
+                .flatten()
+                .any(|s| s.pool == slot.pool && s.until - s.ttl_ms() > slot.until);
+        if slot.token != p.token || slot.until < now.0 || pool_moved_on {
             return Ok(false);
         }
         self.permit_renewed_at.borrow_mut().push(now);
         if let Some((clock, ms)) = self.renew_takes.borrow().as_ref() {
             clock.advance_ms(*ms);
         }
-        let class = match slot.background {
-            true => PermitClass::Background,
-            false => PermitClass::Read,
-        };
-        slot.until = now.plus_secs(class.permit_secs()).0;
+        let slot = &mut all.get_mut(&slot_key(p)).expect("seeded")[p.slot as usize];
+        slot.until = now.plus_ms(slot.ttl_ms()).0;
         Ok(true)
     }
 
