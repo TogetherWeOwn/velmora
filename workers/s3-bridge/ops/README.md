@@ -605,8 +605,10 @@ older Worker cannot enforce it on a direct replay call.
 
 **Before running `catalog-replay.sh` or `catalog-check.sh`**, use the
 Worker's HTTPS base URL, including any path prefix. Both commands keep
-requests on that destination. They ignore extra HTTPS URLs, `next`,
-`connect-to`, and `resolve` in the curl config and never follow redirects.
+requests on that destination. They ignore extra HTTPS URLs, `connect-to`,
+and `resolve` in the curl config and never follow redirects. When `next`
+ends a transfer with a configured URL, its TLS and proxy settings stay
+with that transfer. Put settings for the Worker after that `next`.
 HTTP works only for `127.0.0.1`, `localhost`, or `[::1]`. Those HTTP
 requests bypass proxies and ignore the curl config.
 

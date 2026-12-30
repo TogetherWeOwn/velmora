@@ -1965,6 +1965,11 @@ class CatalogueCurlConfig(unittest.TestCase):
         extra = f"https://127.0.0.1:{self.other}/extra"
         for config in (f'url = "{extra}"', f'--url "{extra}"\nnext', f'connect-to = "::127.0.0.1:{self.other}"'):
             self.exercise(config)
+        proxy = f"-x http://127.0.0.1:{self.proxy}"
+        self.exercise(f'url = "{extra}"\n{proxy}\nnext')
+        self.exercise(f'pinnedpubkey = client.pub\nurl = "{extra}"\nnext\n{proxy}', proxy=self.proxy)
+        self.exercise(f'{proxy}\nnext', proxy=self.proxy)
+        self.exercise(f'url = "{extra}"\nnext\n{proxy}\nnext', proxy=self.proxy)
         self.exercise(f'url = "{extra}"\n-x http://127.0.0.1:{self.proxy}', proxy=self.proxy)
         self.exercise(f'resolve = "127.0.0.1:{self.origin}:127.0.0.2"')
         self.exercise(f'url = "{extra}"\nnext\npinnedpubkey = client.pub', code=1, post=False)

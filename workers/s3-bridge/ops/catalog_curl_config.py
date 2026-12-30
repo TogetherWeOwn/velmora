@@ -70,6 +70,7 @@ def option(line):
 def filter_config(path, source):
     settings = bytearray()
     denied_protocol = False
+    has_url = False
     for number, raw in enumerate(source, 1):
         line = raw.strip()
         if not line or line.startswith(b"#"):
@@ -82,9 +83,15 @@ def filter_config(path, source):
             sys.exit(f"{path}:{number}: unsupported or ambiguous curl setting. "
                      "Use full TLS or proxy option names in this file.")
         if name == b"url":
+            has_url = True
             if not value.strip(b'"').lower().startswith(b"https://"):
                 denied_protocol = True
-        elif name in (b"connect-to", b"resolve", b"location", b"location-trusted", b"next"):
+        elif name == b"next":
+            # curl starts a new transfer only if the current one has a URL.
+            if has_url:
+                settings.clear()
+                has_url = False
+        elif name in (b"connect-to", b"resolve", b"location", b"location-trusted"):
             continue
         else:
             settings.extend(name + b" " + value + b"\n")
