@@ -554,9 +554,12 @@ The importer also reads format 1 manifests with `.sql.zst.part-NNN` keys.
 Install the pinned Wrangler with `npm ci` in `workers/s3-bridge` before
 running either script. They require the local Wrangler version from
 `package-lock.json`, Python 3.10 or later with SQLite support, and `flock`.
-The importer requires SQLite 3.37 or later. On the same host, run these
-scripts as the same user with the same `TMPDIR` so they share
-locks: exports lock by source database name, imports by resolved target UUID.
+The importer requires SQLite 3.37 or later. Run both scripts as the same
+user on a host. They refuse a lock directory owned by another user.
+Exports and imports lock the resolved D1 UUID in
+`/var/tmp/velmora-catalog-locks`, even with different bindings, home
+directories or temporary directories. If Wrangler cannot resolve the
+UUID, an export can run only while no other transfer is active.
 
 The exporter requires a full remote dump with schema and data. Its Wrangler
 arguments are limited to configuration options (`--config`/`-c`, `--env`/`-e`,
@@ -576,9 +579,9 @@ Wrangler's 300 MiB limit. `VELMORA_EXPORT_PART_BYTES` defaults to 268435456
 1,000-part limit holds over 268 GB of compressed SQL. To use rclone for
 uploads and restores, set `VELMORA_EXPORT_RCLONE_REMOTE` to the name of a
 configured remote for the R2 S3 endpoint. On failure, the scripts report
-where they kept private transfer logs. URL query strings are removed before
-logging, and Wrangler's own disk logging is disabled. Staged SQL and parts
-are removed locally even on failure.
+where they kept private transfer logs under `/var/tmp`. They strip URL
+query strings before logging and disable Wrangler's own disk logging.
+They remove staged SQL and parts locally even on failure.
 
 Take a fresh export after every deploy that applied a migration. An
 export carries the schema of its day and the list of the migrations

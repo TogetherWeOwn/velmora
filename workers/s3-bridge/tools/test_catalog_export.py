@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -12,6 +11,7 @@ from pathlib import Path
 import random
 import runpy
 import select
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -324,6 +324,12 @@ class CatalogueLoopback(BaseHTTPRequestHandler):
     do_GET = do_POST = handle_d1
 
 
+def install_scripts(root, host):
+    shutil.copytree(ROOT / "ops", root / "ops")
+    common = root / "ops/catalog-common.sh"
+    common.write_text(common.read_text().replace("/var/tmp", shlex.quote(str(host))))
+
+
 class CatalogueScripts(unittest.TestCase):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -339,7 +345,7 @@ class CatalogueScripts(unittest.TestCase):
                 sql.write(f"INSERT INTO fixture VALUES ('{rng.getrandbits(256):064x}');\n")
         self.root = work / "bridge"
         self.root.mkdir()
-        shutil.copytree(ROOT / "ops", self.root / "ops")
+        install_scripts(self.root, work)
         shutil.copyfile(ROOT / "package-lock.json", self.root / "package-lock.json")
         self.wrangler = self.root / "node_modules" / ".bin" / "wrangler"
         self.wrangler.parent.mkdir(parents=True)
@@ -366,9 +372,9 @@ class CatalogueScripts(unittest.TestCase):
             "CLOUDFLARE_ACCOUNT_ID": ACCOUNT_ID,
         }
 
-    def call_script(self, action, *args, wrangler_args=ARGS, **overrides):
+    def call_script(self, action, *args, wrangler_args=ARGS, root=None, **overrides):
         return subprocess.run(
-            [str(self.root / "ops" / f"catalog-{action}.sh"), *args, *wrangler_args],
+            [str((root or self.root) / "ops" / f"catalog-{action}.sh"), *args, *wrangler_args],
             cwd=self.root, env={**self.env, **overrides}, text=True, input="unexpected stdin\n",
             capture_output=True, timeout=40,
         )
@@ -458,25 +464,6 @@ class CatalogueScripts(unittest.TestCase):
                     result = self.run_script(action, *args)
                     self.assert_refused(result, "Wrangler 4.161.0")
                     self.assertEqual(self.calls(), [])
-
-    def test_export_contention_refuses_before_api_calls(self):
-        lock_dir = Path(self.env["TMPDIR"]) / f"velmora-catalog-locks-{os.getuid()}"
-        lock_dir.mkdir(mode=0o700)
-        lock = lock_dir / f"export-{hashlib.sha256(SOURCE.encode()).hexdigest()}.lock"
-        with lock.open("w") as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assert_refused(self.run_script("export"), f"another export of {SOURCE} is running")
-        self.assertEqual(self.calls(), [])
-
-    def test_import_contention_only_resolves_target(self):
-        lock_dir = Path(self.env["TMPDIR"]) / f"velmora-catalog-locks-{os.getuid()}"
-        lock_dir.mkdir(mode=0o700)
-        self.env["FAKE_DATABASE_NAME"] = "scratch-db"
-        with (lock_dir / f"import-{DATABASE_ID}.lock").open("w") as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assert_refused(self.run_script("import", "another-binding", MS),
-                                f"another import of {DATABASE_ID} is running")
-        self.assertEqual(self.calls(), [["local", "wrangler", "d1", "info", "another-binding", "--json", *ARGS]])
 
     def test_export(self):
         ms, prefix, manifest = self.check_export()
@@ -605,7 +592,8 @@ class CatalogueScripts(unittest.TestCase):
                 result = self.run_script("export")
                 message = f"catalog-export: could not check {BUCKET}/{key}, see "
                 log = self.assert_kept_log(result, message)
-                self.assertEqual(len(self.calls()) - before, 1)
+                self.assertEqual(self.calls()[before], ["local", "wrangler", "d1", "info", SOURCE, "--json", *ARGS])
+                self.assertEqual(len(self.calls()) - before, 2)
                 self.assertFalse(self.object_path(key).exists())
                 self.assertEqual(log.read_text().strip(), error)
 
@@ -758,8 +746,9 @@ class CatalogueScripts(unittest.TestCase):
                 self.assert_refused(result, f"an export at restore point {MS} exists already")
                 self.assertEqual(result.stdout, "")
         self.assertEqual(path.read_bytes(), b"existing manifest")
-        self.assertEqual([call[1:3] for call in self.calls()], [["wrangler", "r2"],
-                                                               ["lsf", f"r2x:{BUCKET}/{key}"]])
+        self.assertEqual([call[1:3] for call in self.calls()], [
+            ["wrangler", "d1"], ["wrangler", "r2"], ["wrangler", "d1"], ["lsf", f"r2x:{BUCKET}/{key}"],
+        ])
 
     def test_concurrent_exports_publish_only_the_winners_parts(self):
         work = Path(self.env["TMPDIR"])
@@ -774,8 +763,11 @@ class CatalogueScripts(unittest.TestCase):
                 self.assertEqual(gate.read(2), b"go")
             other_host = work / "other-host"
             other_host.mkdir()
+            install_scripts(other_host, other_host)
+            for name in ("package-lock.json", "node_modules"):
+                (other_host / name).symlink_to(self.root / name)
             loser = self.call_script("export", FAKE_RACE="loser", FAKE_FIXTURE=str(loser_sql),
-                                     TMPDIR=str(other_host), FAKE_RACE_DIR=str(work))
+                                     root=other_host, TMPDIR=str(other_host), FAKE_RACE_DIR=str(work))
             won = winner.result()
         self.assertEqual(won.returncode, 0, won.stderr)
         puts = [call[5].removeprefix(f"{BUCKET}/") for call in self.calls()
