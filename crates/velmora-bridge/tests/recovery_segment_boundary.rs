@@ -292,7 +292,9 @@ async fn verified(n: u32) -> Value {
         "DELETE FROM upload_part_extents; DELETE FROM upload_parts; DELETE FROM uploads;
          DELETE FROM outbox; DELETE FROM objects; DELETE FROM generation_extents;
          UPDATE extents SET state='staged', generation_id=NULL, seq=NULL, plain_offset=NULL;
-         DELETE FROM generations; DELETE FROM key_floors; ANALYZE;",
+         DELETE FROM generations; DELETE FROM key_floors;
+         ANALYZE extents; ANALYZE generation_extents; ANALYZE generations;
+         ANALYZE objects; ANALYZE outbox; ANALYZE key_floors;",
     );
     let began = std::time::Instant::now();
     let replayed = w
