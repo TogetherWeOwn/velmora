@@ -109,6 +109,20 @@ catalog_error() {
   return 1
 }
 
+catalog_init_admin_curl() {
+  local base=${1,,}
+  catalog_curl=(curl)
+  if [[ $base == https://?* ]]; then
+    # Keep configured CAs, but require HTTPS even for configured URLs and redirects.
+    catalog_curl+=(--proto '=https' --proto-redir '=https')
+  elif [[ $base =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
+    # Only the validated loopback URL may use HTTP. Ignore .curlrc and bypass proxies.
+    catalog_curl+=(-q --noproxy '*')
+  else
+    catalog_error 'use https:// for the catalogue base URL unless connecting to loopback'
+  fi
+}
+
 catalog_require_sqlite() {
   python3 -I -c 'import sqlite3' 2>/dev/null || catalog_error 'python3 requires sqlite3 support'
 }

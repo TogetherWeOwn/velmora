@@ -8,8 +8,13 @@ set -euo pipefail
 set +x
 umask 077
 
+SCRIPT=$(realpath -- "${BASH_SOURCE[0]}")
+# shellcheck source-path=SCRIPTDIR
+source "${SCRIPT%/*}/catalog-common.sh"
+
 BASE=${1:?usage: ops/catalog-check.sh <base-url>}
 BASE=${BASE%/}
+catalog_init_admin_curl "$BASE"
 : "${VELMORA_ADMIN_TOKEN_FILE:?file with the admin bearer}"
 [ "$(stat -c %a "$VELMORA_ADMIN_TOKEN_FILE")" = 600 ] || {
   echo "catalog-check: $VELMORA_ADMIN_TOKEN_FILE must have mode 0600" >&2
@@ -45,7 +50,7 @@ while :; do
   calls=$((calls + 1))
   for try in 1 2 3 4 5 6; do
     : >"$WORK/step.json"
-    status=$(curl -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
+    status=$("${catalog_curl[@]}" -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
       -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
       --data-binary "$body" "$BASE/_admin/restore/check") || status=000
     case "$status" in 000 | 5??) ;; *) break ;; esac
