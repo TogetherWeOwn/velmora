@@ -3713,7 +3713,38 @@ enum WarmReader {
     Recover,
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_yields_to_a_slot_waiter() {
+    run_slot_backoff(WarmReader::Queued, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_serves_reader_demand_during_slot_backoff() {
+    run_slot_backoff(WarmReader::Requested, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_runs_ahead_when_the_warm_buffer_fits_exactly() {
+    run_slot_backoff(WarmReader::ExactFit, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_miss_defers_the_provider_read_until_demand() {
+    run_slot_backoff(WarmReader::Queued, QueuedPiece::Missing).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedPiece {
+    Warm,
+    Filled,
+    Missing,
+}
+
 async fn slot_backoff_beside_warm_body(reader: WarmReader) {
+    run_slot_backoff(reader, QueuedPiece::Warm).await;
+}
+
+async fn run_slot_backoff(reader: WarmReader, piece: QueuedPiece) {
     use futures_util::future::{select, Either};
     use futures_util::FutureExt;
     use tokio::sync::oneshot;
@@ -3754,6 +3785,12 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         let parts: Vec<_> = (0..5).map(|n| pattern(160 + n, 100_000)).collect();
         let slices: Vec<_> = parts.iter().map(Vec::as_slice).collect();
         let extents = commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
+        let second = &extents[1];
+        if piece != QueuedPiece::Warm {
+            cold.post(second.generation_id.as_ref().unwrap(), second)
+                .await;
+            count_copies(rig, second, false, false).await;
+        }
         if matches!(reader, WarmReader::Prefetch | WarmReader::Recover) {
             let i = usize::from(reader == WarmReader::Recover);
             let fetch = &extents[i];
@@ -3807,6 +3844,9 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
                 rig.bridge.catalog.release_permit(&permit).await.unwrap();
             }
         }
+        let cache_gets = || rig.bridge.cache.gets_under(&second.id.cache_key());
+        let before = cache_gets();
+        let connects = rig.bridge.nntp.connects();
         let mut body = open_cold_stream(&cold, None).await;
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
         if reader == WarmReader::Recover {
@@ -3839,6 +3879,10 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
             if reader == WarmReader::Requested {
                 assert!(body.next().now_or_never().is_none());
             }
+            if piece == QueuedPiece::Filled {
+                warm_cache(rig, &cold.bucket, second).await;
+                count_copies(rig, second, true, false).await;
+            }
             drop(pressure);
         }
         // The relay drops the send timer when it takes up the next piece.
@@ -3864,6 +3908,10 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         }
         rig.bridge.safety.get_delay_ms.set(0);
         let ahead = budget.in_use() - other.bytes();
+        let gets_at_retry = cache_gets() - before;
+        if piece != QueuedPiece::Warm {
+            assert_eq!(rig.bridge.nntp.connects(), connects);
+        }
         if reader == WarmReader::CancelCold {
             assert_eq!(ahead, 0);
             drop(read);
@@ -3872,6 +3920,12 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
             let resp = read.await;
             assert_eq!(resp.status, 200, "warm relay held {ahead} bytes at retry");
             assert!(resp.body == lone);
+        }
+        if piece != QueuedPiece::Warm {
+            assert_eq!(
+                gets_at_retry,
+                if reader == WarmReader::Queued { 0 } else { 1 }
+            );
         }
         // After yielding to the cold read, the relay serves one piece on
         // demand and sees the next request before it runs ahead again.
@@ -3886,6 +3940,9 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         assert!(body.next().await.is_none());
+        if piece == QueuedPiece::Filled {
+            assert_eq!(cache_gets() - before, 1);
+        }
         assert_eq!(budget.in_use(), other.bytes());
         assert_eq!(budget.waiting(), 0);
     };

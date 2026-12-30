@@ -1197,6 +1197,16 @@ enum Demand<'a> {
     Prefetch,
 }
 
+impl Demand<'_> {
+    fn speculative(self) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Reader(out) => !out.is_wanted(),
+            Self::Prefetch => true,
+        }
+    }
+}
+
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
     Cold((Vec<u8>, Charge)),
@@ -2122,7 +2132,29 @@ where
                 Fault::named("ColdFillReadbackUnconfirmed"),
             ))
         } else {
-            Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+            let result =
+                Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at, demand)).await;
+            if matches!(result, Err(ReadFail::Busy(Stage::Budget))) {
+                // A speculative cold charge yielded before any provider attempt.
+                // A cache fill during the wait might fit with just the warm buffer.
+                if self.can_recheck_cache(extent) {
+                    match self.warm(bucket, piece, span, &[true], demand).await {
+                        Err(ReadFail::Unavailable(_)) => {}
+                        hit => {
+                            self.tier = Some(ServeTier::Cold);
+                            return hit.map(Prepared::Warm);
+                        }
+                    }
+                }
+                let Demand::Reader(out) = demand else {
+                    return result;
+                };
+                out.wanted().await;
+                Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at, Demand::Direct))
+                    .await
+            } else {
+                result
+            }
         };
         let Err(cold_fail) = cold else {
             return cold;
@@ -2177,6 +2209,13 @@ where
             skipped.retain(|&cache| cache != unconfirmed);
         }
         (first, skipped)
+    }
+
+    fn can_recheck_cache(&self, extent: &ExtentRow) -> bool {
+        !matches!(
+            self.wrote(extent),
+            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
+        )
     }
 
     fn wrote(&self, extent: &ExtentRow) -> FillWrite {
@@ -2308,6 +2347,7 @@ where
         piece: &'p Piece,
         span: ByteSpan,
         first_eligible_at: UnixMs,
+        demand: Demand<'_>,
     ) -> core::result::Result<Prepared<'p>, ReadFail>
     where
         'b: 'p,
@@ -2406,10 +2446,13 @@ where
                                 .await
                                 .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?;
 
-                        let cached = if matches!(
-                            self.wrote(extent),
-                            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
-                        ) {
+                        if demand.speculative() && room.would_delay_waiter(0) {
+                            // Return both the working charge and the local turn
+                            // before checking the cache or waiting for demand.
+                            self.read_turn = None;
+                            return Err(ReadFail::Busy(Stage::Budget));
+                        }
+                        let cached = if !self.can_recheck_cache(extent) {
                             None
                         } else {
                             Spent::time(
