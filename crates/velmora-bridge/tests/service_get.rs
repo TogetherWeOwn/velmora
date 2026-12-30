@@ -3731,7 +3731,7 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         });
         let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
         let rig = &cold.rig;
-        let parts: Vec<_> = (0..4).map(|n| pattern(160 + n, 100_000)).collect();
+        let parts: Vec<_> = (0..5).map(|n| pattern(160 + n, 100_000)).collect();
         let slices: Vec<_> = parts.iter().map(Vec::as_slice).collect();
         commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
         let lone = pattern(159, 200_000);
@@ -3806,14 +3806,18 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
             assert_eq!(resp.status, 200, "warm relay held {ahead} bytes at retry");
             assert!(resp.body == lone);
         }
-        for part in &parts[next..3] {
+        // After yielding to the cold read, the relay serves one piece on
+        // demand and sees the next request before it runs ahead again.
+        for part in &parts[next..next + 2] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         eventually("warm read-ahead resumes after slot backoff", || {
             budget.in_use() == other.bytes() + 100_000
         })
         .await;
-        assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        for part in &parts[next + 2..] {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
         assert!(body.next().await.is_none());
         assert_eq!(budget.in_use(), other.bytes());
         assert_eq!(budget.waiting(), 0);
