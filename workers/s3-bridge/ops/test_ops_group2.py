@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import errno
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,7 @@ class Group2StandIn:
         self.sigv4_seed = secrets.token_hex(20)  # Random for each test, never a real credential.
         self.minted_secret = secrets.token_hex(20)
         self.objects: dict[str, bytes] = {}
+        self.requests: list[tuple[str, str]] = []
         self.object_calls: list[str] = []
         self.head_status: int | None = None
         self.replan_outcome = "ready"
@@ -129,6 +131,12 @@ def _parse_sigv4_signed_headers(auth: str) -> list[str] | None:
 
 def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            st.requests.append((self.command, self.path))
+            return True
+
         def log_message(self, format: str, *args: object) -> None:
             return
 
@@ -206,7 +214,7 @@ def _start_server(st: Group2StandIn) -> tuple[ThreadingHTTPServer, str]:
                 ):
                     self._send(403, "<Error><Code>AccessDenied</Code></Error>")
                     return
-                if parsed.path == "/over-quota/key":
+                if parsed.path.startswith("/over-quota/"):
                     self._send(403, "<Error><Code>StorageQuotaExceeded</Code></Error>")
                     return
                 if self.headers.get("If-None-Match") == "*" and parsed.path in st.objects:
@@ -502,6 +510,14 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(rep["actions"][0]["data"]["flows"]["alpha:stat"]["shrinking"])
         self.assertEqual(rep["actions"][0]["data"]["flows"]["alpha:stat"]["came_due"], 6)
+
+        prev = json.loads(snap1.read_text(encoding="utf-8"))
+        for state in ("bad", {**prev["state"], "incidents": "bad"}):
+            with self.subTest(state=state):
+                snap1.write_text(json.dumps({**prev, "state": state}), encoding="utf-8")
+                rc, rep = _run_cli("ops_scrub.py", ["watch", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--backbone", "alpha", "--prev-snapshot", str(snap1)])
+                self.assertEqual(rc, 2, rep)
+                self.assertIn("previous snapshot", rep["error"])
 
         # hold-status verifies hold AND refuses ending hold due to #570!
         ver_f = self.tmp / "ver.json"
@@ -2069,39 +2085,66 @@ class Group2OpsTest(unittest.TestCase):
             json.dumps({"b1": {"object_count": 2, "stored_bytes": 4096}, "b2": {"object_count": 1, "stored_bytes": 1024}}),
             encoding="utf-8",
         )
-        for bad_path in ("/probe", "/probe/", "/probe/k?x=1", "/probe/k#frag"):
-            with self.subTest(f"put-timing {bad_path}"):
-                self.state.object_calls.clear()
-                rc, rep = _run_cli("ops_observe.py", ["put-timing", "--base-url", self.url, "--object-path", bad_path, "--s3-creds-file", str(creds)])
+        timing = ["put-timing", "--base-url", self.url, "--s3-creds-file", str(creds), "--object-path"]
+        probe = [
+            "recovery-site-storage", "--mgmt-base-url", self.url, "--mgmt-token-file", str(self.tok),
+            "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111",
+            "--ledger-json", str(ledger_f), "--s3-creds-file", str(creds), "--over-quota-put-url",
+        ]
+        encoded = "%C3%A9%01%20%2F%5C"
+        usage = "/v1/tenants/t_1111111111111111/usage/buckets"
+        reads = [("GET", "/_admin/ops-snapshot"), ("GET", usage), ("GET", usage + "?after=p2")]
+        for args, prefix, path, expected_reads in (
+            (timing, "", f"/bucket/{encoded}", []),
+            (probe, self.url, f"/over-quota/{encoded}", reads),
+        ):
+            with self.subTest(command=args[0], path=path):
+                target = prefix + path
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_observe.py", [*args, target, "--dry-run"])
+                self.assertEqual(rc, 0, rep)
+                self.assertEqual(self.state.requests, expected_reads)
+                rc, rep = _run_cli("ops_observe.py", [*args, target])
+                self.assertEqual(rc, 0, rep)
+                self.assertIn(("PUT", path), self.state.requests)
+
+        with self.subTest("mixed-case scheme"):
+            rc, rep = _run_cli("ops_observe.py", [*probe, self.url.replace("http:", "HtTp:") + "/over-quota/key"])
+            self.assertEqual(rc, 0, rep)
+
+        bad_paths = (
+            "/probe", "/probe/", "/probe/k?x=1", "/probe/k#frag",
+            "/bucket/é", "/bucket/k\x01", "/bucket/k\t", "/bucket/a b", "/bucket/a\\b",
+        )
+        for bad_path, mode in itertools.product(bad_paths, ([], ["--dry-run"])):
+            with self.subTest(path=bad_path, mode=mode):
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_observe.py", [*timing, bad_path, *mode])
                 self.assertEqual(rc, 2, rep)
-                self.assertEqual(self.state.object_calls, [], bad_path)
-        for bad_url in (f"{self.url}/bucket", f"{self.url}/bucket/"):
-            with self.subTest(f"recovery-site-storage {bad_url}"):
-                self.state.object_calls.clear()
-                rc, rep = _run_cli(
-                    "ops_observe.py",
-                    [
-                        "recovery-site-storage",
-                        "--mgmt-base-url",
-                        self.url,
-                        "--mgmt-token-file",
-                        str(self.tok),
-                        "--admin-base-url",
-                        self.url,
-                        "--admin-token-file",
-                        str(self.tok),
-                        "--tenant",
-                        "t_1111111111111111",
-                        "--ledger-json",
-                        str(ledger_f),
-                        "--over-quota-put-url",
-                        bad_url,
-                        "--s3-creds-file",
-                        str(creds),
-                    ],
-                )
+                self.assertIn("target_path_valid", rep["error"])
+                self.assertEqual(self.state.requests, [])
+        bad_urls = (
+            *(self.url + path for path in bad_paths),
+            "", "/bucket/key", "//127.0.0.1/bucket/key",
+            "https:///bucket/key", "https://:443/bucket/key", "https://[bad/bucket/key",
+            f"{self.url}/bucket/key?", f"{self.url}/bucket/key#", "https://localhost:bad/bucket/key",
+            "http://127.0.0.1:0/bucket/key", "https://127.0.0.1:/bucket/key", "https://:pw@127.0.0.1/bucket/key",
+        )
+        for bad_url, mode in itertools.product(bad_urls, ([], ["--dry-run"])):
+            with self.subTest(url=bad_url, mode=mode):
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_observe.py", [*probe, bad_url, *mode])
                 self.assertEqual(rc, 2, rep)
-                self.assertEqual(self.state.object_calls, [], bad_url)
+                self.assertIn("over_quota_put_url_valid", rep["error"])
+                self.assertEqual(self.state.requests, [])
+
+    def test_recovery_probe_authorities(self) -> None:
+        for authority in ("%", "bad^host", "bad..host", "[::1]junk", "-bad.test", "a" * 64 + ".test"):
+            with self.subTest(authority=authority):
+                self.assertFalse(ops_observe._valid_probe_url(f"https://{authority}/bucket/key"))
+        for authority in ("S3.example.test:443", "[::1]:8080", "127.0.0.1"):
+            with self.subTest(authority=authority):
+                self.assertTrue(ops_observe._valid_probe_url(f"HTTPS://{authority}/bucket/key"))
 
     def test_group2_shared_fail_closed_guards(self) -> None:
         base = ["--base-url", self.url, "--token-file", str(self.tok)]

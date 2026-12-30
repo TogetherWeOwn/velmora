@@ -41,6 +41,10 @@ from ops_lib import (  # noqa: E402
 KEK_NAME_RE = re.compile(r"^VELMORA_KEK_([1-9][0-9]*)$")
 B64_32_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 CRON_MARGIN_MS = 300_000
+BUCKET_ID_NOTICE = (
+    "Without --pg-env, this command trusts bucket IDs from --record-evidence. "
+    "Pass --pg-env to check that the current catalogue bucket ID differs."
+)
 REPLAY_REQUIRED_TOTALS = ("held_missing_total", "damaged_total", "other_bucket_total", "unchecked_total")
 REPLAY_REQUIRED_LISTS = (
     "held_missing",
@@ -386,7 +390,9 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
                 ),
             )
         )
-        if psql is not None:
+        if psql is None:
+            checks.append(CheckResult("bucket_id_source", True, BUCKET_ID_NOTICE))
+        else:
             if not missing_bucket_ids and len(matched_bucket_ids) == 1:
                 rows = psql.query_tsv(f"SELECT id FROM buckets WHERE name = {sql_literal(args.bucket)};")
                 cat_id = rows[0][0] if rows and rows[0] else None
@@ -1030,7 +1036,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--retry-delay-s", type=float, default=1.0)
     sp.set_defaults(func=cmd_check_rollback_stamp)
 
-    sp = sub.add_parser("resolve-other-bucket", help="Remove a stale empty recreated bucket under maintenance.")
+    sp = sub.add_parser("resolve-other-bucket", help="Remove a stale empty recreated bucket under maintenance.", description=BUCKET_ID_NOTICE)
     sp.add_argument("--base-url", required=True)
     sp.add_argument("--token-file", required=True)
     sp.add_argument("--bucket", required=True)

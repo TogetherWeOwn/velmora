@@ -9,14 +9,14 @@ use velmora_s3_proto::{
 };
 use zeroize::Zeroizing;
 
-use velmora::rng::SystemRng;
+use velmora::rng::{uniform_below, SystemRng};
 use velmora_s3_proto::UploadValidator;
 
 use crate::config::{BridgeConfig, Maintenance, REAL_DATA_READY};
 use crate::crypto::{open_key, DataKey, ExtentSealer};
 use crate::entry::Entry;
 use crate::ingress::{
-    seal_upload, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
+    seal_upload, ByteBudget, Charge, IngressError, SealedUpload, UploadLengths, UploadReadError,
 };
 use crate::metrics::{FailureStage as Stage, Fault, RequestObservation};
 use crate::ports::{
@@ -1226,6 +1226,32 @@ pub(super) fn parse_stored_checksum(json: &str) -> Option<StoredChecksum> {
             StoredChecksum::composite_sha256_from_value(value.to_owned()).ok()
         }
         _ => None,
+    }
+}
+
+pub(super) enum KeyRetry {
+    Immediate(usize),
+    Contended,
+}
+
+impl KeyRetry {
+    const MAX_WAIT_MS: u64 = 64;
+    const ATTEMPTS_WITH_TIMER: usize = 6;
+    const ATTEMPTS_WITHOUT_TIMER: usize = 8;
+
+    pub(super) async fn retry(&self, attempts: usize, budget: &ByteBudget) -> bool {
+        if let Self::Immediate(limit) = self {
+            return attempts < *limit;
+        }
+        let Some(sleep) = budget.sleeper() else {
+            return attempts < Self::ATTEMPTS_WITHOUT_TIMER;
+        };
+        if attempts >= Self::ATTEMPTS_WITH_TIMER {
+            return false;
+        }
+        let jitter = uniform_below(&mut SystemRng, Self::MAX_WAIT_MS).unwrap_or(0) as u32;
+        sleep(1 + jitter).await;
+        true
     }
 }
 

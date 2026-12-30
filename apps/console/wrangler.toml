@@ -29,6 +29,8 @@ enabled = false
 enabled = false
 [observability.traces]
 enabled = false
+[observability.issues]
+enabled = true
 
 [env.staging]
 name = "ts-velmora-console-console"

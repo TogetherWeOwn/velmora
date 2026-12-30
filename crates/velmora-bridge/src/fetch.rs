@@ -255,7 +255,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         match renewed {
             Ok(true) if !late => {
                 self.kept = Some((now, lease.is_some()));
-                self.held_from = now;
+                self.permit_renewed(now);
                 Ok(())
             }
             Ok(_) => {
@@ -337,6 +337,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
 
     pub(crate) fn permit(&self) -> &Permit {
         &self.permit
+    }
+
+    pub(crate) fn permit_renewed(&mut self, at: UnixMs) {
+        self.held_from = at;
     }
 
     pub(crate) fn discard(&mut self) {
