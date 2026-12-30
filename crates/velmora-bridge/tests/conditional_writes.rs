@@ -1336,66 +1336,94 @@ const SEEDS: u64 = 150;
 
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_deletes_and_puts_settle_and_survive_replay() {
+    for (seed, timer) in [(37, true), (17, false), (127, false), (138, false)] {
+        race_deletes_and_puts(seed, timer, None).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn null_version_deletes_settle_beside_retrying_puts() {
+    // At seed 12, spreading only the PUT retries can exhaust a null
+    // delete's four immediate attempts on a never-versioned bucket.
+    for seed in [12, 20] {
+        race_deletes_and_puts(seed, true, Some("null")).await;
+    }
+}
+
+async fn race_deletes_and_puts(seed: u64, timer: bool, version: Option<&str>) {
     use std::future::poll_fn;
     use std::rc::Rc;
     use velmora_bridge::ingress::ByteBudget;
 
-    for (seed, timer) in [(37, true), (17, false), (127, false), (138, false)] {
-        let cfg = config(Vec::new());
-        let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
-        if timer {
-            budget = budget.with_sleeper(Rc::new(|_| {
-                Box::pin(async {
-                    for _ in 0..8 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-            }));
-        }
-        let rig = &rig_with_budget(NoNntp, cfg, budget);
-        let (_, signer) = rig.standard(BUCKET).await;
-        rig.put(&signer, BUCKET, "k", b"old").await.expect(200);
-        tick(rig);
-        rig.trip().jitter(seed);
-
-        let bodies = [small(1), small(2), small(3)];
-        let deletes = (0..4).map(|_| delete_req(rig, &signer, "k", &[]));
-        let puts = bodies
-            .iter()
-            .map(|body| put_req(rig, &signer, "k", body, &[]));
-        let requests = deletes.chain(puts).map(|req| {
-            let mut request = start(rig, req);
-            poll_fn(move |cx| {
-                rig.bridge.clock.advance_ms(1);
-                request.as_mut().poll(cx)
+    let cfg = config(Vec::new());
+    let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
+    if timer {
+        budget = budget.with_sleeper(Rc::new(|_| {
+            Box::pin(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
             })
-        });
-        let replies = futures_util::future::join_all(requests).await;
-        let statuses: Vec<_> = replies.iter().map(|r| r.status).collect();
-        assert_eq!(
-            statuses,
-            [204, 204, 204, 204, 200, 200, 200],
-            "seed {seed}, timer {timer}"
-        );
-
-        let before = get(rig, &signer, "k").await;
-        let live = live_ids(rig);
-        let signer = lose_and_replay(rig).await;
-        assert_eq!(live_ids(rig), live, "seed {seed}");
-        let after = get(rig, &signer, "k").await;
-        if before.status == 200 {
-            assert!(bodies.contains(&before.body));
-            assert_eq!(after.expect(200).body, before.body);
-        } else {
-            before.expect_error(404, "NoSuchKey");
-            after.expect_error(404, "NoSuchKey");
-        }
-
-        delete_if(rig, &signer, "k", &[]).await.expect(204);
-        get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
-        let signer = lose_and_replay(rig).await;
-        get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
+        }));
     }
+    let rig = &rig_with_budget(NoNntp, cfg, budget);
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"old").await.expect(200);
+    tick(rig);
+    rig.trip().jitter(seed);
+
+    let bodies = [small(1), small(2), small(3)];
+    let query = version.map(|id| ("versionId", id));
+    let deletes = (0..4).map(|_| {
+        signer.sign(
+            rig.now(),
+            Method::Delete,
+            &path(BUCKET, "k"),
+            query.as_slice(),
+            &[],
+            Vec::new(),
+        )
+    });
+    let puts = bodies
+        .iter()
+        .map(|body| put_req(rig, &signer, "k", body, &[]));
+    let requests = deletes.chain(puts).map(|req| {
+        let mut request = start(rig, req);
+        poll_fn(move |cx| {
+            rig.bridge.clock.advance_ms(1);
+            request.as_mut().poll(cx)
+        })
+    });
+    let replies = futures_util::future::join_all(requests).await;
+    let statuses: Vec<_> = replies.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [204, 204, 204, 204, 200, 200, 200],
+        "seed {seed}, timer {timer}"
+    );
+
+    for reply in &replies[..4] {
+        assert_eq!(reply.header("x-amz-version-id"), version);
+        assert_eq!(reply.header("x-amz-delete-marker"), None);
+    }
+
+    let before = get(rig, &signer, "k").await;
+    let live = live_ids(rig);
+    let signer = lose_and_replay(rig).await;
+    assert_eq!(live_ids(rig), live, "seed {seed}");
+    let after = get(rig, &signer, "k").await;
+    if before.status == 200 {
+        assert!(bodies.contains(&before.body));
+        assert_eq!(after.expect(200).body, before.body);
+    } else {
+        before.expect_error(404, "NoSuchKey");
+        after.expect_error(404, "NoSuchKey");
+    }
+
+    delete_if(rig, &signer, "k", &[]).await.expect(204);
+    get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
+    let signer = lose_and_replay(rig).await;
+    get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
 }
 
 struct Raced {

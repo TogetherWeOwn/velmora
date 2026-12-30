@@ -201,9 +201,16 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         if condition.is_some() {
             return Err(S3Response::not_implemented());
         }
-        let removed = delete_versioned(bridge, bucket, key, status, version.as_ref())
-            .await
-            .map_err(|e| e.response())?;
+        let removed = delete_versioned(
+            bridge,
+            bucket,
+            key,
+            status,
+            version.as_ref(),
+            KeyRetry::Contended,
+        )
+        .await
+        .map_err(|e| e.response())?;
         let mut response = S3Response {
             status: 204,
             headers: Vec::new(),
@@ -220,7 +227,7 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         return Ok(response);
     }
     match condition {
-        None => delete_key_in(bridge, bucket, key, KeyRetry::Contended, first)
+        None => delete_key(bridge, bucket, key, KeyRetry::Contended, first)
             .await
             .map_err(|e| e.response())?,
         Some(Precondition::Absent) => return Err(S3Response::not_implemented()),
@@ -264,16 +271,16 @@ async fn delete_versioned<
     key: &str,
     status: Option<VersioningStatus>,
     version: Option<&VersionRef>,
+    plain_retry: KeyRetry,
 ) -> Result<Removed, DeleteError> {
     match (version, status) {
-        // A DeleteObjects entry without a version id, in a request that
-        // names one for another key, on a bucket that never had
-        // versioning: a plain delete. A marker attempt there could not
-        // apply, yet would leave its tombstone above the live object.
-        (None, None) => {
-            delete_key(bridge, bucket, key).await?;
+        // On a never-versioned bucket, versionId=null names the same
+        // object as a plain DELETE. An entry without an id in a mixed
+        // DeleteObjects request does too. Only the single request waits.
+        (None | Some(VersionRef::Null), None) => {
+            delete_key(bridge, bucket, key, plain_retry, None).await?;
             Ok(Removed {
-                version_id: None,
+                version_id: version.map(|v| v.as_str().to_owned()),
                 delete_marker: false,
                 delete_marker_version_id: None,
             })
@@ -284,14 +291,6 @@ async fn delete_versioned<
                 version_id: None,
                 delete_marker: true,
                 delete_marker_version_id: stamp.header().map(str::to_owned),
-            })
-        }
-        (Some(VersionRef::Null), None) => {
-            delete_key(bridge, bucket, key).await?;
-            Ok(Removed {
-                version_id: Some("null".into()),
-                delete_marker: false,
-                delete_marker_version_id: None,
             })
         }
         (Some(v @ VersionRef::Id(_)), None) => Ok(Removed {
@@ -403,15 +402,6 @@ async fn delete_version<
 /// object this delete removes (`If-Match`) must not be published beside
 /// it: neither here nor by a replay of its record.
 async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    bucket: &Bucket,
-    key: &str,
-) -> Result<(), DeleteError> {
-    let policy = KeyRetry::Immediate(DELETE_ATTEMPTS);
-    delete_key_in(bridge, bucket, key, policy, None).await
-}
-
-async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
@@ -691,7 +681,7 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
                 match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now).await {
                     Ok(true) => Ok(()),
                     Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
-                    Ok(false) => delete_key_in(bridge, bucket, key, policy, None).await,
+                    Ok(false) => delete_key(bridge, bucket, key, policy, None).await,
                     Err(e) => Err(e),
                 };
             (place, result)
@@ -1129,7 +1119,8 @@ async fn delete_versions<
                     }
                 }
             };
-            match delete_versioned(bridge, bucket, key, status, version.as_ref()).await {
+            let policy = KeyRetry::Immediate(DELETE_ATTEMPTS);
+            match delete_versioned(bridge, bucket, key, status, version.as_ref(), policy).await {
                 Ok(removed) => removed.outcome(),
                 Err(e) => e.outcome(),
             }
