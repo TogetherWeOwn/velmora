@@ -813,9 +813,16 @@ impl BudgetState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitKind {
+    Charge,
+    SlotBackoff,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Listed {
     number: u64,
+    kind: WaitKind,
     requests: u64,
     jobs: u64,
 }
@@ -843,12 +850,20 @@ impl BudgetState {
         u128::from(requests) * job_cap + u128::from(jobs) * cap <= cap * job_cap
     }
 
-    fn in_the_way(&self, requests: u64, jobs: u64, held: u64, mine: Option<u64>) -> bool {
+    fn in_the_way(
+        &self,
+        requests: u64,
+        jobs: u64,
+        held: u64,
+        mine: Option<u64>,
+        read_ahead: bool,
+    ) -> bool {
         let others = self.requests.get().saturating_sub(held);
         let own = requests.saturating_add(held);
         self.waiting
             .borrow()
             .iter()
+            .filter(|w| read_ahead || w.kind == WaitKind::Charge)
             .filter(|w| mine.is_none_or(|mine| w.number < mine))
             .any(|w| {
                 let (requests, all_jobs) = (
@@ -1001,7 +1016,12 @@ impl ByteBudget {
     }
 
     pub fn waiting(&self) -> usize {
-        self.state.waiting.borrow().len()
+        self.state
+            .waiting
+            .borrow()
+            .iter()
+            .filter(|w| w.kind == WaitKind::Charge)
+            .count()
     }
 
     pub fn peak(&self) -> u64 {
@@ -1045,8 +1065,31 @@ impl ByteBudget {
         self.held.as_ref().map_or(0, |held| held.get())
     }
 
+    fn list_waiter(&self, kind: WaitKind, requests: u64, jobs: u64) -> Waiting {
+        let number = self.state.next_wait.get();
+        self.state.next_wait.set(number.wrapping_add(1));
+        self.state.waiting.borrow_mut().push(Listed {
+            number,
+            kind,
+            requests,
+            jobs,
+        });
+        Waiting {
+            state: Rc::clone(&self.state),
+            number,
+        }
+    }
+
+    pub(crate) fn slot_backoff(&self, bytes: u64) -> impl Drop {
+        self.list_waiter(WaitKind::SlotBackoff, bytes, 0)
+    }
+
+    pub(crate) fn would_delay_waiter(&self, bytes: u64) -> bool {
+        self.state.in_the_way(bytes, 0, self.held(), None, true)
+    }
+
     pub fn try_charge_in_turn(&self, bytes: u64) -> Option<Charge> {
-        match self.state.in_the_way(bytes, 0, self.held(), None) {
+        match self.state.in_the_way(bytes, 0, self.held(), None, false) {
             true => None,
             false => self.try_charge(bytes),
         }
@@ -1103,7 +1146,8 @@ impl ByteBudget {
             let behind = in_turn && waited < TURN_WAIT_MS && {
                 let mine = waiting.as_ref().map(|w| w.number);
                 let (requests, jobs) = if job { (0, bytes) } else { (bytes, 0) };
-                self.state.in_the_way(requests, jobs, self.held(), mine)
+                self.state
+                    .in_the_way(requests, jobs, self.held(), mine, false)
             };
             if !behind {
                 if let Some(c) = self.try_charge_as(bytes, job) {
@@ -1135,18 +1179,8 @@ impl ByteBudget {
                     };
                     *n = n.saturating_add(1);
                 });
-                let number = self.state.next_wait.get();
-                self.state.next_wait.set(number.wrapping_add(1));
                 let (requests, jobs) = if job { (0, bytes) } else { (bytes, 0) };
-                self.state.waiting.borrow_mut().push(Listed {
-                    number,
-                    requests,
-                    jobs,
-                });
-                waiting = Some(Waiting {
-                    state: Rc::clone(&self.state),
-                    number,
-                });
+                waiting = Some(self.list_waiter(WaitKind::Charge, requests, jobs));
             }
             let nap = sleep(CHARGE_POLL_MS);
             match &mut until {

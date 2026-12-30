@@ -1393,6 +1393,10 @@ async fn relay<C, B, N, J, K, T>(
         let mut first_eligible_at = None;
         let mut read_from_usenet = false;
         loop {
+            // A speculative piece can outlive a waiter's slot backoff.
+            if prefetched.is_none() && !out.is_wanted() && cold.room.would_delay_waiter(piece.len) {
+                eager = false;
+            }
             if out.ahead() && !eager && !out.is_wanted() {
                 // Nothing is held while the reader is busy: neither a
                 // piece nor a provider slot.
@@ -2328,10 +2332,11 @@ where
                     return Err(busy());
                 }
                 let pause = sleep(delay);
+                let all = need.saturating_add(rebuild);
                 if wait_stage == Stage::Budget {
-                    let all = need.saturating_add(rebuild);
                     reserved = room.charge_in_turn_until(all, pause).await.ok();
                 } else {
+                    let _waiting = (wait_stage == Stage::SlotWait).then(|| room.slot_backoff(all));
                     pause.await;
                 }
                 if bridge.clock.now() >= deadline {

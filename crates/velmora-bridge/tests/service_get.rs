@@ -3496,6 +3496,17 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_reader() {
+    read_beside_warm_body(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_that_waits_for_a_slot_finishes_while_the_warm_reader_stalls() {
+    read_beside_warm_body(true).await;
+}
+
+async fn read_beside_warm_body(stall: bool) {
+    use futures_util::FutureExt;
+
     let local = tokio::task::LocalSet::new();
     let test = async {
         let charge_polls = Rc::new(tokio::sync::Notify::new());
@@ -3572,10 +3583,14 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         for part in &parts[..2] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
-        eventually("the warm body queues behind the cold read", || {
-            budget.waiting() == 2 && budget.in_use() == other.bytes()
-        })
-        .await;
+        if !stall {
+            // Ask for the next piece so the warm body competes even without read-ahead.
+            assert!(body.next().now_or_never().is_none());
+            eventually("the warm body queues behind the cold read", || {
+                budget.waiting() == 2 && budget.in_use() == other.bytes()
+            })
+            .await;
+        }
         charge_polls.notify_waiters();
         eventually("the cold read waits for a slot", || backoffs.get() == 1).await;
         for permit in held {
@@ -3583,7 +3598,33 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         }
 
         charge_polls.notify_waiters();
+        if stall {
+            eventually("the warm charge poll is over", || budget.waiting() == 0).await;
+            end_backoff.notify_one();
+            eventually("the cold read retries or finishes", || {
+                backoffs.get() == 2 || read.is_finished()
+            })
+            .await;
+            end_backoff.notify_one();
+            eventually("the cold read finishes first", || read.is_finished()).await;
+            assert!(read.await.unwrap() == lone);
+            for part in &parts[2..4] {
+                assert!(body.next().await.unwrap().unwrap() == *part);
+            }
+            eventually("warm read-ahead resumes", || {
+                budget.in_use() == other.bytes() + 100_000
+            })
+            .await;
+            for part in &parts[4..] {
+                assert!(body.next().await.unwrap().unwrap() == *part);
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(budget.in_use(), other.bytes());
+            assert_eq!(budget.waiting(), 0);
+            return;
+        }
         assert!(body.next().await.unwrap().unwrap() == parts[2]);
+        assert!(body.next().now_or_never().is_none());
         eventually("the fourth warm piece holds room", || {
             budget.in_use() == other.bytes() + 100_000
         })
@@ -3595,6 +3636,7 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         .await;
         assert_eq!(budget.in_use(), other.bytes() + 100_000);
         assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        assert!(body.next().now_or_never().is_none());
         eventually("the next warm piece yields to the cold read", || {
             budget.waiting() == 2 && budget.in_use() == other.bytes()
         })
@@ -3615,6 +3657,106 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         assert_eq!(budget.waiting(), 0);
     };
     local.run_until(test).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_read_waiting_only_for_a_slot_finishes_while_the_warm_reader_stalls() {
+    slot_backoff_beside_warm_body(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_a_slot_backoff_lets_the_warm_body_read_ahead() {
+    slot_backoff_beside_warm_body(true).await;
+}
+
+async fn slot_backoff_beside_warm_body(cancel: bool) {
+    use futures_util::future::{select, Either};
+    use futures_util::FutureExt;
+    use tokio::sync::oneshot;
+
+    let test = async {
+        let (started, backoff) = oneshot::channel();
+        let (resume, pause) = oneshot::channel();
+        let (mut first_piece, timer) = oneshot::channel::<()>();
+        let slot = Cell::new(Some((started, pause)));
+        let first_timer = Cell::new(Some(timer));
+        let real = real_sleeper();
+        let sleeper: Sleeper = Rc::new(move |ms| {
+            if cold_get_backoff(ms) {
+                return match slot.take() {
+                    Some((started, pause)) => Box::pin(async move {
+                        started.send(()).unwrap();
+                        pause.await.unwrap();
+                    }),
+                    None => Box::pin(async {}),
+                };
+            }
+            if ms == PIECE_WAIT_MS {
+                if let Some(timer) = first_timer.take() {
+                    return Box::pin(async move { timer.await.unwrap() });
+                }
+            }
+            real(ms)
+        });
+        let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts: Vec<_> = (0..4).map(|n| pattern(160 + n, 100_000)).collect();
+        let slices: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+        commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
+        let lone = pattern(159, 200_000);
+        let extent = cold.put_and_post("cold.bin", &lone).await;
+        evict(rig, &extent).await;
+        let held = hold_all_slots(rig).await;
+        let budget = &rig.bridge.budget;
+        let need =
+            velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+        let room = need + 50_000;
+        let other = budget.try_charge(budget.capacity() - room).unwrap();
+        let waits = budget.pressure().request_waits;
+        let read = Box::pin(get(rig, &cold.signer, "cold.bin", &[]));
+        let Either::Right((Ok(()), read)) = select(read, backoff).await else {
+            panic!("the cold read did not wait for a slot");
+        };
+        assert_eq!(budget.pressure().request_waits, waits);
+        assert_eq!(budget.waiting(), 0);
+        assert_eq!(budget.in_use(), other.bytes());
+        assert!(budget.try_charge_in_turn(100_000).is_some());
+        let charge = budget.charge_in_turn(100_000).now_or_never();
+        drop(charge.unwrap().unwrap());
+
+        let mut body = open_cold_stream(&cold, None).await;
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        // The relay drops the send timer when it takes up the next piece.
+        first_piece.closed().await;
+        for permit in held {
+            rig.bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+        let ahead = budget.in_use() - other.bytes();
+        if cancel {
+            assert_eq!(ahead, 0);
+            drop(read);
+        } else {
+            resume.send(()).unwrap();
+            let resp = read.await;
+            assert_eq!(resp.status, 200, "warm relay held {ahead} bytes at retry");
+            assert!(resp.body == lone);
+        }
+        for part in &parts[1..3] {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
+        eventually("warm read-ahead resumes after slot backoff", || {
+            budget.in_use() == other.bytes() + 100_000
+        })
+        .await;
+        assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        assert!(body.next().await.is_none());
+        assert_eq!(budget.in_use(), other.bytes());
+        assert_eq!(budget.waiting(), 0);
+    };
+    tokio::task::LocalSet::new()
+        .run_until(tokio::time::timeout(HOLD_TIMEOUT, test))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
