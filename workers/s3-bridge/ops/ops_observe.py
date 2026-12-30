@@ -790,7 +790,7 @@ def _visible_ascii(value: str) -> bool:
 
 
 def _valid_object_path(path: str) -> bool:
-    if not path.startswith("/") or "?" in path or "#" in path or not _visible_ascii(path):
+    if not path.startswith("/") or any(c in path for c in "?#\\") or not _visible_ascii(path):
         return False
     bucket, sep, key = path[1:].partition("/")
     return bool(bucket and sep and key)
@@ -814,7 +814,8 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
             CheckResult(
                 "target_path_valid",
                 _valid_object_path(args.object_path),
-                f"path={args.object_path} (use /<bucket>/<key> without query or fragment, percent-encode spaces, controls and non-ASCII)",
+                f"path={args.object_path} (use /<bucket>/<key> without query or fragment, "
+                "percent-encode backslashes, spaces, controls and non-ASCII)",
             ),
             CheckResult("payload_within_extent", 0 <= args.bytes <= 16 * 1024 * 1024, f"bytes={args.bytes}"),
         ]
@@ -1404,11 +1405,21 @@ def _valid_probe_url(url: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
+    host = parsed.hostname
+    if not host or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.netloc.startswith("["):
+        # urlsplit validates the IPv6 address but can ignore text after ']'.
+        if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc):
+            return False
+    else:
+        name = host.removesuffix(".")
+        if len(name) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")
+        ):
+            return False
     return (
-        bool(parsed.hostname)
-        and (url.startswith("https://") or (url.startswith("http://") and parsed.hostname in LOOPBACK_HOSTS))
-        and parsed.username is None
-        and parsed.password is None
+        (parsed.scheme == "https" or (parsed.scheme == "http" and host in LOOPBACK_HOSTS))
         and not parsed.netloc.endswith(":")
         and (port is None or 1 <= port <= 65535)
         and "?" not in url
@@ -1425,7 +1436,7 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
                     "over_quota_put_url_valid",
                     False,
                     "--over-quota-put-url must be https://<host>/<bucket>/<key> without query or fragment "
-                    "(HTTP allowed on loopback). Percent-encode spaces, controls and non-ASCII in the key.",
+                    "(HTTP allowed on loopback). Percent-encode backslashes, spaces, controls and non-ASCII in the key.",
                 )
             ]
         mgmt = AdminClient(args.mgmt_base_url, read_secret_file(args.mgmt_token_file, label="mgmt token"))
@@ -1484,12 +1495,14 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
                 checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
             else:
                 kid, sec = read_s3_creds(args.s3_creds_file)
-                unused = _key_unused(args.over_quota_put_url, kid, sec)
+                # AdminClient recognizes absolute URLs by their lowercase scheme.
+                url = urllib.parse.urlsplit(args.over_quota_put_url).geturl()
+                unused = _key_unused(url, kid, sec)
                 checks.append(unused)
                 if unused.ok:
                     payload = b"over-quota"
-                    sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec, extra={"if-none-match": "*"})
-                    r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
+                    sig_headers = sign_s3_headers("PUT", url, payload, kid, sec, extra={"if-none-match": "*"})
+                    r = AdminClient(args.admin_base_url).request("PUT", url, raw_body=payload, headers=sig_headers)
                     if r.status == 412:
                         checks.append(
                             CheckResult(

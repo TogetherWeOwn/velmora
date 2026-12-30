@@ -2091,20 +2091,30 @@ class Group2OpsTest(unittest.TestCase):
             "--admin-base-url", self.url, "--admin-token-file", str(self.tok), "--tenant", "t_1111111111111111",
             "--ledger-json", str(ledger_f), "--s3-creds-file", str(creds), "--over-quota-put-url",
         ]
-        encoded = "%C3%A9%01%20%2F"
-        for args, prefix, path in ((timing, "", f"/bucket/{encoded}"), (probe, self.url, f"/over-quota/{encoded}")):
-            target = prefix + path
-            self.state.requests.clear()
-            rc, rep = _run_cli("ops_observe.py", [*args, target, "--dry-run"])
+        encoded = "%C3%A9%01%20%2F%5C"
+        usage = "/v1/tenants/t_1111111111111111/usage/buckets"
+        reads = [("GET", "/_admin/ops-snapshot"), ("GET", usage), ("GET", usage + "?after=p2")]
+        for args, prefix, path, expected_reads in (
+            (timing, "", f"/bucket/{encoded}", []),
+            (probe, self.url, f"/over-quota/{encoded}", reads),
+        ):
+            with self.subTest(command=args[0], path=path):
+                target = prefix + path
+                self.state.requests.clear()
+                rc, rep = _run_cli("ops_observe.py", [*args, target, "--dry-run"])
+                self.assertEqual(rc, 0, rep)
+                self.assertEqual(self.state.requests, expected_reads)
+                rc, rep = _run_cli("ops_observe.py", [*args, target])
+                self.assertEqual(rc, 0, rep)
+                self.assertIn(("PUT", path), self.state.requests)
+
+        with self.subTest("mixed-case scheme"):
+            rc, rep = _run_cli("ops_observe.py", [*probe, self.url.replace("http:", "HtTp:") + "/over-quota/key"])
             self.assertEqual(rc, 0, rep)
-            self.assertTrue(all(method == "GET" for method, _ in self.state.requests), self.state.requests)
-            rc, rep = _run_cli("ops_observe.py", [*args, target])
-            self.assertEqual(rc, 0, rep)
-            self.assertIn(("PUT", path), self.state.requests)
 
         bad_paths = (
             "/probe", "/probe/", "/probe/k?x=1", "/probe/k#frag",
-            "/bucket/é", "/bucket/k\x01", "/bucket/k\t", "/bucket/a b",
+            "/bucket/é", "/bucket/k\x01", "/bucket/k\t", "/bucket/a b", "/bucket/a\\b",
         )
         for bad_path, mode in itertools.product(bad_paths, ([], ["--dry-run"])):
             with self.subTest(path=bad_path, mode=mode):
@@ -2127,6 +2137,14 @@ class Group2OpsTest(unittest.TestCase):
                 self.assertEqual(rc, 2, rep)
                 self.assertIn("over_quota_put_url_valid", rep["error"])
                 self.assertEqual(self.state.requests, [])
+
+    def test_recovery_probe_authorities(self) -> None:
+        for authority in ("%", "bad^host", "bad..host", "[::1]junk", "-bad.test", "a" * 64 + ".test"):
+            with self.subTest(authority=authority):
+                self.assertFalse(ops_observe._valid_probe_url(f"https://{authority}/bucket/key"))
+        for authority in ("S3.example.test:443", "[::1]:8080", "127.0.0.1"):
+            with self.subTest(authority=authority):
+                self.assertTrue(ops_observe._valid_probe_url(f"HTTPS://{authority}/bucket/key"))
 
     def test_group2_shared_fail_closed_guards(self) -> None:
         base = ["--base-url", self.url, "--token-file", str(self.tok)]
