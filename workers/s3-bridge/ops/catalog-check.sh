@@ -49,10 +49,7 @@ round=0
 while :; do
   calls=$((calls + 1))
   for try in 1 2 3 4 5 6; do
-    : >"$WORK/step.json"
-    status=$("${catalog_curl[@]}" -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
-      -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
-      --data-binary "$body" "$BASE/_admin/restore/check") || status=000
+    catalog_admin_post "$body" "$BASE/_admin/restore/check"
     case "$status" in 000 | 5??) ;; *) break ;; esac
     [ "$try" = 6 ] || {
       echo "catalog-check: call $calls answered $status; sent again in 35 s" >&2

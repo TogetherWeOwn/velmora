@@ -111,15 +111,33 @@ catalog_error() {
 
 catalog_init_admin_curl() {
   local base=${1,,}
-  catalog_curl=(curl)
+  # -q must come first. Never let curl load additional transfers itself.
+  catalog_curl=(curl -q --globoff)
+  catalog_protocol_error=false
+  unset catalog_curl_config
+  catalog_curl_config=
   if [[ $base == https://?* ]]; then
-    # Keep configured CAs, but require HTTPS even for configured URLs and redirects.
-    catalog_curl+=(--proto '=https' --proto-redir '=https')
+    catalog_curl_config=$(python3 -I "${SCRIPT%/*}/catalog_curl_config.py") || {
+      # A configured non-HTTPS URL failed separately from the supplied URL.
+      [[ $? == 3 ]] || return 1
+      catalog_protocol_error=true
+    }
+    catalog_curl+=(--config - --proto '=https' --proto-redir '=https')
   elif [[ $base =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
     # Only the validated loopback URL may use HTTP. Ignore .curlrc and bypass proxies.
-    catalog_curl+=(-q --noproxy '*')
+    catalog_curl+=(--noproxy '*')
   else
     catalog_error 'use https:// for the catalogue base URL unless connecting to loopback'
+  fi
+}
+
+catalog_admin_post() {
+  : >"$WORK/step.json"
+  status=$("${catalog_curl[@]}" -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
+    -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
+    --data-binary "$1" "$2" <<<"$catalog_curl_config") || status=000
+  if [[ $catalog_protocol_error == true ]]; then
+    catalog_error 'refused a non-HTTPS URL in the curl configuration'
   fi
 }
 
