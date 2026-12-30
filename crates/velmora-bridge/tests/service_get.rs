@@ -3680,8 +3680,24 @@ async fn a_queued_warm_piece_can_be_requested_during_slot_backoff() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn queued_warm_read_ahead_can_keep_exactly_the_space_a_slot_waiter_spares() {
+async fn queued_warm_read_ahead_runs_when_its_working_buffer_fits_exactly() {
     slot_backoff_beside_warm_body(WarmReader::ExactFit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_warm_storage_yields_when_only_the_plaintext_fits_during_slot_backoff() {
+    slot_backoff_beside_warm_body(WarmReader::SlowStore).await;
+    slot_backoff_beside_warm_body(WarmReader::QueuedSlowStore).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warm_piece_prefetched_beside_a_cold_fill_yields_to_a_slot_waiter() {
+    slot_backoff_beside_warm_body(WarmReader::Prefetch).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warm_fallback_after_a_failed_fill_yields_to_a_slot_waiter() {
+    slot_backoff_beside_warm_body(WarmReader::Recover).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3691,6 +3707,10 @@ enum WarmReader {
     Queued,
     Requested,
     ExactFit,
+    SlowStore,
+    QueuedSlowStore,
+    Prefetch,
+    Recover,
 }
 
 async fn slot_backoff_beside_warm_body(reader: WarmReader) {
@@ -3733,18 +3753,39 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         let rig = &cold.rig;
         let parts: Vec<_> = (0..5).map(|n| pattern(160 + n, 100_000)).collect();
         let slices: Vec<_> = parts.iter().map(Vec::as_slice).collect();
-        commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
-        let lone = pattern(159, 200_000);
+        let extents = commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
+        if matches!(reader, WarmReader::Prefetch | WarmReader::Recover) {
+            let i = usize::from(reader == WarmReader::Recover);
+            let fetch = &extents[i];
+            cold.post(fetch.generation_id.as_ref().unwrap(), fetch)
+                .await;
+            count_copies(rig, fetch, false, false).await;
+            if reader == WarmReader::Recover {
+                *rig.bridge.cache.hold_put_prefix.borrow_mut() = Some(fetch.id.cache_key());
+            }
+        }
+        // Allow both working sets through the usual prefetch size check.
+        let size = if reader == WarmReader::Prefetch {
+            300_000
+        } else {
+            200_000
+        };
+        let lone = pattern(159, size);
         let extent = cold.put_and_post("cold.bin", &lone).await;
         evict(rig, &extent).await;
         let held = hold_all_slots(rig).await;
         let budget = &rig.bridge.budget;
         let need =
             velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
-        let spare = if reader == WarmReader::ExactFit {
-            100_000
-        } else {
-            50_000
+        let spare = match reader {
+            WarmReader::ExactFit => {
+                100_000
+                    + velmora_bridge::crypto::cipher_span(100_000, 0, 100_000)
+                        .unwrap()
+                        .len
+            }
+            WarmReader::SlowStore | WarmReader::QueuedSlowStore | WarmReader::Recover => 100_000,
+            _ => 50_000,
         };
         let room = need + spare;
         let other = budget.try_charge(budget.capacity() - room).unwrap();
@@ -3760,11 +3801,36 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         let charge = budget.charge_in_turn(100_000).now_or_never();
         drop(charge.unwrap().unwrap());
 
+        let mut held = held;
+        if matches!(reader, WarmReader::Prefetch | WarmReader::Recover) {
+            for permit in held.drain(..) {
+                rig.bridge.catalog.release_permit(&permit).await.unwrap();
+            }
+        }
         let mut body = open_cold_stream(&cold, None).await;
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        if reader == WarmReader::Recover {
+            let cache = &rig.bridge.cache;
+            eventually("the speculative fill starts", || cache.held.get()).await;
+            rig.bridge.safety.get_delay_ms.set(5_000);
+            cache.fail_next_get.set(true);
+            *cache.hold_put_prefix.borrow_mut() = None;
+            eventually("the readback fails and the provider closes", || {
+                !cache.fail_next_get.get() && rig.bridge.nntp.live() == 0
+            })
+            .await;
+        }
+        if matches!(reader, WarmReader::SlowStore | WarmReader::QueuedSlowStore) {
+            // A speculative GET that starts now would still hold its
+            // ciphertext buffer when the cold read uses its last retry.
+            rig.bridge.safety.get_delay_ms.set(5_000);
+        }
         let queued = matches!(
             reader,
-            WarmReader::Queued | WarmReader::Requested | WarmReader::ExactFit
+            WarmReader::Queued
+                | WarmReader::Requested
+                | WarmReader::ExactFit
+                | WarmReader::QueuedSlowStore
         );
         if queued {
             // Before the relay runs again, leave too little for either read.
@@ -3792,10 +3858,11 @@ async fn slot_backoff_beside_warm_body(reader: WarmReader) {
         }
         if reader == WarmReader::ExactFit {
             eventually("the warm piece fits beside the cold read", || {
-                budget.in_use() == other.bytes() + spare
+                budget.in_use() == other.bytes() + 100_000
             })
             .await;
         }
+        rig.bridge.safety.get_delay_ms.set(0);
         let ahead = budget.in_use() - other.bytes();
         if reader == WarmReader::CancelCold {
             assert_eq!(ahead, 0);
