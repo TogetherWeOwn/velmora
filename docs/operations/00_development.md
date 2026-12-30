@@ -15,7 +15,8 @@ Tools:
 - rustup. `rust-toolchain.toml` gives it the Rust release, rustfmt, clippy and the `wasm32-unknown-unknown` target. If `rustup show active-toolchain` names another reason than that file, run `unset RUSTUP_TOOLCHAIN` and `rustup override unset`, because both outrank it.
 - Rust 1.89 and 1.91 for the MSRV checks.
 - Node 24 for the Workers' own tests and Wrangler.
-- Python 3 for the deploy and tool tests, with PyYAML for the workflow tests in `.github/scripts`.
+- Python 3.11 or newer for the commit hook, deploy and tool tests. The workflow tests in `.github/scripts` also need PyYAML.
+- Docker when your branch changes PostgreSQL migrations in `workers/s3-bridge/pg`. The commit hook checks the branch, including staged changes, in a disposable PostgreSQL 18.6 container.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
 ### Push hook problems
