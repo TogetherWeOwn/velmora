@@ -33,7 +33,7 @@ use super::common::{
     authenticate_observed, catalog_error, check_precondition_observed, checksum_json,
     conditional_gate, discard_before_retry, discard_quota_refusal, from_proto, hold_precondition,
     internal, local_error, local_fault, metadata_json, quota_refused, restore_gate_authed,
-    restore_gate_observed, s3_error, send_post_jobs, store_streamed, writes_refused,
+    restore_gate_observed, s3_error, send_post_jobs, store_streamed, writes_refused, KeyRetry,
 };
 use super::slices::{store_slices, SliceError, SliceSink};
 use super::timing::{Hops, REQUEST_HEADER};
@@ -51,7 +51,7 @@ use crate::types::{
     GenerationState, Precondition, S3Request, S3Response, SafetyState, WriteId,
 };
 
-const COMMIT_ATTEMPTS: u32 = 4;
+const COMMIT_ATTEMPTS: usize = 4;
 
 /// Key mode of a per-extent random file key.
 const KEY_MODE_RANDOM: u8 = 1;
@@ -236,6 +236,11 @@ where
         extents: vec![extent],
         now,
     };
+    let policy = if condition.is_some() {
+        KeyRetry::Immediate(COMMIT_ATTEMPTS)
+    } else {
+        KeyRetry::Contended
+    };
     let mut attempts = 0;
     let (generation_id, version) = loop {
         // A conditional PUT that lost the key to another write, or to a
@@ -309,7 +314,7 @@ where
         // passed the gate.
         restore_gate_observed(bridge, observed).await?;
         attempts += 1;
-        if attempts == COMMIT_ATTEMPTS {
+        if !policy.retry(attempts, &bridge.budget).await {
             observed.mark_fault(Stage::Commit, Fault::named("AttemptsExhausted"));
             return Err(s3_error(ErrorCode::SlowDown));
         }
