@@ -1394,7 +1394,10 @@ async fn relay<C, B, N, J, K, T>(
         let mut read_from_usenet = false;
         loop {
             // A speculative piece can outlive a waiter's slot backoff.
-            if prefetched.is_none() && !out.is_wanted() && cold.room.would_delay_waiter(piece.len) {
+            if prefetched.is_none()
+                && !out.is_wanted()
+                && cold.room.would_delay_waiter(piece.len, None)
+            {
                 eager = false;
             }
             if out.ahead() && !eager && !out.is_wanted() {
@@ -1410,7 +1413,7 @@ async fn relay<C, B, N, J, K, T>(
                 prefetched.prepared
             } else {
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
-                cold.prepare(&bucket, piece, first).await
+                cold.prepare(&bucket, piece, first, Some(&out)).await
             };
             if at == 0 {
                 // Set before the piece is sent: the headers wait for it.
@@ -1579,7 +1582,9 @@ where
             started.set(true);
             let first_eligible_at = bridge.clock.now();
             cold.mid = true;
-            let prepared = cold.prepare(bucket, next.piece, first_eligible_at).await;
+            let prepared = cold
+                .prepare(bucket, next.piece, first_eligible_at, None)
+                .await;
             let prepared = match prepared {
                 Ok(Prepared::Fill(fill)) if next.last => cold
                     .settle(bucket, next.piece, fill)
@@ -1819,7 +1824,7 @@ where
 {
     let mut cold = Cold::new(bridge);
     cold.fill_always = fill_always;
-    let item = match cold.prepare(bucket, piece, first_eligible_at).await {
+    let item = match cold.prepare(bucket, piece, first_eligible_at, None).await {
         Ok(Prepared::Warm(held) | Prepared::Cold(held)) => Ok(held),
         Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
         Err(error) => Err(error),
@@ -2001,6 +2006,7 @@ where
         piece: &Piece,
         span: ByteSpan,
         stores: &[bool],
+        out: Option<&Out<(Item, u64)>>,
     ) -> Item {
         if stores.is_empty() {
             return Err(ReadFail::Unavailable(Fault::named("ExtentMissing")));
@@ -2011,7 +2017,21 @@ where
         let room = Rc::clone(&self.room);
         let work = match room.try_charge_in_turn(all) {
             Some(work) => work,
-            None => self.charge(all).await?,
+            None => {
+                let work = self.charge(all).await?;
+                // While we queued, a slot waiter may have become able to fit.
+                // Only the plaintext stays charged while the reader stalls.
+                if let Some(out) = out.filter(|out| {
+                    !out.is_wanted() && room.would_delay_waiter(piece.len, Some(&work))
+                }) {
+                    drop(work);
+                    self.hang_up().await;
+                    out.wanted().await;
+                    self.charge(all).await?
+                } else {
+                    work
+                }
+            }
         };
         let found = from_r2(bridge, bucket, piece, span, stores, &spent);
         let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
@@ -2040,6 +2060,7 @@ where
         bucket: &'p Bucket,
         piece: &'p Piece,
         first_eligible_at: UnixMs,
+        out: Option<&Out<(Item, u64)>>,
     ) -> core::result::Result<Prepared<'p>, ReadFail>
     where
         'b: 'p,
@@ -2051,7 +2072,7 @@ where
         let frozen = bridge.catalog.is_frozen();
         let can_fill = !self.no_cold_fill && !frozen;
         let (first, skipped) = self.plan(piece);
-        let warm_failure = match self.warm(bucket, piece, span, &first).await {
+        let warm_failure = match self.warm(bucket, piece, span, &first, out).await {
             Err(ReadFail::Unavailable(fault)) => fault,
             found => {
                 self.hang_up().await;
@@ -2092,7 +2113,7 @@ where
             return Err(cold_fail);
         }
         self.hang_up().await;
-        match self.warm(bucket, piece, span, &skipped).await {
+        match self.warm(bucket, piece, span, &skipped, out).await {
             Ok(held) => {
                 self.tier = Some(ServeTier::Cold);
                 Ok(Prepared::Warm(held))
@@ -2172,7 +2193,7 @@ where
             return Err(fail);
         }
         self.hang_up().await;
-        match self.warm(bucket, piece, span, &stores).await {
+        match self.warm(bucket, piece, span, &stores, None).await {
             Ok(held) => Ok(held),
             Err(_) => Err(fail),
         }

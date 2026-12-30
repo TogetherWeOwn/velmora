@@ -3661,15 +3661,39 @@ async fn read_beside_warm_body(stall: bool) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_read_waiting_only_for_a_slot_finishes_while_the_warm_reader_stalls() {
-    slot_backoff_beside_warm_body(false).await;
+    slot_backoff_beside_warm_body(WarmReader::Stalled).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelling_a_slot_backoff_lets_the_warm_body_read_ahead() {
-    slot_backoff_beside_warm_body(true).await;
+    slot_backoff_beside_warm_body(WarmReader::CancelCold).await;
 }
 
-async fn slot_backoff_beside_warm_body(cancel: bool) {
+#[tokio::test(flavor = "current_thread")]
+async fn queued_warm_read_ahead_yields_when_a_slot_waiter_can_fit_again() {
+    slot_backoff_beside_warm_body(WarmReader::Queued).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_warm_piece_can_be_requested_during_slot_backoff() {
+    slot_backoff_beside_warm_body(WarmReader::Requested).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_warm_read_ahead_can_keep_exactly_the_space_a_slot_waiter_spares() {
+    slot_backoff_beside_warm_body(WarmReader::ExactFit).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmReader {
+    Stalled,
+    CancelCold,
+    Queued,
+    Requested,
+    ExactFit,
+}
+
+async fn slot_backoff_beside_warm_body(reader: WarmReader) {
     use futures_util::future::{select, Either};
     use futures_util::FutureExt;
     use tokio::sync::oneshot;
@@ -3678,10 +3702,17 @@ async fn slot_backoff_beside_warm_body(cancel: bool) {
         let (started, backoff) = oneshot::channel();
         let (resume, pause) = oneshot::channel();
         let (mut first_piece, timer) = oneshot::channel::<()>();
+        let (poll, wait) = oneshot::channel();
+        let first_poll = Cell::new(Some(wait));
         let slot = Cell::new(Some((started, pause)));
         let first_timer = Cell::new(Some(timer));
         let real = real_sleeper();
         let sleeper: Sleeper = Rc::new(move |ms| {
+            if ms == CHARGE_POLL_MS {
+                if let Some(wait) = first_poll.take() {
+                    return Box::pin(async move { wait.await.unwrap() });
+                }
+            }
             if cold_get_backoff(ms) {
                 return match slot.take() {
                     Some((started, pause)) => Box::pin(async move {
@@ -3710,7 +3741,12 @@ async fn slot_backoff_beside_warm_body(cancel: bool) {
         let budget = &rig.bridge.budget;
         let need =
             velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
-        let room = need + 50_000;
+        let spare = if reader == WarmReader::ExactFit {
+            100_000
+        } else {
+            50_000
+        };
+        let room = need + spare;
         let other = budget.try_charge(budget.capacity() - room).unwrap();
         let waits = budget.pressure().request_waits;
         let read = Box::pin(get(rig, &cold.signer, "cold.bin", &[]));
@@ -3726,13 +3762,42 @@ async fn slot_backoff_beside_warm_body(cancel: bool) {
 
         let mut body = open_cold_stream(&cold, None).await;
         assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        let queued = matches!(
+            reader,
+            WarmReader::Queued | WarmReader::Requested | WarmReader::ExactFit
+        );
+        if queued {
+            // Before the relay runs again, leave too little for either read.
+            let pressure = budget.try_charge(room - 150_000).unwrap();
+            eventually("warm read-ahead queues", || budget.waiting() == 1).await;
+            if reader == WarmReader::Requested {
+                assert!(body.next().now_or_never().is_none());
+            }
+            drop(pressure);
+        }
         // The relay drops the send timer when it takes up the next piece.
         first_piece.closed().await;
         for permit in held {
             rig.bridge.catalog.release_permit(&permit).await.unwrap();
         }
+        if queued {
+            poll.send(()).unwrap();
+            eventually("warm charge leaves the queue", || budget.waiting() == 0).await;
+        }
+        let mut next = 1;
+        if reader == WarmReader::Requested {
+            // Demand must be served even while the cold retry is paused.
+            assert!(body.next().await.unwrap().unwrap() == parts[1]);
+            next += 1;
+        }
+        if reader == WarmReader::ExactFit {
+            eventually("the warm piece fits beside the cold read", || {
+                budget.in_use() == other.bytes() + spare
+            })
+            .await;
+        }
         let ahead = budget.in_use() - other.bytes();
-        if cancel {
+        if reader == WarmReader::CancelCold {
             assert_eq!(ahead, 0);
             drop(read);
         } else {
@@ -3741,7 +3806,7 @@ async fn slot_backoff_beside_warm_body(cancel: bool) {
             assert_eq!(resp.status, 200, "warm relay held {ahead} bytes at retry");
             assert!(resp.body == lone);
         }
-        for part in &parts[1..3] {
+        for part in &parts[next..3] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         eventually("warm read-ahead resumes after slot backoff", || {

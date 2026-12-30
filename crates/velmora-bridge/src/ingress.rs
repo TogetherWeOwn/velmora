@@ -850,16 +850,17 @@ impl BudgetState {
         u128::from(requests) * job_cap + u128::from(jobs) * cap <= cap * job_cap
     }
 
+    // Exclude the caller's current charge from the other requests. Compare
+    // what it will keep against the space a waiter could otherwise use.
     fn in_the_way(
         &self,
-        requests: u64,
+        own: u64,
         jobs: u64,
         held: u64,
         mine: Option<u64>,
         read_ahead: bool,
     ) -> bool {
         let others = self.requests.get().saturating_sub(held);
-        let own = requests.saturating_add(held);
         self.waiting
             .borrow()
             .iter()
@@ -1084,12 +1085,21 @@ impl ByteBudget {
         self.list_waiter(WaitKind::SlotBackoff, bytes, 0)
     }
 
-    pub(crate) fn would_delay_waiter(&self, bytes: u64) -> bool {
-        self.state.in_the_way(bytes, 0, self.held(), None, true)
+    pub(crate) fn would_delay_waiter(&self, bytes: u64, work: Option<&Charge>) -> bool {
+        let held = self.held();
+        let keep = held.saturating_sub(work.map_or(0, Charge::bytes));
+        self.state
+            .in_the_way(keep.saturating_add(bytes), 0, held, None, true)
+    }
+
+    fn behind_waiter(&self, requests: u64, jobs: u64, mine: Option<u64>) -> bool {
+        let held = self.held();
+        self.state
+            .in_the_way(held.saturating_add(requests), jobs, held, mine, false)
     }
 
     pub fn try_charge_in_turn(&self, bytes: u64) -> Option<Charge> {
-        match self.state.in_the_way(bytes, 0, self.held(), None, false) {
+        match self.behind_waiter(bytes, 0, None) {
             true => None,
             false => self.try_charge(bytes),
         }
@@ -1146,8 +1156,7 @@ impl ByteBudget {
             let behind = in_turn && waited < TURN_WAIT_MS && {
                 let mine = waiting.as_ref().map(|w| w.number);
                 let (requests, jobs) = if job { (0, bytes) } else { (bytes, 0) };
-                self.state
-                    .in_the_way(requests, jobs, self.held(), mine, false)
+                self.behind_waiter(requests, jobs, mine)
             };
             if !behind {
                 if let Some(c) = self.try_charge_as(bytes, job) {
