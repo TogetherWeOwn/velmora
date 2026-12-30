@@ -83,10 +83,7 @@ while :; do
   calls=$((calls + 1))
   tries=0
   while :; do
-    : >"$WORK/step.json"
-    status=$("${catalog_curl[@]}" -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
-      -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
-      --data-binary "$body" "$BASE/_admin/restore") || status=000
+    catalog_admin_post "$body" "$BASE/_admin/restore"
     case "$status" in 000 | 5??) ;; *) break ;; esac
     [ "$tries" -lt "$RETRIES" ] || break
     tries=$((tries + 1))
