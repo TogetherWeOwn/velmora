@@ -505,7 +505,11 @@ async fn a_login_refused_for_the_limit_defers_the_job() {
 #[tokio::test]
 async fn a_long_post_sends_quit_only_while_its_renewed_permits_have_time() {
     let cutoff_ms = i64::from(PERMIT_SECS - QUIT_SECS) * 1000;
-    for (sockets, call_ms, expected_quits) in [(1, cutoff_ms, 0), (2, 40_000, 2)] {
+    for (sockets, acquire_ms, call_ms, expected_quits) in [
+        (1, 0, cutoff_ms, 0),
+        (1, 110_000, 5_000, 1),
+        (2, 0, 40_000, 2),
+    ] {
         let mut rig = rig(&[spec("bb0", 5)]).await;
         rig.bridge.cfg.post_sockets = sockets;
         let s = rig.seed(1, &marked_plaintext(1_500_000)).await;
@@ -516,6 +520,9 @@ async fn a_long_post_sends_quit_only_while_its_renewed_permits_have_time() {
             None
         });
         let b = &rig.bridge;
+        b.catalog
+            .slow_next_acquire
+            .replace(Some((b.clock.clone(), acquire_ms)));
         b.nntp.slow(&b.clock, call_ms);
         let start = b.clock.now();
 
