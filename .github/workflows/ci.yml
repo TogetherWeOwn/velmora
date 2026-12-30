@@ -1051,6 +1051,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check PostgreSQL migrations with the shared database check
+        run: scripts/shared-check migrations
       # Somebody applies these by hand, before any deploy can check them, so this stops an unsafe one. Main can be ahead of
       # production, but ops/pg-migrate.sh itself refuses to drop, rename or tighten anything, whatever serves.
       - name: Check that the PostgreSQL migrations are rollback-safe
