@@ -73,11 +73,21 @@ else
 fi
 catalog_init_wrangler
 lock_key=$(printf '%s' "$DB" | sha256sum)
-catalog_lock export "$DB" "${lock_key%% *}"
+catalog_lock "export-${lock_key%% *}" -x "another export of $DB is running"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/velmora-export.XXXXXX")
 trap 'catalog_cleanup "$?"' EXIT
-LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/velmora-catalog-export-logs.XXXXXX")
+LOG_DIR=$(mktemp -d "$CATALOG_STATE_DIR/velmora-catalog-export-logs.XXXXXX")
+
+info_log="$LOG_DIR/d1-info.log"
+size_unavailable=
+resolved=
+if ! catalog_capture "$WORK/info.json" "$info_log" "$wrangler" d1 info "$DB" --json "$@"; then
+  size_unavailable='wrangler d1 info failed'
+else
+  resolved=$(read_target_info "$info_log") || resolved=
+fi
+catalog_lock_transfer "${resolved%%$'\t'*}"
 
 if ! since_ms=$(date +%s%3N) || [[ ! $since_ms =~ ^[0-9]+$ ]]; then
   since_ms=$(($(date +%s) * 1000))
@@ -126,11 +136,7 @@ catalog_logged "$export_log" "$wrangler" d1 export "$DB" --remote --output "$fil
 [[ -s $file ]] || catalog_error "the export is empty, see $export_log"
 sql_bytes=$(( $(wc -c <"$file") ))
 catalog_longest_statement_bytes=$(catalog_check_sql_statements "$file" --require-schema)
-info_log="$LOG_DIR/d1-info.log"
-size_unavailable=
-if ! catalog_capture "$WORK/info.json" "$info_log" "$wrangler" d1 info "$DB" --json "$@"; then
-  size_unavailable='wrangler d1 info failed'
-elif ! database_size=$(jq -ers 'select(length == 1) | .[0] | (.database_size // .file_size) |
+if [[ -z $size_unavailable ]] && ! database_size=$(jq -ers 'select(length == 1) | .[0] | (.database_size // .file_size) |
     select(type == "number" and . >= 0 and . < 1000000000000 and floor == .)' "$WORK/info.json" 2>>"$info_log"); then
   size_unavailable='missing or invalid size in d1 info'
 fi

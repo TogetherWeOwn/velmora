@@ -61,18 +61,39 @@ catalog_init_wrangler() {
   fi
 }
 
-# Keep the lock inode (do not unlink it after an operation). Locks exclude
-# same-host invocations using the same TMPDIR and user, not remote writers.
+read_target_info() {
+  jq -ers '
+    select(length == 1) | .[0] | select(
+      (.uuid | type == "string" and length == 36 and
+        test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")) and
+      (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))) |
+    [.uuid, .name] | @tsv
+  ' "$WORK/info.json" 2>>"$1"
+}
+
+readonly CATALOG_STATE_DIR=/var/tmp
+
+# Keep each inode in place. Bash holds each descriptor until the script exits.
 catalog_lock() {
-  local operation=$1 id=$2 key=$3 dir=${TMPDIR:-/tmp}/velmora-catalog-locks-$UID
+  local key=$1 mode=$2 message=$3 dir=$CATALOG_STATE_DIR/velmora-catalog-locks
   mkdir -p -- "$dir" || return 1
   if [[ ! -O $dir || ! -d $dir || -L $dir ]]; then
     catalog_error "invalid catalogue lock directory $dir"
     return 1
   fi
-  exec {catalog_lock_fd}>"$dir/$operation-$key.lock" || return 1
-  if ! flock -n "$catalog_lock_fd"; then
-    catalog_error "another $operation of $id is running"
+  exec {catalog_lock_fd}>"$dir/$key.lock" || return 1
+  if ! flock -n "$mode" "$catalog_lock_fd"; then
+    catalog_error "$message"
+  fi
+}
+
+catalog_lock_transfer() {
+  local uuid=${1,,}
+  if [[ -z $uuid ]]; then
+    catalog_lock transfers -x 'another catalogue transfer is running'
+  else
+    catalog_lock transfers -s 'another catalogue transfer is running'
+    catalog_lock "$uuid" -x "another catalogue transfer of $uuid is running"
   fi
 }
 

@@ -45,7 +45,7 @@ fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/velmora-import.XXXXXX")
 trap 'catalog_cleanup "$?"' EXIT
-LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/velmora-catalog-import-logs.XXXXXX")
+LOG_DIR=$(mktemp -d "$CATALOG_STATE_DIR/velmora-catalog-import-logs.XXXXXX")
 
 readonly manifest_max_bytes=$((1024 * 1024))
 readonly legacy_max_bytes=${catalog_sql_file_limit:-$D1_SQL_FILE_MAX_BYTES}
@@ -181,16 +181,6 @@ verify_target() {
     --command 'DROP TABLE _velmora_import_incomplete' || die "could not clear the import marker, see $clear_log"
 }
 
-read_target_info() {
-  jq -ers '
-    select(length == 1) | .[0] | select(
-      (.uuid | type == "string" and length == 36 and
-        test("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")) and
-      (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))) |
-    [.uuid, .name] | @tsv
-  ' "$WORK/info.json" 2>>"$1"
-}
-
 info_log="$LOG_DIR/d1-info.log"
 catalog_capture "$WORK/info.json" "$info_log" "$wrangler" d1 info "$target" --json "$@" ||
   die "could not resolve $target, see $info_log"
@@ -199,7 +189,7 @@ IFS=$'\t' read -r resolved_id resolved_name <<<"$resolved"
 expected_id=${VELMORA_IMPORT_DATABASE_ID:-<unset>}
 [[ $expected_id == "$resolved_id" ]] ||
   die "refusing to load into $resolved_name: resolved UUID $resolved_id, VELMORA_IMPORT_DATABASE_ID=$expected_id"
-catalog_lock import "$resolved_id" "${resolved_id,,}"
+catalog_lock_transfer "$resolved_id"
 
 # Wrangler checks configured database names and bindings even when the
 # argument looks like a UUID. Use a private config with no D1 entries and
