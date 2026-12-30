@@ -40,8 +40,13 @@ set -euo pipefail
 set +x
 umask 077
 
+SCRIPT=$(realpath -- "${BASH_SOURCE[0]}")
+# shellcheck source-path=SCRIPTDIR
+source "${SCRIPT%/*}/catalog-common.sh"
+
 BASE=${1:?usage: ops/catalog-replay.sh <base-url> <restore point ms> [margin ms]}
 BASE=${BASE%/}
+catalog_init_admin_curl "$BASE"
 SINCE=${2:?restore point in ms (0 = every record)}
 MARGIN=${3:-}
 case "$SINCE$MARGIN" in *[!0-9]*) echo "catalog-replay: times are whole milliseconds" >&2; exit 1 ;; esac
@@ -79,7 +84,7 @@ while :; do
   tries=0
   while :; do
     : >"$WORK/step.json"
-    status=$(curl -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
+    status=$("${catalog_curl[@]}" -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
       -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
       --data-binary "$body" "$BASE/_admin/restore") || status=000
     case "$status" in 000 | 5??) ;; *) break ;; esac
