@@ -1792,11 +1792,14 @@ class CatalogueCurlConfig(unittest.TestCase):
                 if self.server.server_port == cls.redirect:
                     self.send_response(307)
                     self.send_header("Location", f"https://127.0.0.1:{cls.other}/extra")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                data = b'{"unchecked_total":0,"whole":0,"lost":[],"unresolved":[],"next":null}'
                 self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(b'{"unchecked_total":0,"whole":0,"lost":[],"unresolved":[],"next":null}')
+                self.wfile.write(data)
 
             def do_CONNECT(self):
                 auth = self.headers.get("Proxy-Authorization")
