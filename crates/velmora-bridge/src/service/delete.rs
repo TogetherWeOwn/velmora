@@ -39,7 +39,7 @@ use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidat
 
 use super::common::{
     authenticate_observed, catalog_error, conditional_gate, if_match, internal, mutation_gate,
-    policy_with, precondition_error, restore_gate, s3_error, signed_host, writes_refused,
+    policy_with, precondition_error, restore_gate, s3_error, signed_host, writes_refused, KeyRetry,
 };
 use super::generation_delete::{delete_generation, destinations, Destinations, Hold};
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
@@ -220,7 +220,7 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         return Ok(response);
     }
     match condition {
-        None => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, first)
+        None => delete_key_in(bridge, bucket, key, KeyRetry::Contended, first)
             .await
             .map_err(|e| e.response())?,
         Some(Precondition::Absent) => return Err(S3Response::not_implemented()),
@@ -407,22 +407,25 @@ async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     bucket: &Bucket,
     key: &str,
 ) -> Result<(), DeleteError> {
-    delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS, None).await
+    let policy = KeyRetry::Immediate(DELETE_ATTEMPTS);
+    delete_key_in(bridge, bucket, key, policy, None).await
 }
 
 async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
-    attempts: usize,
+    policy: KeyRetry,
     mut first: Option<DeleteView>,
 ) -> Result<(), DeleteError> {
-    for _ in 0..attempts {
-        if delete_key_once(bridge, bucket, key, first.take()).await? {
-            return Ok(());
+    let mut attempts = 0;
+    while !delete_key_once(bridge, bucket, key, first.take()).await? {
+        attempts += 1;
+        if !policy.retry(attempts, &bridge.budget).await {
+            return Err(DeleteError::Busy);
         }
     }
-    Err(DeleteError::Busy)
+    Ok(())
 }
 
 /// One attempt of [`delete_key`], on `view` when the caller read it.
@@ -683,14 +686,14 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     let alone: Vec<(usize, Result<(), DeleteError>)> = stream::iter(alone)
         .map(|(place, tombstone, unanswered)| async move {
             let key = tombstone.key;
-            let result = match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now)
-                .await
-            {
-                Ok(true) => Ok(()),
-                Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
-                Ok(false) => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS - 1, None).await,
-                Err(e) => Err(e),
-            };
+            let policy = KeyRetry::Immediate(DELETE_ATTEMPTS - 1);
+            let result =
+                match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
+                    Ok(false) => delete_key_in(bridge, bucket, key, policy, None).await,
+                    Err(e) => Err(e),
+                };
             (place, result)
         })
         .buffered(DELETE_CONCURRENCY)
