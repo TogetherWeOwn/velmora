@@ -11,8 +11,11 @@ on:
       - converted_to_draft
       - edited
 permissions:
-  pull-requests: read
-  issues: read
+  pull-requests: read # Read the current revision and pull request history.
+  issues: read # Check current labels and their event history.
+concurrency:
+  group: review-holds-${{ github.event.pull_request.number }}-${{ github.run_id }}
+  cancel-in-progress: false
 jobs:
   holds:
     name: Review hold history
