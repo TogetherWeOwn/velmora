@@ -187,6 +187,7 @@ fn idle_walks_down_in_bounded_steps_and_honors_both_cooldowns() {
             );
             assert!((p.config.min_bytes..=cap).contains(&d.target));
             assert!(d.target >= cap - cap / 10);
+            assert_eq!(d.next.cap, Some(d.target), "hour {h}");
             if d.target != cap {
                 changes.push(h);
             }

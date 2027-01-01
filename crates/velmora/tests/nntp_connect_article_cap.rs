@@ -38,11 +38,19 @@ async fn connect_err(max_article_bytes: usize) -> String {
 
 #[tokio::test]
 async fn zero_article_cap_rejected_at_connect() {
-    let msg = connect_err(0).await;
-    assert!(
-        msg.contains("max_article_bytes"),
-        "unexpected message: {msg}"
-    );
+    let msg = match NntpClient::connect(Unused, &config_with(0)).await {
+        Err(velmora::Error::Malformed(msg)) => msg,
+        Err(err) => panic!("expected malformed input, got {err:?}"),
+        Ok(_) => panic!("connect accepted a zero article cap"),
+    };
+    let fields: Vec<_> = msg
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| word.starts_with("max_"))
+        .collect();
+    assert_eq!(fields, ["max_article_bytes"], "{msg}");
+
+    let (client, _) = support::connect(b"", 4096, &config_with(1)).await;
+    assert_eq!(client.max_article_bytes(), 1);
 }
 
 #[tokio::test]

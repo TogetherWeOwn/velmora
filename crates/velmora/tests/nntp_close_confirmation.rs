@@ -89,7 +89,10 @@ async fn shutdown_and_destruction_do_not_replace_independent_close_confirmation(
                 .unwrap();
         match outcome {
             ShutdownOutcome::Success => client.shutdown_unusable().await.unwrap(),
-            ShutdownOutcome::Failure => assert!(client.shutdown_unusable().await.is_err()),
+            ShutdownOutcome::Failure => assert_eq!(
+                client.shutdown_unusable().await.unwrap_err().kind(),
+                io::ErrorKind::Other
+            ),
             ShutdownOutcome::Pending => {
                 let shutdown = client.shutdown_unusable();
                 tokio::pin!(shutdown);

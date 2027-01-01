@@ -158,23 +158,30 @@ fn go_multipart_vectors_decode_with_ypart_ranges() {
 
 #[test]
 fn decode_rejects_go_style_malformations() {
-    let good = |name: &str| {
-        let mut article = Vec::new();
-        encode_segment(&mut article, &SegmentParams::single(name), b"hello").unwrap();
-        article
-    };
-
     let mut dst = vec![0u8; 64];
-    let mut article = good("t.bin");
-    article.truncate(article.len() - 8);
-    assert!(decode_to("t", &article, &mut dst).is_err());
-
-    let mut article = good("t.bin");
+    let mut article = Vec::new();
+    encode_segment(&mut article, &SegmentParams::single("t.bin"), b"hello").unwrap();
     let pos = article
         .windows(6)
         .position(|w| w == b"crc32=")
         .expect("trailer has crc32=")
         + 6;
+    let n = decode_to("t", &article[..pos + 8], &mut dst).unwrap();
+    assert_eq!(&dst[..n], b"hello");
+
+    let err = decode_to("t", &article[..pos + 2], &mut dst).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            velmora::Error::CrcMismatch {
+                want: 0x36,
+                got: 0x3610a686,
+                ..
+            }
+        ),
+        "truncated checksum: got {err}"
+    );
+
     article[pos] = if article[pos] == b'0' { b'1' } else { b'0' };
     let err = decode_to("t", &article, &mut dst).unwrap_err();
     assert!(

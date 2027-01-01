@@ -278,6 +278,39 @@ async fn stale_lease_stops_before_any_post() {
 
     assert_eq!(rig.bridge.post_stage(&current, &job).await, JobOutcome::Ack);
     assert_eq!(rig.server().posted_count().await, 3);
+
+    let mut expected = bracketed(&rig.plan(&s).await);
+    let mut posted = rig.server().posted_ids().await;
+    expected.sort_unstable();
+    posted.sort_unstable();
+    assert_eq!(posted, expected);
+
+    let rig = simple_rig().await;
+    let s = rig.seed(27, &marked_plaintext(PLAIN_LEN)).await;
+    let stale = rig.claim(&s, OutboxStage::Post).await;
+    let job = rig.job(&s).await;
+    let catalog = &rig.bridge.catalog;
+    catalog.fail_mark_posted.set(2);
+    assert_eq!(retry_delay(&rig.bridge.post_stage(&stale, &job).await), 60);
+    assert!(catalog.mark_posted(&stale, 1, "p0", T0).await.unwrap());
+    let partial = rig.plan(&s).await;
+
+    rig.bridge.clock.advance_secs(LEASE_SECS + 1);
+    let current = rig.claim(&s, OutboxStage::Post).await;
+    let job = rig.job(&s).await;
+    assert_eq!(rig.bridge.post_stage(&stale, &job).await, JobOutcome::Ack);
+    assert_eq!(rig.plan(&s).await, partial);
+
+    assert_eq!(rig.bridge.post_stage(&current, &job).await, JobOutcome::Ack);
+    assert_eq!(rig.server().posted_count().await, 3);
+    let done = rig.plan(&s).await;
+    assert_eq!(ids(&done), ids(&partial));
+    let now = rig.bridge.clock.now();
+    assert_eq!(
+        done.iter().map(|row| row.posted_at).collect::<Vec<_>>(),
+        [Some(now), Some(T0), Some(now)]
+    );
+    assert!(done.iter().all(|row| row.state == ArticleState::Posted));
 }
 
 #[tokio::test]

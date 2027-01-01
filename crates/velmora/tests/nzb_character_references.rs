@@ -20,7 +20,8 @@ fn valid_literal_segment_is_unchanged() {
         message_id("seg-1@example.com").unwrap(),
         "seg-1@example.com"
     );
-    assert!(message_id("  a@b  ").is_err());
+    let err = message_id("  a@b  ").unwrap_err();
+    assert!(matches!(err, velmora::Error::Malformed(_)), "got {err:?}");
 }
 
 #[test]

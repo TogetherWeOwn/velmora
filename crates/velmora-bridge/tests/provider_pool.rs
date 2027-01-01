@@ -532,7 +532,7 @@ async fn a_481_without_a_connection_limit_is_a_failed_login() {
 
 #[tokio::test]
 async fn two_reads_at_once_are_two_addresses() {
-    for max_ips in [Some(1), None] {
+    for (max_ips, expected) in [(Some(1), (1, 1)), (Some(2), (2, 0)), (None, (2, 0))] {
         let mut rig = pool_rig(1).await;
         let (s, _) = rig.posted_on(25, &[]).await;
         rig.bridge.cfg.providers[0].max_conns = 4;
@@ -550,7 +550,6 @@ async fn two_reads_at_once_are_two_addresses() {
             .iter()
             .filter(|got| ***got == filled)
             .count();
-        let expected = if max_ips.is_some() { (1, 1) } else { (2, 0) };
         assert_eq!((served, busy), expected, "max_ips {max_ips:?}");
         let granted = rig.bridge.catalog.granted.borrow();
         let names: std::collections::BTreeSet<&str> =

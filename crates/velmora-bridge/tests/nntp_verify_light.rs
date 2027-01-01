@@ -1279,12 +1279,25 @@ async fn size_commands_against_a_server() {
     assert!(!NntpSession::stat(&mut client, "absent@x").await.unwrap());
     assert!(NntpSession::stat(&mut client, id).await.unwrap());
 
+    let absent = stored_size(&mut client, "a@x", SizeCommand::Head).await;
+    assert_eq!(absent.unwrap(), SizeOutcome::Missing);
+    for (how, size) in [(None, None), (Some(SizeCommand::Head), Some(sizes[0]))] {
+        let pair = stored_sizes(&mut client, &[id, "a@x"], how).await.unwrap();
+        assert_eq!(pair, [SizeOutcome::Present(size), SizeOutcome::Missing]);
+    }
+
     for bad in ["", "a b@x", "a>\r\nQUIT", "<a@x>"] {
         let refused = stored_size(&mut client, bad, SizeCommand::Head).await;
-        assert!(refused.is_err(), "{bad:?}");
+        assert!(
+            matches!(refused, Err(BridgeError::Invalid(_))),
+            "{bad:?}: {refused:?}"
+        );
         for how in [None, Some(SizeCommand::Head)] {
             let refused = stored_sizes(&mut client, &[id, bad], how).await;
-            assert!(refused.is_err(), "{bad:?}");
+            assert!(
+                matches!(refused, Err(BridgeError::Invalid(_))),
+                "{how:?} {bad:?}: {refused:?}"
+            );
         }
     }
     assert!(!NntpSession::stat(&mut client, "absent@x").await.unwrap());
