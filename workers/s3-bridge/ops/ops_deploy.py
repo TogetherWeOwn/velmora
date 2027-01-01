@@ -22,6 +22,7 @@ from ops_lib import (  # noqa: E402
     OpsFailure,
     OpsRefusal,
     RollbackPlan,
+    SUPPORTED_SWITCHES,
     SWITCH_VAR_DEFAULTS,
     check_admin_status,
     effective_var as _effective_var,
@@ -39,7 +40,7 @@ MAX_PUSH_AGE_DAYS = 7
 MAX_EXTRA_S3_HOSTS = 8
 
 
-def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
+def _parse_s3_hosts(raw: str, primary_host: str, *, allow_ports: bool = False) -> list[tuple[str, str]]:
     if not raw.strip():
         return []
     entries: list[tuple[str, str]] = []
@@ -48,8 +49,17 @@ def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
         if "=" not in item:
             raise OpsRefusal(f"invalid S3_HOSTS entry (missing '='): {item!r}")
         host, cls = item.split("=", 1)
-        if host != host.strip() or host != host.lower() or not HOST_RE.match(host):
-            raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
+        if allow_ports:
+            host, cls = host.strip(), cls.strip()
+        name, sep, port = host.partition(":")
+        if sep and (not allow_ports or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
+            raise OpsRefusal(f"invalid port in S3_HOSTS: {host!r}")
+        if allow_ports:
+            if not name or len(name) > 253 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-." for c in name) or ".." in name or name.startswith(".") or name.endswith("."):
+                raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
+        else:
+            if len(name) > 253 or "." not in name or not HOST_RE.fullmatch(name):
+                raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
         if cls not in ("legacy", "customer"):
             raise OpsRefusal(f"invalid host class {cls!r} for {host}")
         if host in seen:
@@ -61,7 +71,7 @@ def _parse_s3_hosts(raw: str, primary_host: str) -> list[tuple[str, str]]:
     all_hosts = [primary_host.lower()] + [h for h, _ in entries]
     for a in all_hosts:
         for b in all_hosts:
-            if a != b and a.endswith("." + b):
+            if a != b and a.partition(":")[0].endswith("." + b.partition(":")[0]):
                 raise OpsRefusal(f"host {a} is a subdomain of configured host {b}")
     return entries
 
@@ -104,6 +114,10 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         desired = read_json_file(args.desired_vars_json, label="desired vars JSON")
         if not isinstance(desired, dict):
             raise OpsRefusal("desired vars JSON must be an object")
+        from typing import cast
+        switch_var = cast(object, args.switch_var)
+        if not isinstance(switch_var, str) or switch_var not in SUPPORTED_SWITCHES:
+            raise OpsRefusal(f"no validation rule for switch {switch_var}")
         serving_vars = _extract_version_vars(serving)
         ctx["serving_vars"] = serving_vars
         ctx["desired_vars"] = desired
