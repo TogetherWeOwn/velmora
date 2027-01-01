@@ -196,9 +196,11 @@ fn destination_bounds_stay_enforced_with_non_utf8_name() {
     let payload = b"hello";
     let article = with_name_bytes(&single(payload), b"Bj\xf6rk.flac");
     let mut dst = vec![0u8; payload.len() - 1];
+    let err = decode_to("header-bytes", &article, &mut dst)
+        .expect_err("short destination must be rejected");
     assert!(
-        decode_to("header-bytes", &article, &mut dst).is_err(),
-        "short destination must be rejected"
+        matches!(err, Error::Malformed(_)),
+        "expected Error::Malformed, got {err:?}"
     );
     let mut dst = vec![0u8; payload.len()];
     let n = decode_to("header-bytes", &article, &mut dst).expect("exact-fit destination decodes");

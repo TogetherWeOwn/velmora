@@ -72,6 +72,19 @@ object repeats a field. Every cutoff_ms is the operator's clock when that
 input was cut: the ledger first, then the snapshot, then the listings.
 """
 
+import sys
+
+if __name__ == "__main__":
+    # Before the other imports, which take longer than a small native run.
+    try:
+        import native_inventory
+    except ImportError:
+        pass
+    else:
+        if native := native_inventory.verdict(sys.argv[1:]):
+            print(native[1], end="")
+            sys.exit(native[0])
+
 import argparse
 import base64
 from collections import Counter, defaultdict
@@ -81,7 +94,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 from pg_catalog import Failure, diagnostic_main, pg_settings, require, safe_int
 
@@ -375,7 +387,7 @@ def read_catalogue(pg_env):
     sql = (f'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL search_path TO "{schema}";\n'
            f"{EXTRACT}COMMIT;\n")
     result = subprocess.run(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], input=sql, env=env,
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, check=False)
     # psql's message can quote catalogue values: report only that it failed.
     require(result.returncode == 0, f"catalogue read failed (psql exit {result.returncode})")
     facts, _ = read_facts((line for line in result.stdout.split("\n") if line), header=False,

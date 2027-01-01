@@ -2801,8 +2801,10 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   taken waits for its room the same way before it tries again, inside
   its forty seconds. A download that has begun waits up to a minute for
   room before it ends short, and no longer once those forty seconds are
-  over; a request that has sent nothing waits twenty seconds and
-  answers `503 SlowDown`.
+  over. A request that has sent nothing waits up to twenty seconds for
+  memory, even when it needs to reclaim that memory after waiting for
+  a provider connection. If memory is still unavailable, it answers
+  `503 SlowDown`.
 - **The log.** Each invocation that read from Usenet writes one line,
   `cold read: extents=64 opened=8 open_ms=70 broken=0 slow=0
   refetched=0 p1=1536/1074007040 warm_ms=... read_ms=... wait_ms=...
@@ -3008,14 +3010,14 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 1. Read the deployed settings. Choose among the versions they list, which take traffic already:
    - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
    - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy (of several, the one that also has the recorded age, or if none has it, the one with the longest age: under a shorter age more copies become `released`, and `undo` no longer works for those); the one with the longest age. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
-2. First keep merges and new deploys away as 3 says, and let every "Deploy production" run that is running or waiting finish: one that has read a wrong value can still deploy it once the split has ended. Then read the deployed settings again and choose again by 1, because a run that passed its version check before the split began can deploy and end the split itself. When only one version is left, go on with 3. Otherwise give the chosen version all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
+2. First keep merges and new deploys away as 3 says, and let every "Deploy production" run that is running or waiting finish: one that has read a wrong value can still deploy it once the split has ended. While you wait, a version without the hold keeps working without it. Then read the deployed settings again and choose again by 1, because a run that passed its version check before the split began can deploy and end the split itself. When only one version is left, go on with 3. Otherwise give the chosen version all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
 
    ```sh
    npx wrangler rollback '<version id>' --env=""
    ```
 
    This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, type `n` (Enter means yes), take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
-3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. From step 2 on the deploy job can run again, and a deploy ends the hold while one of them is wrong. So until both are right, let no production deploy start, and let nothing merge to `main` but the change that puts the file right. Put the variable right first and then the file. The first deploy after that merge then finds both right, whether the merge starts it or a person does. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, a deploy must run as soon as both are right: start it by hand, unless the merge that put the file right has started one. The hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
+3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. From step 2 on the deploy job can run again, and a deploy ends the hold while one of them is wrong. So until both are right, let no production deploy start, and let nothing merge to `main` but the change that puts the file right. Put the variable right first and then the file. The first deploy after that merge then finds both right. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, a deploy must run as soon as both are right: start it by hand. The hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
 
 Then go on with 4: wait, check every copy, and report the gap. Report the split too, because you ended it.
 
@@ -3782,14 +3784,17 @@ the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
 A request whose `cf-ray` header has the suffix gets the ID without it; any other
 value than these two forms is no ray ID, and the request gets a `-local` ID.
 
-The fetch handler writes one JSON record per answered request
-(`src/request_log.rs`, built by `ingress::record`):
+The fetch handler writes one JSON record per answered S3 request when the response
+headers are ready (`src/request_log.rs`, built by `ingress::record`).
+`bytesOut` does not measure how many bytes the client received. If a stream
+fails or the client disconnects after headers, the record can still show
+a successful status and the full declared length.
 
 | Field                   | Value                                                                                  |
 | ----------------------- | -------------------------------------------------------------------------------------- |
 | `msg`                   | `req`                                                                                  |
 | `requestId`             | the `x-amz-request-id` the client got                                                  |
-| `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
+| `cfRay`                 | the ray ID with the runtime's data center suffix when available, the bare ID otherwise, or `null` for a local ID |
 | `op`                    | the S3 operation (`PutObject`, `CopyObject`, `ListObjectsV2`, `PreflightRequest`, `FanoutSubrange` for a sub-range read, `unrouted`, ...) |
 | `method`                | the HTTP method                                                                        |
 | `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
@@ -3797,7 +3802,7 @@ The fetch handler writes one JSON record per answered request
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
 | `bytesIn`               | the request's `Content-Length`; 0 when unknown                                         |
-| `bytesOut`              | the size of a buffered body, or the `Content-Length` of a streamed one (0 when unknown); 0 for HEAD |
+| `bytesOut`              | 0 for HEAD or an empty body, the buffer size for a buffered body, or the declared `Content-Length` for a stream (0 when unknown) |
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 
@@ -4689,6 +4694,49 @@ bucket, key, account or access key.
 python3 ops/pg_inventory.py --pg-env <kofra_ro.env> --ledger <ledger.jsonl> \
   --records <records.jsonl> [--offsite <offsite.jsonl>]
 ```
+
+A native engine makes this faster and is optional. Build it once per
+checkout with `cargo build --locked --release -p velmora-inventory`;
+`pg_inventory.py` then finds it in `target/release`, or at
+`VELMORA_INVENTORY_BIN`. Set `VELMORA_INVENTORY_ENGINE=python` to leave
+it out. Its report counts only if it answers with the digest of this
+checkout's sources and ends its report with a digest of this run. That
+catches a wrong, old or broken program, not one written to forge the
+answer, so use only a binary you built yourself. Python does the
+comparison in every other case:
+
+- An engine that is present but cannot run, is another program or an old
+  build, or does not finish its report: one note on stderr says so.
+- An engine that runs and refuses (exit 1): nothing says so. Stdout,
+  stderr and exit are what Python alone gives; the run only takes
+  longer. It refuses the inputs Python refuses, and also:
+  - rare forms in the input files, such as a negative number or a
+    carriage return without a newline, and byte totals past 64 bits;
+  - a catalogue integer past 2^53 − 1 in a column whose values Python
+    never sees, such as `articles.idx`;
+  - what it leaves to psql: a login it cannot finish, verify-full TLS
+    without `PGSSLROOTCERT` or with `~/.postgresql/root.crl`,
+    `PGSSLMODE=require` or `verify-ca` on localhost,
+    `PGSSLROOTCERT=system`, and a `PGCONNECT_TIMEOUT` of 0.
+
+The engine gives each login, from name lookup to the server's first
+ready message, half of `PGCONNECT_TIMEOUT` and at most 2 s. psql then
+gets its own full `PGCONNECT_TIMEOUT`. So a server that accepts and never
+answers costs about 2 s more than without the engine. Large inputs open
+further connections after the first; if only those hang, it is about 4 s
+and the time already spent. Queries have no limit, as in psql.
+
+Rebuild the engine after a change to any of these, or it is left out
+with a note:
+
+- the root `Cargo.toml` or `Cargo.lock`, so any change of a dependency
+  or a workspace setting, even for another crate;
+- `Cargo.toml`, `build.rs` or `src/` of `crates/velmora-inventory`;
+- `Cargo.toml` or `src/` of `vendor/tokio-postgres-0.7.18`.
+
+After a change to `pg_inventory.py` or `pg_catalog.py` a rebuild is not
+enough: check the port, set `PORTED_RULES` in
+`crates/velmora-inventory/src/attest.rs`, then rebuild.
 
 Inputs, all private to the operator, cut in this order:
 

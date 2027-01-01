@@ -260,12 +260,29 @@ async fn the_light_check_asks_every_backbone_for_the_parity_articles() {
         (of("body"), of("stat"), of("size"))
     };
 
+    let first_parity = &all[DATA as usize].message_id;
+    rig.servers[0].hide(first_parity).await;
+    let _ = rig.run(&s, OutboxStage::Verify).await;
+    let incomplete = rig.bridge.catalog.verifications(&s.extent);
+    assert!(
+        !incomplete
+            .iter()
+            .any(|v| v.backbone == "bb0" && v.result == VerifyResult::Ok),
+        "{incomplete:?}"
+    );
+    assert_eq!(rig.stage(&s), OutboxStage::Verify);
+    assert!(rig.held(&s));
+    rig.servers[0].unhide(first_parity).await;
+    rig.wait_until_due(&s);
+
     rig.bridge.nntp.slow(&rig.bridge.clock, 1);
     assert_eq!(rig.run(&s, OutboxStage::Verify).await, JobOutcome::Ack);
     assert_eq!(calls(&rig), (0, 0, 2 * n));
     let rows = rig.bridge.catalog.verifications(&s.extent);
     assert_eq!(rows.len(), 2);
-    for v in &rows {
+    for (backbone, provider) in [("bb0", "p0"), ("bb1", "p1")] {
+        let v = rows.iter().find(|v| v.backbone == backbone).unwrap();
+        assert_eq!(v.provider_id, provider);
         assert_eq!(
             (v.kind, v.result, v.articles_ok, v.articles_total),
             (VerifyKind::Size, VerifyResult::Ok, n as u32, n as u32)

@@ -257,7 +257,7 @@ class Replay:
         torn = (
             ops.exists() and ops.stat().st_size and not ops.read_bytes().endswith(b"\n")
         )
-        self.out = open(ops, "a", buffering=1)
+        self.out = ops.open("a", buffering=1)
         if torn:
             self.out.write(
                 "\n"

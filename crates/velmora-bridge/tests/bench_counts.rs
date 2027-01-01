@@ -656,7 +656,20 @@ fn bench_vars_parse() {
         parse_bench_vars("X=a=b"),
         vec![("X".to_string(), "a=b".to_string())]
     );
-    assert!(std::panic::catch_unwind(|| parse_bench_vars("bad")).is_err());
+    assert_eq!(
+        parse_bench_vars("X=bad"),
+        vec![("X".to_string(), "bad".to_string())]
+    );
+    let panic = std::panic::catch_unwind(|| parse_bench_vars("bad")).unwrap_err();
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .expect("expected a text diagnostic");
+    assert!(
+        message.starts_with("VELMORA_BENCH_VARS: not KEY=VALUE"),
+        "{message}"
+    );
     assert!(std::panic::catch_unwind(|| parse_bench_vars("ADMIN_TOKEN=x")).is_err());
     assert!(std::panic::catch_unwind(|| parse_bench_vars("VELMORA_KEK_2=x")).is_err());
     assert!(std::panic::catch_unwind(|| parse_bench_vars("ADMIN_READ_TOKEN=x")).is_err());

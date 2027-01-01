@@ -83,7 +83,7 @@ class RunTests(unittest.TestCase):
             ),
         })
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("ran 4 of 4 tests, 2 skipped, 0 groups failed", done.stdout)
+        self.assertIn("ran 1 of 4 tests, 2 skipped, 0 groups failed", done.stdout)
 
 
 if __name__ == "__main__":

@@ -92,10 +92,15 @@ function parseYaml(texts) {
 }
 
 // Every key and value, since a command can also come from `env`, `with` or a matrix.
-function strings(node) {
+// Step, job, and workflow `name` fields are labels, not commands.
+function strings(node, inDataMap = false) {
   if (typeof node === "string") return [node];
-  if (Array.isArray(node)) return node.flatMap(strings);
-  return Object.entries(node ?? {}).flatMap(([key, value]) => [key, ...strings(value)]);
+  if (Array.isArray(node)) return node.flatMap((v) => strings(v, inDataMap));
+  return Object.entries(node ?? {}).flatMap(([key, value]) => {
+    if (!inDataMap && key === "name" && typeof value === "string") return [];
+    const childData = inDataMap || key === "env" || key === "with" || key === "matrix" || key === "outputs";
+    return [key, ...strings(value, childData)];
+  });
 }
 
 // A `#` starts a comment only if its line alone agrees. An apostrophe in a heredoc can put the
@@ -123,7 +128,7 @@ function shellCommands(script, quoted = false) {
   };
   const endCommand = (open) => {
     endWord();
-    if (words.length > 0) found.push({ words, open });
+    if (words.length > 0) found.push({ words, open, quoted });
     words = [];
     redirect = false;
   };
@@ -174,10 +179,44 @@ function allowedRustup([noun, verb, ...args], minimum) {
 // What a parsed workflow or action has that can select a release rust-toolchain.toml does not name.
 function unpinnedRust(node) {
   const found = usesOf(node).filter((ref) => ref.includes("rust-toolchain"));
+  const fixedMin = /^1\.(?:89|91)$/;
+  const loopMin = /^(?:1\.89|1\.91|\$version)$/;
   for (const text of strings(node)) {
-    // `$version` counts only in the loop that reads each package's rust-version.
-    const minimum = text.includes(".rust_version") ? /^(?:1\.89|1\.91|\$version)$/ : /^1\.(?:89|91)$/;
-    for (const { words, open } of shellCommands(text)) {
+    // `$version` counts only inside a loop reading `.rust_version` where the loop header's `read` is its sole setter.
+    const hasRustVersion = text.includes(".rust_version");
+    const commands = shellCommands(text);
+    let inVersionLoop = false;
+    let versionMutated = false;
+    let loopDepth = 0;
+    for (const { words, open, quoted } of commands) {
+      const first = words[0];
+      const setsVersionViaRead =
+        hasRustVersion &&
+        words.includes("while") &&
+        words.includes("read") &&
+        words.includes("version");
+      if (setsVersionViaRead) {
+        inVersionLoop = true;
+        versionMutated = false;
+        loopDepth = 0;
+      } else if (inVersionLoop) {
+        if (first === "while" || first === "for" || first === "until") loopDepth++;
+        if (!quoted) {
+          const leadingAssign = words.some((w, idx) => {
+            if (!/^version=/.test(w)) return false;
+            return words.slice(0, idx).every((prev) => /^(?:[A-Za-z_]\w*=.*|export|declare|local|typeset|readonly|-[a-zA-Z]+)$/.test(prev));
+          });
+          const readIdx = words.findIndex((w) => w === "read");
+          const isReadCmd =
+            readIdx >= 0 &&
+            words.slice(0, readIdx).every((prev) => /^(?:while|if|until|!|[A-Za-z_]\w*=.*)$/.test(prev)) &&
+            words.slice(readIdx + 1).includes("version");
+          if (leadingAssign || isReadCmd || (first === "for" && words[1] === "version")) {
+            versionMutated = true;
+          }
+        }
+      }
+      const minimum = inVersionLoop && !versionMutated ? loopMin : fixedMin;
       const bad = words.some((word, i) => {
         const [tool, next] = [word.replace(/^.*[^\w-]/s, ""), words[i + 1]];
         if (/RUSTUP_TOOLCHAIN|\+(?:stable|beta|nightly)\b/.test(word)) return true;
@@ -187,6 +226,14 @@ function unpinnedRust(node) {
         return /^(?:cargo|clippy-driver|rust(?:c|doc|fmt))$/.test(tool) && /^\+/.test(next) && !minimum.test(next.slice(1));
       });
       if (bad) found.push(words.join(" "));
+      if (inVersionLoop && first === "done") {
+        if (loopDepth === 0) {
+          inVersionLoop = false;
+          versionMutated = false;
+        } else {
+          loopDepth--;
+        }
+      }
     }
   }
   return found;
@@ -256,6 +303,10 @@ test("Rust: the check finds each way to another release", () => {
     step("rustup `cat command`"),
     step("xargs rustup < command"),
     block('version=stable\nrustup toolchain install "$version"\ncargo "+$version" build'),
+    block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone\nversion=stable\ncargo "+$version" check'),
+    block('jq .rust_version | while read -r version; do\nversion=stable\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\nread -r version <<< stable\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\nfor version in stable; do\ncargo "+$version" check\ndone\ndone'),
     step("true && $HOME/.cargo/bin/rustup override set stable"),
     step("bash -c 'rustup update stable'"),
     step('echo "$(rustup default "stable")"'),
@@ -281,6 +332,9 @@ test("Rust: the check accepts the pin, a minimum version and comments", () => {
     step(`>-\n          ${PIN}\n          --component clippy --target=wasm32-unknown-unknown`),
     block("if ! rustup toolchain install 1.91 --profile minimal >log 2>&1; then exit 1; fi\nrustup override set 1.91"),
     block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\necho "$(version=stable)"\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\necho "version=minimum"\necho "read" "version"\ncargo "+$version" check\ndone'),
+    "jobs:\n  a:\n    steps:\n      - name: Use rustup to install pinned Rust\n        run: true\n",
     step("command -v rustup && date +%s && echo stable"),
   ];
   parseYaml(good).forEach((node, n) => assert.deepEqual(unpinnedRust(node), [], good[n]));

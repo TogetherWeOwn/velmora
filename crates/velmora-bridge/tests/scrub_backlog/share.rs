@@ -313,3 +313,195 @@ async fn a_run_that_cannot_requeue_still_reports_the_visits_it_completed() {
         assert!(log.contains(field), "{log}");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn confirmation_rotation_interleaves_per_run_and_rolls_unused_share_across_asymmetric_queues()
+{
+    let gamma = server().await;
+    let w = backlog_world(|cfg| {
+        cfg.scrub.extents_per_run = 24;
+        cfg.providers.push(provider("p2", "gamma", &gamma));
+    })
+    .await;
+    let good = w.released_on(&[&gamma], "good", 1).await;
+    w.scrub().await;
+    w.bridge().catalog.pack_plans(100).await.unwrap();
+    let now = w.now_ms();
+    let minute = 60_000;
+    let alpha_due = w
+        .clones(
+            &good,
+            "adue",
+            (40, minute),
+            &[presence("alpha", now - 96 * HOUR_MS)],
+        )
+        .await;
+    let beta_due = w
+        .clones(
+            &good,
+            "bdue",
+            (40, minute),
+            &[presence("beta", now - 72 * HOUR_MS)],
+        )
+        .await;
+    let gamma_due = w
+        .clones(
+            &good,
+            "gdue",
+            (40, minute),
+            &[presence("gamma", now - 48 * HOUR_MS)],
+        )
+        .await;
+    let queues = [
+        (
+            "alpha",
+            w.clones(
+                &good,
+                "acnf",
+                (10, 1),
+                &[confirmation("alpha", now - minute)],
+            )
+            .await,
+        ),
+        (
+            "beta",
+            w.clones(&good, "bcnf", (6, 1), &[confirmation("beta", now - minute)])
+                .await,
+        ),
+        (
+            "gamma",
+            w.clones(
+                &good,
+                "gcnf",
+                (4, 1),
+                &[confirmation("gamma", now - minute)],
+            )
+            .await,
+        ),
+    ];
+
+    let mut answered = [0usize; 3];
+    let mut leaders = Vec::new();
+    for step in 0..5 {
+        let run = w.scrub().await;
+        assert_eq!(
+            (run.ended, &run.incident, run.checked, run.ok),
+            (ScrubEnd::Quota, &None, 24, 24),
+            "run {step}: {run:?}"
+        );
+        let mut delta = [0usize; 3];
+        for (i, (name, objs)) in queues.iter().enumerate() {
+            let mut flags = Vec::with_capacity(objs.len());
+            for o in objs {
+                flags.push(w.loss_at(o, name).await.is_none());
+            }
+            let prefix = flags.iter().take_while(|done| **done).count();
+            assert!(
+                flags[prefix..].iter().all(|done| !*done),
+                "run {step} {name}: confirmations answered out of deadline order: {flags:?}"
+            );
+            delta[i] = prefix - answered[i];
+            answered[i] = prefix;
+        }
+        match step {
+            0..=2 => {
+                assert_eq!(delta.iter().sum::<usize>(), 4, "run {step}: {delta:?}");
+                assert!(
+                    delta.iter().all(|&n| n >= 1),
+                    "run {step} must interleave every network: {delta:?}"
+                );
+                let leader = delta.iter().position(|&n| n == 2).expect("one leader");
+                leaders.push(leader);
+            }
+            3 => assert_eq!(delta, [2, 2, 0], "run {step} rolls gamma share"),
+            4 => assert_eq!(
+                delta,
+                [4, 0, 0],
+                "run {step} rolls remaining share to alpha"
+            ),
+            _ => unreachable!(),
+        }
+        w.advance_secs(TICK_SECS);
+    }
+
+    leaders.sort_unstable();
+    assert_eq!(leaders, [0, 1, 2], "every network leads once in three runs");
+    assert_eq!(answered, [10, 6, 4]);
+    assert_eq!(w.results(&alpha_due).await, ["ok"; 40]);
+    assert_eq!(w.results(&beta_due).await, ["ok"; 40]);
+    assert_eq!(w.results(&gamma_due[..20]).await, ["ok"; 20]);
+    assert_eq!(w.result(&gamma_due[20]).await, "NULL");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requeue_after_repair_takeover_preserves_cleared_loss_and_repair_clocks_for_stat_and_full()
+{
+    for beta_full in [false, true] {
+        let w = backlog_world(|cfg| cfg.scrub.extents_per_run = 24).await;
+        let good = w.original("good", 1).await;
+        let bad = w.original("bad", 2).await;
+        w.hide(0, &bad, 1).await;
+        let t0 = w.now_ms();
+        let t1 = t0 + i64::from(TICK_SECS) * 1000;
+        w.backlog(&good).await;
+        let beta_due = Due {
+            full: beta_full,
+            ..confirmation("beta", t0 - 2 * HOUR_MS)
+        };
+        let alpha_due = confirmation("alpha", t1);
+        let lost = &w.clones(&bad, "lost", (1, 1), &[alpha_due, beta_due]).await[0];
+        let orig_beta_loss = Some(t0 - 3 * HOUR_MS);
+
+        if beta_full {
+            w.servers[1].drop_next_bodies(3).await;
+        } else {
+            w.servers[1].drop_next_stats(4).await;
+        }
+        w.scrub().await;
+        assert_eq!(w.safety_state(lost).await, "released", "full={beta_full}");
+        assert_eq!(w.loss_at(lost, "beta").await, orig_beta_loss);
+        let beta_clock = |clocks: (UnixMs, UnixMs)| if beta_full { clocks.1 } else { clocks.0 };
+        assert_eq!(
+            beta_clock(w.clocks(lost, "beta").await),
+            UnixMs(t0),
+            "full={beta_full}"
+        );
+
+        w.advance_secs(TICK_SECS);
+        if beta_full {
+            w.servers[1].drop_next_bodies(3).await;
+        } else {
+            w.servers[1].drop_next_stats(usize::MAX).await;
+        }
+        let run2 = w.scrub().await;
+        assert_eq!(run2.repaired, 1, "full={beta_full}: {run2:?}");
+        assert_eq!(w.safety_state(lost).await, "held", "full={beta_full}");
+        assert_eq!(w.result(lost).await, "repairing", "full={beta_full}");
+        assert_eq!(w.loss_at(lost, "alpha").await, None, "full={beta_full}");
+        assert_eq!(w.loss_at(lost, "beta").await, None, "full={beta_full}");
+        assert_eq!(
+            beta_clock(w.clocks(lost, "beta").await),
+            UnixMs(t0),
+            "requeue after repair takeover must not move beta clock: full={beta_full}"
+        );
+
+        w.advance_secs(TICK_SECS);
+        w.servers[1].drop_next_stats(0).await;
+        w.servers[1].drop_next_bodies(0).await;
+        let run3 = w.scrub().await;
+        assert_eq!(
+            (run3.ended, run3.ok, run3.repaired),
+            (ScrubEnd::Quota, 24, 0),
+            "full={beta_full}: {run3:?}"
+        );
+        assert_eq!(w.safety_state(lost).await, "held", "full={beta_full}");
+        assert_eq!(w.result(lost).await, "repairing", "full={beta_full}");
+        assert_eq!(w.loss_at(lost, "alpha").await, None, "full={beta_full}");
+        assert_eq!(w.loss_at(lost, "beta").await, None, "full={beta_full}");
+        assert_eq!(
+            beta_clock(w.clocks(lost, "beta").await),
+            UnixMs(t0),
+            "repaired extent must stay out of confirmation queue: full={beta_full}"
+        );
+    }
+}

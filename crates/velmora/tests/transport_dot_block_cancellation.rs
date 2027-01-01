@@ -150,6 +150,24 @@ async fn dropping_pending_dot_block_after_two_lines_rolls_back_all_of_them() {
 }
 
 #[tokio::test]
+async fn dropping_pending_second_dot_block_preserves_first_block_in_same_buffer() {
+    let wire = b"..a\r\n.\r\n..b\r\n.\r\n";
+    let mut expected = PREFIX.to_vec();
+    expected.extend_from_slice(b".a\r\n");
+    for chunk in [1, 4096] {
+        let (mut t, trace) = transport(wire, chunk, Some(wire.len() - 1));
+        let mut out = PREFIX.to_vec();
+        t.read_dot_block(&mut out).await.unwrap();
+        {
+            let mut future = pin!(t.read_dot_block(&mut out));
+            assert!(poll_once(future.as_mut()).is_pending(), "chunk {chunk}");
+        }
+        assert_eq!(out, expected, "chunk {chunk}");
+        assert_every_entrypoint_unusable_without_touching_transport(&mut t, &trace).await;
+    }
+}
+
+#[tokio::test]
 async fn dropping_dot_block_before_first_poll_neither_consumes_nor_poisons() {
     let wire = b"aa\r\n.\r\n";
     let (mut t, trace) = transport(wire, 4096, None);

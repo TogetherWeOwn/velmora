@@ -859,7 +859,7 @@ impl<S: Sql, D: GateStore> Gate<S, D> {
                 ),
                 (WAKE, vec![text(&idle), text(&holder)]),
                 (
-                    SEIZE,
+                    self.sql.dialect().pick(SEIZE, SEIZE_PG),
                     vec![
                         text(&p.id),
                         text(&holder),
@@ -1822,13 +1822,20 @@ const SEED_PG: &str = "INSERT INTO provider_permits(provider_id, slot) \
      WITH RECURSIVE s(n) AS (SELECT 0::bigint UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
      SELECT ?1, n FROM s WHERE n < ?2 ON CONFLICT DO NOTHING";
 
+// In the order in which an acquire frees expired slots (`REAP_EXPIRED_PG`).
+const SEIZE_PG: &str = "UPDATE provider_permits \
+     SET token = token + 1, holder = ?2, lease_until = ?3, pool = ?5, background = 0 \
+     WHERE provider_id = ?1 AND slot IN (SELECT slot FROM provider_permits \
+       WHERE provider_id = ?1 AND lease_until < ?4 AND slot % ?6 = ?7 \
+       ORDER BY slot FOR UPDATE)";
+
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(crate) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     const I: SqlValue = SqlValue::Int(0);
     const T: SqlValue = SqlValue::Text(String::new());
     vec![
         (SEED_PG.to_owned(), vec![T, I]),
-        (SEIZE.to_owned(), vec![T, T, I, I, T, I, I]),
+        (SEIZE_PG.to_owned(), vec![T, T, I, I, T, I, I]),
         (WAKE.to_owned(), vec![T, T]),
         (OWNED.to_owned(), vec![T, T, I, I, I, T, T]),
         (HAND_BACK.to_owned(), vec![T, T]),

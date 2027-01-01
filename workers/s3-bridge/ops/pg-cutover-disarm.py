@@ -2,6 +2,8 @@
 """F1/F7 fences and R0 disarm on D1, or compute the R1b replay start offline."""
 
 import argparse
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
@@ -9,13 +11,194 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import subprocess
+import sys
 import tempfile
 from time import time_ns
 
+_OPS_DIR = str(Path(__file__).resolve().parent)
+if _OPS_DIR not in sys.path:
+    sys.path.insert(0, _OPS_DIR)
+_BOUNDARY_DIR = str(Path(__file__).resolve().parents[3] / ".github/scripts")
+if _BOUNDARY_DIR not in sys.path:
+    sys.path.insert(0, _BOUNDARY_DIR)
+
+from json_boundary import (
+    JsonValue,
+    canonical_json,
+    decode_json,
+    expect_list,
+    expect_object,
+    optional_int,
+    optional_object,
+    optional_value,
+    require_bool,
+    require_field,
+    require_int,
+    require_list,
+    require_nullable_int,
+    require_object,
+    require_str,
+)
 from pg_catalog import (
-    F7_PREFIX, D1_UUID, RESTORE_COLUMNS, cloudflare, d1_query, diagnostic_main, f1_receipt,
+    F7_PREFIX, D1_UUID, RESTORE_COLUMNS, Failure, cloudflare, d1_query, diagnostic_main, f1_receipt,
     ident, idents, json_input, require, safe_int, validate_f1,
 )
+
+
+@dataclass(frozen=True)
+class D1QueryResult:
+    results: list[JsonValue]
+    changes: int | None
+
+
+@dataclass(frozen=True)
+class WorkerDeployment:
+    deployment_id: str
+    created_on_ms: int
+    version_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DeploymentsPage:
+    deployments: tuple[WorkerDeployment, ...]
+    page: int | None
+    total_pages: int | None
+
+
+@dataclass(frozen=True)
+class VersionBinding:
+    name: str
+    binding_type: str
+    text: str | None
+
+
+@dataclass(frozen=True)
+class ReplayCensus:
+    f1_attempt_id: str
+    d1_uuid: str
+    held_count: int
+    s_held_ms: int | None
+
+
+def parse_d1_result(raw: object, *, require_success: bool, require_meta: bool, message: str) -> D1QueryResult:
+    try:
+        obj = expect_object(raw, label="D1 result")
+        if require_success:
+            require(require_bool(obj, "success", label="D1 result") is True, message)
+        rows = require_list(obj, "results", label="D1 result")
+        changes: int | None = None
+        if require_meta:
+            meta = require_object(obj, "meta", label="D1 result")
+            changes = require_int(meta, "changes", label="D1 result.meta")
+    except ValueError:
+        raise Failure(message) from None
+    return D1QueryResult(results=rows, changes=changes)
+
+
+def parse_deployments_page(raw: object) -> DeploymentsPage:
+    try:
+        body = expect_object(raw, label="deployments response")
+        result = require_object(body, "result", label="deployments response")
+        entries = require_list(result, "deployments", label="deployments response.result")
+    except ValueError:
+        raise Failure("Worker deploy history does not cover F1") from None
+    require(bool(entries), "Worker deploy history does not cover F1")
+    deployments: list[WorkerDeployment] = []
+    for entry in entries:
+        try:
+            deployment = expect_object(entry, label="deployment")
+        except ValueError:
+            raise Failure("Worker deploy history has an unreadable entry") from None
+        when = timestamp_ms(optional_value(deployment, "created_on"))
+        try:
+            ident_ = require_str(deployment, "id", label="deployment", non_empty=True)
+        except ValueError:
+            raise Failure("Worker deploy history has a gap or invalid order") from None
+        try:
+            raw_versions = require_list(deployment, "versions", label="deployment")
+        except ValueError:
+            raise Failure("Worker deployment versions are unreadable") from None
+        require(bool(raw_versions), "Worker deployment versions are unreadable")
+        version_ids: list[str] = []
+        for item in raw_versions:
+            try:
+                version_obj = expect_object(item, label="deployment version")
+                version = require_str(version_obj, "version_id", label="deployment version", non_empty=True)
+            except ValueError:
+                raise Failure("Worker deployment version is unreadable") from None
+            require(bool(D1_UUID.fullmatch(version)), "Worker deployment version is unreadable")
+            version_ids.append(version)
+        deployments.append(WorkerDeployment(deployment_id=ident_, created_on_ms=when, version_ids=tuple(version_ids)))
+    page: int | None = None
+    total_pages: int | None = None
+    try:
+        info = optional_object(body, "result_info", label="deployments response")
+    except ValueError:
+        info = None
+    if info is not None:
+        try:
+            page = optional_int(info, "page", label="deployments result_info")
+        except ValueError:
+            page = None
+        try:
+            total_pages = optional_int(info, "total_pages", label="deployments result_info")
+        except ValueError:
+            total_pages = None
+    return DeploymentsPage(deployments=tuple(deployments), page=page, total_pages=total_pages)
+
+
+def parse_version_bindings(raw: object) -> tuple[VersionBinding, ...]:
+    try:
+        body = expect_object(raw, label="version response")
+        props = require_object(body, "result", label="version response")
+        resources = require_object(props, "resources", label="version response.result")
+        raw_bindings = require_list(resources, "bindings", label="version response.result.resources")
+        bindings: list[VersionBinding] = []
+        for item in raw_bindings:
+            entry = expect_object(item, label="version binding")
+            name = require_str(entry, "name", label="version binding")
+            binding_type = require_str(entry, "type", label="version binding")
+            raw_text = optional_value(entry, "text")
+            bindings.append(
+                VersionBinding(
+                    name=name,
+                    binding_type=binding_type,
+                    text=raw_text if isinstance(raw_text, str) else None,
+                )
+            )
+    except ValueError:
+        raise Failure("Worker version bindings are unreadable") from None
+    return tuple(bindings)
+
+
+def parse_replay_census(raw: object) -> ReplayCensus:
+    try:
+        obj = expect_object(raw, label="F3 census")
+    except ValueError:
+        raise Failure("invalid F3 held-extent census") from None
+    try:
+        attempt_id = require_str(obj, "f1_attempt_id", label="F3 census")
+        d1_uuid = require_str(obj, "d1_uuid", label="F3 census")
+    except ValueError:
+        raise Failure("F3 census does not match the F1 attempt") from None
+    try:
+        held = require_nullable_int(obj, "s_held_ms", label="F3 census")
+        count = require_int(obj, "held_count", label="F3 census", low=0)
+    except ValueError:
+        raise Failure("invalid F3 held-extent census") from None
+    require(
+        held is None if count == 0 else safe_int(held),
+        "invalid F3 held-extent census",
+    )
+    return ReplayCensus(f1_attempt_id=attempt_id, d1_uuid=d1_uuid, held_count=count, s_held_ms=held)
+
+
+def _is_returning_id_one(row: object) -> bool:
+    try:
+        obj = expect_object(row, label="D1 returning row")
+        return require_int(obj, "id", label="D1 returning row") == 1 and canonical_json(obj) == '{"id": 1}'
+    except ValueError:
+        return False
 
 
 def prepare_receipt(source, target):
@@ -77,7 +260,7 @@ def statement(operation, receipt):
     return f"UPDATE restore_state SET {sets} WHERE {where} RETURNING id", [*(set_to[k] for k in cols), *match]
 
 
-def local_query(args, sql, params):
+def local_query(args, sql, params) -> D1QueryResult:
     require(args.config and args.database and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", args.database),
             "local operation requires a Wrangler config and D1 binding or database name")
     with tempfile.TemporaryDirectory(prefix="velmora-d1-cutover-") as tmp:
@@ -89,16 +272,20 @@ def local_query(args, sql, params):
             cmd.extend(["--persist-to", str(args.persist_to)])
         env = dict(os.environ, WRANGLER_SEND_METRICS="false", WRANGLER_WRITE_LOGS="false")
         env.pop("WRANGLER_LOG", None)
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, check=False)
     require(result.returncode == 0, f"Wrangler D1 operation exited {result.returncode}; outcome unknown, stop")
-    data = json.loads(result.stdout)
-    require(isinstance(data, list) and len(data) == 1 and data[0].get("success") is True,
-            "D1 local response invalid; stop")
-    return data[0]
+    try:
+        data = expect_list(decode_json(result.stdout, label="D1 local response"), label="D1 local response")
+    except ValueError:
+        raise Failure("D1 local response invalid; stop") from None
+    require(len(data) == 1, "D1 local response invalid; stop")
+    return parse_d1_result(data[0], require_success=True, require_meta=False, message="D1 local response invalid; stop")
 
 
-def timestamp_ms(value):
+def timestamp_ms(value: object) -> int:
     require(isinstance(value, str), "invalid Worker deployment timestamp")
+    if not isinstance(value, str):
+        raise AssertionError("unreachable")
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     require(parsed.tzinfo is not None, "invalid Worker deployment timezone")
     return int(parsed.timestamp() * 1000)
@@ -109,34 +296,27 @@ def verify_deploy_history(worker, receipt, cf=cloudflare):
             and worker == receipt.get("worker_name"), "Worker does not match the F1 receipt")
     path = f"/workers/scripts/{worker}"
     cutoff = receipt["f1_started_at_ms"]
-    previous, seen, checked = None, set(), set()
+    previous: int | None = None
+    seen: set[str] = set()
+    checked: set[str] = set()
     for page in range(1, 51):
-        data = cf(path + f"/deployments?page={page}&per_page=50")
-        result = data.get("result")
-        entries = result.get("deployments") if isinstance(result, dict) else None
-        require(isinstance(entries, list) and entries, "Worker deploy history does not cover F1")
-        for deployment in entries:
-            when = timestamp_ms(deployment.get("created_on"))
-            ident_ = deployment.get("id")
-            require(isinstance(ident_, str) and ident_ not in seen and (previous is None or when <= previous),
+        page_data = parse_deployments_page(cf(path + f"/deployments?page={page}&per_page=50"))
+        for deployment in page_data.deployments:
+            when = deployment.created_on_ms
+            ident_ = deployment.deployment_id
+            require(ident_ not in seen and (previous is None or when <= previous),
                     "Worker deploy history has a gap or invalid order")
             seen.add(ident_)
             previous = when
             if when < cutoff:
                 return
-            versions = deployment.get("versions")
-            require(isinstance(versions, list) and versions, "Worker deployment versions are unreadable")
-            for item in versions:
-                version = item.get("version_id")
-                require(isinstance(version, str) and D1_UUID.fullmatch(version), "Worker deployment version is unreadable")
+            for version in deployment.version_ids:
                 if version in checked:
                     continue
-                props = cf(path + f"/versions/{version}").get("result")
-                bindings = props.get("resources", {}).get("bindings") if isinstance(props, dict) else None
-                require(isinstance(bindings, list), "Worker version bindings are unreadable")
+                bindings = parse_version_bindings(cf(path + f"/versions/{version}"))
 
-                def plain(name):
-                    values = [b.get("text") for b in bindings if b.get("name") == name and b.get("type") == "plain_text"]
+                def plain(name: str, items: tuple[VersionBinding, ...] = bindings) -> str | None:
+                    values = [b.text for b in items if b.name == name and b.binding_type == "plain_text"]
                     return values[0] if len(values) == 1 else None
 
                 backend = plain("CATALOG_BACKEND")
@@ -144,13 +324,25 @@ def verify_deploy_history(worker, receipt, cf=cloudflare):
                 require(backend not in ("pg", "pg-frozen") or plain("MAINTENANCE") == "restore",
                         "a Postgres deployment admitted writes after F1; R0 is forbidden")
                 checked.add(version)
-        info = data.get("result_info", {})
-        require(isinstance(info, dict) and info.get("page") == page and type(info.get("total_pages")) is int
-                and page < info["total_pages"], "Worker deploy history is truncated before F1")
+        require(
+            page_data.page == page and page_data.total_pages is not None and page < page_data.total_pages,
+            "Worker deploy history is truncated before F1",
+        )
     require(False, "Worker deploy history exceeds the F1 safety window")
 
 
-def run_d1(args, receipt):
+def _expected_before_results(receipt: Mapping[str, object]) -> list[JsonValue]:
+    try:
+        receipt_obj = expect_object(receipt, label="F1 receipt")
+        before = require_field(receipt_obj, "restore_state_before", label="F1 receipt")
+        if before is None:
+            return []
+        return [expect_object(before, label="F1 receipt restore_state_before")]
+    except ValueError:
+        raise Failure("invalid F1 receipt restore_state_before; stop") from None
+
+
+def run_d1(args, receipt: Mapping[str, object]) -> None:
     if args.remote:
         require(not args.config and not args.persist_to, "--config and --persist-to are local only")
         require(args.database == receipt["d1_uuid"], "D1 UUID does not match the F1 receipt")
@@ -159,20 +351,27 @@ def run_d1(args, receipt):
             verify_deploy_history(args.worker, receipt)
         else:
             require(args.confirm_fence, "remote fence operation requires --confirm-fence")
-        query = lambda sql, p: d1_query(args.database, sql, p)
+        query = lambda sql, p: parse_d1_result(
+            d1_query(args.database, sql, p),
+            require_success=False,
+            require_meta=True,
+            message="D1 remote response invalid; outcome unknown, stop",
+        )
     else:
         query = lambda sql, p: local_query(args, sql, p)
     sql, params = statement(args.operation, receipt)
     result = query(sql, params)
-    rows = result.get("results")
-    require(rows == [] or (rows == [{"id": 1}] and type(rows[0]["id"]) is int),
-            "D1 returning rows invalid; outcome unknown, stop")
-    changes = result["meta"].get("changes") if args.remote else len(rows)
+    rows = result.results
+    require(
+        rows == [] or (len(rows) == 1 and _is_returning_id_one(rows[0])),
+        "D1 returning rows invalid; outcome unknown, stop",
+    )
+    changes = result.changes if args.remote else len(rows)
     require(type(changes) is int and changes == len(rows), "D1 change count inconsistent; stop")
     if changes == 0 and args.operation == "r0":
         current = query(f"SELECT {idents(RESTORE_COLUMNS)} FROM restore_state WHERE id=1", ())
-        before = receipt["restore_state_before"]
-        if current["results"] == ([] if before is None else [before]):
+        expected_results = _expected_before_results(receipt)
+        if current.results == expected_results:
             require(False, "R0 changed 0 rows; D1 already matches the pre-arm row, but this did not authorize a version rollback")
         require(False, "D1 disarm changed 0 rows; live row differs or F7 started, stop")
     require(changes == 1, "D1 fence changed 0 rows; do not deploy or continue")
@@ -183,11 +382,13 @@ def run_d1(args, receipt):
 
 
 def replay_start(receipt, census):
-    require(all(census.get(k) == receipt[k] for k in ("f1_attempt_id", "d1_uuid")), "F3 census does not match the F1 attempt")
-    held, count = census.get("s_held_ms"), census.get("held_count")
-    require(type(count) is int and count >= 0 and "s_held_ms" in census and
-            (held is None if count == 0 else safe_int(held)), "invalid F3 held-extent census")
+    parsed = parse_replay_census(census)
+    require(
+        parsed.f1_attempt_id == receipt["f1_attempt_id"] and parsed.d1_uuid == receipt["d1_uuid"],
+        "F3 census does not match the F1 attempt",
+    )
     start = receipt["f1_started_at_ms"]
+    held = parsed.s_held_ms
     since = max(0, min(start, held if held is not None else start) - 600_000)
     print(json.dumps({"since_ms": since, "margin_ms": 0}))
 

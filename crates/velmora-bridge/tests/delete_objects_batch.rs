@@ -417,7 +417,7 @@ async fn the_ids_of_a_chunk_are_those_read_key_by_key() {
         assert_eq!(head.live, object.map(|(g, _)| g.id), "{key}");
         let floor = catalog.unpublished_floor(&bucket.id, key).await.unwrap();
         assert_eq!(head.unpublished, floor.is_some(), "{key}");
-        if head.unpublished {
+        if head.unpublished || head.live.is_some() {
             assert_eq!(head.floor, floor, "{key}");
         }
         let newest = catalog.newest_id(&bucket.id, key).await.unwrap();

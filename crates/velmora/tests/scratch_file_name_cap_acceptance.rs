@@ -25,6 +25,10 @@ fn boundary_255_accepts_256_rejects() {
         !validate_file_name(&over_cap),
         "256 bytes must fail validation"
     );
+
+    let prefix = "é".repeat(127);
+    assert!(validate_file_name(&format!("{prefix}a")));
+    assert!(!validate_file_name(&format!("{prefix}é")));
 }
 
 #[test]

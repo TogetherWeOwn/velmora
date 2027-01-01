@@ -44,11 +44,20 @@ fn refused_values_are_refused_identically_by_both_transports_without_io() {
 
 #[test]
 fn the_prelude_statement_count_matches_the_prelude() {
-    let w1 = Some(Lock::Writer(7_413_000_001));
-    for lock in [w1, Some(Lock::Table("m")), None] {
+    let w1 = Lock::Writer(7_413_000_001);
+    let w1 = Some(&w1);
+    for lock in [w1, None] {
         let statements = prelude(lock, LockTimeout::Default).split("; ").count();
         assert_eq!(prelude_statements(lock), statements);
     }
+    let names = Lock::names(1, "m", &["a", "b"]);
+    assert_eq!(
+        prelude(Some(&names), LockTimeout::Default)
+            .split("; DO $$")
+            .count(),
+        2
+    );
+    assert_eq!(prelude_statements(Some(&names)), 6);
     assert_eq!(prelude_statements(w1), 6);
     assert_eq!(prelude_statements(None), 5);
     let default = prelude(w1, LockTimeout::Default);

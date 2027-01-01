@@ -120,6 +120,9 @@ async fn cap_plus_one_rejects_and_leaves_every_entrypoint_unusable() {
 
 #[tokio::test]
 async fn pipelined_fetch_enforces_cap_per_article_not_per_batch() {
+    use velmora::error::Error;
+    use velmora::transport::is_article_limit_error;
+
     let config = NntpConfig {
         max_article_bytes: 4,
         ..NntpConfig::default()
@@ -141,7 +144,11 @@ async fn pipelined_fetch_enforces_cap_per_article_not_per_batch() {
         &config,
     )
     .await;
-    assert!(client.fetch_many(&["a@x", "b@x"]).await.is_err());
+    let err = client.fetch_many(&["a@x", "b@x"]).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Io(io) if is_article_limit_error(io)),
+        "{err:?}"
+    );
     let writes = trace.lock().unwrap().written.len();
     let mut next = Vec::new();
     assert!(client.article_to("c@x", &mut next).await.is_err());

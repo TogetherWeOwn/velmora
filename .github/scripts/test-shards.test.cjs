@@ -857,6 +857,17 @@ test("workflow validation refuses duplicate shards, missing shard 1, stale skips
   );
 });
 
+test("parallel bridge fixtures name the tables they ANALYZE", () => {
+  const dir = join(ROOT, "crates/velmora-bridge/tests");
+  const offenders = [];
+  for (const file of readdirSync(dir, { recursive: true })) {
+    if (!file.endsWith(".rs")) continue;
+    const source = readFileSync(join(dir, file), "utf8").replace(/\\\r?\n\s*/g, "");
+    if (/[";]\s*ANALY[ZS]E\s*[;"]/i.test(source)) offenders.push(file);
+  }
+  assert.deepEqual(offenders, [], "bare ANALYZE locks other test schemas");
+});
+
 test("PostgreSQL SQL collection and merge handle retries without hiding failures", () => {
   const dir = mkdtempSync(join(tmpdir(), "velmora-shards-"));
   try {

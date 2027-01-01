@@ -94,7 +94,7 @@ fn staging_ids_accept_bounded_charset() {
     assert!(!validate_staging_id(&"a".repeat(129)), "len 129 rejects");
     assert!(!validate_staging_id(""), "empty rejects");
 
-    for bad in ['!', '/', '.', ' ', '+', ':', '@', '#'] {
+    for bad in ['!', '/', '.', ' ', '+', ':', '@', '#', '['] {
         let member = format!("{bad}{}", "a".repeat(15));
         assert_eq!(member.len(), 16);
         assert!(

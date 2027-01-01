@@ -169,11 +169,11 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 else f"Worker secret {args.switch_var} shadows vars",
             )
         )
-        # Refuse unintended drift on every var other than the target switch.
+        # Refuse unintended drift on every var other than the target switch and deploy-injected RELEASE_SHA.
         drift: dict[str, dict] = {}
         all_keys = set(serving_vars) | set(desired)
         for k in sorted(all_keys):
-            if k == args.switch_var:
+            if k == args.switch_var or k == "RELEASE_SHA":
                 continue
             sv_eff = _effective_var(serving_vars, k)
             dv_eff = _effective_var(desired, k)
@@ -187,6 +187,24 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 data=drift or None,
             )
         )
+        from typing import cast
+        serving_rel: object = serving_vars.get("RELEASE_SHA")
+        main_sha_raw = cast(object, args.main_sha)
+        main_sha_pre = main_sha_raw if isinstance(main_sha_raw, str) else ""
+        if serving_rel is not None and main_sha_pre:
+            rel_s = str(serving_rel)
+            rel_ok = bool(
+                HEX_SHA_RE.fullmatch(main_sha_pre)
+                and HEX_SHA_RE.fullmatch(rel_s)
+                and (main_sha_pre.lower().startswith(rel_s.lower()) or rel_s.lower().startswith(main_sha_pre.lower()))
+            )
+            checks.append(
+                CheckResult(
+                    "release_sha_matches_main",
+                    rel_ok,
+                    f"RELEASE_SHA={rel_s!r} main_sha={main_sha_pre}",
+                )
+            )
         # Cross-variable safety invariants from config.rs, env.rs, catalog_sql.rs, gate.rs, and deploy-production.yml.
         eff = dict(desired)
         eff[args.switch_var] = args.target_value
@@ -204,8 +222,11 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         after = _load_json_or_cmd(args.after_version_json, [])
         if not isinstance(after, dict):
             return [CheckResult("after_version_object", False, f"after-version payload must be a JSON object, got {type(after).__name__}")]
-        after_vars = _extract_version_vars(after)
-        expected = ctx.get("expected_vars") or {}
+        from typing import cast
+        ctx_d = cast(dict[str, object], ctx)
+        after_vars: dict[str, str] = cast(dict[str, str], _extract_version_vars(after))
+        expected_raw: object = ctx_d.get("expected_vars")
+        expected: dict[str, str] = cast(dict[str, str], expected_raw) if isinstance(expected_raw, dict) else {}
         after_ann = after.get("annotations")
         after_msg = str((after_ann.get("workers/message") if isinstance(after_ann, dict) else None) or after.get("message") or "")
         after_m = CI_MSG_RE.match(after_msg)
@@ -218,12 +239,14 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         got_target = _effective_var(after_vars, args.switch_var)
         want_target = args.target_value if args.target_value != "" else SWITCH_VAR_DEFAULTS.get(args.switch_var)
         ok_target = got_target == want_target
+        main_sha_post_raw = cast(object, args.main_sha)
+        main_sha = main_sha_post_raw if isinstance(main_sha_post_raw, str) else ""
         after_drift = {
             k: {"expected": _effective_var(expected, k), "after": _effective_var(after_vars, k)}
             for k in sorted(set(expected) | set(after_vars))
-            if k != args.switch_var and _effective_var(expected, k) != _effective_var(after_vars, k)
+            if k != args.switch_var and k != "RELEASE_SHA" and _effective_var(expected, k) != _effective_var(after_vars, k)
         }
-        return [
+        after_checks = [
             CheckResult(
                 "after_ci_message_matches_main",
                 after_sha_ok,
@@ -241,6 +264,24 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 data=after_drift or None,
             ),
         ]
+        after_rel: object = after_vars.get("RELEASE_SHA")
+        serving_vars_obj: object = ctx_d.get("serving_vars")
+        serving_had_rel = isinstance(serving_vars_obj, dict) and "RELEASE_SHA" in serving_vars_obj
+        if (after_rel is not None or serving_had_rel) and main_sha:
+            after_rel_s = "" if after_rel is None else str(after_rel)
+            after_rel_ok = bool(
+                HEX_SHA_RE.fullmatch(main_sha)
+                and HEX_SHA_RE.fullmatch(after_rel_s)
+                and (main_sha.lower().startswith(after_rel_s.lower()) or after_rel_s.lower().startswith(main_sha.lower()))
+            )
+            after_checks.append(
+                CheckResult(
+                    "after_release_sha_matches_main",
+                    after_rel_ok,
+                    f"RELEASE_SHA={after_rel_s!r} main_sha={main_sha}",
+                )
+            )
+        return after_checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         if "serving_vars" not in ctx:

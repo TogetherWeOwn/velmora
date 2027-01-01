@@ -99,7 +99,7 @@ def filter_config(path, source):
     # curl can warn and continue with a setting missing. Parse the same bytes
     # without a transfer first. Diagnostics may contain private option values.
     check = subprocess.run(["curl", "-q", "--config", "-", "--version"], input=settings,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
     if check.returncode or check.stderr:
         sys.exit(f"{path}: curl could not accept all TLS and proxy settings")
     sys.stdout.buffer.write(settings)

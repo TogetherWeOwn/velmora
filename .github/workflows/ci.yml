@@ -237,7 +237,7 @@ jobs:
       actions: read # Nested OSV reads same-run comparison artifacts.
       contents: read
       security-events: write # Nested OSV uploads comparison SARIF.
-    uses: TogetherWeOwn/.github/.github/workflows/public-pr-security.yml@2de77a333e6dd4501614aa355db9ba12f5e1ccbe # v0.14.2
+    uses: $/.github/workflows/public-pr-security.yml
 
   rust-test:
     name: rust test (native, ${{ matrix.shard }})
@@ -1055,8 +1055,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check PostgreSQL migrations with the shared database check
-        run: scripts/shared-check migrations
+      - name: Exercise the PostgreSQL migration guard
+        run: bash scripts/test-pg-migrations.sh
+      - name: Check PostgreSQL migrations against the base schema
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 -I scripts/check-pg-migrations.py
       # Somebody applies these by hand, before any deploy can check them, so this stops an unsafe one. Main can be ahead of
       # production, but ops/pg-migrate.sh itself refuses to drop, rename or tighten anything, whatever serves.
       - name: Check that the PostgreSQL migrations are rollback-safe

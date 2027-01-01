@@ -479,6 +479,7 @@ async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
     assert_eq!(read.body, body);
     let (_, last) = rig.live(&bucket, "kept-2").await.unwrap();
     assert!(last[0].wrapped_file_key.is_some());
+    assert_eq!(last[0].wrapped_file_key, extents[0].wrapped_file_key);
 
     assert_eq!(delete(&rig, &signer, "kept-2").await.status, 204);
     assert_eq!(open_gc(&rig, &extent), 3);

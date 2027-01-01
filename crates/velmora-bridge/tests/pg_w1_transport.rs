@@ -41,9 +41,10 @@ impl Outcome {
     }
 }
 
-async fn sample_w1(s: &Schema, stop: Arc<AtomicBool>) -> (u64, u64) {
+/// Samples who holds the key that the catalogue writes take alone.
+async fn sample_queue(s: &Schema, stop: Arc<AtomicBool>) -> (u64, u64) {
     let client = connect(&s.base).await;
-    let key = s.lock_key;
+    let key = velmora_bridge::pg::queue_key(s.lock_key);
     let (classid, objid) = ((key >> 32) as u32, key as u32);
     let statement = client
         .prepare(
@@ -75,7 +76,7 @@ async fn run(s: &Schema, write_tx: WriteTx, delay: Delay, next: Arc<AtomicI64>) 
     let batches = Arc::new(AtomicU64::new(0));
     let sampler = {
         let stop = stop.clone();
-        async move { sample_w1(s, stop).await }
+        async move { sample_queue(s, stop).await }
     };
     let writers = (0..WRITERS).map(|w| {
         let pg = s.pg(Direct(config.clone()), write_tx);

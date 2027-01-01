@@ -16,13 +16,13 @@ from pathlib import Path
 import re
 import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from typing import cast
 from unittest import mock
 import urllib.error
 import urllib.parse
@@ -539,7 +539,7 @@ class Group2OpsTest(unittest.TestCase):
         rc, _ = _run_cli("ops_scrub.py", ["invalid-indexes", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
         self.assertEqual(rc, 0)
 
-        # Replan batch: inspect, arm, prove-uses (proven / rebuilt=STOP no undo / overwritten=STOP no undo / mismatch=2 attempts -> undo authorized), prove-full, undo, rollback-precheck.
+        # Replan batch: inspect, arm, prove-uses (proven / rebuilt=STOP no undo / overwritten=STOP no undo / mismatch=2 attempts -> confirmed_mismatch without auto-undo), prove-full, undo, rollback-precheck.
         targets_f = self.tmp / "targets.json"
         targets_f.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
         base_args = ["--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(targets_f), "--serving-version-json", str(ver_f), "--retry-delay-s", "0"]
@@ -565,8 +565,10 @@ class Group2OpsTest(unittest.TestCase):
         self.state.drill_mode = "mismatch"
         rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
         self.assertEqual(rc, 1)
-        self.assertTrue(rep["actions"][0]["data"]["uses"][0]["undo_authorized"])
-        self.assertEqual(rep["actions"][0]["data"]["uses"][0]["attempts"], 2)
+        u_mm = cast(dict[str, object], cast(list[dict[str, object]], cast(dict[str, object], cast(list[dict[str, object]], cast(dict[str, object], rep)["actions"])[0]["data"])["uses"])[0])
+        self.assertEqual((u_mm["verdict"], u_mm["attempts"], u_mm["mismatches"], u_mm["undo_authorized"]), ("confirmed_mismatch", 2, 2, False))
+        self.assertEqual(rep["actions"][0]["data"]["undo_targets"], [])
+        self.assertNotIn("--action undo", json.dumps(rep))
 
         self.state.drill_mode = "proven"
         rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", *base_args])
@@ -2793,12 +2795,16 @@ class Group2OpsTest(unittest.TestCase):
                 [("proven", 2, 1, True), ("proven", 2, 1, True)],
             )
 
-            # Control: a single use reading wrong twice is still confirmed and authorizes undo.
+            # Control: a single use reading wrong twice is still diagnosed as confirmed_mismatch, with undo_authorized kept false without complete history.
             url_c, _calls_c = self._start_drill(lambda _n, _key: "mismatch")
             rc_c, rep_c = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_c, ["x_1"], self._uses(1)))
             self.assertEqual(rc_c, 1, rep_c)
-            u_c = rep_c["actions"][0]["data"]["uses"][0]
-            self.assertEqual((u_c["verdict"], u_c["attempts"], u_c["mismatches"], u_c["undo_authorized"]), ("confirmed_mismatch", 2, 2, True))
+            d_c = cast(dict[str, object], cast(list[dict[str, object]], cast(dict[str, object], rep_c)["actions"])[0]["data"])
+            u_c = cast(dict[str, object], cast(list[dict[str, object]], d_c["uses"])[0])
+            self.assertEqual((u_c["verdict"], u_c["attempts"], u_c["mismatches"], u_c["undo_authorized"]), ("confirmed_mismatch", 2, 2, False))
+            self.assertEqual(d_c["undo_targets"], [])
+            self.assertIn("complete drill history", str(u_c["undo_refusal_reason"]))
+            self.assertNotIn("--action undo", json.dumps(rep_c))
 
         with self.subTest("2: local-ci-omitted preserves wrapper sibling paths and multicall argv[0]"):
             real_run = subprocess.run
@@ -2936,6 +2942,130 @@ class Group2OpsTest(unittest.TestCase):
                             break
         _ = pg
 
+    def test_cargo_wrapper_no_recursion_and_launch_cleanup_on_env_write_failure(self) -> None:
+        # Part 1: a cargo wrapper calling the next `cargo` on PATH must not recurse when passed via --cargo-bin.
+        bin_real = self.tmp / "real_bin"
+        bin_wrap = self.tmp / "wrap_bin"
+        bin_real.mkdir()
+        bin_wrap.mkdir()
+        real_cargo = bin_real / "cargo"
+        real_cargo.write_text("#!/bin/sh\necho REAL_CARGO:$*\n", encoding="utf-8")
+        os.chmod(real_cargo, 0o755)
+        wrap_cargo = bin_wrap / "cargo"
+        wrap_cargo.write_text(
+            "#!/bin/sh\n"
+            'self_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)\n'
+            'next_path=""\n'
+            'OLD_IFS=$IFS; IFS=:\n'
+            'for d in $PATH; do [ "$d" = "$self_dir" ] || next_path="${next_path:+$next_path:}$d"; done\n'
+            'IFS=$OLD_IFS\n'
+            'echo WRAP_CARGO:$*\n'
+            'PATH="$next_path" exec cargo "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrap_cargo, 0o755)
+        captured: list[str] = []
+        real_run = subprocess.run
+
+        from typing import cast
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "bash":
+                env_obj = kwargs.get("env")
+                assert isinstance(env_obj, dict)
+                p = real_run(["cargo", "--version"], env=cast(dict[str, str], env_obj), capture_output=True, text=True, timeout=5, check=False)
+                captured.append(p.stdout)
+                return subprocess.CompletedProcess(cmd, p.returncode, stdout=p.stdout, stderr=p.stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_wrap}:{bin_real}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_first = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(wrap_cargo)])
+        self.assertEqual(rc_first, 0)
+        self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
+
+        captured.clear()
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{bin_wrap}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_second = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(wrap_cargo)])
+        self.assertEqual(rc_second, 0)
+        self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
+
+        # Outside PATH, with an explicit --psql-bin override that must remain visible to the cargo wrapper.
+        bin_psql = self.tmp / "custom_psql_bin"
+        bin_psql.mkdir()
+        custom_psql = bin_psql / "psql"
+        custom_psql.write_text("#!/bin/sh\necho CUSTOM_PSQL:$*\n", encoding="utf-8")
+        os.chmod(custom_psql, 0o755)
+        psql_wrap = self.tmp / "outside_wrap"
+        psql_wrap.mkdir()
+        wrap_with_psql = psql_wrap / "cargo"
+        wrap_with_psql.write_text(
+            "#!/bin/sh\n"
+            'psql --version\n'
+            'echo OUTSIDE_WRAP:$*\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrap_with_psql, 0o755)
+        captured.clear()
+        with mock.patch.dict(os.environ, {"PATH": f":{bin_real}::"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_empty = ops_observe.main(
+                    ["local-ci-omitted", "--pg-host", "127.0.0.1", "--psql-bin", str(custom_psql), "--cargo-bin", str(wrap_with_psql)]
+                )
+        self.assertEqual(rc_empty, 0)
+        self.assertEqual(captured, ["CUSTOM_PSQL:--version\nOUTSIDE_WRAP:--version\n"])
+
+        # Verify empty PATH entries (leading/middle/trailing colons) are preserved verbatim when stripping the shim dir.
+        path_printer = psql_wrap / "cargo_path"
+        path_printer.write_text("#!/bin/sh\nprintf '%s' \"$PATH\"\n", encoding="utf-8")
+        os.chmod(path_printer, 0o755)
+        captured.clear()
+        orig_path_val = f":{bin_real}:{os.environ.get('PATH', '')}:"
+        with mock.patch.dict(os.environ, {"PATH": orig_path_val}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_path = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(path_printer)])
+        self.assertEqual(rc_path, 0)
+        self.assertEqual(captured, [orig_path_val])
+
+        # Part 2: if writing env.sh fails after stand-in is ready, launch must terminate the spawned stand-in.
+        verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
+        rd = self.tmp / "env_write_fail"
+        p_fail = subprocess.run(
+            [
+                PYTHON,
+                "-I",
+                "-B",
+                "-c",
+                (
+                    "import importlib.util, pathlib, sys\n"
+                    f"s = importlib.util.spec_from_file_location('vo', {str(verify_script)!r})\n"
+                    "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                    "orig = pathlib.Path.write_text\n"
+                    "def fail_env(self, *a, **k):\n"
+                    "    if self.name == 'env.sh': raise OSError('disk full')\n"
+                    "    return orig(self, *a, **k)\n"
+                    "pathlib.Path.write_text = fail_env\n"
+                    f"sys.exit(m.main(['launch', '--run-dir', {str(rd)!r}]))\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_fail.returncode, 0, p_fail.stdout + p_fail.stderr)
+        self.assertIn("disk full", p_fail.stderr)
+        st_raw = cast(object, json.loads((rd / "state.json").read_text(encoding="utf-8")))
+        assert isinstance(st_raw, dict)
+        pid_raw = cast(dict[object, object], st_raw).get("pid")
+        assert isinstance(pid_raw, int)
+        pid = pid_raw
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        self.assertFalse(alive, f"stand-in pid {pid} still alive after launch env.sh failure")
+
     def test_coderabbit_6d825cdbe_six_threads(self) -> None:
         verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
 
@@ -2983,19 +3113,25 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(len(rep["actions"]), 1, rep)
             self.assertEqual((rep["actions"][0]["action"], rep["actions"][0]["applied"], rep["actions"][0]["detail"]), ("test_pg_inventory", True, "passed"))
 
-        with self.subTest("Threads 3 & 4: prove-uses emits live_at undo target and scopes rebuilt>0 note"):
+        with self.subTest("Threads 3 & 4: prove-uses records live_at, refuses undo without complete history, and scopes rebuilt>0 note"):
             url_m, _calls_m = self._start_drill(lambda _n, _key: "mismatch")
             rc_m, rep_m = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_m, ["x_1"], self._uses(1)))
             self.assertEqual(rc_m, 1, rep_m)
             data_m = rep_m["actions"][0]["data"]
             self.assertEqual(data_m["uses"][0]["live_at"], 5)
-            undo_targets = data_m["undo_targets"]
-            self.assertEqual(len(undo_targets), 1, data_m)
-            self.assertEqual(undo_targets[0]["live_at"], 5)
-            self.assertIn('"live_at": 5', rep_m["rollback"]["command"])
+            self.assertFalse(data_m["uses"][0]["undo_authorized"])
+            self.assertEqual(data_m["undo_targets"], [])
+            self.assertFalse(data_m["history_complete"])
+            self.assertNotIn("--action undo", json.dumps(rep_m))
+            self.assertIn("No undo authorized", str(cast(dict[str, object], cast(dict[str, object], rep_m)["rollback"])["command"]))
+            self.assertIn("cannot be established from the CLI", str(cast(dict[str, object], cast(dict[str, object], rep_m)["rollback"])["notes"]))
             self.assertIn("digest-matching answer with rebuilt>0", rep_m["rollback"]["notes"])
+            # Positive control: operator-constructed manual undo target with live_at still works via --action undo.
             undo_file = self.tmp / "cr6_undo_targets.json"
-            undo_file.write_text(json.dumps(undo_targets), encoding="utf-8")
+            undo_file.write_text(
+                json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, "live_at": data_m["uses"][0]["live_at"]}]),
+                encoding="utf-8",
+            )
             rc_u, rep_u = _run_cli(
                 "ops_scrub.py",
                 [

@@ -80,6 +80,27 @@ fn prolog_at_bound_parses() {
     let doc = parse(&doc_with_comment_fill(fill)).expect("at-bound prolog must parse");
     assert_eq!(doc.files.len(), 1);
     assert_eq!(doc.files[0].segments[0].message_id, "a@b");
+
+    let xml = format!(
+        r#"<!--{}--><nzb>{FILE_BODY}
+        <file poster="p" date="2" subject="alpha"><segments>
+        <segment bytes="2" number="1">c@d</segment>
+        </segments></file></nzb>"#,
+        "X".repeat(fill)
+    );
+    let doc = parse(xml.as_bytes()).expect("both files must parse at the prolog bound");
+    let files: Vec<_> = doc
+        .files
+        .iter()
+        .map(|file| {
+            (
+                file.ordinal,
+                file.subject.as_str(),
+                file.segments[0].message_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(files, [(0, "s", "a@b"), (1, "alpha", "c@d")]);
 }
 
 #[test]
