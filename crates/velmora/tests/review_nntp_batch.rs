@@ -7,6 +7,17 @@ use velmora::nntp::NntpConfig;
 #[tokio::test]
 async fn failed_batch_drains_queued_replies_or_permanently_closes_client() {
     for chunk in [1, 7, 4096] {
+        let (mut healthy, _) = support::connect(
+            b"220 3 <c@x>\r\nC\r\n.\r\n220 4 <d@x>\r\nD\r\n.\r\n",
+            chunk,
+            &NntpConfig::default(),
+        )
+        .await;
+        for (id, body) in [("c@x", b"C\r\n"), ("d@x", b"D\r\n")] {
+            let mut out = b"prefix:".to_vec();
+            healthy.article_to(id, &mut out).await.unwrap();
+            assert_eq!(out, [b"prefix:".as_slice(), body].concat());
+        }
         let (mut client, trace) = support::connect(
             b"430 a missing\r\n220 2 <b@x>\r\nB\r\n.\r\n\
               220 3 <c@x>\r\nC\r\n.\r\n220 4 <d@x>\r\nD\r\n.\r\n",
@@ -22,20 +33,31 @@ async fn failed_batch_drains_queued_replies_or_permanently_closes_client() {
         );
         let before = trace.lock().unwrap().written.len();
         let mut out = b"prefix:".to_vec();
-        if client.article_to("c@x", &mut out).await.is_ok() {
-            assert_eq!(out, b"prefix:C\r\n", "stale B body delivered as C");
-            let mut next = Vec::new();
-            client.article_to("d@x", &mut next).await.unwrap();
-            assert_eq!(next, b"D\r\n", "draining must preserve later ordering");
-        } else {
-            assert_eq!(out, b"prefix:", "failed-closed call appended stale data");
-            assert!(client.article_to("d@x", &mut out).await.is_err());
-            assert_eq!(out, b"prefix:");
-            assert_eq!(
-                trace.lock().unwrap().written.len(),
-                before,
-                "an unusable client must not send further commands"
-            );
+        match client.article_to("c@x", &mut out).await {
+            Ok(()) => {
+                assert_eq!(out, b"prefix:C\r\n", "stale B body delivered as C");
+                let mut next = Vec::new();
+                client.article_to("d@x", &mut next).await.unwrap();
+                assert_eq!(next, b"D\r\n", "draining must preserve later ordering");
+            }
+            Err(err) => {
+                assert!(
+                    matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::BrokenPipe),
+                    "{err:?}"
+                );
+                assert_eq!(out, b"prefix:", "failed-closed call appended stale data");
+                let err = client.article_to("d@x", &mut out).await.unwrap_err();
+                assert!(
+                    matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::BrokenPipe),
+                    "{err:?}"
+                );
+                assert_eq!(out, b"prefix:");
+                assert_eq!(
+                    trace.lock().unwrap().written.len(),
+                    before,
+                    "an unusable client must not send further commands"
+                );
+            }
         }
     }
 }

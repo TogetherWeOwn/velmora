@@ -9,6 +9,17 @@
 //! decoded upload bytes may enter the retained-cache commit. These types neither
 //! prove encryption nor grant a durable commit.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 mod auth;
 mod checksum;
 pub mod chunked;
@@ -137,21 +148,6 @@ fn xml(value: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::xml;
-
-    #[test]
-    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
-        assert_eq!(xml(""), "");
-        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
-        assert_eq!(
-            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
-            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
-        );
-    }
-}
-
 pub(crate) fn xml_response(body: String) -> Response {
     Response {
         status: 200,
@@ -263,6 +259,15 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) fn unhex(value: &str) -> Result<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return Err(ErrorCode::InvalidRequest);
@@ -273,13 +278,9 @@ pub(crate) fn unhex(value: &str) -> Result<Vec<u8>> {
         .0
         .iter()
         .map(|pair| {
-            let a = (pair[0] as char)
-                .to_digit(16)
-                .ok_or(ErrorCode::InvalidRequest)?;
-            let b = (pair[1] as char)
-                .to_digit(16)
-                .ok_or(ErrorCode::InvalidRequest)?;
-            Ok((a * 16 + b) as u8)
+            let a = hex_nibble(pair[0]).ok_or(ErrorCode::InvalidRequest)?;
+            let b = hex_nibble(pair[1]).ok_or(ErrorCode::InvalidRequest)?;
+            Ok((a << 4) | b)
         })
         .collect()
 }
@@ -313,5 +314,20 @@ pub fn storage_class(value: Option<&str>) -> Result<&'static str> {
             | "REDUCED_REDUNDANCY",
         ) => Ok("STANDARD"),
         _ => Err(ErrorCode::InvalidStorageClass),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml;
+
+    #[test]
+    fn xml_preserves_unicode_spans_and_escapes_special_characters() {
+        assert_eq!(xml(""), "");
+        assert_eq!(xml("backup/日本語/🦀"), "backup/日本語/🦀");
+        assert_eq!(
+            xml("&É<>東京\"'\r\t\n\0\u{1f}\u{fffe}\u{ffff}🦀"),
+            "&amp;É&lt;&gt;東京&quot;&apos;&#13;\t\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}🦀"
+        );
     }
 }

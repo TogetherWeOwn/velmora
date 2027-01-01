@@ -62,3 +62,6 @@ invocation_logs = true
 [observability.traces]
 enabled = true
 head_sampling_rate = 1.0
+
+[observability.issues]
+enabled = true

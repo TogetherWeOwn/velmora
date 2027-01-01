@@ -69,8 +69,8 @@ impl Log {
                 SqlValue::Text(kind.into()),
                 SqlValue::Int(self.pass.0),
                 SqlValue::Int(swept.into()),
-                SqlValue::Int(problems as i64),
-                SqlValue::Int(checked as i64),
+                SqlValue::Int(i64::try_from(problems).unwrap_or(i64::MAX)),
+                SqlValue::Int(i64::try_from(checked).unwrap_or(i64::MAX)),
                 SqlValue::Text(detail.to_string()),
             ],
         )

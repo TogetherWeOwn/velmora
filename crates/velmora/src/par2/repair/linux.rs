@@ -159,9 +159,9 @@ impl Process {
             ProcessState::Unavailable => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
             _ => {}
         }
-        // SAFETY: zeroed siginfo_t is valid and waitid initializes it. WNOWAIT
-        // observes only our child, without releasing its PID reservation.
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: WNOWAIT observes only our child without releasing its PID.
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -260,9 +260,9 @@ impl Drop for Process {
 
 fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     let fd = pipe.as_raw_fd();
-    // SAFETY: fd belongs to a live owned pipe. F_GETFL takes no third argument;
-    // F_SETFL receives integer flags and preserves all existing status flags.
+    // SAFETY: fd belongs to a live owned pipe and F_GETFL takes no extra arg.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: fd is live and F_SETFL preserves all existing status flags.
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(Error::Io(io::Error::last_os_error()));
     }

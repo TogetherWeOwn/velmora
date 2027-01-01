@@ -313,13 +313,19 @@ pub async fn connect_tracked<T: Transport>(
         return Err(error(io::ErrorKind::PermissionDenied, ERR_METHOD));
     }
 
+    let user_len = u8::try_from(username.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, ERR_ARGUMENT))?;
+    let pass_len = u8::try_from(password.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, ERR_ARGUMENT))?;
+    let host_len = u8::try_from(host.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, ERR_ARGUMENT))?;
     // Wiped when it goes out of scope, on every path. The capacity is
     // exact, so the bytes are never moved to a second buffer.
     let mut login = Zeroizing::new(Vec::with_capacity(3 + username.len() + password.len()));
     login.push(AUTH_VERSION);
-    login.push(username.len() as u8);
+    login.push(user_len);
     login.extend_from_slice(username.as_bytes());
-    login.push(password.len() as u8);
+    login.push(pass_len);
     login.extend_from_slice(password.as_bytes());
     let sent = transport.write_all(&login).await;
     drop(login);
@@ -331,7 +337,7 @@ pub async fn connect_tracked<T: Transport>(
     progress.0.store(true, Ordering::Relaxed);
 
     let mut request = Vec::with_capacity(7 + host.len());
-    request.extend_from_slice(&[VERSION, CMD_CONNECT, 0, ATYP_NAME, host.len() as u8]);
+    request.extend_from_slice(&[VERSION, CMD_CONNECT, 0, ATYP_NAME, host_len]);
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
     transport.write_all(&request).await.map_err(io_failure)?;

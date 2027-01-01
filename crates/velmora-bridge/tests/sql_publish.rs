@@ -365,6 +365,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self.cat.put_upload_part(t, &part, &e, T0).await.unwrap();
         assert_eq!(stored, Guard::Applied(()));
@@ -385,6 +386,7 @@ impl Fx {
             etag: format!("\"etag-{number}\""),
             uploaded_at: T0,
             checksum_sha256: None,
+            checksum_other: None,
         };
         let stored = self
             .cat
@@ -491,6 +493,43 @@ impl Fx {
             .unwrap()
     }
 
+    async fn outcome(&self, s: &Staged, from_parts: bool) -> PublishOutcome {
+        let g = &s.commit.generation;
+        let t = target(&g.bucket_id, &g.key, &s.id);
+        let record = Recorded::for_test(&g.id);
+        if !from_parts {
+            return self
+                .cat
+                .complete_upload(&t, s.revision, &DIGEST, &s.commit, None, record)
+                .await
+                .unwrap();
+        }
+        let (_, staged) = self.cat.upload(&t).await.unwrap().unwrap();
+        let parts = staged
+            .iter()
+            .filter_map(|row| {
+                let first = &row.extent_id;
+                let position = s.commit.placements.iter().find(|p| &p.extent_id == first)?;
+                Some(PartPlacement {
+                    number: row.part_number,
+                    first: first.clone(),
+                    seq: position.seq,
+                    plain_offset: position.plain_offset,
+                })
+            })
+            .collect();
+        let commit = CompleteUploadParts {
+            headers_sent: false,
+            generation: g.clone(),
+            parts,
+            now: s.commit.now,
+        };
+        self.cat
+            .complete_upload_parts(&t, s.revision, &DIGEST, &commit, None, record)
+            .await
+            .unwrap()
+    }
+
     async fn replayed(&self, sizes: &[u64]) -> Vec<ExtentId> {
         let bucket = Bucket {
             id: self.bucket.clone(),
@@ -512,7 +551,13 @@ impl Fx {
             })
             .collect();
         for chunk in extents.chunks(50) {
-            let stranded = self.cat.replay_extents(&bucket, chunk, T0).await.unwrap();
+            let stranded = self
+                .cat
+                .sql
+                .db
+                .in_replay(self.cat.replay_extents(UnixMs(0), &bucket, chunk, T0))
+                .await
+                .unwrap();
             assert!(stranded.is_empty());
         }
         extents.into_iter().map(|x| x.row.id).collect()
@@ -548,7 +593,12 @@ impl Fx {
 
     async fn replay(&self, g: &(GenerationRow, Vec<ExtentPlacement>)) -> ReplayPublish {
         self.cat
-            .replay_publish(&g.0, &g.1, T0.plus_secs(9))
+            .sql
+            .db
+            .in_replay(
+                self.cat
+                    .replay_publish(UnixMs(0), &g.0, &g.1, T0.plus_secs(9)),
+            )
             .await
             .unwrap()
     }
@@ -631,10 +681,10 @@ async fn a_replay_sends_two_statements_per_value_of_placements() {
     let fx = Fx::new(false).await;
     let r = fx.recorded().await;
     assert_eq!(fx.replay(&r.first).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 2);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 2);
     assert_eq!(r.copy.1.len(), 220);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 3);
     let set = fx.last_set_statements();
     assert_eq!(set.len(), 6);
     for pair in set.chunks(2) {
@@ -856,7 +906,7 @@ async fn a_failure_of_the_last_statement_takes_every_value_back() {
     let before = fx.dump().await;
     fx.sql().faults.borrow_mut().push_back(Fault::Guard);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Refused);
-    assert_eq!(fx.last_batch_len(), 17 + 2 * 3);
+    assert_eq!(fx.last_batch_len(), 18 + 2 * 3);
     assert_eq!(fx.dump().await, before);
     assert_eq!(fx.replay(&r.copy).await, ReplayPublish::Published);
 }
@@ -956,6 +1006,43 @@ async fn an_extent_of_another_upload_bucket_or_tenant_is_not_adopted() {
     }
 }
 
+/// Issue #412: a replay can leave a part of an open upload staged and
+/// `deleted`. Of `s.extents`, 230 is the first of the sliced part, 232 its last.
+#[tokio::test]
+async fn neither_completion_adopts_an_extent_whose_copy_is_gone() {
+    const SET: &str = "UPDATE extents SET safety_state = ?1 WHERE id = ?2";
+    for from_parts in [false, true] {
+        let fx = Fx::new(false).await;
+        let s = fx.staged_large().await;
+        for at in [0, 150, 230, 232] {
+            let lost = text(s.extents[at].as_str());
+            assert_ne!(fx.run(SET, &[text("deleted"), lost.clone()]).await, 0);
+            let reported = fx.cat.lost_parts(10).await.unwrap();
+            assert_eq!(reported, (1, vec![s.extents[at].clone()]));
+            let before = fx.dump().await;
+            let refused = fx.outcome(&s, from_parts).await;
+            assert!(
+                matches!(refused, PublishOutcome::Refused(_)),
+                "{at}, from parts: {from_parts}"
+            );
+            assert_eq!(fx.dump().await, before, "{at}, from parts: {from_parts}");
+            assert_ne!(fx.run(SET, &[text("held"), lost]).await, 0);
+        }
+        let left_out = "UPDATE extents SET safety_state = 'deleted' WHERE id = \
+                        (SELECT extent_id FROM upload_parts \
+                          WHERE upload_id = ?1 AND part_number = 232)";
+        assert_ne!(fx.run(left_out, &[text(s.id.as_str())]).await, 0);
+        let first = text(s.extents[0].as_str());
+        assert_ne!(fx.run(SET, &[text("deleted"), first.clone()]).await, 0);
+        let (total, listed) = fx.cat.lost_parts(1).await.unwrap();
+        assert_eq!((total, listed.len()), (2, 1));
+        assert_ne!(fx.run(SET, &[text("held"), first]).await, 0);
+        let applied = fx.outcome(&s, from_parts).await;
+        assert!(matches!(applied, PublishOutcome::Applied), "{from_parts}");
+        assert_eq!(fx.cat.lost_parts(1).await.unwrap(), (0, vec![]));
+    }
+}
+
 #[tokio::test]
 async fn a_replay_takes_no_extent_of_another_bucket() {
     let fx = Fx::new(false).await;
@@ -1043,7 +1130,15 @@ async fn a_replay_refuses_two_extents_at_one_seq() {
             twice.last_mut().unwrap().seq = 0;
 
             let before = fx.dump().await;
-            let outcome = fx.cat.replay_publish(&g, &twice, T0.plus_secs(9)).await;
+            let outcome = fx
+                .cat
+                .sql
+                .db
+                .in_replay(
+                    fx.cat
+                        .replay_publish(UnixMs(0), &g, &twice, T0.plus_secs(9)),
+                )
+                .await;
             assert_eq!(fx.dump().await, before, "{what}, {old}");
             if old {
                 assert!(
@@ -1299,7 +1394,7 @@ async fn a_fence_after_a_batch_that_committed_is_not_fenced() {
         .push_back(Fault::Unreported("D1_ERROR: Network connection lost."));
     let outcome = complete_outcome(&fx, &s).await;
     assert!(
-        matches!(&outcome, Err(BridgeError::Sql(m)) if m.contains("Network connection lost")),
+        matches!(&outcome, Ok(PublishOutcome::Applied)),
         "{outcome:?}"
     );
     assert_eq!(fx.sql().batches.borrow().last().unwrap().len(), 2);
@@ -1350,40 +1445,8 @@ async fn completing_from_part_starts_writes_the_same_number_of_rows() {
     for from_parts in [false, true] {
         let fx = Fx::new(false).await;
         let s = fx.staged_large().await;
-        let g = &s.commit.generation;
-        let target = target(&g.bucket_id, &g.key, &s.id);
-        let record = Recorded::for_test(&g.id);
-        let (_, staged) = fx.cat.upload(&target).await.unwrap().unwrap();
-        let parts = staged
-            .iter()
-            .filter_map(|row| {
-                let first = &row.extent_id;
-                let position = s.commit.placements.iter().find(|p| &p.extent_id == first)?;
-                Some(PartPlacement {
-                    number: row.part_number,
-                    first: first.clone(),
-                    seq: position.seq,
-                    plain_offset: position.plain_offset,
-                })
-            })
-            .collect();
         fx.sql().db.sqlite().meter_writes().unwrap();
-        let applied = if from_parts {
-            let commit = CompleteUploadParts {
-                headers_sent: false,
-                generation: g.clone(),
-                parts,
-                now: s.commit.now,
-            };
-            fx.cat
-                .complete_upload_parts(&target, s.revision, &DIGEST, &commit, None, record)
-                .await
-        } else {
-            fx.cat
-                .complete_upload(&target, s.revision, &DIGEST, &s.commit, None, record)
-                .await
-        }
-        .unwrap();
+        let applied = fx.outcome(&s, from_parts).await;
         assert!(matches!(applied, PublishOutcome::Applied));
         totals.push(fx.sql().db.sqlite().writes().billed());
     }
@@ -1422,7 +1485,14 @@ async fn the_reads_after_a_refused_replay_wait_out_an_overloaded_database() {
         };
         assert_eq!(fx.replay(live).await, ReplayPublish::Published);
         let before = fx.dump().await;
-        let replay = || fx.cat.replay_publish(&again.0, &again.1, T0.plus_secs(9));
+        let replay = || {
+            fx.cat.sql.db.in_replay(fx.cat.replay_publish(
+                UnixMs(0),
+                &again.0,
+                &again.1,
+                T0.plus_secs(9),
+            ))
+        };
 
         fx.sql().throttles.set(true);
         let failed = replay().await;
@@ -1680,4 +1750,114 @@ async fn unread_plans_are_read_in_runs_bounded_by_their_bytes() {
     assert_eq!(fx.dump().await, before);
     assert_eq!(asked(&fx, SIZES), [500, 20]);
     assert_eq!(asked(&fx, PLANS), [1]);
+}
+
+#[tokio::test]
+async fn pg_adopted_queries_use_primary_key_lookup_when_warm() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let fx = Fx::new(false).await;
+    for i in 0..3 {
+        let key = format!("warm-{i}");
+        let prior = fx.staged(&fx.bucket, &key, 120, |_| 100).await;
+        assert_eq!(fx.complete(&prior, None).await, Guard::Applied(()));
+    }
+    let fresh = fx.staged(&fx.bucket, "warm-fresh", 120, |_| 100).await;
+    fx.sql().db.fixture_script("ANALYZE").unwrap();
+
+    fx.sql().batches.borrow_mut().clear();
+    assert_eq!(fx.complete(&fresh, None).await, Guard::Applied(()));
+    let batch = fx.sql().batches.borrow().last().unwrap().clone();
+    let mut checked = 0usize;
+    fx.sql()
+        .db
+        .fixture_script("CREATE TABLE IF NOT EXISTS _plan_check(line TEXT)")
+        .unwrap();
+    for (stmt, _) in &batch {
+        let references = stmt.starts_with("INSERT INTO generation_extents")
+            && stmt.contains("CROSS JOIN LATERAL");
+        if references || stmt.contains("generation_extents ge CROSS JOIN LATERAL") {
+            let second = if references {
+                format!("'{}'", fresh.id.as_str())
+            } else {
+                "120".to_owned()
+            };
+            let plan_sql = stmt
+                .replace("?1", &format!("'{}'", fresh.commit.generation.id))
+                .replace("?2", &second)
+                .replace("?3", "12000");
+            let script = format!(
+                "DELETE FROM _plan_check; DO $$ DECLARE r RECORD; BEGIN FOR r IN EXPLAIN (FORMAT TEXT) {plan_sql} LOOP INSERT INTO _plan_check(line) VALUES (r.\"QUERY PLAN\"); END LOOP; END $$;"
+            );
+            fx.sql().db.fixture_script(&script).unwrap();
+            let rows = fx
+                .sql()
+                .db
+                .fixture_query("SELECT line FROM _plan_check", &[])
+                .await
+                .unwrap();
+            let plan: String = rows
+                .into_iter()
+                .filter_map(|r| match r.into_iter().next() {
+                    Some(SqlValue::Text(line)) => Some(line),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan.contains("extents_pkey"),
+                "expected extents_pkey lookup in plan:\n{plan}"
+            );
+            assert!(
+                !plan.contains("extents_by_generation"),
+                "unexpected extents_by_generation scan in plan:\n{plan}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked, 2,
+        "expected GUARD_ADOPTED_LAYOUT_PG and ADOPTED_REFERENCES_PG"
+    );
+    assert!(batch
+        .iter()
+        .any(|(stmt, _)| stmt.starts_with("INSERT INTO outbox")
+            && stmt.contains("FROM generation_extents WHERE generation_id = ?1")));
+    let adopt = batch
+        .iter()
+        .find(|(stmt, _)| stmt.contains("owned(extent_id) AS"))
+        .expect("ADOPT_UPLOAD_PG in batch");
+    let adopt_sql = adopt
+        .0
+        .replace("?1", &format!("'{}'", fresh.commit.generation.id))
+        .replace("?2", r#"'[["x_1",0,0]]'"#)
+        .replace("?3", &format!("'{}'", fx.bucket.as_str()))
+        .replace("?4", &format!("'{}'", fresh.id.as_str()));
+    let adopt_script = format!(
+        "DELETE FROM _plan_check; DO $$ DECLARE r RECORD; BEGIN FOR r IN EXPLAIN (FORMAT TEXT) {adopt_sql} LOOP INSERT INTO _plan_check(line) VALUES (r.\"QUERY PLAN\"); END LOOP; END $$;"
+    );
+    fx.sql().db.fixture_script(&adopt_script).unwrap();
+    let rows = fx
+        .sql()
+        .db
+        .fixture_query("SELECT line FROM _plan_check", &[])
+        .await
+        .unwrap();
+    let plan: String = rows
+        .into_iter()
+        .filter_map(|r| match r.into_iter().next() {
+            Some(SqlValue::Text(line)) => Some(line),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("extents_pkey"),
+        "expected extents_pkey in ADOPT_UPLOAD_PG:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SubPlan"),
+        "unexpected correlated SubPlan in ADOPT_UPLOAD_PG:\n{plan}"
+    );
 }
