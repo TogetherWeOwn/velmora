@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { adoptAllowed, adoptEnabled, handle } from "../src/worker.js";
+import { createClient, UpstreamError } from "../src/s3.js";
 import { EMPTY_SHA256, sha256Base64, sha256Hex, sign } from "../src/sigv4.js";
 import { ADMIN, EMAIL, NOW, SECRET, env, fakeUpstream, makeIssuer } from "./helpers.js";
 
@@ -83,6 +84,28 @@ test("unexpected upstream failures log only a fixed event", async (t) => {
   assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
     [JSON.stringify({ event: "api-error" })],
   ]);
+});
+
+test("asset failures do not expose the binding exception", async () => {
+  const ASSETS = { async fetch() { throw new Error("private-key owner@example.invalid token-marker"); } };
+  const res = await call(fakeUpstream(), "/app.js", {}, { ASSETS });
+  assert.equal(res.status, 500);
+  assert.doesNotMatch(await res.text(), /private-key|owner@example|token-marker/);
+});
+
+test("upstream details stay in the API response and out of exception messages and stacks", async () => {
+  const detail = { error: "Refused", message: "private-bucket/private-key" };
+  const upstream = fakeUpstream(() => Response.json(detail, { status: 403 }));
+  const client = createClient({ upstream, host: "s3.example.test", adminToken: ADMIN });
+  await assert.rejects(client.status(), (error) => {
+    assert.ok(error instanceof UpstreamError);
+    assert.doesNotMatch(error.message, /private-/);
+    assert.doesNotMatch(error.stack, /private-/);
+    return true;
+  });
+  const res = await call(upstream, "/api/status");
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), detail);
 });
 
 const emptyListing = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";

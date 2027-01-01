@@ -28,6 +28,7 @@ from ops_lib import (  # noqa: E402
     ActionRecord,
     AdminClient,
     CheckResult,
+    LOOPBACK_HOSTS,
     OpsFailure,
     OpsRefusal,
     PsqlRunner,
@@ -784,8 +785,12 @@ def cmd_request_lookup(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _visible_ascii(value: str) -> bool:
+    return all("!" <= c <= "~" for c in value)
+
+
 def _valid_object_path(path: str) -> bool:
-    if not path.startswith("/") or "?" in path or "#" in path:
+    if not path.startswith("/") or any(c in path for c in "?#\\") or not _visible_ascii(path):
         return False
     bucket, sep, key = path[1:].partition("/")
     return bool(bucket and sep and key)
@@ -809,7 +814,8 @@ def cmd_put_timing(args: argparse.Namespace) -> int:
             CheckResult(
                 "target_path_valid",
                 _valid_object_path(args.object_path),
-                f"path={args.object_path} (must be /<bucket>/<key> without query or fragment)",
+                f"path={args.object_path} (use /<bucket>/<key> without query or fragment, "
+                "percent-encode backslashes, spaces, controls and non-ASCII)",
             ),
             CheckResult("payload_within_extent", 0 <= args.bytes <= 16 * 1024 * 1024, f"bytes={args.bytes}"),
         ]
@@ -1389,8 +1395,50 @@ def cmd_cx_probe_teardown(args: argparse.Namespace) -> int:
     return emit_report(code, report)
 
 
+def _valid_probe_url(url: str) -> bool:
+    # urlsplit strips tabs and newlines, so check the original URL first.
+    if not _visible_ascii(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        # urlsplit defers port validation until the port is read.
+        port = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname
+    if not host or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.netloc.startswith("["):
+        # urlsplit validates the IPv6 address but can ignore text after ']'.
+        if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc):
+            return False
+    else:
+        name = host.removesuffix(".")
+        if len(name) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")
+        ):
+            return False
+    return (
+        (parsed.scheme == "https" or (parsed.scheme == "http" and host in LOOPBACK_HOSTS))
+        and not parsed.netloc.endswith(":")
+        and (port is None or 1 <= port <= 65535)
+        and "?" not in url
+        and "#" not in url
+        and _valid_object_path(parsed.path)
+    )
+
+
 def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
     def pre_check(ctx: dict) -> list[CheckResult]:
+        if args.over_quota_put_url is not None and not _valid_probe_url(args.over_quota_put_url):
+            return [
+                CheckResult(
+                    "over_quota_put_url_valid",
+                    False,
+                    "--over-quota-put-url must be https://<host>/<bucket>/<key> without query or fragment "
+                    "(HTTP allowed on loopback). Percent-encode backslashes, spaces, controls and non-ASCII in the key.",
+                )
+            ]
         mgmt = AdminClient(args.mgmt_base_url, read_secret_file(args.mgmt_token_file, label="mgmt token"))
         admin = AdminClient(args.admin_base_url, read_secret_file(args.admin_token_file, label="admin token"))
         _, raw_snap = admin.get_json("/_admin/ops-snapshot")
@@ -1442,52 +1490,39 @@ def cmd_recovery_site_storage(args: argparse.Namespace) -> int:
             CheckResult("counters_seeded", seeded, f"seeded={seeded}"),
             CheckResult("bucket_totals_match_ledger", observed == expected, f"observed={observed} expected={expected}"),
         ]
-        if args.over_quota_put_url:
-            parsed_oq = urllib.parse.urlsplit(args.over_quota_put_url)
-            valid_oq = (
-                "?" not in args.over_quota_put_url
-                and "#" not in args.over_quota_put_url
-                and _valid_object_path(parsed_oq.path)
-            )
-            if not valid_oq:
-                checks.append(
-                    CheckResult(
-                        "over_quota_put_url_valid",
-                        False,
-                        f"url={args.over_quota_put_url} (must include non-empty /<bucket>/<key> without query or fragment)",
-                    )
-                )
-            elif not args.dry_run:
-                if not args.s3_creds_file:
-                    checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
-                else:
-                    kid, sec = read_s3_creds(args.s3_creds_file)
-                    unused = _key_unused(args.over_quota_put_url, kid, sec)
-                    checks.append(unused)
-                    if unused.ok:
-                        payload = b"over-quota"
-                        sig_headers = sign_s3_headers("PUT", args.over_quota_put_url, payload, kid, sec, extra={"if-none-match": "*"})
-                        r = AdminClient(args.admin_base_url).request("PUT", args.over_quota_put_url, raw_body=payload, headers=sig_headers)
-                        if r.status == 412:
-                            checks.append(
-                                CheckResult(
-                                    "over_quota_403",
-                                    False,
-                                    "HTTP 412: another writer created the object after HEAD; existing object preserved and over-quota was not verified",
-                                )
+        if args.over_quota_put_url and not args.dry_run:
+            if not args.s3_creds_file:
+                checks.append(CheckResult("over_quota_s3_creds", False, "--s3-creds-file required with --over-quota-put-url"))
+            else:
+                kid, sec = read_s3_creds(args.s3_creds_file)
+                # AdminClient recognizes absolute URLs by their lowercase scheme.
+                url = urllib.parse.urlsplit(args.over_quota_put_url).geturl()
+                unused = _key_unused(url, kid, sec)
+                checks.append(unused)
+                if unused.ok:
+                    payload = b"over-quota"
+                    sig_headers = sign_s3_headers("PUT", url, payload, kid, sec, extra={"if-none-match": "*"})
+                    r = AdminClient(args.admin_base_url).request("PUT", url, raw_body=payload, headers=sig_headers)
+                    if r.status == 412:
+                        checks.append(
+                            CheckResult(
+                                "over_quota_403",
+                                False,
+                                "HTTP 412: another writer created the object after HEAD; existing object preserved and over-quota was not verified",
+                            )
+                        )
+                    else:
+                        ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
+                        oq_etag = (r.headers.get("etag") or "").strip()
+                        if r.status == 200:
+                            stored = (
+                                f"; the PUT was accepted, so delete the test object conditionally with If-Match: {oq_etag}"
+                                if oq_etag
+                                else "; the PUT was accepted without an ETag, so inspect the key before deleting"
                             )
                         else:
-                            ok_q = r.status == 403 and "StorageQuotaExceeded" in r.text()
-                            oq_etag = (r.headers.get("etag") or "").strip()
-                            if r.status == 200:
-                                stored = (
-                                    f"; the PUT was accepted, so delete the test object conditionally with If-Match: {oq_etag}"
-                                    if oq_etag
-                                    else "; the PUT was accepted without an ETag, so inspect the key before deleting"
-                                )
-                            else:
-                                stored = ""
-                            checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
+                            stored = ""
+                        checks.append(CheckResult("over_quota_403", ok_q, f"HTTP {r.status}{stored}"))
         return checks
 
     def apply_fn(ctx: dict, dry_run: bool) -> list[ActionRecord]:

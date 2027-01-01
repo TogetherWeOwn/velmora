@@ -3678,6 +3678,8 @@ class Group1OpsTest(unittest.TestCase):
             p_help = subprocess.run([PYTHON, "-I", str(OPS_DIR / "ops_restore.py"), "resolve-other-bucket", "--help"], capture_output=True, text=True, check=False)
             self.assertEqual(p_help.returncode, 0)
             self.assertIn("bucket_id", p_help.stdout)
+            self.assertIn("Without --pg-env", " ".join(p_help.stdout.split()))
+            self.assertIn("trusts", p_help.stdout)
 
         with self.subTest("resolve-other-bucket refuses names-only and single missing bucket_id with and without pg-env"):
             rep3 = self.tmp / "v3_rep3.json"
@@ -3743,6 +3745,13 @@ class Group1OpsTest(unittest.TestCase):
                     rc_ok, rep_ok = _run_cli("ops_restore.py", ["resolve-other-bucket", *base, "--bucket", "bkt-stale", "--replay-report", str(rep3), "--record-evidence", str(ev_full_one), *extra])
                     self.assertEqual(rc_ok, 0, f"{label}: {rep_ok}")
                     self.assertNotIn("bkt-stale", self.state.buckets, label)
+                    details = " ".join(check["detail"] for check in rep_ok["pre_checks"])
+                    if extra:
+                        self.assertIn("catalogue_bucket_id=", details)
+                        self.assertNotIn("Without --pg-env", details)
+                    else:
+                        self.assertIn("Without --pg-env", details)
+                        self.assertIn("trusts", details)
             finally:
                 self.state.status["maintenance"] = "off"
                 self.state.buckets["bkt-stale"] = {"empty": True, "owner": "admin"}

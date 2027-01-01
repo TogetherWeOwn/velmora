@@ -603,6 +603,31 @@ Deploy a Worker revision with the incomplete-import replay guard before
 using the batched importer. The arming SQL also checks the marker, but an
 older Worker cannot enforce it on a direct replay call.
 
+**Before running `catalog-replay.sh` or `catalog-check.sh`**, use the
+Worker's HTTPS base URL, including any path prefix. Both commands keep
+requests on that destination. They ignore extra HTTPS URLs, `connect-to`,
+and `resolve` in the curl config and never follow redirects. When `next`
+ends a transfer with a configured URL, its TLS and proxy settings stay
+with that transfer. Put settings for the Worker after that `next`.
+HTTP works only for `127.0.0.1`, `localhost`, or `[::1]`. Those HTTP
+requests bypass proxies and ignore the curl config.
+
+For HTTPS, install Python 3 with isolated mode (`python3 -I`) and keep
+`catalog_curl_config.py` beside the shell scripts, even without a curl
+config. The helper reads the first config in Linux curl 8.5 search order.
+Use one supported TLS or proxy option per line. Use full names such as
+`cacert`, `cert`, `key`, `proxy`, and `proxy-user`, or supported short
+forms such as `-E`, `-x`, and `-U`. Abbreviations, nested configs, and
+unsupported settings stop the command before it connects.
+
+Both commands refuse `proxy-pinnedpubkey` even when the pin is correct.
+An origin pin (`pinnedpubkey`) checks only the Worker. If your policy
+requires proxy pinning, do not use these commands through that proxy.
+
+**Check the outcome before retrying.** If the curl config adds an HTTP
+URL, the command skips that URL but can send the intended HTTPS POST
+and then exit 1. Check the Worker's logs and restore state first.
+
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
    Before bringing back an older catalogue, identify every key narrowed
@@ -782,7 +807,7 @@ older Worker cannot enforce it on a direct replay call.
    reads each of those extents back from Usenet, so it takes as long as
    downloading them, and it changes no file. Its exit status:
    - 0: every one was read back whole. Go on.
-   - 1: the check did not finish. Run it again.
+   - 1: check the outcome before retrying, as described above.
    - 2: `lost_files` names the files that are lost: every configured
      provider was asked, and the parity does not cover what is missing,
      or no record has an article plan for it, so that it was never
