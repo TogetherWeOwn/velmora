@@ -79,7 +79,7 @@ DROP TABLE before_change, old_indexes;
     result = subprocess.run(
         ["docker", "run", "--rm", "-i", "--network", "none", "--user", "postgres",
          "--entrypoint", "bash", IMAGE, "-c", SERVER],
-        input="\n".join(sql), text=True,
+        input="\n".join(sql), text=True, check=False,
     )
     if result.returncode:
         sys.exit(1 if result.returncode == 3 else 2)
@@ -110,7 +110,7 @@ def main():
                  "workers/s3-bridge/migrations", "workers/s3-bridge/migrations-local"]
         archive = subprocess.check_output(["git", "archive", tree, "--", *paths])
         subprocess.run(["tar", "-x", "-C", tmp], input=archive, check=True)
-        if subprocess.run([root / "workers/s3-bridge/ops/pg-migrate.sh", "--check-migrations"]).returncode:
+        if subprocess.run([root / "workers/s3-bridge/ops/pg-migrate.sh", "--check-migrations"], check=False).returncode:
             sys.exit(1)
         replay(root, new, added, base)
 

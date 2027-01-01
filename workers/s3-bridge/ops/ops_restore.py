@@ -447,7 +447,6 @@ def cmd_resolve_other_bucket(args: argparse.Namespace) -> int:
                 raise OpsFailure("follow-up replay report missing valid non-negative integer other_bucket_total")
             if "other_bucket" not in followup or not isinstance(followup["other_bucket"], list):
                 raise OpsFailure("follow-up replay report missing JSON array field other_bucket")
-            other_list = followup["other_bucket"]
             ctx["followup_replay"] = followup
             actions.append(
                 ActionRecord(

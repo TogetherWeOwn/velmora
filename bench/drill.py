@@ -142,7 +142,8 @@ class Client:
 
 
 def admin(base, method, path):
-    line = open(os.environ["VELMORA_ADMIN_HEADER_FILE"]).read().strip()
+    with open(os.environ["VELMORA_ADMIN_HEADER_FILE"]) as f:
+        line = f.read().strip()
     name, value = line.split(": ", 1)
     u = urllib.parse.urlsplit(base)
     for attempt in range(4):
@@ -176,71 +177,70 @@ def emit(**kv):
 def cmd_mpu(a, cl):
     nparts = -(-a.size // a.part)
     whole = hashlib.sha256()
-    spool = tempfile.TemporaryFile()
-    for i in range(nparts):
-        p = os.urandom(min(a.part, a.size - i * a.part))
-        whole.update(p)
-        spool.write(p)
-    spool.flush()
-    fd = spool.fileno()
+    with tempfile.TemporaryFile() as spool:
+        for i in range(nparts):
+            p = os.urandom(min(a.part, a.size - i * a.part))
+            whole.update(p)
+            spool.write(p)
+        spool.flush()
+        fd = spool.fileno()
 
-    def part(i):
-        want, off = min(a.part, a.size - i * a.part), i * a.part
-        buf = bytearray(want)
-        view, got = memoryview(buf), 0
-        while got < want:
-            if hasattr(os, "preadv"):
-                n = os.preadv(fd, [view[got:]], off + got)
-            else:
-                chunk = os.pread(fd, want - got, off + got)
-                n = len(chunk)
-                view[got:got + n] = chunk
-            if not n:
-                raise RuntimeError(f"part {i + 1}: the spool file ended at {off + got}")
-            got += n
-        return buf
+        def part(i):
+            want, off = min(a.part, a.size - i * a.part), i * a.part
+            buf = bytearray(want)
+            view, got = memoryview(buf), 0
+            while got < want:
+                if hasattr(os, "preadv"):
+                    n = os.preadv(fd, [view[got:]], off + got)
+                else:
+                    chunk = os.pread(fd, want - got, off + got)
+                    n = len(chunk)
+                    view[got:got + n] = chunk
+                if not n:
+                    raise RuntimeError(f"part {i + 1}: the spool file ended at {off + got}")
+                got += n
+            return buf
 
-    st, _, data, _, _, _ = cl.call("POST", a.key, [("uploads", "")])
-    if st != 200:
-        sys.exit(f"CreateMultipartUpload: {st} {data[:300]!r}")
-    upload = data.split(b"<UploadId>")[1].split(b"</UploadId>")[0].decode()
-    etags = [None] * nparts
-    lat = [0.0] * nparts
+        st, _, data, _, _, _ = cl.call("POST", a.key, [("uploads", "")])
+        if st != 200:
+            sys.exit(f"CreateMultipartUpload: {st} {data[:300]!r}")
+        upload = data.split(b"<UploadId>")[1].split(b"</UploadId>")[0].decode()
+        etags = [None] * nparts
+        lat = [0.0] * nparts
 
-    failed = []
+        failed = []
 
-    def up(i):
-        # A failure is kept as text, not as an exception whose traceback
-        # would hold the part's bytes until the end.
-        if failed:
-            return
-        try:
-            body = part(i)
-            t = time.monotonic()
-            s, etag, d, _, _, _ = cl.call("PUT", a.key, [("partNumber", str(i + 1)), ("uploadId", upload)], body)
-            del body
-            if s != 200:
-                failed.append(f"UploadPart {i + 1}: {s} {d[:300]!r}")
+        def up(i):
+            # A failure is kept as text, not as an exception whose traceback
+            # would hold the part's bytes until the end.
+            if failed:
                 return
-            etags[i], lat[i] = etag, time.monotonic() - t
-        except Exception as e:
-            failed.append(f"UploadPart {i + 1}: {type(e).__name__}: {str(e)[:300]}")
+            try:
+                body = part(i)
+                t = time.monotonic()
+                s, etag, d, _, _, _ = cl.call("PUT", a.key, [("partNumber", str(i + 1)), ("uploadId", upload)], body)
+                del body
+                if s != 200:
+                    failed.append(f"UploadPart {i + 1}: {s} {d[:300]!r}")
+                    return
+                etags[i], lat[i] = etag, time.monotonic() - t
+            except Exception as e:
+                failed.append(f"UploadPart {i + 1}: {type(e).__name__}: {str(e)[:300]}")
 
-    def abort(why):
-        try:
-            s, _, d, _, _, _ = cl.call("DELETE", a.key, [("uploadId", upload)])
-            done = "upload aborted" if s in (200, 204) else f"abort refused: {s} {d[:200]!r}; upload {upload} may still be open"
-        except Exception as e:
-            done = f"abort failed: {type(e).__name__}; upload {upload} may still be open"
-        sys.exit(f"{why} ({done})")
+        def abort(why):
+            try:
+                s, _, d, _, _, _ = cl.call("DELETE", a.key, [("uploadId", upload)])
+                done = "upload aborted" if s in (200, 204) else f"abort refused: {s} {d[:200]!r}; upload {upload} may still be open"
+            except Exception as e:
+                done = f"abort failed: {type(e).__name__}; upload {upload} may still be open"
+            sys.exit(f"{why} ({done})")
 
-    t0 = time.monotonic()
-    with ThreadPoolExecutor(a.concurrency) as ex:
-        list(ex.map(up, range(nparts)))
-    t_parts = time.monotonic() - t0
-    if failed:
-        abort(failed[0])
-    spool.close()
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(a.concurrency) as ex:
+            list(ex.map(up, range(nparts)))
+        t_parts = time.monotonic() - t0
+        if failed:
+            abort(failed[0])
     xml = "<CompleteMultipartUpload>" + "".join(
         f"<Part><PartNumber>{i + 1}</PartNumber><ETag>{e}</ETag></Part>" for i, e in enumerate(etags)) + "</CompleteMultipartUpload>"
     tc = time.monotonic()
@@ -328,7 +328,7 @@ def cmd_list(a, cl):
         q = [("list-type", "2"), ("prefix", a.prefix), ("max-keys", str(a.max_keys))]
         if token:
             q.append(("continuation-token", token))
-        st, _, d, ttfb, total, _ = cl.call("GET", "", q)
+        st, _, d, _ttfb, total, _ = cl.call("GET", "", q)
         if st != 200:
             sys.exit(f"ListObjectsV2: {st} {d[:300]!r}")
         pages += 1

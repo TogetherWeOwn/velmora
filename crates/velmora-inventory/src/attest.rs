@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 pub const PROTOCOL: &str = "velmora-inventory-engine/1";
 /// The digest of the Python files whose rules this crate ports (`RULES` in native_inventory.py).
 /// Change it only together with the port: test_pg_inventory.py fails until it matches.
-pub const PORTED_RULES: &str = "fc43eb9dc7f73b514fc2db02679fdf345c4faf70aa0dafb575367c2ff978cf28";
+pub const PORTED_RULES: &str = "43229d74c44878b3268cb06714ec58e8b29bc493827cec24fa197ac1591eb507";
 /// The digest of the sources this binary was built from (build.rs).
 pub const SOURCE: &str = env!("VELMORA_INVENTORY_SOURCE");
 

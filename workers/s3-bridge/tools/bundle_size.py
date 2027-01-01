@@ -34,10 +34,24 @@ Subcommands:
                           BASE is from another commit. Always exit 0.
 """
 
+from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import re
 import sys
+
+_BOUNDARY_DIR = str(Path(__file__).resolve().parents[3] / ".github/scripts")
+if _BOUNDARY_DIR not in sys.path:
+    sys.path.insert(0, _BOUNDARY_DIR)
+
+from json_boundary import (
+    expect_object,
+    load_json_stream,
+    optional_str,
+    require_int,
+    require_nullable_int,
+)
 
 LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB, uncompressed, every plan
 WARN_FRACTION = 0.01
@@ -48,7 +62,27 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TOTAL = re.compile(r"Total Upload:\s*([0-9.]+)\s*KiB\s*/\s*gzip:\s*([0-9.]+)\s*KiB")
 
 
-def strip_build_table(text):
+@dataclass(frozen=True)
+class BundleSizeRecord:
+    upload_bytes: int
+    wasm_bytes: int
+    gzip_bytes: int | None
+    sha: str = ""
+
+
+def parse_size_record(raw: object, *, label: str = "size record") -> BundleSizeRecord:
+    if isinstance(raw, BundleSizeRecord):
+        return raw
+    obj = expect_object(raw, label=label)
+    return BundleSizeRecord(
+        upload_bytes=require_int(obj, "upload_bytes", label=label, low=0),
+        wasm_bytes=require_int(obj, "wasm_bytes", label=label, low=0),
+        gzip_bytes=require_nullable_int(obj, "gzip_bytes", label=label, low=0),
+        sha=optional_str(obj, "sha", label=label) or "",
+    )
+
+
+def strip_build_table(text: str) -> str:
     """Drops the top-level [build] table (header to the next table)."""
     out, skip = [], False
     for line in text.split("\n"):
@@ -60,9 +94,9 @@ def strip_build_table(text):
     return "\n".join(out)
 
 
-def uploaded_files(outdir):
+def uploaded_files(outdir: str) -> dict[str, int]:
     """The modules wrangler uploads, from its --outdir: name -> bytes."""
-    files = {}
+    files: dict[str, int] = {}
     for name in sorted(os.listdir(outdir)):
         path = os.path.join(outdir, name)
         if not os.path.isfile(path) or name == "README.md" or name.endswith(".map"):
@@ -71,7 +105,7 @@ def uploaded_files(outdir):
     return files
 
 
-def parse_total(log):
+def parse_total(log: str) -> tuple[float, float] | None:
     """wrangler's "Total Upload: X KiB / gzip: Y KiB" as (bytes, gzip bytes)."""
     m = _TOTAL.search(_ANSI.sub("", log))
     if not m:
@@ -79,14 +113,14 @@ def parse_total(log):
     return float(m.group(1)) * 1024, float(m.group(2)) * 1024
 
 
-def measure(outdir, log):
+def measure(outdir: str, log: str) -> tuple[dict[str, object], list[str]]:
     """Returns (record, errors). The record is written even with errors."""
     files = uploaded_files(outdir)
     upload = sum(files.values())
     wasm = sum(v for k, v in files.items() if k.endswith(".wasm"))
-    errors = []
+    errors: list[str] = []
     total = parse_total(log)
-    gzip = None
+    gzip: int | None = None
     if total is None:
         errors.append("wrangler printed no 'Total Upload: .. KiB / gzip: .. KiB' line")
     else:
@@ -104,40 +138,42 @@ def measure(outdir, log):
             f"upload is {upload:,} bytes, over Cloudflare's {LIMIT_BYTES:,}-byte "
             "(64 MiB) uncompressed Worker size limit"
         )
-    record = {"upload_bytes": upload, "wasm_bytes": wasm, "gzip_bytes": gzip, "files": files}
+    record: dict[str, object] = {"upload_bytes": upload, "wasm_bytes": wasm, "gzip_bytes": gzip, "files": files}
     return record, errors
 
 
-def _mb(n):
+def _mb(n: int) -> float:
     return n / 1_000_000
 
 
-def report(cur, base=None, expected_base=""):
+def report(cur: object, base: object = None, expected_base: str = "") -> tuple[str, list[str]]:
     """Returns (markdown, warnings). expected_base: the PR's base commit;
     when main's measurement is from another commit, both say so."""
-    up = cur["upload_bytes"]
+    cur_rec = parse_size_record(cur, label="current size measurement")
+    base_rec = parse_size_record(base, label="base size measurement") if base is not None else None
+    up = cur_rec.upload_bytes
     lines = [
         "### Worker upload size",
         "",
         f"- Upload (uncompressed): **{up:,} bytes** ({_mb(up):.3f} MB); "
-        f"wasm {cur['wasm_bytes']:,} bytes"
-        + (f"; gzip {cur['gzip_bytes']:,} bytes" if cur.get("gzip_bytes") else ""),
+        f"wasm {cur_rec.wasm_bytes:,} bytes"
+        + (f"; gzip {cur_rec.gzip_bytes:,} bytes" if cur_rec.gzip_bytes else ""),
         f"- Cloudflare limit: {LIMIT_BYTES:,} bytes (64 MiB), {100 * up / LIMIT_BYTES:.1f} % used. "
         "Only this limit blocks.",
     ]
-    warnings = []
-    if not base:
+    warnings: list[str] = []
+    if base_rec is None:
         lines.append("- No measurement from main to compare with.")
         return "\n".join(lines) + "\n", warnings
-    b = base["upload_bytes"]
+    b = base_rec.upload_bytes
     d = up - b
     pct = 100 * d / b if b else 0.0
     ms = MS_PER_MB * _mb(d)
-    src = f" at {base['sha'][:12]}" if base.get("sha") else ""
+    src = f" at {base_rec.sha[:12]}" if base_rec.sha else ""
     other = ""
-    if expected_base and base.get("sha") != expected_base:
+    if expected_base and base_rec.sha != expected_base:
         other = (
-            f"main's measurement is from {base.get('sha', '')[:12] or 'an unknown commit'}, not this "
+            f"main's measurement is from {base_rec.sha[:12] or 'an unknown commit'}, not this "
             f"PR's base {expected_base[:12]}; the delta also includes the changes between those two "
             f"commits (on main, or on the branch this PR targets). "
         )
@@ -157,7 +193,7 @@ def report(cur, base=None, expected_base=""):
     return "\n".join(lines) + "\n", warnings
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "config":
         with open(argv[1]) as f:
             text = f.read()
@@ -171,19 +207,23 @@ def main(argv):
         record["sha"] = os.environ.get("GITHUB_SHA", "")
         with open(argv[3], "w") as f:
             json.dump(record, f, indent=1, sort_keys=True)
-        for name, n in record["files"].items():
-            print(f"  {name}: {n:,} bytes")
-        print(f"upload: {record['upload_bytes']:,} bytes (limit {LIMIT_BYTES:,})")
+        files = record["files"]
+        if isinstance(files, dict):
+            for name, n in files.items():
+                print(f"  {name}: {n:,} bytes")
+        upload_bytes = record["upload_bytes"]
+        if isinstance(upload_bytes, int):
+            print(f"upload: {upload_bytes:,} bytes (limit {LIMIT_BYTES:,})")
         for e in errors:
             print(f"::error::{e}")
         return 1 if errors else 0
     if len(argv) in (2, 3, 4) and argv[0] == "report":
         with open(argv[1]) as f:
-            cur = json.load(f)
-        base = None
+            cur = load_json_stream(f, label="current size measurement")
+        base: object = None
         if len(argv) >= 3 and os.path.isfile(argv[2]) and os.path.getsize(argv[2]) > 0:
             with open(argv[2]) as f:
-                base = json.load(f)
+                base = load_json_stream(f, label="base size measurement")
         md, warnings = report(cur, base, argv[3] if len(argv) == 4 else "")
         sys.stdout.write(md)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ UNRELATED = {
 }
 # Stands in for Wrangler: records the environment it received.
 FAKE_WRANGLER = """#!{python}
+import io
 import json, os, sys
 open({dump!r}, "w").write(json.dumps(dict(os.environ)))
 sys.exit({status})
@@ -120,6 +122,68 @@ class SettingsTests(unittest.TestCase):
                     deploy.api("workers/domains")
                 urlopen.assert_not_called()
 
+    def test_active_deployment_accepts_float_100_and_rejects_partial_or_invalid_percentage(self):
+        version_id = "00000000-0000-0000-0000-000000000000"
+        for ok_pct in (100, 100.0):
+            with patch.object(
+                deploy,
+                "api",
+                return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": ok_pct}]}]},
+            ):
+                self.assertEqual(deploy.active_version(deploy.PRODUCTION), version_id)
+        with patch.object(
+            deploy,
+            "api",
+            return_value={"deployments": [{"versions": [{"version_id": version_id, "percentage": 99.5}]}]},
+        ), self.assertRaisesRegex(deploy.DeployError, "100%"):
+            deploy.active_version(deploy.PRODUCTION)
+        for bad in (True, float("nan"), "100", 10**309, -(10**309)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+            ):
+                deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id, "percentage": bad}]}]})
+        huge_decoded = deploy.load_json_stream(
+            io.StringIO(
+                '{"deployments": [{"versions": [{"version_id": "'
+                + version_id
+                + '", "percentage": 1'
+                + "0" * 309
+                + "}]}]}"
+            ),
+            error=deploy.DeployError,
+        )
+        with self.assertRaisesRegex(
+            deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+        ):
+            deploy.parse_active_deployment(huge_decoded)
+        huge_api_body = (
+            '{"success": true, "result": {"deployments": [{"versions": [{"version_id": "'
+            + version_id
+            + '", "percentage": 1'
+            + "0" * 309
+            + "}]}]}}"
+        ).encode("utf-8")
+        class _FakeResponse:
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return huge_api_body
+
+        def _fake_urlopen(*_args: object, **_kwargs: object) -> _FakeResponse:
+            return _FakeResponse()
+
+        with patch.dict(os.environ, CREDENTIALS, clear=True), patch.object(deploy, "urlopen", side_effect=_fake_urlopen):
+            with self.assertRaisesRegex(
+                deploy.DeployError, r"collector deployments\[0\]\.versions\[0\]\.percentage must be a finite number"
+            ):
+                deploy.active_version(deploy.PRODUCTION)
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'percentage'"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": version_id}]}]})
+
     def test_valid_credentials_reach_the_provider(self):
         with patch.dict(os.environ, CREDENTIALS, clear=True), patch.object(deploy, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.read.return_value = b'{"success": true, "result": []}'
@@ -127,3 +191,16 @@ class SettingsTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertIn(CREDENTIALS["CLOUDFLARE_ACCOUNT_ID"], request.full_url)
         self.assertEqual(request.get_header("Authorization"), "Bearer fake-cloudflare-token")
+
+    def test_missing_json_fields_raise_clear_deploy_errors(self):
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'deployments'"):
+            deploy.parse_active_deployment({})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'percentage'"):
+            deploy.parse_active_deployment({"deployments": [{"versions": [{"version_id": "0" * 32}]}]})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'bindings'"):
+            deploy.parse_collector_settings({})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'previews_enabled'"):
+            deploy.parse_subdomain_status({"enabled": False})
+        with self.assertRaisesRegex(deploy.DeployError, "missing required field 'service'"):
+            deploy.parse_custom_domains([{}])
+        self.assertIsNone(deploy.parse_version_details({"annotations": None}).message)

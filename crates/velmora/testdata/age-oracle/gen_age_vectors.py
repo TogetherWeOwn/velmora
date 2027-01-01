@@ -92,12 +92,15 @@ def main():
     for n in LENGTHS:
         pt = plaintext(n)
         age_file = pyrage.passphrase.encrypt(pt, PASSPHRASE)
-        assert pyrage.passphrase.decrypt(age_file, PASSPHRASE) == pt
+        if pyrage.passphrase.decrypt(age_file, PASSPHRASE) != pt:
+            raise RuntimeError("rage round-trip decryption mismatch")
         lines, at = split_header(age_file)
-        assert lines[0] == "age-encryption.org/v1"
+        if lines[0] != "age-encryption.org/v1":
+            raise RuntimeError(f"unexpected age header: {lines[0]!r}")
         file_key = scrypt_file_key(lines)
         payload = age_file[at:]
-        assert stream_open(file_key, payload) == pt
+        if stream_open(file_key, payload) != pt:
+            raise RuntimeError("STREAM oracle decryption mismatch")
         print()
         print(f"len: {n}")
         print(f"file ikm: {file_key.hex()}")

@@ -76,17 +76,21 @@ def cutover_ops():
     commit before later stages ship (pg-copy.py refuses any other)."""
     if not _CHECKOUT:
         root = Path(tempfile.mkdtemp(prefix="velmora-cutover-checkout-"))
-        shutil.copytree(OPS, root / "ops", ignore=shutil.ignore_patterns("__pycache__"))
-        (root / "pg").mkdir()
+        bridge = root / "workers" / "s3-bridge"
+        shutil.copytree(OPS, bridge / "ops", ignore=shutil.ignore_patterns("__pycache__"))
+        (root / ".github" / "scripts").mkdir(parents=True)
+        shutil.copy2(BRIDGE.parents[1] / ".github" / "scripts" / "json_boundary.py",
+                     root / ".github" / "scripts" / "json_boundary.py")
+        (bridge / "pg").mkdir()
         for f in (BRIDGE / "pg").iterdir():
             if not f.name[:4].isdigit() or f.name[:4] in BASELINE:
-                shutil.copy2(f, root / "pg" / f.name)
-        (root / "migrations").mkdir()
+                shutil.copy2(f, bridge / "pg" / f.name)
+        (bridge / "migrations").mkdir()
         for f in (BRIDGE / "migrations").glob("*.sql"):
             if int(f.name[:4]) <= 27:
-                shutil.copy2(f, root / "migrations" / f.name)
+                shutil.copy2(f, bridge / "migrations" / f.name)
         _CHECKOUT.append(root)
-    return _CHECKOUT[0] / "ops"
+    return _CHECKOUT[0] / "workers" / "s3-bridge" / "ops"
 
 
 def tearDownModule():
@@ -326,6 +330,26 @@ class CopyTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "does not match"):
             verify("wrong-worker", F1, cf("restore", [post, pre]))
 
+    def test_cutover_disarm_boundary_rejects_null_resources_and_missing_nullable_fields(self):
+        disarm = runpy.run_path(str(OPS / "pg-cutover-disarm.py"))
+        verify = disarm["verify_deploy_history"]
+        post = dict(id="post", created_on="1970-01-01T00:17:00Z", versions=[dict(version_id=D1_ID)])
+        pre = dict(id="pre", created_on="1970-01-01T00:16:00Z", versions=[dict(version_id=D1_ID)])
+        def null_resources(path):
+            if "/versions/" in path:
+                return dict(result=dict(resources=None))
+            return dict(result=dict(deployments=[post, pre]))
+        with self.assertRaisesRegex(Failure, "bindings are unreadable"):
+            verify("wp5-local", F1, null_resources)
+        with self.assertRaisesRegex(Failure, "local response invalid"):
+            disarm["parse_d1_result"](None, require_success=True, require_meta=False, message="local response invalid")
+        with self.assertRaisesRegex(Failure, "invalid F3 held-extent census"):
+            disarm["parse_replay_census"]({"f1_attempt_id": ATTEMPT, "d1_uuid": D1_ID, "held_count": 0})
+        parsed = disarm["parse_replay_census"](
+            {"f1_attempt_id": ATTEMPT, "d1_uuid": D1_ID, "held_count": 0, "s_held_ms": None}
+        )
+        self.assertIsNone(parsed.s_held_ms)
+
     def test_cutover_checkout_must_ship_exactly_the_baseline(self):
         check = runpy.run_path(str(OPS / "pg-copy.py"))["require_cutover_checkout"]
         with self.assertRaisesRegex(Failure, "the cutover imports and activates exactly 0001/0002/0003"):
@@ -351,7 +375,7 @@ class CopyTests(unittest.TestCase):
 
         socket = Path(os.environ["WP5_TEST_PG_SOCKET"])
         self.assertTrue(socket.is_absolute() and socket.is_dir())
-        port = int(os.environ.get("WP5_TEST_PG_PORT", 5432))
+        port = int(os.environ.get("WP5_TEST_PG_PORT", "5432"))
         options = {"host": str(socket), "port": port, "dbname": "postgres"}
         conn = psycopg.connect(**options, autocommit=True)
         self.addCleanup(conn.close)
@@ -505,6 +529,51 @@ class CopyTests(unittest.TestCase):
         result = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(d1("SELECT * FROM restore_state"), [])
+
+    def test_r0_zero_changes_distinguishes_restored_row_from_changed_row_without_wrangler(self):
+        fake = self.path / "fake-wrangler"
+        state_file = self.path / "rows.json"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "sql = pathlib.Path(args[args.index('--file') + 1]).read_text(encoding='utf-8')\n"
+            f"rows = json.loads(pathlib.Path({str(state_file)!r}).read_text(encoding='utf-8'))\n"
+            "out = rows if sql.lstrip().startswith('SELECT') else []\n"
+            "print(json.dumps([{'success': True, 'results': out}]))\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        config = self.path / "wrangler.toml"
+        config.write_text('name="wp5-local"\n', encoding="utf-8")
+        local = ["--wrangler", str(fake), "--config", str(config), "--database", "wp5-local", "--local"]
+
+        state_file.write_text(json.dumps([BEFORE]), encoding="utf-8")
+        restored = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
+        self.assertNotEqual(restored.returncode, 0)
+        self.assertIn("already matches the pre-arm row", restored.stderr)
+        self.assertIn("did not authorize a version rollback", restored.stderr)
+
+        state_file.write_text(json.dumps([dict(BEFORE, reached_extent=99)]), encoding="utf-8")
+        changed = run("pg-cutover-disarm.py", "--f1", self.f1, *local)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertIn("live row differs or F7 started", changed.stderr)
+        self.assertNotIn("already matches the pre-arm row", changed.stderr)
+
+        empty_f1 = self.path / "empty-f1.json"
+        empty_f1.write_text(
+            json.dumps(dict(F1, restore_state_before=None, restore_state_armed=dict(ARMED, started_at=0))),
+            encoding="utf-8",
+        )
+        state_file.write_text(json.dumps([]), encoding="utf-8")
+        empty_restored = run("pg-cutover-disarm.py", "--f1", empty_f1, *local)
+        self.assertNotEqual(empty_restored.returncode, 0)
+        self.assertIn("already matches the pre-arm row", empty_restored.stderr)
+
+        state_file.write_text(json.dumps([BEFORE]), encoding="utf-8")
+        empty_changed = run("pg-cutover-disarm.py", "--f1", empty_f1, *local)
+        self.assertNotEqual(empty_changed.returncode, 0)
+        self.assertIn("live row differs or F7 started", empty_changed.stderr)
 
 
 if __name__ == "__main__":
