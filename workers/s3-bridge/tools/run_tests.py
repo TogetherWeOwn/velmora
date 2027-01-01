@@ -54,30 +54,32 @@ def run(number):
     result = unittest.TextTestRunner(out, resultclass=Result).run(unittest.TestSuite(unit))
     skipped_fixtures = {test.id() for test, _ in result.skipped}
     ran = list(result.ran)
+    fixture_skipped = []
     for test in unit:
         if id(test) not in result.seen and (
             f"setUpModule ({test.__class__.__module__})" in skipped_fixtures
             or f"setUpClass ({util.strclass(test.__class__)})" in skipped_fixtures
         ):
-            ran.append(test.id())
-    return ran, len(result.skipped), result.wasSuccessful(), out.getvalue()
+            fixture_skipped.append(test.id())
+    return ran, fixture_skipped, len(result.skipped), result.wasSuccessful(), out.getvalue()
 
 
 def main(directory):
     global UNITS
     tests = list(cases(unittest.defaultTestLoader.discover(directory, "test_*.py")))
     UNITS = units(tests)
-    ran, skipped, failed = [], 0, 0
+    ran, fixture_skipped, skipped, failed = [], [], 0, 0
     # `fork` hands each process the tests found above.
     with ProcessPoolExecutor(os.cpu_count(), multiprocessing.get_context("fork")) as pool:
         for done in as_completed([pool.submit(run, number) for number in range(len(UNITS))]):
-            names, skips, passed, output = done.result()
+            names, skipped_names, skips, passed, output = done.result()
             ran += names
+            fixture_skipped += skipped_names
             skipped += skips
             if not passed:
                 failed += 1
                 print(output, file=sys.stderr)
-    missed = sorted(test.id() for test in tests) != sorted(ran)
+    missed = sorted(test.id() for test in tests) != sorted(ran + fixture_skipped)
     print(f"{directory}: ran {len(ran)} of {len(tests)} tests, {skipped} skipped, {failed} groups failed")
     return 1 if failed or missed or not tests else 0
 
