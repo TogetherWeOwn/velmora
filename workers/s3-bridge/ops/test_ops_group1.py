@@ -1622,6 +1622,34 @@ class Group1OpsTest(unittest.TestCase):
         self.assertEqual(rc_sbad, 2, rep_sbad)
         self.assertIn("release_sha_matches_main", rep_sbad.get("error", ""))
 
+        # Dropping RELEASE_SHA in post-deploy version when serving version had it MUST fail post-check (rc=1).
+        dropped_after = self.tmp / "dropped_after_rel.json"
+        dropped_after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": f"ci 100.2 {main_sha}"},
+                    "vars": {"RECORD_LAYOUT": "tenant", "EVICTION": "paused", "CATALOG_BACKEND": "pg"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_drop, rep_drop = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var", "RECORD_LAYOUT",
+                "--target-value", "tenant",
+                "--desired-vars-json", str(desired),
+                "--serving-version-json", str(serving),
+                "--secrets-json", str(secrets),
+                "--main-sha", main_sha,
+                "--push-run-created-at", "2027-01-01T00:00:00Z",
+                "--after-version-json", str(dropped_after),
+            ],
+        )
+        self.assertEqual(rc_drop, 1, rep_drop)
+        self.assertIn("after_release_sha_matches_main", rep_drop.get("error", ""))
+
     def test_deploy_switch_guard_rollback_floor_and_probes(self) -> None:
         serving = self.tmp / "serving.json"
         serving.write_text(

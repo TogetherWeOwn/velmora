@@ -257,8 +257,9 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
             ),
         ]
         after_rel = after_vars.get("RELEASE_SHA")
-        if after_rel is not None and args.main_sha:
-            after_rel_s = str(after_rel)
+        serving_had_rel = "RELEASE_SHA" in (ctx.get("serving_vars") or {})
+        if (after_rel is not None or serving_had_rel) and args.main_sha:
+            after_rel_s = "" if after_rel is None else str(after_rel)
             after_rel_ok = bool(
                 HEX_SHA_RE.fullmatch(args.main_sha)
                 and HEX_SHA_RE.fullmatch(after_rel_s)
