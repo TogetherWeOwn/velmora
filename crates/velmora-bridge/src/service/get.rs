@@ -2182,8 +2182,9 @@ where
                 Fault::named("ColdFillReadbackUnconfirmed"),
             ))
         } else {
-            let result =
-                Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at, demand)).await;
+            let result = self
+                .prepare_cold(bucket, piece, span, first_eligible_at, demand)
+                .await;
             if matches!(result, Err(ReadFail::Busy(Stage::Budget))) {
                 // A speculative cold charge yielded before any provider attempt.
                 // A cache fill during the wait might fit with just the warm buffer.
@@ -2200,7 +2201,7 @@ where
                     return result;
                 };
                 out.wanted().await;
-                Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at, Demand::Direct))
+                self.prepare_cold(bucket, piece, span, first_eligible_at, Demand::Direct)
                     .await
             } else {
                 result
@@ -2391,7 +2392,25 @@ where
         Ok(Prepared::Cold(held))
     }
 
-    async fn prepare_cold<'p>(
+    // Construct and box the large provider future here. Otherwise the
+    // unoptimized prepare frame needs space for it at both call sites,
+    // including the retry after yielding to a slot waiter.
+    fn prepare_cold<'s, 'p>(
+        &'s mut self,
+        bucket: &'p Bucket,
+        piece: &'p Piece,
+        span: ByteSpan,
+        first_eligible_at: UnixMs,
+        demand: Demand<'s>,
+    ) -> LocalBoxFuture<'s, core::result::Result<Prepared<'p>, ReadFail>>
+    where
+        'b: 'p,
+        'p: 's,
+    {
+        Box::pin(self.prepare_cold_inner(bucket, piece, span, first_eligible_at, demand))
+    }
+
+    async fn prepare_cold_inner<'p>(
         &mut self,
         bucket: &'p Bucket,
         piece: &'p Piece,
