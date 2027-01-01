@@ -612,6 +612,24 @@ def unsafe_gate() -> bool:
     return out.returncode == 0
 `;
 
+test("an interrupted cache publisher cannot block the next two lint runs", () => {
+  const dir = makeSyntheticRepo({ ".github/scripts/probe.py": VALID_PROBE });
+  const cache = mkdtempSync(join(tmpdir(), "velmora-abandoned-cache-"));
+  try {
+    seedColdStdlibCache(cache);
+    mkdirSync(join(cache, ".stdlib-venv-3.11-bp.lock"));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = runLint(dir, [], fixtureGitEnv({ PYTHON_LINT_CACHE: cache }));
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.ok(existsSync(join(cache, "stdlib-venv-3.11-bp", "bin", "python")));
+      assert.deepEqual(readdirSync(cache).filter((entry) => entry.includes("-tmp.")), []);
+    }
+  } finally {
+    rmSync(cache, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("repository passes pinned ruff and basedpyright checks", () => {
   const res = runLint(ROOT);
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
@@ -1202,6 +1220,17 @@ test("staged deletions, rename-away, and deleted imported modules trigger full c
     git(dir, ["add", "."]);
     const setupCommit = gitCommit(dir, "add baselined file and imported helper");
     assert.equal(setupCommit.status, 0, `${setupCommit.stdout}\n${setupCommit.stderr}`);
+
+    for (const path of ["scripts/check-changed.sh", ".github/scripts/check-comment-length.cjs"]) {
+      copyFileSync(join(ROOT, path), join(dir, path));
+    }
+    git(dir, ["mv", "apps/helper_mod.py", "helper.txt"]);
+    const renamed = spawnSync("bash", ["scripts/check-changed.sh", "HEAD"], {
+      cwd: dir, env: fixtureGitEnv(), encoding: "utf8",
+    });
+    assert.notEqual(renamed.status, 0, "renaming an imported module to text must fail");
+    assert.match(renamed.stdout + renamed.stderr, /reportMissingImports|helper_mod/);
+    git(dir, ["mv", "helper.txt", "apps/helper_mod.py"]);
 
     // 1. Deletion-only .basedpyright/baseline.json commit with working copy intact must fail commit and --tree.
     git(dir, ["rm", "--cached", ".basedpyright/baseline.json"]);

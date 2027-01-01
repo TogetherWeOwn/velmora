@@ -69,9 +69,33 @@ platform_target() {
   esac
 }
 
+# Each resolver runs in its own command substitution. Own only the
+# unpublished directory, including on failure or a catchable signal.
+start_cache_build() {
+  cache_build=$(mktemp -d "$1.XXXXXX") || exit 1
+  trap 'rm -rf -- "$cache_build"' EXIT
+  trap 'exit 1' INT TERM HUP
+}
+
+# A directory rename on the same filesystem publishes the complete tree
+# atomically. A concurrent winner leaves a nonempty directory in our way.
+publish_cache() {
+  python3 -I - "$cache_build" "$1" <<'PYTHON'
+import errno
+import os
+import sys
+
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+        raise
+PYTHON
+}
+
 resolve_astral_tool() {
   local tool="$1" version="$2" repo="$3"
-  local target asset sha url dir bin tmp_dir
+  local target asset sha url dir bin
   if [[ -z "${GITHUB_ACTIONS:-}" ]] && command -v "$tool" >/dev/null 2>&1; then
     if [[ "$("$tool" --version 2>/dev/null | awk '{print $1, $2}')" == "$tool $version" ]]; then
       command -v "$tool"
@@ -95,104 +119,54 @@ resolve_astral_tool() {
   esac
   url="https://github.com/${repo}/releases/download/${version}/${asset}"
   mkdir -p "$dir"
-  tmp_dir=$(mktemp -d "$dir/tmp.XXXXXX")
-  if ! curl -fsSL --retry 3 -o "$tmp_dir/pkg.tgz" "$url" \
-    || ! sha256_check "$sha" "$tmp_dir/pkg.tgz" \
-    || ! tar -xzf "$tmp_dir/pkg.tgz" -C "$tmp_dir" "${tool}-${target}/${tool}"; then
-    rm -rf "$tmp_dir"
+  start_cache_build "$dir/tmp"
+  if ! curl -fsSL --retry 3 -o "$cache_build/pkg.tgz" "$url" \
+    || ! sha256_check "$sha" "$cache_build/pkg.tgz" \
+    || ! tar -xzf "$cache_build/pkg.tgz" -C "$cache_build" "${tool}-${target}/${tool}"; then
     exit 1
   fi
-  chmod +x "$tmp_dir/${tool}-${target}/${tool}"
-  mv -f "$tmp_dir/${tool}-${target}/${tool}" "$bin"
-  rm -rf "$tmp_dir"
+  chmod +x "$cache_build/${tool}-${target}/${tool}"
+  mv -f "$cache_build/${tool}-${target}/${tool}" "$bin"
   printf '%s\n' "$bin"
 }
 
 resolve_basedpyright() {
   local dir="$cache_root/basedpyright-${BASEDPYRIGHT_VERSION}"
   local entry="$dir/package/index.js"
-  local url tmp_dir lock_dir
+  local url
   if [[ -f "$entry" ]]; then
     printf '%s\n' "$entry"
     return 0
   fi
   url="https://registry.npmjs.org/basedpyright/-/basedpyright-${BASEDPYRIGHT_VERSION}.tgz"
   mkdir -p "$cache_root"
-  tmp_dir=$(mktemp -d "$cache_root/basedpyright-tmp.XXXXXX")
-  if ! curl -fsSL --retry 3 -o "$tmp_dir/pkg.tgz" "$url" \
-    || ! sha256_check "$BASEDPYRIGHT_SHA256" "$tmp_dir/pkg.tgz" \
-    || ! tar -xzf "$tmp_dir/pkg.tgz" -C "$tmp_dir"; then
-    rm -rf "$tmp_dir"
+  start_cache_build "$cache_root/basedpyright-tmp"
+  if ! curl -fsSL --retry 3 -o "$cache_build/pkg.tgz" "$url" \
+    || ! sha256_check "$BASEDPYRIGHT_SHA256" "$cache_build/pkg.tgz" \
+    || ! tar -xzf "$cache_build/pkg.tgz" -C "$cache_build"; then
     exit 1
   fi
-  rm -f "$tmp_dir/pkg.tgz"
-  lock_dir="$cache_root/.basedpyright-${BASEDPYRIGHT_VERSION}.lock"
-  if mkdir "$lock_dir" 2>/dev/null; then
-    if [[ ! -f "$entry" ]]; then
-      rm -rf -- "$dir"
-      mv "$tmp_dir" "$dir"
-    else
-      rm -rf -- "$tmp_dir"
-    fi
-    rmdir "$lock_dir" 2>/dev/null || true
-    printf '%s\n' "$entry"
-    return 0
-  fi
-  for _ in 1 2 3 4 5; do
-    if [[ -f "$entry" ]]; then
-      rm -rf -- "$tmp_dir"
-      printf '%s\n' "$entry"
-      return 0
-    fi
-    sleep 0.05
-  done
-  if [[ -f "$entry" ]]; then
-    rm -rf -- "$tmp_dir"
-    printf '%s\n' "$entry"
-  else
-    printf '%s\n' "$tmp_dir/package/index.js"
-  fi
+  rm -f "$cache_build/pkg.tgz"
+  [[ -f "$cache_build/package/index.js" ]] || exit 1
+  publish_cache "$dir" || exit 1
+  [[ -f "$entry" ]] || exit 1
+  printf '%s\n' "$entry"
 }
 
 ensure_stdlib_venv() {
   local venv="$cache_root/stdlib-venv-3.11-bp"
-  local tmp_venv lock_dir
   if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
     printf '%s\n' "$venv/bin/python"
     return 0
   fi
   mkdir -p "$cache_root"
-  tmp_venv=$(mktemp -d "$cache_root/stdlib-venv-tmp.XXXXXX")
-  if ! python3 -m venv --without-pip "$tmp_venv"; then
-    rm -rf -- "$tmp_venv"
+  start_cache_build "$cache_root/stdlib-venv-tmp"
+  if ! python3 -m venv --without-pip "$cache_build"; then
     exit 1
   fi
-  lock_dir="$cache_root/.stdlib-venv-3.11-bp.lock"
-  if mkdir "$lock_dir" 2>/dev/null; then
-    if [[ ! -x "$venv/bin/python" || ! -f "$venv/pyvenv.cfg" ]]; then
-      rm -rf -- "$venv"
-      mv "$tmp_venv" "$venv"
-    else
-      rm -rf -- "$tmp_venv"
-    fi
-    rmdir "$lock_dir" 2>/dev/null || true
-    printf '%s\n' "$venv/bin/python"
-    return 0
-  fi
-  for _ in 1 2 3 4 5; do
-    if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
-      rm -rf -- "$tmp_venv"
-      printf '%s\n' "$venv/bin/python"
-      return 0
-    fi
-    sleep 0.05
-  done
-  if [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]]; then
-    rm -rf -- "$tmp_venv"
-    printf '%s\n' "$venv/bin/python"
-  else
-    printf '%s\n' "$tmp_venv/bin/python"
-  fi
+  publish_cache "$venv" || exit 1
+  [[ -x "$venv/bin/python" && -f "$venv/pyvenv.cfg" ]] || exit 1
+  printf '%s\n' "$venv/bin/python"
 }
 
 compact_baseline() {

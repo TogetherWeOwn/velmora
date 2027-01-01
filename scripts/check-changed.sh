@@ -25,7 +25,7 @@ else
   diff=("$base")
   py_paths_dir=$(mktemp -d)
   py_paths_file="$py_paths_dir/changed.nul"
-  git diff --name-only -z "$base" -- > "$py_paths_file"
+  git diff --no-renames --name-only -z "$base" -- > "$py_paths_file"
   git ls-files --others --exclude-standard -z >> "$py_paths_file"
   changed_tracked=$(git diff --name-only "$base" --)
   changed_untracked=$(git ls-files --others --exclude-standard)
