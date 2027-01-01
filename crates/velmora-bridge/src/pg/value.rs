@@ -152,11 +152,11 @@ pub(super) fn numeric(raw: &[u8]) -> Option<i64> {
         if digit == 0 {
             continue;
         }
-        let exp = weight - i as i32;
+        let exp = weight.checked_sub(i32::try_from(i).ok()?)?;
         if digit >= 10_000 || !(0..=4).contains(&exp) {
             return None;
         }
-        let term = digit.checked_mul(10_000_u64.pow(exp as u32))?;
+        let term = digit.checked_mul(10_000_u64.pow(u32::try_from(exp).ok()?))?;
         magnitude = magnitude.checked_add(term)?;
     }
     if sign == 0 {

@@ -64,6 +64,7 @@ pub const SHORT_PICK_TTL_MS: i64 = 60_000;
 
 pub const PROBE_GOODBYE_MS: u32 = 1_000;
 
+#[expect(clippy::cast_possible_wrap, reason = "four probe hosts")]
 pub const PROBE_WAIT_MS: i64 =
     PROBE_HOSTS as i64 * (PROBE_TIMEOUT_MS as i64 + PROBE_GOODBYE_MS as i64) + 500;
 

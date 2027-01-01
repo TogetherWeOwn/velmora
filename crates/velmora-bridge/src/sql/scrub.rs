@@ -179,11 +179,14 @@ fn phase(id: &str, [stat, full]: [i64; 2]) -> [i64; 2] {
     let bytes = Sha256::digest(id.as_bytes());
     let stat_seed = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
     let full_seed = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
-    let a = (stat_seed % stat as u64) as i64;
+    let offset = |seed: u64, period: i64| {
+        i64::try_from(seed % period.unsigned_abs()).expect("remainder below period")
+    };
+    let a = offset(stat_seed, stat);
     let b = if full % stat == 0 {
-        a + (full_seed % (full / stat) as u64) as i64 * stat
+        a + offset(full_seed, full / stat) * stat
     } else {
-        (full_seed % full as u64) as i64
+        offset(full_seed, full)
     };
     [a, b]
 }
@@ -252,7 +255,7 @@ pub(super) async fn enroll<S: Sql>(
                 &[text(cursor), SqlValue::Int(ENROLL_PAGE)],
             )
             .await?)?;
-        after = if page.len() as i64 == ENROLL_PAGE {
+        after = if usize::try_from(ENROLL_PAGE).ok() == Some(page.len()) {
             page.last().map(|(id, _)| id.clone())
         } else {
             None
@@ -318,7 +321,7 @@ pub(super) async fn enroll<S: Sql>(
     if !stmts.is_empty() {
         c.sql.batch(stmts).await?;
     }
-    Ok(pending.len() as i64 == ENROLL_PAGE || after.is_some())
+    Ok(usize::try_from(ENROLL_PAGE).ok() == Some(pending.len()) || after.is_some())
 }
 
 const DUE: &str = concat!(

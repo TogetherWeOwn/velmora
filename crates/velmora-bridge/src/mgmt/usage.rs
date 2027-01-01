@@ -54,8 +54,8 @@ fn wire_day(day: i64) -> Result<Day, Code> {
     let (year, month, date) = civil_from_days(day);
     Day::new(
         u16::try_from(year).map_err(|_| Code::InternalError)?,
-        month as u8,
-        date as u8,
+        u8::try_from(month).map_err(|_| Code::InternalError)?,
+        u8::try_from(date).map_err(|_| Code::InternalError)?,
     )
     .ok_or(Code::InternalError)
 }

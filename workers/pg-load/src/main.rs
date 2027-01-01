@@ -1,4 +1,13 @@
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod local {
@@ -39,10 +48,13 @@ mod local {
             self.0.elapsed().as_secs_f64() * 1000.0
         }
         fn wall_ms(&self) -> i64 {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock")
-                .as_millis() as i64
+            i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock")
+                    .as_millis(),
+            )
+            .expect("Unix milliseconds fit i64")
         }
         fn lock_key(&self) -> i64 {
             // Keep the local drill independent of other catalogue tests.

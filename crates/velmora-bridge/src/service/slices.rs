@@ -105,7 +105,7 @@ impl<R: FillRandom> FillRandom for Replay<'_, R> {
             if self.drawn.len() + new.len() > REPLAY_CAP {
                 return Err(velmora::Error::Bounds {
                     bound: "randomness of one seal",
-                    limit: REPLAY_CAP as i64,
+                    limit: i64::try_from(REPLAY_CAP).expect("128 replay entries"),
                 });
             }
             let room = self.drawn.capacity();

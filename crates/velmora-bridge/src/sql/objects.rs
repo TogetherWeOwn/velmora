@@ -637,7 +637,9 @@ pub(super) async fn key_heads<S: Sql>(
         .map(|(row, (i, key))| {
             let [at, value, live, floor, unpublished] =
                 <[SqlValue; 5]>::try_from(row).map_err(|_| bad())?;
-            if at != SqlValue::Int(i as i64) || value != SqlValue::Text((*key).to_owned()) {
+            if at != SqlValue::Int(i64::try_from(i).expect("bounded by addressable slice length"))
+                || value != SqlValue::Text((*key).to_owned())
+            {
                 return Err(bad());
             }
             Ok(KeyHead {

@@ -573,7 +573,7 @@ pub fn profile() -> Profile {
 }
 
 pub struct SealedExtent {
-    pub media_header: [u8; HEADER_SIZE as usize],
+    pub media_header: [u8; HEADER_LEN],
     pub ciphertext: Vec<u8>,
     pub plain_md5: [u8; 16],
     pub plain_sha256: [u8; 32],
@@ -617,7 +617,7 @@ pub fn seal_extent<R: FillRandom>(
 }
 
 pub struct SealedStream {
-    pub media_header: [u8; HEADER_SIZE as usize],
+    pub media_header: [u8; HEADER_LEN],
     pub cipher_size: u64,
     pub cipher_sha256: [u8; 32],
     /// MD5 of the whole stream: what a blob store reports for an object
@@ -637,7 +637,7 @@ impl fmt::Debug for SealedStream {
 /// `extent` must be a newly minted id, as for [`seal_extent`].
 pub struct ExtentSealer {
     sealer: Sealer,
-    media_header: [u8; HEADER_SIZE as usize],
+    media_header: [u8; HEADER_LEN],
     wrapped_file_key: WrappedKey,
     plain_size: u64,
     sealed: u64,
@@ -763,6 +763,13 @@ impl fmt::Debug for OffsetBuf<'_> {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "fixed media header fits wasm32"
+)]
+pub(crate) const HEADER_LEN: usize = HEADER_SIZE as usize;
+const _: () = assert!(HEADER_LEN as u64 == HEADER_SIZE);
+
 impl ReadAt for OffsetBuf<'_> {
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
         let rel = off.checked_sub(self.base).ok_or_else(|| {
@@ -775,7 +782,7 @@ impl ReadAt for OffsetBuf<'_> {
         if rel >= self.bytes.len() as u64 {
             return Ok(0);
         }
-        let rel = rel as usize;
+        let rel = usize::try_from(rel).expect("offset below buffer length");
         let n = buf.len().min(self.bytes.len() - rel);
         buf[..n].copy_from_slice(&self.bytes[rel..rel + n]);
         Ok(n)
@@ -830,7 +837,7 @@ fn open_range_inner(
     if media::ciphertext_size(extent.plain_size) != Some(extent.cipher_size) {
         return Err(ERR_EXTENT_RECORD);
     }
-    let header_bytes = <[u8; HEADER_SIZE as usize]>::try_from(extent.media_header.as_slice())
+    let header_bytes = <[u8; HEADER_LEN]>::try_from(extent.media_header.as_slice())
         .map_err(|_| ERR_EXTENT_RECORD)?;
     let wrapped = extent.wrapped_file_key.as_deref().ok_or(ERR_SHREDDED)?;
 
@@ -844,7 +851,7 @@ fn open_range_inner(
     .map_err(|_| ERR_AUTH)?;
 
     if src_base < HEADER_SIZE {
-        let from = src_base as usize;
+        let from = usize::try_from(src_base).expect("offset inside media header");
         let n = src.len().min(header_bytes.len() - from);
         if !bool::from(src[..n].ct_eq(&header_bytes[from..from + n])) {
             return Err(ERR_AUTH);

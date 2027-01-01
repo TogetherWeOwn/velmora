@@ -147,7 +147,9 @@ pub(super) async fn claim<S: Sql>(
                 ms(row.due_at),
                 ms(cutoff),
                 ref_limit(),
-                SqlValue::Int(references.len() as i64),
+                SqlValue::Int(
+                    i64::try_from(references.len()).expect("bounded by addressable slice length"),
+                ),
             ],
         ));
         for (generation, retired_at) in references {

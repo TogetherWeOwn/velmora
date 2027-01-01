@@ -50,7 +50,7 @@ use velmora_s3_proto::{
 use zeroize::Zeroizing;
 
 use crate::config::{BridgeConfig, Maintenance};
-use velmora::media::HEADER_SIZE;
+use crate::crypto::HEADER_LEN;
 
 use crate::config::SINGLE_RECORD_EXTENTS;
 use crate::crypto::{seal_extent, unwrap_bdk, WrappedKey};
@@ -277,7 +277,7 @@ fn policy(cfg: &BridgeConfig, host: &str) -> Outcome<Policy> {
         cfg.region.clone(),
         Limits {
             target_bytes: 8 * 1024,
-            control_xml_bytes: MAX_COMPLETE_BODY_BYTES as usize,
+            control_xml_bytes: usize::try_from(MAX_COMPLETE_BODY_BYTES).expect("2 MiB fits wasm32"),
             header_bytes: 32 * 1024,
             header_count: 128,
             query_pairs: 32,
@@ -751,7 +751,7 @@ pub(super) async fn upload_part<
 struct StoredPart {
     plain_size: u64,
     cipher_size: u64,
-    media_header: [u8; HEADER_SIZE as usize],
+    media_header: [u8; HEADER_LEN],
     wrapped_file_key: WrappedKey,
     plain_md5: [u8; 16],
     plain_sha256: [u8; 32],
@@ -1743,7 +1743,7 @@ async fn gather_segments<C: Catalog, B: BlobStore, K: Kek>(
                     target,
                     remaining[0].number,
                     remaining[len - 1].number,
-                    SEGMENT_EXTENTS as u32 + 1,
+                    u32::try_from(SEGMENT_EXTENTS).expect("4096 extents per segment") + 1,
                 )
                 .await
                 .inspect_err(observed.on_error(Stage::Lookup))?;
@@ -1759,7 +1759,7 @@ async fn gather_segments<C: Catalog, B: BlobStore, K: Kek>(
             return Ok(None);
         };
         starts.extend(parts);
-        seq += extents.len() as u32;
+        seq += u32::try_from(extents.len()).expect("bounded by object extent limit");
         for extent in extents {
             offset += extent.plain_size;
             writer
@@ -2105,7 +2105,12 @@ where
                 lost_at = Some(upload.revision);
                 continue;
             };
-            (extents.len() as u32, extents, None, None)
+            (
+                u32::try_from(extents.len()).expect("bounded by object extent limit"),
+                extents,
+                None,
+                None,
+            )
         };
         // Any sliced part may have been stored without its rollback
         // stamp. Raise it before writing a recovery head. A segmented

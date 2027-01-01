@@ -1249,7 +1249,8 @@ impl KeyRetry {
         if attempts >= Self::ATTEMPTS_WITH_TIMER {
             return false;
         }
-        let jitter = uniform_below(&mut SystemRng, Self::MAX_WAIT_MS).unwrap_or(0) as u32;
+        let jitter = u32::try_from(uniform_below(&mut SystemRng, Self::MAX_WAIT_MS).unwrap_or(0))
+            .expect("jitter below 64 ms");
         sleep(1 + jitter).await;
         true
     }

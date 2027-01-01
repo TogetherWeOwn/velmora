@@ -2099,7 +2099,7 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
         if bridge.clock.now() >= deadline || slept >= COLD_WAIT_MS {
             return Err(gave_up());
         }
-        let seed = (bridge.clock.now().0 as u64) ^ u64::from(*retries).rotate_left(32);
+        let seed = (bridge.clock.now().0.cast_unsigned()) ^ u64::from(*retries).rotate_left(32);
         let ms = cold_poll_ms(seed);
         sleep(ms).await;
         slept = slept.saturating_add(ms);
@@ -2199,7 +2199,8 @@ async fn drill_extents<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K
         let from = ask.start.max(base);
         let to = ask.end.min(ext_end);
         if from < to {
-            let piece = &plain[(from - base) as usize..(to - base) as usize];
+            let piece = &plain[usize::try_from(from - base).expect("offset within plaintext buffer")
+                ..usize::try_from(to - base).expect("offset within plaintext buffer")];
             done.range.update(piece);
             done.running.update(piece);
             covered += to - from;
