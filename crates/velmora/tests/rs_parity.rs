@@ -345,6 +345,11 @@ fn the_geometries_are_the_ones_the_vectors_name() {
     assert_eq!(sixteen[23], 196_656);
     assert_eq!(shard_len(sixteen.iter().copied()), Some(721_120));
     assert_eq!(shard_len(article_lens(5)), Some(70));
+
+    let mut expected = [721_072; 24];
+    expected[0] = 721_120;
+    expected[23] = 196_656 + 1 + 16;
+    assert_eq!(article_lens(16 * MIB + 1), expected);
 }
 
 #[test]

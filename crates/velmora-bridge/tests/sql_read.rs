@@ -124,6 +124,7 @@ async fn one_statement_answers_what_the_single_reads_answer() {
         max_len: u64::MAX,
     };
     let found = same(&rig, AKID, "bkt-one", &q).await.unwrap();
+    assert_eq!(found.status, None);
     let (generation, rows) = rig.live(&bucket, "big").await.unwrap();
     assert_eq!(found.generation.as_ref(), Some(&generation));
     let got: Vec<&ExtentRow> = found.extents.iter().map(|e| &e.row).collect();
@@ -162,6 +163,18 @@ async fn one_statement_answers_what_the_single_reads_answer() {
             .unwrap(),
     ] {
         assert!(found.is_none());
+    }
+
+    for status in [VersioningStatus::Enabled, VersioningStatus::Suspended] {
+        assert_eq!(
+            catalog
+                .set_bucket_versioning(&bucket, status, rig.now())
+                .await
+                .unwrap(),
+            Guard::Applied(()),
+        );
+        let found = same(&rig, AKID, "bkt-one", &q).await.unwrap();
+        assert_eq!(found.status, Some(status));
     }
 }
 

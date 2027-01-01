@@ -180,18 +180,19 @@ async fn bearer_create_bucket_requires_a_legacy_host() {
 #[tokio::test(flavor = "current_thread")]
 async fn bearer_delete_bucket_is_refused_on_the_customer_host() {
     let rig = two_hosts();
-    rig.bucket(BUCKET, true).await;
+    let bucket = rig.bucket(BUCKET, true).await;
+    let catalog = &rig.bridge.catalog;
+    let target = "/bkt-hosts";
 
-    bearer_call(&rig, Method::Delete, "/bkt-hosts", CUSTOMER)
+    bearer_call(&rig, Method::Delete, target, CUSTOMER)
         .await
         .expect_error(403, "AccessDenied");
-    assert!(rig
-        .bridge
-        .catalog
-        .bucket_by_name(BUCKET)
+    assert_eq!(catalog.bucket_by_name(BUCKET).await.unwrap(), Some(bucket));
+
+    bearer_call(&rig, Method::Delete, target, HOST)
         .await
-        .unwrap()
-        .is_some());
+        .expect(204);
+    assert_eq!(catalog.bucket_by_name(BUCKET).await.unwrap(), None);
 }
 
 #[tokio::test(flavor = "current_thread")]

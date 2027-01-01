@@ -304,19 +304,27 @@ async fn hidden_ids_stat_430_and_unhide_restores() {
 
 #[tokio::test]
 async fn repost_of_hidden_id_repairs_instead_of_duplicating() {
-    let server = TestNntpServer::spawn_for_test().await;
+    let id = "<single-yenc-001@nntune.test>";
+    let mut config = ServerConfig::for_test();
+    let other = config
+        .articles
+        .iter_mut()
+        .find(|a| a.message_id != id)
+        .unwrap();
+    other.subject = format!("Re: {id}");
+    let server = TestNntpServer::spawn(config).await;
     let mut c = Client::connect(&server).await;
     c.auth("testuser", "testpass").await;
 
-    let id = "<single-yenc-001@nntune.test>";
     let before = c.cmd("GROUP alt.binaries.nntune.test").await;
     assert!(before.starts_with("211"), "pre-hide GROUP: {before:?}");
     let count_before: u64 = before.split_whitespace().nth(1).unwrap().parse().unwrap();
     let (rx_first, rx_block) = c.cmd_block("XOVER 1-").await;
     assert!(rx_first.starts_with("224"), "got {rx_first:?}");
+    let matches_id = |row: &&str| row.split('\t').nth(4) == Some(id);
     let number: u32 = String::from_utf8_lossy(&rx_block)
         .lines()
-        .find(|l| l.contains(id))
+        .find(matches_id)
         .expect("fixture in XOVER")
         .split('\t')
         .next()
@@ -347,7 +355,7 @@ async fn repost_of_hidden_id_repairs_instead_of_duplicating() {
     assert!(xfirst.starts_with("224"), "got {xfirst:?}");
     let hits = String::from_utf8_lossy(&xblock)
         .lines()
-        .filter(|l| l.contains(id))
+        .filter(matches_id)
         .count();
     assert_eq!(hits, 1, "repaired ID listed {hits}x");
     let stale = c.cmd(&format!("STAT {number}")).await;

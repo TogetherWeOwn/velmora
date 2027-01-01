@@ -208,10 +208,19 @@ fn symlink_file_escape_is_rejected_before_spawn() {
     let f = Fixture::new("printf 'invoked' > invoked");
     let outside = f.root.join("outside.par2");
     fs::write(&outside, b"outside sentinel").unwrap();
-    symlink(&outside, f.scratch.join("escape.par2")).unwrap();
-    let result = repair_with_binary(&f.binary, &f.scratch, &[Path::new("escape.par2")]);
-    assert!(result.is_err(), "symlink escape accepted: {result:?}");
+    let input = Path::new("escape.par2");
+    symlink(&outside, f.scratch.join(input)).unwrap();
+    let err = repair_with_binary(&f.binary, &f.scratch, &[input]).unwrap_err();
+    assert!(
+        matches!(&err, velmora::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData),
+        "unexpected symlink rejection: {err:?}"
+    );
     assert!(!f.scratch.join("invoked").exists());
+
+    fs::rename(&outside, f.scratch.join(input)).unwrap();
+    let result = repair_with_binary(&f.binary, &f.scratch, &[input]).unwrap();
+    assert!(result.success);
+    assert_eq!(fs::read(f.scratch.join("invoked")).unwrap(), b"invoked");
 }
 
 #[test]
