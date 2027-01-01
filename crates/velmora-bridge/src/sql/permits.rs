@@ -66,10 +66,10 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
-/// The table that orders an acquire with every renewal: one counts the slots
-/// that the other keeps. An older Worker's acquire holds only the writer lock,
-/// but its UPDATE waits for this lock before it reads. A release needs no
-/// order: a count that misses it refuses, and never grants too much.
+/// An acquire names its provider and its pool, whose slots it counts. A renewal
+/// names nothing: an acquire frees every expired slot of theirs, or takes one
+/// whose row no other write has, so the slot's row orders the two. A count that
+/// misses a release refuses, and never grants too much.
 const PERMITS: &str = "provider_permits";
 
 const fn ttl_ms(class: PermitClass) -> i64 {
@@ -143,7 +143,7 @@ pub(super) async fn sweep_gates<S: Sql>(
 // and a background job (`?9` = 1) also fewer than `?10` background
 // holders. `?9` is written on the slot.
 macro_rules! take_slot {
-    ($order:literal, $pool:literal, $ip_limit:literal) => {
+    ($order:literal, $lock:literal, $pool:literal, $ip_limit:literal) => {
         concat!(
             "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3, \
                pool = ?6, background = ?9 \
@@ -151,7 +151,9 @@ macro_rules! take_slot {
                WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5 \
                ORDER BY slot ",
             $order,
-            " LIMIT 1) \
+            " LIMIT 1",
+            $lock,
+            ") \
                AND (", $pool, " IS NULL OR (SELECT COUNT(*) FROM provider_permits \
                  WHERE pool = ?6 AND lease_until >= ?5) < ?7) \
                AND (", $ip_limit, " IS NULL \
@@ -191,8 +193,12 @@ pub(super) async fn acquire_permit<S: Sql>(
         _ => (SqlValue::Null, 0),
     };
     let opt = |n: Option<u32>| n.map_or(SqlValue::Null, |n| SqlValue::Int(i64::from(n)));
+    let pooled = p.pool.as_deref().filter(|_| pool != SqlValue::Null);
+    let names: Vec<&str> = core::iter::once(p.id.as_str()).chain(pooled).collect();
     if p.max_ips.is_some() || pool != SqlValue::Null {
-        free_expired(c, p, &pool, now).await?;
+        let params = [text(&p.id), ms(now), pool.clone()];
+        let reap = c.sql.dialect().pick(REAP_EXPIRED, REAP_EXPIRED_PG);
+        c.sql.exec_locking(PERMITS, &names, reap, &params).await?;
     }
     let params = [
         text(&p.id),
@@ -211,7 +217,7 @@ pub(super) async fn acquire_permit<S: Sql>(
         PermitClass::Background => c.sql.dialect().pick(TAKE_ASC, TAKE_ASC_PG),
     };
     for attempt in 0..2 {
-        let rows = c.sql.query_locking(PERMITS, sql, &params).await?;
+        let rows = c.sql.query_locking(PERMITS, &names, sql, &params).await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -253,8 +259,11 @@ async fn acquire_drill<S: Sql>(
         conns.clone(),
         ms(now),
     ];
+    let names = [key.as_str()];
+    let sql = c.sql.dialect().pick(TAKE_DRILL, TAKE_DRILL_PG);
     for attempt in 0..2 {
-        let rows = c.sql.query_locking(PERMITS, ACQUIRE_DRILL, &params).await?;
+        let taken = c.sql.query_locking(PERMITS, &names, sql, &params);
+        let rows = taken.await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -269,17 +278,6 @@ async fn acquire_drill<S: Sql>(
         }
     }
     Ok(None)
-}
-
-async fn free_expired<S: Sql>(
-    c: &SqlCatalog<S>,
-    p: &ProviderConfig,
-    pool: &SqlValue,
-    now: UnixMs,
-) -> Result<()> {
-    let params = [text(&p.id), ms(now), pool.clone()];
-    c.sql.exec_locking(PERMITS, REAP_EXPIRED, &params).await?;
-    Ok(())
 }
 
 fn slot_key(p: &Permit) -> SqlValue {
@@ -307,7 +305,7 @@ pub(super) async fn renew_permit<S: Sql>(
     now: UnixMs,
 ) -> Result<bool> {
     let (sql, params) = renew_stmt(p, now)?;
-    Ok(c.sql.exec_locking(PERMITS, sql, &params).await? > 0)
+    Ok(c.sql.exec_locking(PERMITS, &[], sql, &params).await? > 0)
 }
 
 pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {
@@ -332,17 +330,41 @@ const SEED_SLOTS: &str = "INSERT OR IGNORE INTO provider_permits(provider_id, sl
              WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
              SELECT ?1, n FROM s WHERE n < ?2";
 
+// A conflict with a slot that has a write open waits for that write. A refused
+// acquire comes here too, so the statement names only the slots that are missing.
 const SEED_SLOTS_PG: &str = "INSERT INTO provider_permits(provider_id, slot) \
              WITH RECURSIVE s(n) AS (SELECT 0::bigint UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
-             SELECT ?1, n FROM s WHERE n < ?2 ON CONFLICT DO NOTHING";
+             SELECT ?1, n FROM s WHERE n < ?2 AND NOT EXISTS (SELECT 1 FROM provider_permits \
+               WHERE provider_id = ?1 AND slot = n) ON CONFLICT DO NOTHING";
 
 const LIVE_GATES: &str = "SELECT DISTINCT holder FROM provider_permits \
              WHERE lease_until = ?1 AND holder IS NOT NULL ORDER BY holder";
 
-const ACQUIRE_DRILL: &str = "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3,                    pool = NULL, background = 0                  WHERE provider_id = ?1 AND slot = (SELECT slot FROM provider_permits                    WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5                    ORDER BY slot LIMIT 1)                  RETURNING slot, token";
+macro_rules! take_drill_slot {
+    ($lock:literal) => {
+        concat!(
+            "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3, \
+               pool = NULL, background = 0 \
+             WHERE provider_id = ?1 AND slot = (SELECT slot FROM provider_permits \
+               WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5 \
+               ORDER BY slot LIMIT 1",
+            $lock,
+            ") \
+             RETURNING slot, token"
+        )
+    };
+}
 
 const REAP_EXPIRED: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
              WHERE (provider_id = ?1 OR pool = ?3) AND lease_until > 0 AND lease_until < ?2";
+
+// Every write of several slots takes their rows in the order of the key: this
+// one, a gate's seizure and the renewals of a job. Two of them could otherwise
+// each wait for a row of the other.
+const REAP_EXPIRED_PG: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
+             WHERE (provider_id, slot) IN (SELECT provider_id, slot FROM provider_permits \
+               WHERE (provider_id = ?1 OR pool = ?3) AND lease_until > 0 AND lease_until < ?2 \
+               ORDER BY provider_id, slot FOR UPDATE)";
 
 // An older Worker's acquire frees no slots of a pool. An expiry less the
 // lifetime of its class is the time of the slot's last acquire or renewal, so
@@ -359,13 +381,18 @@ const RENEW_PERMIT: &str = "UPDATE provider_permits \
 const RELEASE_PERMIT: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
              WHERE provider_id = ?1 AND slot = ?2 AND token = ?3";
 
-const TAKE_ASC: &str = take_slot!("ASC", "?6", "?8");
-const TAKE_DESC: &str = take_slot!("DESC", "?6", "?8");
+const TAKE_ASC: &str = take_slot!("ASC", "", "?6", "?8");
+const TAKE_DESC: &str = take_slot!("DESC", "", "?6", "?8");
+const TAKE_DRILL: &str = take_drill_slot!("");
+
+// A slot whose late renewal is not committed yet is about to be held again. To
+// wait for it would keep a caller from the free slots, so each pick skips it.
+const TAKE_DRILL_PG: &str = take_drill_slot!(" FOR UPDATE SKIP LOCKED");
 
 // An absent pool or IP limit binds UNKNOWN, so its IS NULL test has to
 // provide a type even though the other occurrences have a typed context.
-const TAKE_ASC_PG: &str = take_slot!("ASC", "?6::text", "?8::bigint");
-const TAKE_DESC_PG: &str = take_slot!("DESC", "?6::text", "?8::bigint");
+const TAKE_ASC_PG: &str = take_slot!("ASC", " FOR UPDATE SKIP LOCKED", "?6::text", "?8::bigint");
+const TAKE_DESC_PG: &str = take_slot!("DESC", " FOR UPDATE SKIP LOCKED", "?6::text", "?8::bigint");
 
 #[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
 pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
@@ -374,8 +401,8 @@ pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
     vec![
         (SEED_SLOTS_PG.to_owned(), vec![T, I]),
         (LIVE_GATES.to_owned(), vec![I]),
-        (ACQUIRE_DRILL.to_owned(), vec![T, T, I, I, I]),
-        (REAP_EXPIRED.to_owned(), vec![T, I, T]),
+        (TAKE_DRILL_PG.to_owned(), vec![T, T, I, I, I]),
+        (REAP_EXPIRED_PG.to_owned(), vec![T, I, T]),
         (RENEW_PERMIT.to_owned(), vec![T, I, I, I, I, I, I]),
         (RELEASE_PERMIT.to_owned(), vec![T, I, I]),
         (TAKE_ASC_PG.to_owned(), vec![T, T, I, I, I, T, I, I, I, I]),
