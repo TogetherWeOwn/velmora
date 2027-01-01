@@ -89,7 +89,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--staged", action="store_true")
     args = parser.parse_args()
-    base = git("merge-base", "HEAD", os.environ.get("BASE_SHA") or "origin/main")
+    target = os.environ.get("BASE_SHA")
+    if target is None:
+        origin = "refs/remotes/origin/main"
+        target = origin if git("for-each-ref", "--format=%(refname)", origin) == origin else "refs/heads/main"
+    base = git("merge-base", "HEAD", target)
     tree = git("write-tree") if args.staged else "HEAD"
     old, new = migrations(base), migrations(tree)
     if not old:
