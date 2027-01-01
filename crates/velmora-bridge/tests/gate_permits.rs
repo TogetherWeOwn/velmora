@@ -2528,3 +2528,16 @@ async fn a_gate_asked_under_another_name_refuses() {
         .unwrap();
     assert!(gate.handle(None, ask("other"), w.now()).await.is_err());
 }
+
+#[tokio::test]
+async fn read_gate_renews_at_the_exact_expiry() {
+    let w = World::new();
+    let p = provider("p", 1);
+    let providers = [p.clone()];
+    let c = w.catalog(PermitMode::Gate, GateSharding::One, &providers);
+    let permit = take(&c, &w, &p, READ, "reader").await.unwrap();
+    w.pass(READ_MS);
+    assert!(c.renew_permit(&permit, w.now()).await.unwrap());
+    w.pass(1);
+    assert!(take(&c, &w, &p, READ, "other").await.is_none());
+}

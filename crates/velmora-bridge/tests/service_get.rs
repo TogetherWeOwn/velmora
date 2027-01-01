@@ -3808,7 +3808,46 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         assert_eq!(budget.in_use(), other.bytes());
         assert_eq!(budget.waiting(), 0);
     };
-    local.run_until(test).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), local.run_until(test))
+        .await
+        .expect("the concurrent warm and cold reads finish within ten seconds");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_charge_yields_to_an_earlier_waiter_for_five_seconds() {
+    use futures_util::FutureExt;
+
+    let ticks = Rc::new(tokio::sync::Notify::new());
+    let clock = Rc::clone(&ticks);
+    let budget = ByteBudget::new(1).with_sleeper(Rc::new(move |ms| {
+        assert_eq!(ms, CHARGE_POLL_MS);
+        let clock = Rc::clone(&clock);
+        Box::pin(async move { clock.notified().await })
+    }));
+
+    // Leave the first waiter queued even after its byte becomes available.
+    let held = budget.try_charge(1).unwrap();
+    let mut first = Box::pin(budget.charge_in_turn(1));
+    assert!(first.as_mut().now_or_never().is_none());
+    drop(held);
+
+    let mut next = Box::pin(budget.charge_in_turn(1));
+    for elapsed in (0..5_000).step_by(CHARGE_POLL_MS as usize) {
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "the later charge stopped yielding at {elapsed} ms"
+        );
+        ticks.notify_waiters();
+    }
+    let charge = next
+        .now_or_never()
+        .expect("turn expires at 5,000 ms")
+        .unwrap();
+    assert_eq!(budget.waiting(), 1);
+    drop(charge);
+    drop(first);
+    assert_eq!(budget.waiting(), 0);
+    assert_eq!(budget.in_use(), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
