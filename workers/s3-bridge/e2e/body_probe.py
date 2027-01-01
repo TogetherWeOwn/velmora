@@ -3,6 +3,7 @@
 from base64 import b64encode
 import configparser
 from contextlib import closing
+from typing import cast
 import datetime
 import hashlib
 import hmac
@@ -19,7 +20,7 @@ from xml.etree import ElementTree
 import zlib
 
 
-def wait_for(log, marker, offset=0):
+def wait_for(log: Path, marker: str, offset: int = 0) -> str:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         with log.open("rb") as stream:
@@ -86,12 +87,31 @@ def main():
         conn.endheaders()
         return closing(conn)
 
-    vectors = json.loads((Path(__file__).parents[1] / "test/ray-ids.json").read_text())
-    ray = next(v for v in vectors if v["id"] and "-" in v["cfRay"])
-    request_id = ray["id"]
+    vectors_raw = cast(object, json.loads((Path(__file__).parents[1] / "test/ray-ids.json").read_text()))
+    assert isinstance(vectors_raw, list)
+    request_id = ""
+    cf_ray = ""
+    for item in cast(list[object], vectors_raw):
+        if isinstance(item, dict):
+            mapping = cast(dict[object, object], item)
+            vid = mapping.get("id")
+            vray = mapping.get("cfRay")
+            if isinstance(vid, str) and vid and isinstance(vray, str) and "-" in vray:
+                request_id = vid
+                cf_ray = vray
+                break
+    assert request_id and cf_ray, "missing ray-id vector"
 
-    def check_record(method, op, key, *, query=(), payload=b"", object_size=None):
-        headers = {"cf-ray": ray["cfRay"], "x-e2e-record": "1"}
+    def check_record(
+        method: str,
+        op: str,
+        key: str,
+        *,
+        query: tuple[tuple[str, str], ...] = (),
+        payload: bytes = b"",
+        object_size: int | None = None,
+    ) -> bytes:
+        headers: dict[str, str] = {"cf-ray": cf_ray, "x-e2e-record": "1"}
         if payload:
             headers["content-length"] = str(len(payload))
         offset = log.stat().st_size
@@ -99,7 +119,7 @@ def main():
             if payload:
                 conn.send(payload)
             response = conn.getresponse()
-            body = response.read()
+            body: bytes = response.read()
         assert response.status == 200, f"{op}: got HTTP {response.status}"
         for header in ("x-amz-request-id", "x-amz-id-2"):
             assert response.getheader(header) == request_id, f"{op}: {header} must be the bare ray ID"
@@ -114,15 +134,17 @@ def main():
             assert length == "null", "listing must exercise a buffered body without Content-Length"
 
         # Wrangler prints one field per line and single-quotes string values.
-        records = []
-        for block in re.findall(r"^\{\n([^{}]+)^\}", before, re.MULTILINE):
-            fields = dict(re.findall(r"^ +(\w+): ([^,\n]+),?$", block, re.MULTILINE))
+        records: list[dict[str, str]] = []
+        blocks: list[str] = re.findall(r"^\{\n([^{}]+)^\}", before, re.MULTILINE)
+        for block in blocks:
+            pairs: list[tuple[str, str]] = re.findall(r"^ +(\w+): ([^,\n]+),?$", block, re.MULTILINE)
+            fields = dict(pairs)
             if fields.get("msg") == "'req'" and fields.get("requestId") == repr(request_id):
                 records.append(fields)
         assert len(records) == 1, f"{op}: expected one matching request record, got {len(records)}"
         record = records[0]
         assert record.get("errorClass") == "null", f"{op}: unexpected error class"
-        expected = {
+        expected: dict[str, str | int] = {
             "cfRay": f"{request_id}-{colo}" if re.fullmatch("[A-Z]{3}", colo) else request_id,
             "method": method,
             "op": op,
@@ -135,7 +157,7 @@ def main():
             assert record.get(name) == repr(value), f"{op}: expected {name}={value!r}"
         return body
 
-    listing = check_record("GET", "ListObjectsV2", "", query=[("list-type", "2")])
+    listing = check_record("GET", "ListObjectsV2", "", query=(("list-type", "2"),))
     assert ElementTree.fromstring(listing).tag.endswith("ListBucketResult"), "expected a ListObjectsV2 response"
     key, payload = "w/record", b"record probe"
     uploaded = check_record("PUT", "PutObject", key, payload=payload)
