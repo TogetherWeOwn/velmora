@@ -430,8 +430,13 @@ class Analyzer(ast.NodeVisitor):
             self.visit(item.context_expr)
             if item.optional_vars is not None:
                 self.bind_target(item.optional_vars, ("other",))
+        # A context manager can suppress an exception at any statement.
+        is_class, scope = self.scopes[-1]
+        exits = dict(scope)
         for stmt in node.body:
             self.visit(stmt)
+            exits = merge_scopes(exits, self.current_scope())
+        self.scopes[-1] = (is_class, exits)
 
     visit_AsyncWith = visit_With
 
@@ -861,6 +866,9 @@ test("launcher bindings and environment arguments follow Python evaluation order
     ["conditional module explicit env", "import fake_subprocess\nsubprocess = subprocess if live else fake_subprocess\nsubprocess.run(cmd, env={})"],
     ["conditional function explicit env", "launch = print if dry_run else subprocess.run\nlaunch(cmd, env={})"],
     ["nullable conditional launcher", "launch = subprocess.run if live else None\nif launch is not None:\n    launch(cmd)", "missing-env"],
+    ["suppressed import", "from contextlib import suppress\nwith suppress(ImportError):\n    import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
+    ["suppressed alias replacement", "import contextlib as ctx\nlaunch = print\nwith ctx.suppress(ImportError):\n    launch = subprocess.run\n    from fake_subprocess import run as launch\nlaunch(cmd)", "missing-env"],
+    ["suppressed import explicit env", "from contextlib import suppress\nwith suppress(ImportError):\n    import fake_subprocess as subprocess\nsubprocess.run(cmd, env={})"],
     ["unmatched mode", "match mode:\n    case 'dry-run':\n        import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["guarded wildcard", "match mode:\n    case _ if dry_run:\n        import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["alternative cases", "match mode:\n    case 'live':\n        from subprocess import run\n    case _:\n        from fake_subprocess import run\nrun(cmd)", "missing-env"],
