@@ -588,7 +588,8 @@ class Analyzer(ast.NodeVisitor):
             elif key in ENV_LAUNCHERS:
                 pos_idx, variadic_last = ENV_LAUNCHERS[key]
                 env_expr = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
-                if env_expr is None:
+                positional = env_expr is None
+                if positional:
                     env_expr = positional_env(node.args, pos_idx, variadic_last)
                 if env_expr is None:
                     self.add(
@@ -601,6 +602,12 @@ class Analyzer(ast.NodeVisitor):
                         "none-env",
                         node.lineno,
                         f"{label} passes env=None and inherits the full parent environment; pass an explicit allowlist like {ALLOWLIST_HINT}",
+                    )
+                elif positional and key == ("subprocess", "Popen") and not isinstance(env_expr, ast.Dict):
+                    self.add(
+                        "unverified-env",
+                        node.lineno,
+                        f"{label} passes an unverified positional environment; use env= with an explicit allowlist like {ALLOWLIST_HINT}",
                     )
         self.generic_visit(node)
 
@@ -924,6 +931,7 @@ test("launcher bindings and environment arguments follow Python evaluation order
     ["unknown expansion", "subprocess.Popen(cmd, *args, -1, None, None, None, None, None, True, False, '.')", "missing-env"],
     ["empty expansion", "subprocess.Popen(cmd, *(), -1, None, None, None, None, None, True, False, '.')", "missing-env"],
     ["explicit env", "subprocess.Popen(cmd, *args, env={})"],
+    ["opaque positional env", "options = {}\nsubprocess.Popen(cmd, -1, None, None, None, None, None, True, False, None, options.get('env'))", "unverified-env"],
     ["positional env", "subprocess.Popen(cmd, *(), -1, None, None, None, None, None, True, False, '.', {})"],
     ["loop reset", "for item in items:\n    env = {}\n    subprocess.run(cmd, env=env)\n    env = None"],
     ["finally reset", "try:\n    env = None\nexcept ValueError:\n    pass\nfinally:\n    env = {}\nsubprocess.run(cmd, env=env)"],
