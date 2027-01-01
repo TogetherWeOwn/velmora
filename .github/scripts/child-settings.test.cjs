@@ -164,6 +164,9 @@ class Analyzer(ast.NodeVisitor):
         return ("module", name) if name in IMPLICIT_MODULES else None
 
     def resolve(self, expr):
+        if isinstance(expr, ast.IfExp):
+            choices = combine(identities(self.resolve(expr.body)) + identities(self.resolve(expr.orelse)))
+            return ("maybe_none", choices) if self.is_nullable_env(expr) else choices
         if isinstance(expr, ast.Name):
             return self.lookup(expr.id)
         if isinstance(expr, ast.Attribute):
@@ -809,6 +812,12 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
 
 test("launcher bindings and environment arguments follow Python evaluation order", () => {
   const cases = [
+    ["conditional module", "import fake_subprocess\nsubprocess = fake_subprocess if dry_run else subprocess\nsubprocess.run(cmd)", "missing-env"],
+    ["conditional function", "launch = subprocess.run if live else print\nlaunch(cmd)", "missing-env"],
+    ["direct conditional call", "(print if dry_run else subprocess.run)(cmd)", "missing-env"],
+    ["conditional module explicit env", "import fake_subprocess\nsubprocess = subprocess if live else fake_subprocess\nsubprocess.run(cmd, env={})"],
+    ["conditional function explicit env", "launch = print if dry_run else subprocess.run\nlaunch(cmd, env={})"],
+    ["nullable conditional launcher", "launch = subprocess.run if live else None\nif launch is not None:\n    launch(cmd)", "missing-env"],
     ["dry run", "if dry_run:\n    import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["live branch first", "if live:\n    import subprocess as sp\nelse:\n    import fake_subprocess as sp\nsp.run(cmd)", "missing-env"],
     ["live branch last", "if dry_run:\n    from fake_subprocess import run\nelse:\n    from subprocess import run\nrun(cmd)", "missing-env"],
