@@ -31,6 +31,7 @@ thread_local! {
     static POST_STARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static BEFORE_POST: RefCell<Option<BeforePost>> = const { RefCell::new(None) };
     static BEFORE_BODY: RefCell<Option<BeforeBody>> = const { RefCell::new(None) };
+    static BEFORE_QUIT: RefCell<Option<BeforeQuit>> = const { RefCell::new(None) };
     static BEFORE_ASK: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
     static BEFORE_LOGIN: RefCell<Option<BeforeAsk>> = const { RefCell::new(None) };
 }
@@ -38,6 +39,7 @@ thread_local! {
 type BeforePost = Box<dyn FnMut(&str, &str) -> Option<Rc<Cell<bool>>>>;
 pub type BodyWait = futures_util::future::LocalBoxFuture<'static, ()>;
 type BeforeBody = Box<dyn FnMut(&str, &str) -> Option<BodyWait>>;
+type BeforeQuit = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 type BeforeAsk = Box<dyn FnMut(&str) -> Option<BodyWait>>;
 
 pub fn post_starts() -> Vec<(String, String)> {
@@ -50,6 +52,10 @@ pub fn before_post(gate: impl FnMut(&str, &str) -> Option<Rc<Cell<bool>>> + 'sta
 
 pub fn before_body(gate: impl FnMut(&str, &str) -> Option<BodyWait> + 'static) {
     BEFORE_BODY.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
+}
+
+pub fn before_quit(gate: impl FnMut(&str) -> Option<BodyWait> + 'static) {
+    BEFORE_QUIT.with(|g| *g.borrow_mut() = Some(Box::new(gate)));
 }
 
 /// Holds back a provider's pipelined presence requests.
@@ -314,6 +320,10 @@ impl NntpSession for CountedSession {
         }
     }
     async fn quit(mut self) {
+        let wait = BEFORE_QUIT.with(|g| g.borrow_mut().as_mut().and_then(|f| f(&self.provider)));
+        if let Some(wait) = wait {
+            wait.await;
+        }
         if let Some(client) = self.inner.take() {
             NntpSession::quit(client).await;
         }
@@ -391,6 +401,16 @@ struct Slot {
     background: bool,
 }
 
+impl Slot {
+    fn ttl_ms(&self) -> i64 {
+        let class = match self.background {
+            true => PermitClass::Background,
+            false => PermitClass::Read,
+        };
+        i64::from(class.permit_secs()) * 1000
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Health {
     failures: u32,
@@ -420,6 +440,7 @@ pub struct MemCatalog {
     pub renewed_at: RefCell<Vec<UnixMs>>,
     pub renew_hangs: Cell<bool>,
     pub renew_takes: RefCell<Option<(FixedClock, i64)>>,
+    pub acquire_takes: RefCell<Option<(FixedClock, i64)>>,
     pub permit_renewed_at: RefCell<Vec<UnixMs>>,
     pub lease_renewed_at: RefCell<Vec<UnixMs>>,
     pub mark_batches: Cell<u32>,
@@ -1229,6 +1250,9 @@ impl Catalog for MemCatalog {
         if let Some((clock, ms)) = self.slow_next_acquire.take() {
             clock.advance_ms(ms);
         }
+        if let Some((clock, ms)) = self.acquire_takes.borrow().as_ref() {
+            clock.advance_ms(*ms);
+        }
         self.acquires.set(self.acquires.get() + 1);
         if matches!(self.fail_asks.get(), Some((n, true)) if self.loads.get() >= n) {
             return Err(BridgeError::Sql("injected acquire_permit failure".into()));
@@ -1269,6 +1293,11 @@ impl Catalog for MemCatalog {
         let mut all = self.slots.borrow_mut();
         let pool_full = match (&p.pool, p.pool_max_conns) {
             (Some(pool), Some(max)) => {
+                for s in all.values_mut().flatten() {
+                    if s.pool.as_ref() == Some(pool) && s.until < now.0 {
+                        s.until = 0;
+                    }
+                }
                 let held = all
                     .values()
                     .flatten()
@@ -1450,20 +1479,24 @@ impl Catalog for MemCatalog {
         if self.renew_hangs.get() {
             std::future::pending::<()>().await;
         }
-        let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots.get_mut(&slot_key(p)).expect("seeded")[p.slot as usize];
-        if slot.token != p.token || slot.until < now.0 {
+        let mut all = self.slots.borrow_mut();
+        let slot = &all.get(&slot_key(p)).expect("seeded")[p.slot as usize];
+        // The rule of the catalogue: another slot of the pool was taken or
+        // renewed after this lease ended.
+        let pool_moved_on = slot.pool.is_some()
+            && all
+                .values()
+                .flatten()
+                .any(|s| s.pool == slot.pool && s.until - s.ttl_ms() > slot.until);
+        if slot.token != p.token || slot.until < now.0 || pool_moved_on {
             return Ok(false);
         }
         self.permit_renewed_at.borrow_mut().push(now);
         if let Some((clock, ms)) = self.renew_takes.borrow().as_ref() {
             clock.advance_ms(*ms);
         }
-        let class = match slot.background {
-            true => PermitClass::Background,
-            false => PermitClass::Read,
-        };
-        slot.until = now.plus_secs(class.permit_secs()).0;
+        let slot = &mut all.get_mut(&slot_key(p)).expect("seeded")[p.slot as usize];
+        slot.until = now.plus_ms(slot.ttl_ms()).0;
         Ok(true)
     }
 
@@ -1707,13 +1740,27 @@ impl Catalog for MemCatalog {
     ) -> Result<Vec<ExtentId>> {
         unused()
     }
-    async fn held_extents(&self, _: &str, _: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(
+        &self,
+        _: &str,
+        _: u32,
+    ) -> Result<Vec<velmora_bridge::replay::HeldExtent>> {
+        unused()
+    }
+    async fn lost_parts(&self, _: u32) -> Result<(u32, Vec<ExtentId>)> {
         unused()
     }
     async fn dropped_parts(&self, _: &[ExtentId]) -> Result<Vec<ExtentId>> {
         unused()
     }
     async fn restore_begin(
+        &self,
+        _: UnixMs,
+        _: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        unused()
+    }
+    async fn restore_begin_read_only(
         &self,
         _: UnixMs,
         _: UnixMs,
@@ -1758,6 +1805,7 @@ impl Catalog for MemCatalog {
         &self,
         _: UnixMs,
         _: &velmora_bridge::replay::ReplayMark,
+        _: bool,
     ) -> Result<()> {
         unused()
     }
@@ -1768,6 +1816,7 @@ impl Catalog for MemCatalog {
         _: &str,
         _: &GenerationId,
         _: UnixMs,
+        _: UnixMs,
     ) -> Result<bool> {
         unused()
     }
@@ -1775,6 +1824,25 @@ impl Catalog for MemCatalog {
         unused()
     }
     async fn replay_damaged(&self, _: u32) -> Result<(u64, Vec<GenerationId>)> {
+        unused()
+    }
+    async fn replay_unchecked(&self) -> Result<u64> {
+        unused()
+    }
+    async fn replay_unchecked_page(&self, _: &str, _: u32) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
+    async fn replay_unchecked_among(&self, _: &[String]) -> Result<Vec<ExtentRow>> {
+        unused()
+    }
+    async fn extent_files(
+        &self,
+        _: &ExtentId,
+        _: u32,
+    ) -> Result<(u64, Vec<velmora_bridge::replay::RecordRef>)> {
+        unused()
+    }
+    async fn replay_ended(&self) -> Result<Option<UnixMs>> {
         unused()
     }
     async fn replay_publish(
@@ -1812,6 +1880,9 @@ impl Catalog for MemCatalog {
         &self,
         _: &UploadTarget<'_>,
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
+        unused()
+    }
+    async fn upload_parts(&self, _: &velmora_bridge::UploadId) -> Result<Vec<UploadPartRow>> {
         unused()
     }
     async fn upload_status(&self, _: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
@@ -2135,6 +2206,7 @@ pub async fn rig(specs: &[Spec]) -> Rig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,

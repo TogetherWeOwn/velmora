@@ -560,7 +560,7 @@ async function respond(request, env, deps, observation, claims, url) {
       if (e instanceof BadRequest) return error(400, "BadRequest", e.message);
       if (e instanceof UpstreamError) {
         const status = e.status >= 400 && e.status < 500 ? e.status : 502;
-        return error(status, e.code, e.message);
+        return error(status, e.code, e.responseMessage);
       }
       // An upstream exception can carry request data in any of its fields.
       console.log(JSON.stringify({ event: "api-error" }));
@@ -571,7 +571,11 @@ async function respond(request, env, deps, observation, claims, url) {
   observation?.route("unmatched");
   if (request.method !== "GET" && request.method !== "HEAD") return error(405, "MethodNotAllowed", "");
   observation?.route("asset");
-  return serveAsset(request, env);
+  try {
+    return await serveAsset(request, env);
+  } catch {
+    return error(500, "InternalError", "The request failed.");
+  }
 }
 
 function defaultFixedLength(len, body) {

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use futures_util::future::{join_all, select, Either};
 use velmora_bridge::{
-    Backlog, BridgeError, Job, JobSink, Oldest, OutboxStage, Result, UnixMs, MAX_QUEUE_DELAY_SECS,
+    Backlog, BridgeError, Job, JobSink, Oldest, OutboxStage, Result, MAX_QUEUE_DELAY_SECS,
 };
 use worker::js_sys::{Function, Promise, Reflect};
 use worker::wasm_bindgen::{JsCast, JsValue};
@@ -190,7 +190,7 @@ fn shard(extent: &str, queues: usize) -> usize {
     h ^= h >> 33;
     h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     h ^= h >> 33;
-    (h % queues.max(1) as u64) as usize
+    usize::try_from(h % queues.max(1) as u64).expect("modulo queues fits in usize")
 }
 
 fn lane(job: &Job, shards: Shards) -> Lane {
@@ -261,7 +261,7 @@ fn oldest_of(count: Option<f64>, oldest_ms: Option<f64>) -> Oldest {
         (Some(n), Some(ms))
             if n.is_finite() && n > 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&ms) =>
         {
-            Oldest::At(UnixMs(ms as i64))
+            Oldest::At(crate::unix_ms_from_f64(ms))
         }
         _ => Oldest::Unknown,
     }
@@ -364,7 +364,7 @@ impl JobSink for QueueSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velmora_bridge::{ExtentId, GenerationId, WriteId, JOB_VERSION};
+    use velmora_bridge::{ExtentId, GenerationId, UnixMs, WriteId, JOB_VERSION};
 
     fn extent_job(stage: OutboxStage) -> Job {
         Job::Extent {

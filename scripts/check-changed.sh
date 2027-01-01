@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if [[ ${1:-} == --staged ]]; then
+  python3 -I scripts/check-pg-migrations.py --staged
   diff=(--cached)
   changed=$(git diff --cached --name-only)
 else
