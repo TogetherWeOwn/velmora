@@ -110,8 +110,10 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         desired = read_json_file(args.desired_vars_json, label="desired vars JSON")
         if not isinstance(desired, dict):
             raise OpsRefusal("desired vars JSON must be an object")
-        if args.switch_var not in SUPPORTED_SWITCHES:
-            raise OpsRefusal(f"no validation rule for switch {args.switch_var}")
+        from typing import cast
+        switch_var = cast(object, args.switch_var)
+        if not isinstance(switch_var, str) or switch_var not in SUPPORTED_SWITCHES:
+            raise OpsRefusal(f"no validation rule for switch {switch_var}")
         serving_vars = _extract_version_vars(serving)
         ctx["serving_vars"] = serving_vars
         ctx["desired_vars"] = desired

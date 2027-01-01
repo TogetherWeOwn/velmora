@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from typing import cast
 import unittest
 
 BRIDGE = Path(__file__).resolve().parents[1]
@@ -15,7 +16,7 @@ from ops_lib import SUPPORTED_SWITCHES  # noqa: E402
 
 
 class SwitchCheckTest(unittest.TestCase):
-    def test_config_coverage(self):
+    def test_config_coverage(self) -> None:
         # Every new config key needs either a switch rule or an explicit
         # decision to refuse switching it (e.g. secrets and provider data).
         config = BRIDGE.parents[1] / "crates/velmora-bridge/src/config.rs"
@@ -30,17 +31,18 @@ class SwitchCheckTest(unittest.TestCase):
         }
         self.assertEqual(keys - SUPPORTED_SWITCHES, unsupported)
 
-    def test_switches(self):
-        prod = tomllib.loads((BRIDGE / "wrangler.toml").read_text())["vars"]
+    def test_switches(self) -> None:
+        raw_toml = cast(dict[str, object], tomllib.loads((BRIDGE / "wrangler.toml").read_text()))
+        prod: dict[str, str | None] = dict(cast(dict[str, str], raw_toml["vars"]))
         prod["S3_HOST"] = "velmora-s3.example.workers.dev"
-        dev = {"ENVIRONMENT": "dev"}
-        mgmt = {"MGMT_ENTRY": "on"}
-        port = {**dev, **mgmt, "S3_HOSTS": "files.example.org:8443=customer"}
+        dev: dict[str, str | None] = {"ENVIRONMENT": "dev"}
+        mgmt: dict[str, str | None] = {"MGMT_ENTRY": "on"}
+        port: dict[str, str | None] = {**dev, **mgmt, "S3_HOSTS": "files.example.org:8443=customer"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             secrets = [{"name": f"MGMT_TOKEN_SHA256_{tier}"} for tier in ("STANDARD", "CONFIRMED")]
             (root / "secrets").write_text(json.dumps(secrets))
-            for expected, key, value, overrides in [
+            cases: list[tuple[int, str, str, dict[str, str | None]]] = [
                 (2, "NEW_UNVALIDATED_SWITCH", "on", {}),
                 (2, "MGMT_ENTRY", "off", {**mgmt, "TENANT_QUOTAS": "on"}),
                 (2, "TENANT_QUOTAS", "on", {}),
@@ -78,7 +80,7 @@ class SwitchCheckTest(unittest.TestCase):
                 (2, "RECOVERY_PREFIX", "a" * 33 + "/", {}),
                 (2, "RECOVERY_PREFIX", "ab/" * 22, {}),
                 (0, "SCRUB_INTERVAL_DAYS", "01", dev),
-                (0, "S3_HOSTS", port["S3_HOSTS"], dev),
+                (0, "S3_HOSTS", str(port["S3_HOSTS"]), dev),
                 (0, "MGMT_OBJECTS_PRESIGN", "true", {**mgmt, "S3_HOSTS": "files.example.org=customer"}),
                 (0, "RECOVERY_PREFIX", "ignored", dev),
                 (0, "RECOVERY_PREFIX", "-dev/", {**dev, "RECOVERY_COPY": "on"}),
@@ -99,9 +101,10 @@ class SwitchCheckTest(unittest.TestCase):
                 (0, "SCRUB_INTERVAL_DAYS", "3650", {}),
                 (0, "SCRUB_FULL_INTERVAL_DAYS", "off", {}),
                 (0, "SAFETY_MIN_AGE_SECS", "0", {}),
-            ]:
+            ]
+            for expected, key, value, overrides in cases:
                 with self.subTest(key=key, value=value, overrides=overrides):
-                    before = {k: v for k, v in (prod | overrides).items() if v is not None}
+                    before: dict[str, str] = {k: v for k, v in (prod | overrides).items() if v is not None}
                     (root / "serving").write_text(json.dumps({"message": "ci 100.1 abc12345", "vars": before}))
                     (root / "desired").write_text(json.dumps(before | {key: value}))
                     result = subprocess.run([
@@ -112,4 +115,5 @@ class SwitchCheckTest(unittest.TestCase):
                         "--now-iso", "2026-12-24T00:00:00Z",
                     ], cwd=root, capture_output=True, text=True)
                     self.assertEqual(result.returncode, expected, result.stderr or result.stdout)
-                    self.assertIsInstance(json.loads(result.stdout), dict)
+                    parsed = cast(object, json.loads(result.stdout))
+                    self.assertIsInstance(parsed, dict)

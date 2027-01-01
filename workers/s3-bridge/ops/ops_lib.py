@@ -527,9 +527,10 @@ def validate_worker_vars(
 
     presign_raw = _trimmed("MGMT_OBJECTS_PRESIGN")
     checks.append(CheckResult("mgmt_objects_presign_valid", presign_raw in ("", "false", "true"), f"MGMT_OBJECTS_PRESIGN={presign_raw!r} (must be '', 'false', or 'true')"))
-    s3_hosts = []
+    from typing import cast
+    s3_hosts: list[tuple[str, str]] = []
     if parse_s3_hosts is not None and eff.get("S3_HOSTS"):
-        s3_hosts = parse_s3_hosts(eff["S3_HOSTS"], eff.get("S3_HOST", "s3.example.test"), allow_ports=is_dev)
+        s3_hosts = cast(list[tuple[str, str]], parse_s3_hosts(eff["S3_HOSTS"], eff.get("S3_HOST", "s3.example.test"), allow_ports=is_dev))
     if presign_raw == "true":
         first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
         has_custom_customer = first_customer is not None and ":" not in first_customer and first_customer != "workers.dev" and not first_customer.endswith(".workers.dev")
@@ -568,9 +569,9 @@ def validate_worker_vars(
     if cid_raw:
         checks.append(CheckResult("catalogue_id_valid", bool(CATALOGUE_ID_RE.match(cid_raw)), f"CATALOGUE_ID={cid_raw!r}"))
 
-    bounds = {
+    bounds: dict[str, tuple[int, int]] = {
         **OPTIONAL_BOUNDS,
-        **dict.fromkeys(REQUIRED_U32, (0, 2**32 - 1)),
+        **{k: (0, 2**32 - 1) for k in REQUIRED_U32},
         "REQUIRED_BACKBONES": (1 if is_dev else 2, 2**32 - 1),
         "SCRUB_CONFIRM_SECS": (1 if is_dev else 3600, 30 * 86400),
     }
