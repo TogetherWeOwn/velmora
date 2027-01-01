@@ -237,7 +237,7 @@ jobs:
       actions: read # Nested OSV reads same-run comparison artifacts.
       contents: read
       security-events: write # Nested OSV uploads comparison SARIF.
-    uses: ./.github/workflows/public-pr-security.yml
+    uses: $/.github/workflows/public-pr-security.yml
 
   rust-test:
     name: rust test (native, ${{ matrix.shard }})
