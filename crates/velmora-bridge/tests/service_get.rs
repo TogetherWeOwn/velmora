@@ -2398,20 +2398,24 @@ async fn read_with_slow_renewals(slow: u32) {
         let (bridge, count) = (Rc::clone(&weak), Rc::clone(&given_up));
         let sleeper: Sleeper = Rc::new(move |ms| {
             let hangs = bridge.borrow().upgrade().filter(|bridge| {
-                let hangs = bridge.catalog.sql.hang_exec_matching.get().is_some();
-                hangs && ms == READ_RENEW_SECS * 1000
+                let sql = &bridge.catalog.sql;
+                sql.hang_exec_matching.get().is_some()
+                    && sql.hanging_execs.get() > 0
+                    && ms == READ_RENEW_SECS * 1000
             });
             let Some(bridge) = hangs else {
                 return timers(ms);
             };
             let (count, end) = (Rc::clone(&count), bridge.clock.now().plus_ms(ms.into()));
+            // The renewal is polled before its timer. Include pending renewals
+            // in the fault budget before more sessions can join the stall.
+            if count.get() + bridge.catalog.sql.hanging_execs.get() == slow {
+                bridge.catalog.sql.hang_exec_matching.set(None);
+            }
             Box::pin(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
                 bridge.clock.set(bridge.clock.now().max(end));
                 count.set(count.get() + 1);
-                if count.get() == slow {
-                    bridge.catalog.sql.hang_exec_matching.set(None);
-                }
             })
         });
         let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
