@@ -19,7 +19,7 @@ checkout's target/release. PATH is never searched. VELMORA_INVENTORY_ENGINE=pyth
 
 import hashlib
 import os
-import select
+import selectors
 import stat
 import subprocess
 import sys
@@ -88,12 +88,13 @@ def find_engine():
 def first_answer(command, env, limit):
     """The exit code and at most `limit` bytes of output of a program that may be any program."""
     deadline = time.monotonic() + IDENTIFY_SECS
-    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as run:
+    with selectors.DefaultSelector() as ready, subprocess.Popen(
+            command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as run:
         try:
+            ready.register(run.stdout, selectors.EVENT_READ)
             out = b""
             while len(out) < limit:
-                if not select.select([run.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                if not ready.select(max(0, deadline - time.monotonic())):
                     return None, b""
                 chunk = os.read(run.stdout.fileno(), limit - len(out))
                 if not chunk:

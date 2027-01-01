@@ -602,6 +602,22 @@ class Engine(unittest.TestCase):
     def test_the_engine_of_this_checkout_is_used(self):
         self.assertEqual(self.run_with(self.fake()), (0, '{\n "result": "confirmed"\n}\n', ""))
 
+    def test_identification_with_many_open_files(self):
+        # Put the pipe beyond select()'s FD_SETSIZE on hosts that allow it.
+        import resource
+
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        limit = 1024 if soft == resource.RLIM_INFINITY else min(1024, soft - 16)
+        with contextlib.ExitStack() as stack:
+            while stack.enter_context(open(os.devnull, "rb")).fileno() < limit:
+                pass
+            env = {"VELMORA_INVENTORY_ENGINE": "", "VELMORA_INVENTORY_BIN": str(self.fake())}
+            with unittest.mock.patch.dict(os.environ, env):
+                self.assertEqual(native_inventory.verdict(self.args), (0, '{\n "result": "confirmed"\n}\n'))
+                os.environ["VELMORA_INVENTORY_BIN"] = str(self.program("#!/bin/sh\nexit 0\n"))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertIsNone(native_inventory.verdict(self.args))
+
     def test_any_other_program_leaves_the_comparison_to_python(self):
         report = "printf '{\\n \"result\": \"confirmed\"\\n}\\n'"
         cases = {
