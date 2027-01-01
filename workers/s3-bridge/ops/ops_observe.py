@@ -1627,10 +1627,39 @@ def _resolve_executable(spec: str) -> str | None:
     return os.path.abspath(found) if found else None
 
 
-def _write_exec_shim(bin_dir: Path, name: str, target: str) -> None:
-    shim = bin_dir / name
-    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(target)} \"$@\"\n", encoding="utf-8")
+def _write_exec_shim(shim_dir: Path, name: str, target: str) -> None:
+    shim_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shim = shim_dir / name
+    # Remove only this tool's shim directory from PATH while preserving empty PATH entries (leading/middle/trailing colons)
+    # and sibling tool overrides (e.g. --psql-bin), so a wrapper calling the next binary on PATH cannot recurse.
+    shim.write_text(
+        f"#!/bin/sh\n"
+        f"_drop={shlex.quote(str(shim_dir))}\n"
+        f'_rest=$PATH\n'
+        f'_new=""\n'
+        f'_sep=""\n'
+        f"while :; do\n"
+        f"  case $_rest in\n"
+        f"    *:*) _entry=${{_rest%%:*}}; _rest=${{_rest#*:}}; _more=1 ;;\n"
+        f"    *)   _entry=$_rest; _more=0 ;;\n"
+        f"  esac\n"
+        f'  if [ "$_entry" != "$_drop" ]; then\n'
+        f'    _new="${{_new}}${{_sep}}${{_entry}}"\n'
+        f'    _sep=":"\n'
+        f"  fi\n"
+        f'  [ "$_more" = 1 ] || break\n'
+        f"done\n"
+        f'PATH="$_new" exec {shlex.quote(target)} "$@"\n',
+        encoding="utf-8",
+    )
     os.chmod(shim, 0o700)
+
+
+def _same_invocation_path(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    # Compare lexical paths rather than inodes so distinct multicall argv[0] aliases are preserved.
+    return os.path.abspath(a) == os.path.abspath(b)
 
 
 def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
@@ -1667,20 +1696,27 @@ def cmd_local_ci_omitted(args: argparse.Namespace) -> int:
         actions: list[ActionRecord] = []
         ctx["_actions"] = actions
         overrides: list[tuple[str, str]] = []
-        if args.psql_bin != "psql":
-            overrides.append(("psql", ctx["resolved_psql"]))
-        if args.cargo_bin != "cargo":
-            overrides.append(("cargo", ctx["resolved_cargo"]))
+        from typing import cast
+        resolved_psql = cast(dict[object, object], ctx).get("resolved_psql")
+        resolved_cargo = cast(dict[object, object], ctx).get("resolved_cargo")
+        if args.psql_bin != "psql" and isinstance(resolved_psql, str) and not _same_invocation_path(resolved_psql, shutil.which("psql")):
+            overrides.append(("psql", resolved_psql))
+        if args.cargo_bin != "cargo" and isinstance(resolved_cargo, str) and not _same_invocation_path(resolved_cargo, shutil.which("cargo")):
+            overrides.append(("cargo", resolved_cargo))
         with contextlib.ExitStack() as stack:
             run_env = {**os.environ, **env}
             if overrides:
-                bin_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="velmora-ci-bins-")))
+                root_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="velmora-ci-bins-")))
+                shim_dirs: list[str] = []
                 for shim_name, target in overrides:
-                    _write_exec_shim(bin_dir, shim_name, target)
-                run_env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+                    tool_dir = root_dir / shim_name
+                    _write_exec_shim(tool_dir, shim_name, target)
+                    shim_dirs.append(str(tool_dir))
+                orig_path = os.environ.get("PATH", "")
+                run_env["PATH"] = f"{os.pathsep.join(shim_dirs)}{os.pathsep}{orig_path}"
             for name, cmd in ctx["commands"]:
                 cwd = OPS_DIR if name == "test_pg_inventory" else (WORKER_DIR / "tools" if name == "test_dr_drill" else WORKER_DIR)
-                proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, check=False)
+                proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, check=False, timeout=1800)
                 if proc.returncode != 0:
                     raise OpsFailure(f"{name} exited {proc.returncode}: {proc.stderr[-300:]}")
                 actions.append(ActionRecord(name, True, "passed"))
