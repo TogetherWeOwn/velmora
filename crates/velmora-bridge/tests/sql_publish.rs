@@ -1764,7 +1764,10 @@ async fn pg_adopted_queries_use_primary_key_lookup_when_warm() {
         assert_eq!(fx.complete(&prior, None).await, Guard::Applied(()));
     }
     let fresh = fx.staged(&fx.bucket, "warm-fresh", 120, |_| 100).await;
-    fx.sql().db.fixture_script("ANALYZE").unwrap();
+    fx.sql()
+        .db
+        .fixture_script("ANALYZE extents, generation_extents, upload_parts, upload_part_extents")
+        .unwrap();
 
     fx.sql().batches.borrow_mut().clear();
     assert_eq!(fx.complete(&fresh, None).await, Guard::Applied(()));
