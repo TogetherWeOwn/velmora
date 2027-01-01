@@ -2562,7 +2562,6 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 name = "velmora"
 version = "0.1.0"
 dependencies = [
- "chacha20",
  "chacha20poly1305",
  "crc32fast",
  "criterion",
@@ -2629,6 +2628,30 @@ version = "0.1.0"
 dependencies = [
  "velmora",
  "velmora-bridge",
+]
+
+[[package]]
+name = "velmora-inventory"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "libc",
+ "log",
+ "memchr",
+ "native-tls",
+ "openssl",
+ "postgres-native-tls",
+ "postgres-protocol",
+ "rayon",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

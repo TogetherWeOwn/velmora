@@ -503,6 +503,38 @@ async fn a_login_refused_for_the_limit_defers_the_job() {
 }
 
 #[tokio::test]
+async fn a_long_post_sends_quit_only_while_its_renewed_permits_have_time() {
+    let cutoff_ms = i64::from(PERMIT_SECS - QUIT_SECS) * 1000;
+    for (sockets, acquire_ms, call_ms, expected_quits) in [
+        (1, 0, cutoff_ms, 0),
+        (1, 110_000, 5_000, 1),
+        (2, 0, 40_000, 2),
+    ] {
+        let mut rig = rig(&[spec("bb0", 5)]).await;
+        rig.bridge.cfg.post_sockets = sockets;
+        let s = rig.seed(1, &marked_plaintext(1_500_000)).await;
+        let quits = std::rc::Rc::new(Cell::new(0));
+        let count = quits.clone();
+        before_quit(move |_| {
+            count.set(count.get() + 1);
+            None
+        });
+        let b = &rig.bridge;
+        b.catalog
+            .slow_next_acquire
+            .replace(Some((b.clock.clone(), acquire_ms)));
+        b.nntp.slow(&b.clock, call_ms);
+        let start = b.clock.now();
+
+        assert_eq!(rig.run_post(&s).await, JobOutcome::Ack);
+        assert!(b.clock.now().0 - start.0 > cutoff_ms);
+        assert_eq!(rig.server().posted_count().await, 3);
+        assert_eq!(b.nntp.live(), 0);
+        assert_eq!(quits.get(), expected_quits);
+    }
+}
+
+#[tokio::test]
 async fn slow_calls_never_start_on_an_old_renewal() {
     let mut rig = rig(&[spec("bb0", 5)]).await;
     rig.bridge.cfg.post_sockets = 1;
@@ -1210,11 +1242,5 @@ async fn an_old_claim_is_renewed_before_any_connect() {
     assert!(rig.plan(&s).await.is_empty());
     assert_eq!(rig.bridge.nntp.live(), 0);
     let now = rig.bridge.clock.now();
-    let free = rig.bridge.catalog.acquire_permit(
-        &rig.bridge.cfg.providers[0],
-        PermitClass::Background,
-        "other",
-        now,
-    );
-    assert!(free.await.unwrap().is_some());
+    assert_eq!(rig.take_slots(0, now).await.len(), 4);
 }

@@ -28,6 +28,9 @@ pub(super) enum SliceError {
     Ingress(IngressError),
     Proto(ErrorCode),
     Store(Fault),
+    /// The source of a copy did not read back from R2. Nothing is stored,
+    /// and another read of it may still succeed.
+    SourceUnread,
     Internal,
 }
 

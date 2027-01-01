@@ -56,6 +56,7 @@ PRODUCTION = "velmora-console"
 PROBE_PATHS = ("/", "/index.html", "/app.js", "/api/buckets")
 ANALYTICS_BINDING = "VELMORA_WEB_ANALYTICS_TOKEN"
 VERSION_BINDING = "CF_VERSION_METADATA"
+RELEASE_BINDING = "RELEASE_SHA"
 VERSION_HEADER = "x-console-version"
 # The job is stopped after 15 minutes. A release promotes only while there is still
 # time to verify the new version and then to restore the previous one.
@@ -512,6 +513,8 @@ def production() -> None:
     print(f"Previous production version: {previous}.", flush=True)
     version = wrangler(
         "versions", "upload", "--env", "", "--keep-vars",
+        # The next deploy reads both to know which commit serves.
+        "--var", f"{RELEASE_BINDING}:{os.environ['GITHUB_SHA']}", "--tag", os.environ["GITHUB_SHA"],
         output_type="version-upload", analytics_token=analytics_token,
     )
     require(version is not None, "Wrangler did not report a release version.")
@@ -536,14 +539,20 @@ def production() -> None:
             version_meta is not None and version_meta.kind == "version_metadata",
             "The promoted console cannot report its version.",
         )
+        release = promoted_bindings.pop(RELEASE_BINDING, None)
+        require(
+            release is not None and release.text == os.environ["GITHUB_SHA"],
+            "The promoted console does not name its commit.",
+        )
         bindings.pop(ANALYTICS_BINDING, None)
+        bindings.pop(RELEASE_BINDING, None)
         bindings.pop(VERSION_BINDING, None)
         require(
             relay is not None and relay.kind == "service" and relay.service == COLLECTOR
             and {k: v.raw for k, v in promoted_bindings.items() if k != "TELEMETRY"}
             == {k: v.raw for k, v in bindings.items() if k != "TELEMETRY"},
-            "Production bindings did not match the previous configuration plus the private collector, analytics token "
-            "and version.",
+            "Production bindings did not match the previous configuration plus the private collector, analytics token, "
+            "version and commit.",
         )
         require(parse_subdomain_status(cloudflare(f"{script}/subdomain")) == subdomain,
                 "Production preview settings changed.")

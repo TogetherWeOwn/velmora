@@ -1,7 +1,7 @@
 mod nntp_support;
 mod service_support;
 
-use nntp_support::{TcpConnector, PASS, USER};
+use nntp_support::{before_quit, TcpConnector, PASS, USER};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use service_support::*;
 use velmora::rng::SystemRng;
 use velmora_bridge::crypto::{seal_extent, unwrap_bdk};
+use velmora_bridge::fetch::COLD_WAIT_MS;
 use velmora_bridge::ingress::{
     ByteBudget, Charge, Sleeper, Spawner, CHARGE_POLL_MS, CHARGE_WAIT_MS,
 };
@@ -605,6 +606,32 @@ async fn read_conditions() {
     .expect_error(412, "PreconditionFailed");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn read_conditions_take_an_etag_without_its_quotes() {
+    let rig = rig_selected();
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"payload").await.expect(200);
+    let bare = md5_etag(b"payload").trim_matches('"').to_owned();
+    let other = "00000000000000000000000000000000";
+
+    let resp = get(&rig, &signer, "k", &[("if-match", &bare)]).await;
+    resp.expect(200);
+    assert_eq!(resp.body, b"payload");
+    let ranged = [("if-match", bare.as_str()), ("range", "bytes=0-2")];
+    let resp = get(&rig, &signer, "k", &ranged).await;
+    resp.expect(206);
+    assert_eq!(resp.body, b"pay");
+    get(&rig, &signer, "k", &[("if-match", other)])
+        .await
+        .expect_error(412, "PreconditionFailed");
+    get(&rig, &signer, "k", &[("if-none-match", &bare)])
+        .await
+        .expect(304);
+    get(&rig, &signer, "k", &[("if-none-match", other)])
+        .await
+        .expect(200);
+}
+
 fn cache_controls(resp: &Resp) -> Vec<&str> {
     resp.headers
         .iter()
@@ -710,6 +737,100 @@ async fn object_responses_forbid_edge_transforms() {
         resp.expect(200);
         assert_eq!(cache_controls(&resp), ["no-transform"], "GET {key}");
     }
+}
+
+/// Every object response carries nosniff and a sandbox policy, whatever the
+/// object's stored type: an object is never a page of the host that serves it.
+#[tokio::test(flavor = "current_thread")]
+async fn object_responses_are_sandboxed_and_unsniffed() {
+    let rig = rig();
+    let (_, signer) = rig.standard(BUCKET).await;
+    for (key, content_type, disposition, body) in [
+        (
+            "page.html",
+            Some("text/html"),
+            None,
+            b"<script>alert(1)</script>".as_slice(),
+        ),
+        ("image.svg", Some("image/svg+xml"), None, b"<svg/>"),
+        (
+            "script.js",
+            Some("Text/JavaScript; charset=utf-8"),
+            None,
+            b"void 0",
+        ),
+        (
+            "legacy.js",
+            Some("application/x-javascript"),
+            None,
+            b"void 0",
+        ),
+        ("clip.mp4", Some("video/mp4"), None, b"data"),
+        ("untyped", None, None, b"data"),
+        ("inline", None, Some("inline"), b"data"),
+    ] {
+        let mut headers = Vec::new();
+        headers.extend(content_type.map(|v| ("content-type", v)));
+        headers.extend(disposition.map(|v| ("content-disposition", v)));
+        rig.call(
+            &signer,
+            Method::Put,
+            &path(BUCKET, key),
+            &[],
+            &headers,
+            body,
+        )
+        .await
+        .expect(200);
+
+        let head = rig.head(&signer, BUCKET, key).await;
+        let resp = get(&rig, &signer, key, &[]).await;
+        let range = get_range(&rig, &signer, key, "bytes=0-3").await;
+        let etag = md5_etag(body);
+        let conditional = get(&rig, &signer, key, &[("if-none-match", &etag)]).await;
+        for (request, response, status) in [
+            ("HEAD", head, 200),
+            ("GET", resp, 200),
+            ("range GET", range, 206),
+            ("conditional GET", conditional, 304),
+        ] {
+            response.expect(status);
+            for (name, value) in [
+                ("x-content-type-options", "nosniff"),
+                ("content-security-policy", "sandbox; default-src 'none'"),
+            ] {
+                let values: Vec<_> = response
+                    .headers
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                assert_eq!(values, [value], "{request} {key}: {name}");
+            }
+            assert_eq!(
+                response.header("cross-origin-resource-policy"),
+                key.ends_with(".js").then_some("same-origin"),
+                "{request} {key}"
+            );
+            if status != 304 {
+                assert_eq!(
+                    response.header("content-type"),
+                    content_type,
+                    "{request} {key}"
+                );
+                assert_eq!(
+                    response.header("content-disposition"),
+                    disposition,
+                    "{request} {key}"
+                );
+            }
+        }
+    }
+
+    let missing = get(&rig, &signer, "missing", &[]).await;
+    missing.expect_error(404, "NoSuchKey");
+    assert!(missing.header("content-security-policy").is_none());
+    assert!(missing.header("cross-origin-resource-policy").is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1313,6 +1434,19 @@ async fn cold_rig_with(max_conns: u32, sleeper: Option<Sleeper>) -> Cold {
 }
 
 async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<Spawner>) -> Cold {
+    cold_rig_from(
+        |p| vec![ProviderConfig { max_conns, ..p }],
+        sleeper,
+        spawner,
+    )
+    .await
+}
+
+async fn cold_rig_from(
+    providers: impl FnOnce(ProviderConfig) -> Vec<ProviderConfig>,
+    sleeper: Option<Sleeper>,
+    spawner: Option<Spawner>,
+) -> Cold {
     let mut server_cfg = ServerConfig::for_test();
     server_cfg.articles = Vec::new();
     server_cfg.missing_ids.clear();
@@ -1324,9 +1458,7 @@ async fn cold_rig_on(max_conns: u32, sleeper: Option<Sleeper>, spawner: Option<S
         },
     );
     let server = TestNntpServer::spawn(server_cfg).await;
-    let mut p = provider(&server);
-    p.max_conns = max_conns;
-    let cfg = config(vec![p]);
+    let cfg = config(providers(provider(&server)));
     let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
     if let Some(sleeper) = sleeper {
         budget = budget.with_sleeper(sleeper);
@@ -1929,12 +2061,111 @@ async fn a_failed_readback_is_not_retried_and_the_other_copy_answers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_plan_lookup_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT 0 AS packed").await;
+    stalled_lookup_closes_connections("SELECT 0 AS packed", false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stalled_provider_load_closes_the_previous_extents_connections() {
-    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)").await;
+    stalled_lookup_closes_connections("SELECT provider_id, SUM(held)", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_slot_request_closes_the_previous_extents_connections() {
+    stalled_lookup_closes_connections("UPDATE provider_permits SET token = token + 1", false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_is_dropped_without_a_goodbye() {
+    stalled_lookup_closes_connections("SELECT 0 AS packed", true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_plan_lookup_closes_a_drills_connection() {
+    let cold = cold_rig_on(2, Some(short_idle_sleeper()), None).await;
+    let rig = &cold.rig;
+    let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+    cold_parts(&cold, "plan", &parts, &[], &[]).await;
+    let sql = &rig.bridge.catalog.sql;
+    sql.stall_query_matching
+        .set(Some(("SELECT 0 AS packed", 1)));
+    let drill = Rc::clone(&rig.bridge).handle(S3Request {
+        method: Method::Post,
+        raw_target: format!("/_admin/drill/{BUCKET}/plan"),
+        headers: vec![(
+            "authorization".into(),
+            format!("Bearer {}", rig.bridge.cfg.admin_token.expose()),
+        )],
+        body: Body::Empty,
+    });
+    let closed = async {
+        eventually("the second lookup stalls", || {
+            sql.stall_query_matching.get().is_none()
+        })
+        .await;
+        eventually("the idle connection is closed", || {
+            rig.bridge.nntp.live() == 0
+        })
+        .await;
+    };
+    tokio::select! {
+        _ = drill => panic!("the drill ended without its second lookup"),
+        () = closed => {}
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_between_extents_closes_every_connection() {
+    let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+    let mut quit = Some(quit);
+    before_quit(move |provider| {
+        let quit = (provider == "p1").then(|| quit.take()).flatten()?;
+        Some(Box::pin(async move { quit.await.unwrap() }))
+    });
+    slow_goodbye_closes_connections(COOL_P1, Some(goodbye)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_goodbye_within_an_extent_closes_every_connection() {
+    slow_goodbye_closes_connections(
+        "UPDATE provider_permits SET token = token + 1 WHERE provider_id = 'p1'",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_in_use_next_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(Renewal::Works).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_fails_once_outlasts_another_ones_goodbye() {
+    idle_through_a_goodbye(Renewal::FailsOnce).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_hangs_is_closed_during_a_goodbye() {
+    idle_through_a_goodbye(Renewal::Hangs).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_outlived_its_slot_does_not_wait_for_a_renewal() {
+    idle_through_a_goodbye(Renewal::TooLate).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_ends_when_every_renewal_is_too_slow() {
+    read_with_slow_renewals(u32::MAX).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_whose_renewal_is_too_slow_once_is_replaced() {
+    read_with_slow_renewals(1).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_outlasts_half_a_minute_of_slow_renewals() {
+    read_with_slow_renewals(12).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2017,22 +2248,298 @@ async fn read_ahead_ends_its_connections(broken_key: bool) {
     local.run_until(test).await;
 }
 
-async fn stalled_lookup_closes_connections(stalled: &'static str) {
+fn short_idle_sleeper() -> Sleeper {
+    timed_sleeper(|ms| match ms {
+        PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
+        _ => 200,
+    })
+}
+
+const RENEW: &str = "UPDATE provider_permits SET lease_until = ?5 + CASE";
+
+const COOL_P1: &str =
+    "INSERT INTO provider_health(provider_id, failures, cooldowns, cooldown_until) \
+     VALUES ('p1', 3, 1, 9000000000000) ON CONFLICT (provider_id) \
+     DO UPDATE SET cooldown_until = excluded.cooldown_until";
+
+fn one_connection_each(p: ProviderConfig) -> Vec<ProviderConfig> {
+    let p0 = ProviderConfig { max_conns: 1, ..p };
+    let p1 = ProviderConfig {
+        id: "p1".into(),
+        post: false,
+        ..p0.clone()
+    };
+    vec![p0, p1]
+}
+
+#[derive(PartialEq)]
+enum Renewal {
+    Works,
+    FailsOnce,
+    Hangs,
+    /// Hangs, and begins when the slot has run out.
+    TooLate,
+}
+
+/// The second extent is read from p0 alone, and p0's idle time ends while
+/// p1 says goodbye. No slot can be had, except once a renewal that hangs is
+/// given up: then the first request for one fails.
+async fn idle_through_a_goodbye(renewal: Renewal) {
+    const TAKE: &str = "UPDATE provider_permits SET token = token + 1";
+    const IDLE_MS: u32 = (READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let sleeper = timed_sleeper(|ms| match ms {
-            PIECE_WAIT_MS | 2_000 | 12_000 => 60_000,
-            _ => 200,
+        let idle = Rc::new(tokio::sync::Notify::new());
+        let idled = Rc::clone(&idle);
+        let given_up = Rc::new(tokio::sync::Notify::new());
+        let limit = Rc::clone(&given_up);
+        let hangs = Rc::new(Cell::new(false));
+        let hung = Rc::clone(&hangs);
+        let pauses = Rc::new(Cell::new(0));
+        let paused = Rc::clone(&pauses);
+        let timers = timed_sleeper(move |ms| match ms {
+            1_000 => {
+                paused.set(paused.get() + 1);
+                1
+            }
+            _ => 60_000,
         });
-        let cold = cold_rig_on(2, Some(sleeper), Some(local_spawner())).await;
+        let sleeper: Sleeper = Rc::new(move |ms| match ms {
+            IDLE_MS => {
+                let idled = Rc::clone(&idled);
+                Box::pin(async move { idled.notified().await })
+            }
+            _ if hung.get() && ms == READ_RENEW_SECS * 1000 => {
+                let limit = Rc::clone(&limit);
+                Box::pin(async move { limit.notified().await })
+            }
+            _ => timers(ms),
+        });
+        let cold = cold_rig_from(one_connection_each, Some(sleeper), Some(local_spawner())).await;
         let rig = &cold.rig;
-        let parts = [pattern(131, 300_000), pattern(132, 300_000)];
+        let parts = [pattern(135, 1_500_000), pattern(136, 300_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, COOL_P1.to_owned()));
+        let (goodbye, quit) = tokio::sync::oneshot::channel::<()>();
+        let leaving = Rc::new(Cell::new(false));
+        let mut p1 = Some((Rc::clone(&leaving), async move { quit.await.unwrap() }));
+        before_quit(move |provider| {
+            let (leaving, quit) = (provider == "p1").then(|| p1.take()).flatten()?;
+            leaving.set(true);
+            Some(Box::pin(quit))
+        });
+
+        let target = path(BUCKET, "goodbye");
+        let req = cold
+            .signer
+            .sign(rig.now(), Method::Get, &target, &[], &[], Vec::new());
+        let bridge = Rc::clone(&rig.bridge);
+        let answer = tokio::task::spawn_local(async move {
+            Resp::collect(bridge.handle(req.into_request()).await).await
+        });
+        eventually("p1 says goodbye", || leaving.get()).await;
+        let failing = match renewal {
+            Renewal::FailsOnce => RENEW,
+            _ => TAKE,
+        };
+        *sql.fail_matching.borrow_mut() = Some((failing, 0));
+        if matches!(renewal, Renewal::Hangs | Renewal::TooLate) {
+            hangs.set(true);
+            sql.hang_exec_matching.set(Some(RENEW));
+        }
+        rig.bridge.clock.advance_ms(match renewal {
+            Renewal::TooLate => i64::from(READ_PERMIT_SECS) * 1000,
+            _ => IDLE_MS.into(),
+        });
+        idle.notify_waiters();
+        match renewal {
+            Renewal::Works => goodbye.send(()).unwrap(),
+            Renewal::FailsOnce => {
+                eventually("p0 is to renew again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = Some((TAKE, 0));
+                goodbye.send(()).unwrap();
+            }
+            Renewal::Hangs | Renewal::TooLate => {
+                if renewal == Renewal::Hangs {
+                    given_up.notify_one();
+                }
+                eventually("p0 is closed, not kept", || rig.bridge.nntp.live() == 1).await;
+                given_up.notify_one();
+                sql.hang_exec_matching.set(None);
+                hangs.set(false);
+                goodbye.send(()).unwrap();
+                eventually("a slot is asked for again", || pauses.get() > 0).await;
+                *sql.fail_matching.borrow_mut() = None;
+            }
+        }
+
+        let answer = answer.await.unwrap();
+        answer.expect(200);
+        assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
+        assert!(answer.body == parts.concat());
+        assert_eq!(rig.bridge.nntp.live(), 0);
+        assert_eq!(rig.bridge.budget.in_use(), 0);
+    };
+    local.run_until(test).await;
+}
+
+/// The second extent takes more connections than the first left open. From
+/// then on, the first `slow` renewals get no answer in the time they have.
+async fn read_with_slow_renewals(slow: u32) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let weak: Rc<RefCell<Weak<TestBridge<TcpConnector>>>> = Rc::default();
+        let given_up = Rc::new(Cell::new(0));
+        let timers = timed_sleeper(|_| 60_000);
+        let (bridge, count) = (Rc::clone(&weak), Rc::clone(&given_up));
+        let sleeper: Sleeper = Rc::new(move |ms| {
+            let hangs = bridge.borrow().upgrade().filter(|bridge| {
+                let hangs = bridge.catalog.sql.hang_exec_matching.get().is_some();
+                hangs && ms == READ_RENEW_SECS * 1000
+            });
+            let Some(bridge) = hangs else {
+                return timers(ms);
+            };
+            let (count, end) = (Rc::clone(&count), bridge.clock.now().plus_ms(ms.into()));
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                bridge.clock.set(bridge.clock.now().max(end));
+                count.set(count.get() + 1);
+                if count.get() == slow {
+                    bridge.catalog.sql.hang_exec_matching.set(None);
+                }
+            })
+        });
+        let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
+        let parts = [pattern(137, 300_000), pattern(138, 2_500_000)];
+        for extent in cold_parts(&cold, "slow", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let bridge = Rc::downgrade(&rig.bridge);
+        let slow_from = Rc::new(Cell::new(None));
+        let began = Rc::clone(&slow_from);
+        rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+            let bridge = bridge.upgrade().unwrap();
+            if began.get().is_some() {
+                return;
+            }
+            assert_eq!(bridge.nntp.live(), 1, "the first extent is one article");
+            bridge.clock.advance_secs(READ_RENEW_SECS);
+            bridge.catalog.sql.hang_exec_matching.set(Some(RENEW));
+            began.set(Some(bridge.clock.now()));
+        })));
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            get(rig, &cold.signer, "slow", &[]),
+        );
+        let answer = read.await.expect("the read ends");
+        answer.expect(200);
+        let took = rig.now().0 - slow_from.get().unwrap().0;
+        if slow == u32::MAX {
+            assert!(answer.stream_error.is_some());
+            assert!(answer.body == parts[0]);
+            let last_tries = 4 * READ_RENEW_SECS * 1000;
+            assert!(took <= i64::from(COLD_WAIT_MS + last_tries), "{took} ms");
+        } else {
+            assert!(answer.stream_error.is_none(), "{:?}", answer.stream_error);
+            assert!(answer.body == parts.concat());
+            assert_eq!(given_up.get(), slow);
+        }
+        eventually("nothing is held", || {
+            rig.bridge.nntp.live() == 0 && rig.bridge.budget.in_use() == 0
+        })
+        .await;
+        assert_eq!(free_slots(rig).await, 4);
+
+        rig.bridge.catalog.sql.hang_exec_matching.set(None);
+        let answer = get(rig, &cold.signer, "slow", &[]).await;
+        answer.expect(200);
+        assert!(answer.body == parts.concat());
+    };
+    local.run_until(test).await;
+}
+
+/// `scene` costs p1 its connection before the second extent is read. The
+/// first slot given back then stalls, and p1 says `goodbye` when told to.
+async fn slow_goodbye_closes_connections(
+    scene: &str,
+    goodbye: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let sleeper = Some(short_idle_sleeper());
+        let cold = cold_rig_from(one_connection_each, sleeper, Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(133, 1_500_000), pattern(134, 1_500_000)];
+        for extent in cold_parts(&cold, "goodbye", &parts, &[], &[]).await {
+            count_copies(rig, &extent, false, false).await;
+        }
+        let sql = &rig.bridge.catalog.sql;
+        *sql.before_matching.borrow_mut() =
+            Some(("SELECT provider_id, SUM(held)", 1, scene.to_owned()));
+        let bridge = Rc::downgrade(&rig.bridge);
+        rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+            let bridge = bridge.upgrade().unwrap();
+            assert_eq!(bridge.nntp.live(), 2, "both providers are connected");
+            bridge.clock.advance_ms(i64::from(READ_RENEW_SECS) * 1000);
+            let stalled = "UPDATE provider_permits SET lease_until = 0";
+            bridge.catalog.sql.stall_exec_matching.set(Some(stalled));
+        })));
+        let req = cold.signer.sign(
+            rig.now(),
+            Method::Get,
+            &path(BUCKET, "goodbye"),
+            &[],
+            &[],
+            Vec::new(),
+        );
+        let resp = Rc::clone(&rig.bridge).handle(req.into_request()).await;
+        let RespBody::Stream(mut body) = resp.body else {
+            panic!("a GET body is a stream");
+        };
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        eventually("a slot given back stalls", || {
+            sql.stall_exec_matching.get().is_none()
+        })
+        .await;
+        if let Some(goodbye) = goodbye {
+            assert_eq!(rig.bridge.nntp.live(), 1, "p1 has not said goodbye");
+            goodbye.send(()).unwrap();
+        }
+        eventually("every connection is closed", || rig.bridge.nntp.live() == 0).await;
+        drop(body);
+    };
+    local.run_until(test).await;
+}
+
+/// `outlived`: the slots run out before the lookup, and no goodbye ends.
+async fn stalled_lookup_closes_connections(stalled: &'static str, outlived: bool) {
+    let local = tokio::task::LocalSet::new();
+    let test = async {
+        let cold = cold_rig_on(2, Some(short_idle_sleeper()), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts = [pattern(131, 300_000), pattern(132, 1_500_000)];
         let extents = cold_parts(&cold, "plan", &parts, &[], &[]).await;
         for extent in &extents {
             count_copies(rig, extent, false, false).await;
         }
         let sql = &rig.bridge.catalog.sql;
         sql.stall_query_matching.set(Some((stalled, 1)));
+        if outlived {
+            let bridge = Rc::downgrade(&rig.bridge);
+            rig.bridge.cache.before_put.replace(Some(Box::new(move |_| {
+                before_quit(|_| Some(Box::pin(std::future::pending())));
+                let clock = &bridge.upgrade().unwrap().clock;
+                clock.advance_ms(i64::from(READ_PERMIT_SECS) * 1000);
+            })));
+        }
         let req = cold.signer.sign(
             rig.now(),
             Method::Get,
@@ -3181,18 +3688,25 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
 async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_reader() {
     let local = tokio::task::LocalSet::new();
     let test = async {
-        let slot_looks = Rc::new(Cell::new(0u32));
+        let charge_polls = Rc::new(tokio::sync::Notify::new());
+        let end_backoff = Rc::new(tokio::sync::Notify::new());
+        let backoffs = Rc::new(Cell::new(0u32));
         let real = real_sleeper();
-        let n = Rc::clone(&slot_looks);
-        let sleeper: Sleeper = Rc::new(move |ms| {
-            if is_watch(ms) {
-                return real(ms);
-            }
-            if ms != CHARGE_POLL_MS {
-                n.set(n.get() + 1);
-            }
-            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(100)))
-        });
+        let sleeper: Sleeper = {
+            let (charge_polls, end_backoff) = (Rc::clone(&charge_polls), Rc::clone(&end_backoff));
+            let backoffs = Rc::clone(&backoffs);
+            Rc::new(move |ms| {
+                let wake = if ms == CHARGE_POLL_MS {
+                    Rc::clone(&charge_polls)
+                } else if cold_get_backoff(ms) {
+                    backoffs.set(backoffs.get() + 1);
+                    Rc::clone(&end_backoff)
+                } else {
+                    return real(ms);
+                };
+                Box::pin(async move { wake.notified().await })
+            })
+        };
         let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
         let rig = &cold.rig;
         let parts: Vec<Vec<u8>> = (0..32u8).map(|n| pattern(160 + n, 100_000)).collect();
@@ -3230,9 +3744,8 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
             budget.in_use() == other.bytes() + 200_000
         })
         .await;
-        let read: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
-        let (bridge, slot, req) = (Rc::clone(&rig.bridge), Rc::clone(&read), sign("cold.bin"));
-        tokio::task::spawn_local(async move {
+        let (bridge, req) = (Rc::clone(&rig.bridge), sign("cold.bin"));
+        let read = tokio::task::spawn_local(async move {
             let resp = bridge.handle(req.into_request()).await;
             assert_eq!(resp.status, 200);
             let RespBody::Stream(mut body) = resp.body else {
@@ -3242,36 +3755,140 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
             while let Some(chunk) = body.next().await {
                 all.extend_from_slice(&chunk.unwrap());
             }
-            *slot.borrow_mut() = Some(all);
+            all
         });
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let mut held = Some(held);
-        let mut taken = 0;
-        for part in &parts[..20] {
-            if read.borrow().is_some() {
-                break;
-            }
-            if slot_looks.get() > 0 {
-                for permit in held.take().into_iter().flatten() {
-                    rig.bridge.catalog.release_permit(&permit).await.unwrap();
-                }
-            }
+
+        eventually("the cold read waits for room", || budget.waiting() == 1).await;
+        for part in &parts[..2] {
             assert!(body.next().await.unwrap().unwrap() == *part);
-            taken += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(slot_looks.get() > 0, "the cold read found a slot at once");
-        assert!(
-            read.borrow().as_deref() == Some(&lone[..]),
-            "not served while the body ran ({taken} pieces taken)"
-        );
-        for part in &parts[taken..] {
+        eventually("the warm body queues behind the cold read", || {
+            budget.waiting() == 2 && budget.in_use() == other.bytes()
+        })
+        .await;
+        charge_polls.notify_waiters();
+        eventually("the cold read waits for a slot", || backoffs.get() == 1).await;
+        for permit in held {
+            rig.bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+
+        charge_polls.notify_waiters();
+        assert!(body.next().await.unwrap().unwrap() == parts[2]);
+        eventually("the fourth warm piece holds room", || {
+            budget.in_use() == other.bytes() + 100_000
+        })
+        .await;
+        end_backoff.notify_one();
+        eventually("the cold read queues behind the fourth piece", || {
+            backoffs.get() == 2 && budget.waiting() == 1
+        })
+        .await;
+        assert_eq!(budget.in_use(), other.bytes() + 100_000);
+        assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        eventually("the next warm piece yields to the cold read", || {
+            budget.waiting() == 2 && budget.in_use() == other.bytes()
+        })
+        .await;
+
+        end_backoff.notify_one();
+        eventually("the cold read finishes after four pieces", || {
+            read.is_finished()
+        })
+        .await;
+        assert!(read.await.unwrap() == lone);
+        charge_polls.notify_waiters();
+        for part in &parts[4..] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
         assert!(body.next().await.is_none());
         assert_eq!(budget.in_use(), other.bytes());
+        assert_eq!(budget.waiting(), 0);
     };
     local.run_until(test).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_last_look_of_a_cold_read_for_room_keeps_its_place_in_line() {
+    for (came_first, status) in [(false, 200), (true, 503)] {
+        let local = tokio::task::LocalSet::new();
+        let test = async {
+            let weak: Rc<RefCell<Weak<TestBridge<TcpConnector>>>> =
+                Rc::new(RefCell::new(Weak::new()));
+            let held: Rc<RefCell<Vec<Permit>>> = Rc::default();
+            let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
+            let backoffs = Rc::new(Cell::new(0u32));
+            let looks = Rc::new(tokio::sync::Notify::new());
+            let real = real_sleeper();
+            let sleeper: Sleeper = {
+                let (weak, held, taken) = (Rc::clone(&weak), Rc::clone(&held), Rc::clone(&taken));
+                let (backoffs, looks) = (Rc::clone(&backoffs), Rc::clone(&looks));
+                Rc::new(move |ms| {
+                    if is_watch(ms) {
+                        return real(ms);
+                    }
+                    if ms == CHARGE_POLL_MS {
+                        // No look but the one at the end of the backoff.
+                        let looks = Rc::clone(&looks);
+                        return Box::pin(async move { looks.notified().await });
+                    }
+                    backoffs.set(backoffs.get() + 1);
+                    let backoff = backoffs.get();
+                    let bridge = weak.borrow().upgrade().expect("rig is alive");
+                    let (held, taken) = (Rc::clone(&held), Rc::clone(&taken));
+                    Box::pin(async move {
+                        let budget = &bridge.budget;
+                        if backoff == 1 {
+                            let all = budget.capacity() - budget.in_use();
+                            *taken.borrow_mut() = budget.try_charge(all);
+                            let permits = core::mem::take(&mut *held.borrow_mut());
+                            for permit in &permits {
+                                bridge.catalog.release_permit(permit).await.unwrap();
+                            }
+                        } else {
+                            eventually("the read waits for room", || budget.waiting() > 0).await;
+                        }
+                        if came_first == (backoff == 1) {
+                            let (waiting, bridge) = (budget.waiting(), Rc::clone(&bridge));
+                            tokio::task::spawn_local(async move {
+                                drop(bridge.budget.charge_in_turn(100_000).await);
+                            });
+                            eventually("another waits", || budget.waiting() > waiting).await;
+                        }
+                        if backoff == 2 {
+                            assert_eq!(budget.waiting(), 2);
+                            taken.borrow_mut().take();
+                        }
+                    })
+                })
+            };
+            let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+            let rig = &cold.rig;
+            *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
+            let body = pattern(158, 200_000);
+            let extent = cold.put_and_post("cold.bin", &body).await;
+            evict(rig, &extent).await;
+            *held.borrow_mut() = hold_all_slots(rig).await;
+            let budget = &rig.bridge.budget;
+            let sockets = rig.bridge.cfg.cold_sockets;
+            let need = velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, sockets);
+            let other = budget
+                .try_charge(budget.capacity() - need - 50_000)
+                .unwrap();
+
+            let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
+            assert_eq!(resp.status, status, "came first: {came_first}");
+            assert_eq!(backoffs.get(), 2);
+            if status == 200 {
+                assert!(resp.body == body);
+            } else {
+                resp.expect_error(503, "SlowDown");
+            }
+            looks.notify_waiters();
+            eventually("the other is served", || budget.waiting() == 0).await;
+            assert_eq!(budget.in_use(), other.bytes());
+        };
+        local.run_until(test).await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

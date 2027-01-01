@@ -3392,20 +3392,39 @@ mod open_write {
     use super::open_counts::{evicted, writer_lock_holders};
     use super::*;
 
-    /// Keeps the catalogue write of the eviction cursor open, and with it the
-    /// writer lock, until a row in `write_gate` lets it commit.
+    /// The catalogue write that stays open while the GETs run.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        /// The eviction cursor, under the writer lock.
+        Cursor,
+        /// The renewal of a drill permit of an account in another pool.
+        Renewal,
+        /// The renewal of a read permit of the GETs' own account, which has no
+        /// pool. It is late: on their clock, that permit has expired.
+        LateRenewal,
+    }
+
+    /// Keeps the write open until a row in `write_gate` lets it commit.
     const HOLD_WRITE: &str = "CREATE SEQUENCE write_open; CREATE TABLE write_gate (); \
         CREATE FUNCTION hold_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
             PERFORM nextval('write_open'); \
             WHILE NOT EXISTS (SELECT FROM write_gate) LOOP PERFORM pg_sleep(0.01); END LOOP; \
             RETURN NULL; END $$; \
         CREATE TRIGGER hold_write AFTER INSERT OR UPDATE ON scan_cursors FOR EACH ROW \
-            WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write()";
+            WHEN (NEW.k = 'evict') EXECUTE FUNCTION hold_write(); \
+        CREATE TRIGGER hold_write AFTER UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (NEW.holder = 'other' AND NEW.lease_until > OLD.lease_until) \
+            EXECUTE FUNCTION hold_write()";
 
-    /// Cold GETs while an unrelated catalogue write holds the writer lock.
-    /// They end before it does, so no time limit is involved: each serves its
-    /// bytes, or its own error, and everything it records is there.
-    async fn cold_gets_beside_an_open_write(fills: bool, gated: bool) {
+    /// Cold GETs while a catalogue write that they do not need is open. They end
+    /// before it does, so no time limit is involved: each serves its bytes, or
+    /// its own error, and everything it records is there.
+    async fn cold_gets_beside_an_open_write(
+        open: Open,
+        fills: bool,
+        gated: bool,
+        pool: Option<&str>,
+    ) {
         if !TestSql::postgres_selected() {
             return;
         }
@@ -3414,6 +3433,10 @@ mod open_write {
             cfg.slice_bytes = cfg.max_extent_bytes;
             if !fills {
                 cfg.cold_fill = config::ColdFill::Reread;
+            }
+            for p in &mut cfg.providers {
+                p.pool = pool.map(Into::into);
+                p.pool_max_conns = pool.map(|_| p.max_conns);
             }
         })
         .await;
@@ -3432,15 +3455,37 @@ mod open_write {
             let id = [SqlValue::Text(x.id.as_str().into())];
             db.fixture_exec(unproven, &id).await.unwrap();
         }
+        let mut account = hot.bridge().cfg.providers[0].clone();
+        let class = match open {
+            Open::LateRenewal => ports::PermitClass::Read,
+            _ => {
+                (account.id, account.pool) = ("other".into(), Some("elsewhere".into()));
+                account.drill_conns = 1;
+                ports::PermitClass::Drill
+            }
+        };
+        let permit = cat.acquire_permit(&account, class, "other", hot.rig.now());
+        let permit = permit.await.unwrap().unwrap();
         db.fixture_script(HOLD_WRITE).unwrap();
+        // The renewal has read its clock just before the permit expires.
+        let life = i64::from(ports::READ_PERMIT_SECS) * 1000;
+        let read_at = hot.rig.now().plus_ms(life - 1);
+        hot.bridge().clock.advance_ms(life + 1);
         let write = {
-            let bridge = Rc::clone(&hot.rig.bridge);
+            let (bridge, permit) = (Rc::clone(&hot.rig.bridge), permit.clone());
             tokio::task::spawn_local(async move {
-                bridge.catalog.set_evict_cursor(&EvictCursor::Start).await
+                let cat = &bridge.catalog;
+                match open {
+                    Open::Cursor => cat
+                        .set_evict_cursor(&EvictCursor::Start)
+                        .await
+                        .map(|()| true),
+                    Open::Renewal | Open::LateRenewal => cat.renew_permit(&permit, read_at).await,
+                }
             })
         };
-        let open = "SELECT count(*) FROM write_open WHERE is_called";
-        while db.fixture_query(open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
+        let is_open = "SELECT count(*) FROM write_open WHERE is_called";
+        while db.fixture_query(is_open, &[]).await.unwrap() != [[SqlValue::Int(1)]] {
             assert!(!write.is_finished(), "the write is held open");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -3468,7 +3513,7 @@ mod open_write {
             }
         }
         let left = [
-            "SELECT count(*) FROM provider_permits WHERE lease_until > 0",
+            "SELECT count(*) FROM provider_permits WHERE lease_until > 0 AND holder <> 'other'",
             "SELECT count(*) FROM provider_health WHERE failures > 0",
         ];
         for sql in left {
@@ -3494,27 +3539,38 @@ mod open_write {
         assert!(!write.is_finished(), "the GETs ended before the write");
         db.fixture_script("INSERT INTO write_gate DEFAULT VALUES")
             .unwrap();
-        write.await.unwrap().unwrap();
-        assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
+        assert!(write.await.unwrap().unwrap(), "the write is kept");
+        if open == Open::Cursor {
+            assert_eq!(cat.evict_cursor().await.unwrap(), EvictCursor::Start);
+        }
+        cat.release_permit(&permit).await.unwrap();
         assert_eq!(writer_lock_holders(db).await, [[SqlValue::Int(0)]]);
     }
 
     macro_rules! beside_an_open_write {
-        ($($name:ident: $fills:literal, $gated:literal;)*) => {$(
+        ($($name:ident: $open:ident, $fills:literal, $gated:literal, $pool:expr;)*) => {$(
             #[tokio::test(flavor = "current_thread")]
             async fn $name() {
                 tokio::task::LocalSet::new()
-                    .run_until(cold_gets_beside_an_open_write($fills, $gated))
+                    .run_until(cold_gets_beside_an_open_write(Open::$open, $fills, $gated, $pool))
                     .await;
             }
         )*};
     }
 
     beside_an_open_write! {
-        an_open_write_fails_no_filled_get_with_gate_permits: true, true;
-        an_open_write_fails_no_direct_get_with_gate_permits: false, true;
-        an_open_write_fails_no_filled_get_with_catalogue_permits: true, false;
-        an_open_write_fails_no_direct_get_with_catalogue_permits: false, false;
+        an_open_write_fails_no_filled_get_with_gate_permits: Cursor, true, true, Some("bundle");
+        an_open_write_fails_no_direct_get_with_gate_permits: Cursor, false, true, Some("bundle");
+        an_open_write_fails_no_filled_get_with_catalogue_permits: Cursor, true, false, Some("bundle");
+        an_open_write_fails_no_direct_get_with_catalogue_permits: Cursor, false, false, Some("bundle");
+        an_open_permit_write_fails_no_filled_get_with_gate_permits: Renewal, true, true, Some("bundle");
+        an_open_permit_write_fails_no_direct_get_with_gate_permits: Renewal, false, true, Some("bundle");
+        an_open_permit_write_fails_no_filled_get_with_catalogue_permits: Renewal, true, false, Some("bundle");
+        an_open_permit_write_fails_no_direct_get_with_catalogue_permits: Renewal, false, false, Some("bundle");
+        an_open_late_renewal_fails_no_filled_get_beside_a_free_slot: LateRenewal, true, false, None;
+        an_open_late_renewal_fails_no_direct_get_beside_a_free_slot: LateRenewal, false, false, None;
+        an_open_write_fails_no_filled_get_with_unpooled_catalogue_permits: Cursor, true, false, None;
+        an_open_write_fails_no_direct_get_with_unpooled_catalogue_permits: Cursor, false, false, None;
     }
 }
 
@@ -4026,4 +4082,161 @@ async fn a_flush_that_answers_an_hour_late_skips_both_hours() {
     assert_eq!(run.stored().await, run.counted(2, 2, 1));
     assert_eq!(run.decide().await, ("hold_unsure", "hold", 100 * GIB));
     assert_eq!(alerts("hot-counters-late"), 1);
+}
+
+mod sweep {
+    use super::*;
+    use velmora_bridge::jobs::EVICT_WINDOW;
+
+    #[derive(Debug, PartialEq)]
+    struct Sweep {
+        continuation: JobOutcome,
+        replay: JobOutcome,
+        protected: bool,
+        rule_seen: bool,
+    }
+
+    const FINISHED: Sweep = Sweep {
+        continuation: JobOutcome::Ack,
+        replay: JobOutcome::Ack,
+        protected: true,
+        rule_seen: true,
+    };
+
+    fn next_eviction(rig: &Rig) -> Job {
+        let mut jobs = rig
+            .bridge
+            .jobs
+            .inner
+            .take()
+            .into_iter()
+            .map(|sent| sent.job)
+            .filter(|job| matches!(job, Job::Evict { .. }));
+        let next = jobs.next().expect("expected an eviction job");
+        assert!(jobs.next().is_none());
+        next
+    }
+
+    async fn sweep(read_boundary: bool) -> Sweep {
+        let provider = serde_json::from_value(serde_json::json!({
+            "id": "p", "backbone": "new", "host": "fixture.invalid",
+            "port": 563, "tls": true, "user": "fixture", "pass": "fixture",
+            "post": true, "read": true, "max_conns": 2
+        }))
+        .unwrap();
+        let mut cfg = config(vec![provider]);
+        cfg.max_extent_bytes = 1;
+        cfg.slice_bytes = 1;
+        let rig = rig_with_selected(NoNntp, cfg);
+        let (bucket, signer) = rig.standard("sweep").await;
+        let bridge = &rig.bridge;
+        let catalog = &bridge.catalog;
+        let data = vec![7; EVICT_WINDOW as usize + 1];
+        rig.put(&signer, "sweep", "object", &data).await.expect(200);
+        let (_, extents) = rig.live(&bucket, "object").await.unwrap();
+        let (tail, first) = extents.split_last().unwrap();
+        assert_eq!(first.len(), EVICT_WINDOW as usize);
+
+        // Migration 0004 leaves earlier releases unstamped. A cold fill that
+        // needs protection counts its safety copy without stamping a cache read.
+        let release = r#"UPDATE extents SET safety_state = 'released',
+            evict_seq = evict_seq + 1, released_at = created_at,
+            release_evidence = '[{"backbone":"old","kind":"body","plan_rev":0}]'"#;
+        catalog.sql.inner.fixture_script(release).unwrap();
+        for extent in first {
+            catalog.safety_copy_written(&extent.id).await.unwrap();
+        }
+        if read_boundary {
+            rig.call(
+                &signer,
+                Method::Get,
+                &path("sweep", "object"),
+                &[],
+                &[("range", "bytes=0-0")],
+                b"",
+            )
+            .await
+            .expect(206);
+        }
+
+        // Only the newest extent still needs its cache fill copied to safety.
+        bridge.clock.advance_secs(1);
+        let key = tail.id.safety_key();
+        let cipher = bridge.safety.stored(&key).unwrap().bytes;
+        let meta = BlobMeta {
+            bucket: &bucket.id,
+            extent: &tail.id,
+            cipher_sha256: &tail.cipher_sha256,
+        };
+        bridge
+            .cache
+            .put(&tail.id.cache_key(), cipher.clone(), &meta)
+            .await
+            .unwrap();
+        catalog
+            .record_cache_fill(&tail.id, rig.now())
+            .await
+            .unwrap();
+        assert!(bridge.safety.lose(&key));
+        let unread = EVICT_WINDOW - u32::from(read_boundary);
+        assert_eq!(
+            catalog.hot_shape().await.unwrap().never_read_bytes,
+            u64::from(unread) * tail.cipher_size
+        );
+
+        if !read_boundary {
+            let mut ids: Vec<_> = first.iter().map(|x| x.id.as_str()).collect();
+            ids.sort_unstable();
+            let last = ids.pop().unwrap();
+            let cursor = EvictCursor::AfterUnread(ids.pop().unwrap().to_owned());
+            for scrub in [false, true] {
+                let rule = EvictRule {
+                    counting: vec!["new".into()],
+                    required: 1,
+                    mode: bridge.cfg.verify.mode,
+                    scrub,
+                };
+                let page = catalog.evict_window(&cursor, 3, 3, &rule).await.unwrap();
+                let kept: Vec<_> = page
+                    .unproven
+                    .iter()
+                    .map(|x| x.row.extent.as_str())
+                    .collect();
+                assert_eq!(kept, [last, tail.id.as_str()]);
+                assert!(!page.more);
+            }
+        }
+
+        assert!(bridge.dispatch().await.unwrap().evict_enqueued);
+        assert_eq!(bridge.run_job(&next_eviction(&rig)).await, JobOutcome::Ack);
+        assert!(!bridge.safety.contains(&key));
+        assert!(bridge.cache.contains(&tail.id.cache_key()));
+        assert_eq!(catalog.evict_rule_seen().await.unwrap(), None);
+
+        let job = next_eviction(&rig);
+        let continuation = bridge.run_job(&job).await;
+        if let JobOutcome::Retry { delay_secs } = continuation {
+            bridge.clock.advance_secs(delay_secs);
+        }
+        let replay = bridge.run_job(&job).await;
+        Sweep {
+            continuation,
+            replay,
+            protected: bridge
+                .safety
+                .stored(&key)
+                .is_some_and(|blob| blob.bytes == cipher),
+            rule_seen: catalog.evict_rule_seen().await.unwrap() == Some(bridge.rule_fingerprint()),
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_protects_the_next_fill_after_a_read_extent() {
+        assert_eq!(sweep(true).await, FINISHED);
+    }
+
+    #[tokio::test]
+    async fn sweep_protects_the_next_fill_after_a_full_window_of_unread_extents() {
+        assert_eq!(sweep(false).await, FINISHED);
+    }
 }

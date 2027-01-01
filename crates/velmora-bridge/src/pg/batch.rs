@@ -4,6 +4,7 @@ use std::task::Poll;
 
 use futures_util::future::{join, join_all, poll_fn};
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, PipelineStatement, Row};
 
@@ -135,21 +136,52 @@ impl Reply {
     }
 }
 
-/// What a write transaction locks before its first statement.
-#[derive(Clone, Copy)]
+/// What a write transaction locks before its first statement. Both of these
+/// share the writer lock (W1). An older Worker and the host tools hold it
+/// alone, so such a write and these wait for each other.
 pub(super) enum Lock {
-    /// The catalogue's writer lock (W1), by its key.
+    /// Every other catalogue write, by the key of W1.
     Writer(i64),
-    /// One table, against every other write of it. Those under W1 or no lock
-    /// take ROW EXCLUSIVE on it, which this mode conflicts with.
-    Table(&'static str),
+    /// The writes of one table that have a name in common: [`Lock::names`].
+    Names(String),
 }
 
-fn lock_table(table: &str) -> String {
-    format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+/// The key of the lock that a catalogue write holds alone, beside its share of
+/// W1 (`writer`).
+pub const fn queue_key(writer: i64) -> i64 {
+    writer ^ (1 << 61)
 }
 
-pub(super) fn prelude_statements(lock: Option<Lock>) -> usize {
+fn name_key(writer: i64, name: &str) -> i64 {
+    let hash = Sha256::new()
+        .chain_update(writer.to_be_bytes())
+        .chain_update(name)
+        .finalize();
+    i64::from_be_bytes(hash[..8].try_into().expect("a hash has 8 bytes"))
+}
+
+impl Lock {
+    /// While another session holds W1 alone, or waits to, a share of it would
+    /// make this write wait for a catalogue write that has nothing to do with
+    /// `table`. The lock of the table then orders it instead, because every
+    /// other writer of the table takes ROW EXCLUSIVE on it before it reads.
+    pub(super) fn names(writer: i64, table: &str, names: &[&str]) -> Self {
+        let mut keys: Vec<i64> = names.iter().map(|name| name_key(writer, name)).collect();
+        // In one order for all, so that no two writes wait for each other.
+        keys.sort_unstable();
+        keys.dedup();
+        let named: String = keys
+            .iter()
+            .map(|key| format!("PERFORM pg_advisory_xact_lock('{key}'::bigint); "))
+            .collect();
+        Self::Names(format!(
+            "DO $$ BEGIN IF pg_try_advisory_xact_lock_shared('{writer}'::bigint) THEN {named}\
+             ELSE LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE; END IF; END $$"
+        ))
+    }
+}
+
+pub(super) fn prelude_statements(lock: Option<&Lock>) -> usize {
     PRELUDE.len() + usize::from(lock.is_some())
 }
 
@@ -165,19 +197,50 @@ const PRELUDE: [&str; 5] = [
     "SET LOCAL log_parameter_max_length_on_error = 0",
 ];
 
-const LOCK: &str = "SELECT pg_advisory_xact_lock($1::bigint)";
+#[cfg(feature = "testkit-pg")]
+const PRELUDE_NO_LOCK_TIMEOUT: [&str; 5] = [
+    PRELUDE[0],
+    "SET LOCAL lock_timeout = '0'",
+    PRELUDE[2],
+    PRELUDE[3],
+    PRELUDE[4],
+];
 
-pub(super) fn prelude(lock: Option<Lock>) -> String {
+#[derive(Clone, Copy)]
+pub(super) enum LockTimeout {
+    Default,
+    #[cfg(feature = "testkit-pg")]
+    Disabled,
+}
+
+impl LockTimeout {
+    fn prelude(self) -> &'static [&'static str; 5] {
+        match self {
+            Self::Default => &PRELUDE,
+            #[cfg(feature = "testkit-pg")]
+            Self::Disabled => &PRELUDE_NO_LOCK_TIMEOUT,
+        }
+    }
+}
+
+const LOCK: &str =
+    "SELECT pg_advisory_xact_lock_shared($1::bigint), pg_advisory_xact_lock($2::bigint)";
+
+pub(super) fn prelude(lock: Option<&Lock>, lock_timeout: LockTimeout) -> String {
     // The app role defaults to read-only. If a proxy drops this prelude,
     // later extended requests must not autocommit writes on that role.
-    let mut start = PRELUDE.join("; ");
+    let mut start = lock_timeout.prelude().join("; ");
     match lock {
         Some(Lock::Writer(key)) => {
-            start.push_str(&format!("; SELECT pg_advisory_xact_lock({key}::bigint)"));
+            let queue = queue_key(*key);
+            start.push_str(&format!(
+                "; SELECT pg_advisory_xact_lock_shared('{key}'::bigint), \
+                 pg_advisory_xact_lock('{queue}'::bigint)"
+            ));
         }
-        Some(Lock::Table(table)) => {
+        Some(Lock::Names(lock)) => {
             start.push_str("; ");
-            start.push_str(&lock_table(table));
+            start.push_str(lock);
         }
         None => {}
     }
@@ -230,21 +293,27 @@ pub(super) const COMMIT: &str = "COMMIT";
 /// has the same statements and binds.
 pub const MAX_SINGLE_SYNC_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn single_sync_bytes(lock: Option<Lock>, prepared: &[Prepared], end: &str) -> usize {
+pub(super) fn single_sync_bytes(
+    lock: Option<&Lock>,
+    lock_timeout: LockTimeout,
+    prepared: &[Prepared],
+    end: &str,
+) -> usize {
     fn statement(text: usize, params: usize, bytes: usize) -> usize {
         let parse = 1 + 4 + 1 + text + 1 + 2 + 4 * params;
         let bind = 1 + 4 + 1 + 1 + 2 + 2 * params + 2 + 4 * params + bytes + 2 + 2;
         parse + bind + 7 + 10
     }
-    let mut total = PRELUDE
+    let mut total = lock_timeout
+        .prelude()
         .iter()
         .map(|q| statement(q.len(), 0, 0))
         .sum::<usize>()
         + statement(end.len(), 0, 0)
         + 5;
     total += match lock {
-        Some(Lock::Writer(_)) => statement(LOCK.len(), 1, 8),
-        Some(Lock::Table(table)) => statement(lock_table(table).len(), 0, 0),
+        Some(Lock::Writer(_)) => statement(LOCK.len(), 2, 16),
+        Some(Lock::Names(lock)) => statement(lock.len(), 0, 0),
         None => 0,
     };
     for p in prepared {
@@ -265,7 +334,8 @@ pub fn oversize_fallbacks() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn transaction(
     client: &Client,
-    lock: Option<Lock>,
+    lock: Option<&Lock>,
+    lock_timeout: LockTimeout,
     write_tx: WriteTx,
     prepared: &[Prepared],
     collect_rows: bool,
@@ -274,7 +344,7 @@ pub(super) async fn transaction(
     on_oversize: Option<fn(usize)>,
 ) -> Result<Vec<Reply>> {
     let write_tx = if write_tx == WriteTx::SingleSync
-        && single_sync_bytes(lock, prepared, end) > MAX_SINGLE_SYNC_BYTES
+        && single_sync_bytes(lock, lock_timeout, prepared, end) > MAX_SINGLE_SYNC_BYTES
     {
         OVERSIZE.with(|n| n.set(n.get() + 1));
         if let Some(hook) = on_oversize {
@@ -285,9 +355,30 @@ pub(super) async fn transaction(
         write_tx
     };
     match write_tx {
-        WriteTx::Pipeline => pipelined(client, lock, prepared, collect_rows, record, end).await,
+        WriteTx::Pipeline => {
+            pipelined(
+                client,
+                lock,
+                lock_timeout,
+                prepared,
+                collect_rows,
+                record,
+                end,
+            )
+            .await
+        }
         WriteTx::SingleSync => {
-            match single_sync(client, lock, prepared, collect_rows, record, end).await {
+            match single_sync(
+                client,
+                lock,
+                lock_timeout,
+                prepared,
+                collect_rows,
+                record,
+                end,
+            )
+            .await
+            {
                 Ok(replies) => Ok(replies),
                 Err((sent, position, err)) => {
                     if sent {
@@ -344,32 +435,37 @@ pub(super) fn message_error(
 
 async fn single_sync(
     client: &Client,
-    lock: Option<Lock>,
+    lock: Option<&Lock>,
+    lock_timeout: LockTimeout,
     prepared: &[Prepared],
     collect_rows: bool,
     _record: bool,
     end: &'static str,
 ) -> core::result::Result<Vec<Reply>, (bool, Option<ErrorPosition>, BridgeError)> {
-    let mut stmts: Vec<PipelineStatement<'_>> = PRELUDE
+    let mut stmts: Vec<PipelineStatement<'_>> = lock_timeout
+        .prelude()
         .iter()
         .map(|query| PipelineStatement {
             query,
             params: Vec::new(),
         })
         .collect();
-    let table_lock;
-    match &lock {
-        Some(Lock::Writer(key)) => stmts.push(PipelineStatement {
-            query: LOCK,
-            params: vec![(key as &(dyn ToSql + Sync), Type::INT8)],
-        }),
-        Some(Lock::Table(table)) => {
-            table_lock = lock_table(table);
+    let queue;
+    match lock {
+        Some(Lock::Writer(key)) => {
+            queue = queue_key(*key);
             stmts.push(PipelineStatement {
-                query: &table_lock,
-                params: Vec::new(),
+                query: LOCK,
+                params: vec![
+                    (key as &(dyn ToSql + Sync), Type::INT8),
+                    (&queue, Type::INT8),
+                ],
             });
         }
+        Some(Lock::Names(lock)) => stmts.push(PipelineStatement {
+            query: lock,
+            params: Vec::new(),
+        }),
         None => {}
     }
     let prelude = stmts.len();
@@ -438,13 +534,14 @@ async fn single_sync(
 
 async fn pipelined(
     client: &Client,
-    lock: Option<Lock>,
+    lock: Option<&Lock>,
+    lock_timeout: LockTimeout,
     prepared: &[Prepared],
     collect_rows: bool,
     record: bool,
     end: &'static str,
 ) -> Result<Vec<Reply>> {
-    let start = prelude(lock);
+    let start = prelude(lock, lock_timeout);
     let begin = async {
         client
             .simple_query(&start)

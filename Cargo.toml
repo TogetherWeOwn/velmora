@@ -1,7 +1,13 @@
 [workspace]
-members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-guard", "crates/velmora-s3-proto", "crates/velmora-bridge", "crates/velmora-parity-bench", "crates/velmora-cpu-bench", "crates/velmora-kit", "crates/velmora-recover", "crates/velmora-mgmt-types", "workers/s3-bridge", "workers/pg-load"]
+members = ["crates/velmora", "crates/velmora-test-nntp", "crates/velmora-ssrf-guard", "crates/velmora-s3-proto", "crates/velmora-bridge", "crates/velmora-parity-bench", "crates/velmora-cpu-bench", "crates/velmora-kit", "crates/velmora-inventory", "crates/velmora-recover", "crates/velmora-mgmt-types", "workers/s3-bridge", "workers/pg-load"]
 resolver = "2"
 exclude = ["vendor/tokio-postgres-0.7.18"]
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [profile.test.package."*"]
 opt-level = 3
@@ -10,6 +16,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.velmora-s3-proto]
+opt-level = 3
+
+[profile.test.package.velmora-test-nntp]
 opt-level = 3
 
 # Release build of the Worker. It carries a TLS stack for the proxied NNTP
@@ -134,3 +143,8 @@ opt-level = 3
 
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres-0.7.18" }
+
+# A byte total past i64 stops the native run instead of wrapping. Python then does the comparison.
+[profile.release.package.velmora-inventory]
+opt-level = 3
+overflow-checks = true

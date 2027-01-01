@@ -17,6 +17,7 @@ trap 'cleanup; trap - TERM; kill -TERM $$' TERM
 trap 'cleanup; trap - HUP; kill -HUP $$' HUP
 
 if [[ ${1:-} == --staged ]]; then
+  python3 -I scripts/check-pg-migrations.py --staged
   diff=(--cached)
   changed=$(git diff --cached --name-only)
 else

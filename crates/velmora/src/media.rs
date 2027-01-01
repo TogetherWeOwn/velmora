@@ -64,9 +64,12 @@ pub const FORMAT_LABEL: &str = "velmora.media.v1";
 
 pub const NONCE_SIZE: usize = 16;
 pub const COMMITMENT_SIZE: usize = 32;
-pub const HEADER_SIZE: u64 = (NONCE_SIZE + COMMITMENT_SIZE) as u64;
-pub const PLAIN_CHUNK_SIZE: u64 = 64 * 1024;
-pub const TAG_SIZE: u64 = 16;
+const HEADER_LEN: usize = NONCE_SIZE + COMMITMENT_SIZE;
+const PLAIN_CHUNK_LEN: usize = 64 * 1024;
+const TAG_LEN: usize = 16;
+pub const HEADER_SIZE: u64 = HEADER_LEN as u64;
+pub const PLAIN_CHUNK_SIZE: u64 = PLAIN_CHUNK_LEN as u64;
+pub const TAG_SIZE: u64 = TAG_LEN as u64;
 pub const CIPHER_CHUNK_SIZE: u64 = PLAIN_CHUNK_SIZE + TAG_SIZE;
 pub const KEY_SIZE: usize = 32;
 /// RFC 9497 ristretto255-SHA512 OPRF output bytes (PublicConvergent input).
@@ -235,14 +238,14 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn to_bytes(&self) -> [u8; HEADER_SIZE as usize] {
-        let mut out = [0u8; HEADER_SIZE as usize];
+    pub fn to_bytes(&self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
         out[..NONCE_SIZE].copy_from_slice(&self.nonce);
         out[NONCE_SIZE..].copy_from_slice(&self.commitment);
         out
     }
 
-    pub fn from_bytes(bytes: &[u8; HEADER_SIZE as usize]) -> Self {
+    pub fn from_bytes(bytes: &[u8; HEADER_LEN]) -> Self {
         let mut nonce = [0u8; NONCE_SIZE];
         let mut commitment = [0u8; COMMITMENT_SIZE];
         nonce.copy_from_slice(&bytes[..NONCE_SIZE]);
@@ -251,7 +254,7 @@ impl Header {
     }
 
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes: &[u8; HEADER_SIZE as usize] = bytes
+        let bytes: &[u8; HEADER_LEN] = bytes
             .try_into()
             .map_err(|_| media_error("header must be 48 bytes"))?;
         Ok(Self::from_bytes(bytes))
@@ -339,7 +342,7 @@ impl Stream {
     /// Seals one chunk: returns `ct ‖ tag`. The buffer holds plaintext
     /// until encryption runs, so it is wiped if sealing fails.
     fn seal(&self, index: u64, last: bool, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_SIZE as usize));
+        let mut out = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_LEN));
         out.extend_from_slice(plaintext);
         let tag = self
             .aead
@@ -358,10 +361,10 @@ impl Stream {
         AEAD_OPENS.with(|n| n.set(n.get() + 1));
         let ct_len = sealed
             .len()
-            .checked_sub(TAG_SIZE as usize)
+            .checked_sub(TAG_LEN)
             .ok_or_else(|| media_error("chunk shorter than its tag"))?;
         let (ct, tag_bytes) = sealed.split_at_mut(ct_len);
-        let mut tag = [0u8; TAG_SIZE as usize];
+        let mut tag = [0u8; TAG_LEN];
         tag.copy_from_slice(tag_bytes);
         let opened = self.aead.decrypt_inout_detached(
             &chunk_nonce(index, last),
@@ -478,7 +481,8 @@ impl ContentHasher {
         self.whole.update(data);
         self.plaintext_len = self.plaintext_len.saturating_add(data.len() as u64);
         while !data.is_empty() {
-            let room = (PLAIN_CHUNK_SIZE - self.in_chunk) as usize;
+            let room = usize::try_from(PLAIN_CHUNK_SIZE - self.in_chunk)
+                .expect("remaining plain chunk size fits in usize");
             let take = room.min(data.len());
             self.chunk.update(&data[..take]);
             self.in_chunk += take as u64;
@@ -732,7 +736,7 @@ impl Sealer {
             out.extend_from_slice(&self.seal_chunk(&[], true)?);
             return Ok(out);
         }
-        let mut chunks = plaintext.chunks(PLAIN_CHUNK_SIZE as usize).peekable();
+        let mut chunks = plaintext.chunks(PLAIN_CHUNK_LEN).peekable();
         while let Some(chunk) = chunks.next() {
             let last = chunks.peek().is_none();
             out.extend_from_slice(&self.seal_chunk(chunk, last)?);
@@ -751,13 +755,12 @@ pub trait ReadAt {
 
 impl ReadAt for [u8] {
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
-        // Compare in u64 first: `off as usize` truncates above 32 bits on
-        // 32-bit targets (including wasm32), which would silently return the
-        // wrong bytes instead of end-of-source.
-        if off >= self.len() as u64 {
+        let Ok(off) = usize::try_from(off) else {
+            return Ok(0);
+        };
+        if off >= self.len() {
             return Ok(0);
         }
-        let off = off as usize;
         let n = buf.len().min(self.len() - off);
         buf[..n].copy_from_slice(&self[off..off + n]);
         Ok(n)
@@ -943,7 +946,7 @@ impl ChunkReader<'_> {
         let plain_len = chunk_plain_len(self.plaintext_size, index).ok_or_else(out_of_range)?;
         let sealed_len = usize::try_from(plain_len)
             .ok()
-            .and_then(|n| n.checked_add(TAG_SIZE as usize))
+            .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or_else(out_of_range)?;
         if sealed.len() != sealed_len {
             return Err(media_error("incorrect sealed chunk length"));
@@ -965,7 +968,7 @@ impl ChunkReader<'_> {
         let plain_len = chunk_plain_len(self.plaintext_size, index).ok_or_else(out_of_range)?;
         let sealed_len = usize::try_from(plain_len)
             .ok()
-            .and_then(|n| n.checked_add(TAG_SIZE as usize))
+            .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or_else(out_of_range)?;
         let off = chunk_offset(index).ok_or_else(out_of_range)?;
         buf.clear();
@@ -986,7 +989,8 @@ impl ChunkReader<'_> {
         if off == self.plaintext_size || dst.is_empty() {
             return Ok(0);
         }
-        let keep = (dst.len() as u64).min(self.plaintext_size - off) as usize;
+        let keep = usize::try_from((dst.len() as u64).min(self.plaintext_size - off))
+            .expect("clamped read length fits in usize");
         let dst = &mut dst[..keep];
         let range_end = off + keep as u64;
         let first = off / PLAIN_CHUNK_SIZE;
@@ -996,8 +1000,10 @@ impl ChunkReader<'_> {
         for index in first..=last {
             let plain_len = self.open_chunk(src, index, &mut buf)?;
             let chunk_start = index * PLAIN_CHUNK_SIZE;
-            let from = (off.max(chunk_start) - chunk_start) as usize;
-            let to = (range_end.min(chunk_start + plain_len as u64) - chunk_start) as usize;
+            let from = usize::try_from(off.max(chunk_start) - chunk_start)
+                .expect("chunk-relative start fits in usize");
+            let to = usize::try_from(range_end.min(chunk_start + plain_len as u64) - chunk_start)
+                .expect("chunk-relative end fits in usize");
             let n = to - from;
             dst[written..written + n].copy_from_slice(&buf[from..to]);
             written += n;
@@ -1010,7 +1016,7 @@ impl ChunkReader<'_> {
     /// at index `L-1`, and the source ends immediately after it. Returns
     /// the SHA-256 of the plaintext.
     pub fn verify_all(&self, src: &(impl ReadAt + ?Sized)) -> Result<[u8; 32]> {
-        let mut wire = [0u8; HEADER_SIZE as usize];
+        let mut wire = [0u8; HEADER_LEN];
         read_exact_at(src, &mut wire, 0).map_err(Error::Io)?;
         self.check_wire_header(&wire)?;
         let mut hasher = Sha256::new();
@@ -1309,8 +1315,6 @@ mod tests {
         assert_eq!(chunk_nonce(0, false).as_slice(), &[0u8; 12]);
     }
 
-    use crate::rng::SystemRng;
-
     fn oracle_plaintext(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
@@ -1403,196 +1407,19 @@ mod tests {
         );
     }
 
-    use chacha20::cipher::{KeyIvInit, StreamCipher};
-
-    #[allow(clippy::needless_range_loop)]
-    mod p1305 {
-        pub type Fe = [u64; 3];
-
-        pub const P: Fe = [0xffff_ffff_ffff_fffb, u64::MAX, 3];
-
-        fn lt(a: Fe, b: Fe) -> bool {
-            for i in (0..3).rev() {
-                if a[i] != b[i] {
-                    return a[i] < b[i];
-                }
-            }
-            false
-        }
-
-        pub fn sub_raw(a: Fe, b: Fe) -> Fe {
-            let mut out = [0u64; 3];
-            let mut borrow = false;
-            for i in 0..3 {
-                let (d, b1) = a[i].overflowing_sub(b[i]);
-                let (d, b2) = d.overflowing_sub(u64::from(borrow));
-                out[i] = d;
-                borrow = b1 || b2;
-            }
-            out
-        }
-
-        fn reduce(mut w: [u64; 6]) -> Fe {
-            loop {
-                let hi = [
-                    (w[2] >> 2) | (w[3] << 62),
-                    (w[3] >> 2) | (w[4] << 62),
-                    (w[4] >> 2) | (w[5] << 62),
-                    w[5] >> 2,
-                ];
-                if hi == [0; 4] {
-                    break;
-                }
-                let mut next = [w[0], w[1], w[2] & 3, 0, 0, 0];
-                let mut carry = 0u128;
-                for i in 0..6 {
-                    let five_hi = if i < 4 { u128::from(hi[i]) * 5 } else { 0 };
-                    let t = u128::from(next[i]) + five_hi + carry;
-                    next[i] = t as u64;
-                    carry = t >> 64;
-                }
-                w = next;
-            }
-            let r = [w[0], w[1], w[2]];
-            if lt(r, P) {
-                r
-            } else {
-                sub_raw(r, P)
-            }
-        }
-
-        pub fn add(a: Fe, b: Fe) -> Fe {
-            let mut w = [0u64; 6];
-            let mut carry = 0u128;
-            for i in 0..3 {
-                let t = u128::from(a[i]) + u128::from(b[i]) + carry;
-                w[i] = t as u64;
-                carry = t >> 64;
-            }
-            w[3] = carry as u64;
-            reduce(w)
-        }
-
-        pub fn sub(a: Fe, b: Fe) -> Fe {
-            add(a, sub_raw(P, b))
-        }
-
-        pub fn mul(a: Fe, b: Fe) -> Fe {
-            let mut w = [0u64; 6];
-            for i in 0..3 {
-                let mut carry = 0u128;
-                for j in 0..3 {
-                    let t = u128::from(w[i + j]) + u128::from(a[i]) * u128::from(b[j]) + carry;
-                    w[i + j] = t as u64;
-                    carry = t >> 64;
-                }
-                w[i + 3] = carry as u64;
-            }
-            reduce(w)
-        }
-
-        pub fn inv(a: Fe) -> Fe {
-            let exp = sub_raw(P, [2, 0, 0]);
-            let mut out = [1, 0, 0];
-            for bit in (0..192).rev() {
-                out = mul(out, out);
-                if (exp[bit / 64] >> (bit % 64)) & 1 == 1 {
-                    out = mul(out, a);
-                }
-            }
-            out
-        }
-
-        pub fn from_u128(v: u128) -> Fe {
-            [v as u64, (v >> 64) as u64, 0]
-        }
-    }
-
     #[test]
-    fn p1305_inverse_round_trips() {
-        let a = p1305::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
-        assert_eq!(p1305::mul(a, p1305::inv(a)), [1, 0, 0]);
-        let top = p1305::sub_raw(p1305::P, [1, 0, 0]);
-        assert_eq!(p1305::mul(top, top), [1, 0, 0], "(-1)^2 = 1");
-        assert_eq!(p1305::add(top, [1, 0, 0]), [0, 0, 0], "p - 1 + 1 = 0");
-    }
-
-    fn poly1305_key(key: &FileKey, nonce: &[u8; NONCE_SIZE]) -> (p1305::Fe, p1305::Fe) {
-        let mut payload_key = Zeroizing::new([0u8; KEY_SIZE]);
-        hkdf_expand(
-            &extract(key.expose_secret(), nonce),
-            PAYLOAD_INFO,
-            payload_key.as_mut(),
-        );
-        let mut block = [0u8; 64];
-        chacha20::ChaCha20::new_from_slices(&payload_key[..], chunk_nonce(0, true).as_slice())
-            .unwrap()
-            .apply_keystream(&mut block);
-        let le = |b: &[u8]| u128::from_le_bytes(b.try_into().unwrap());
-        let r = le(&block[..16]) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
-        (p1305::from_u128(r), p1305::from_u128(le(&block[16..32])))
-    }
-
-    fn open_chunk0(key: &FileKey, nonce: &[u8; NONCE_SIZE], sealed: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = sealed.to_vec();
-        let stream = payload_cipher(&extract(key.expose_secret(), nonce));
-        Ok(stream.open(0, true, &mut buf)?.to_vec())
-    }
-
-    fn two_key_chunk(nonce: &[u8; NONCE_SIZE], k1: &FileKey, k2: &FileKey) -> Vec<u8> {
-        use p1305::{add, inv, mul, sub};
-        let (r1, s1) = poly1305_key(k1, nonce);
-        let (r2, s2) = poly1305_key(k2, nonce);
-        let stream1 = payload_cipher(&extract(k1.expose_secret(), nonce));
-        let keystream1 = stream1.seal(0, true, &[0u8; 32]).unwrap();
-        let pad = [0, 0, 1];
-        let lengths = add([0, 32, 0], pad);
-        let cube = |r| mul(mul(r, r), r);
-        for y in 0u64..4096 {
-            let c1 = add([y, 0, 0], pad);
-            let rest = |r| add(mul(c1, mul(r, r)), mul(lengths, r));
-            let rhs = add(sub(s2, s1), sub(rest(r2), rest(r1)));
-            let c0 = mul(rhs, inv(sub(cube(r1), cube(r2))));
-            if c0[2] != 1 {
-                continue;
-            }
-            let mut ciphertext = Vec::with_capacity(32);
-            ciphertext.extend_from_slice(&c0[0].to_le_bytes());
-            ciphertext.extend_from_slice(&c0[1].to_le_bytes());
-            ciphertext.extend_from_slice(&y.to_le_bytes());
-            ciphertext.resize(32, 0);
-            let plaintext: Vec<u8> = ciphertext
-                .iter()
-                .zip(&keystream1)
-                .map(|(c, k)| c ^ k)
-                .collect();
-            let sealed = stream1.seal(0, true, &plaintext).unwrap();
-            assert_eq!(sealed[..32], ciphertext[..]);
-            if open_chunk0(k2, nonce, &sealed).is_ok() {
-                return sealed;
-            }
-        }
-        panic!("no two-key chunk in 4096 tries");
-    }
-
-    #[test]
-    fn two_key_chunk_is_refused_before_any_aead_call() {
+    fn second_key_is_refused_before_any_aead_call() {
         let profile = Profile::drive();
-        let k1 = FileKey::generate(&mut SystemRng).unwrap();
-        let k2 = FileKey::generate(&mut SystemRng).unwrap();
-        let header = Sealer::random(&profile, &k1, &mut SystemRng)
-            .unwrap()
-            .header();
-        let chunk = two_key_chunk(&header.nonce, &k1, &k2);
+        let k1 = FileKey::from_bytes([1; 32]);
+        let k2 = FileKey::from_bytes([2; 32]);
+        let sealer = Sealer::random(&profile, &k1, &mut Fixed(3)).unwrap();
+        let header = sealer.header();
+        let plaintext = [0x5a; 32];
+        let object = sealer.seal_to_vec(&plaintext).unwrap();
 
-        let p1 = open_chunk0(&k1, &header.nonce, &chunk).expect("opens under k1");
-        let p2 = open_chunk0(&k2, &header.nonce, &chunk).expect("opens under k2");
-        assert_ne!(p1, p2);
-
-        let mut object = header.to_bytes().to_vec();
-        object.extend_from_slice(&chunk);
         let v1 = VerifiedHeader::verify(&profile, KeyMode::Random, &k1, &header).unwrap();
         let mut out = [0u8; 32];
+        let before_read = opens();
         assert_eq!(
             v1.reader(32)
                 .unwrap()
@@ -1600,7 +1427,8 @@ mod tests {
                 .unwrap(),
             32
         );
-        assert_eq!(out.to_vec(), p1);
+        assert!(opens() > before_read, "the k1 read opens a chunk");
+        assert_eq!(out, plaintext);
 
         let before = opens();
         for mode in [

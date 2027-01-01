@@ -63,6 +63,26 @@ impl Sql for Db {
         }
         self.0.batch(stmts).await
     }
+    async fn exec_locking(
+        &self,
+        table: &'static str,
+        names: &[&str],
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<u64> {
+        self.record(sql);
+        self.0.exec_locking(table, names, sql, params).await
+    }
+    async fn query_locking(
+        &self,
+        table: &'static str,
+        names: &[&str],
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>> {
+        self.record(sql);
+        self.0.query_locking(table, names, sql, params).await
+    }
 }
 
 #[derive(Clone, Default)]
@@ -432,8 +452,8 @@ impl Lcg {
     }
 }
 
-#[tokio::test]
-async fn memory_and_slot_rows_decide_alike() {
+#[tokio::main(flavor = "current_thread")]
+async fn memory_and_slot_rows(seed: u64) {
     let providers = [
         provider("plain", 3),
         provider("one", 1),
@@ -445,62 +465,69 @@ async fn memory_and_slot_rows_decide_alike() {
         with_ips(pooled("pool-c", 2, "bundle", 4), 2),
         pooled("solo", 2, "alone", 1),
     ];
-    for seed in 1..=6u64 {
-        let rows = SqlCatalog::new(TestSql::with_schema().unwrap());
-        rows.seed_permits(&providers).await.unwrap();
-        let mut core = Core::new(UnixMs(T0));
-        let mut rng = Lcg(seed);
-        let mut now = T0;
-        let mut held: Vec<(Permit, GatePermit)> = Vec::new();
-        let (mut granted, mut refused) = (0, 0);
-        for step in 0..4000 {
-            match rng.next(10) {
-                0..=4 => {
-                    let p = &providers[rng.next(providers.len() as u64) as usize];
-                    let class = if rng.next(3) == 0 { READ } else { JOB };
-                    let holder = format!("h{}", rng.next(4));
-                    let a = rows
-                        .acquire_permit(p, class, &holder, UnixMs(now))
-                        .await
-                        .unwrap();
-                    let b = core.acquire(
-                        &GateProvider::from(p),
-                        &[],
-                        class == JOB,
-                        (&holder, 1),
-                        UnixMs(now),
-                        Warm::Done,
-                    );
-                    assert_eq!(
-                        a.as_ref().map(|a| a.slot),
-                        b.as_ref().map(|b| b.slot),
-                        "seed {seed} step {step}: {} {class:?} {holder}",
-                        p.id
-                    );
-                    match (a, b) {
-                        (Some(a), Some(b)) => {
-                            granted += 1;
-                            held.push((a, b));
-                        }
-                        _ => refused += 1,
+    let rows = SqlCatalog::new(TestSql::with_schema().unwrap());
+    rows.seed_permits(&providers).await.unwrap();
+    let mut core = Core::new(UnixMs(T0));
+    let mut rng = Lcg(seed);
+    let mut now = T0;
+    let mut held: Vec<(Permit, GatePermit)> = Vec::new();
+    let (mut granted, mut refused) = (0, 0);
+    for step in 0..4000 {
+        match rng.next(10) {
+            0..=4 => {
+                let p = &providers[rng.next(providers.len() as u64) as usize];
+                let class = if rng.next(3) == 0 { READ } else { JOB };
+                let holder = format!("h{}", rng.next(4));
+                let a = rows
+                    .acquire_permit(p, class, &holder, UnixMs(now))
+                    .await
+                    .unwrap();
+                let b = core.acquire(
+                    &GateProvider::from(p),
+                    &[],
+                    class == JOB,
+                    (&holder, 1),
+                    UnixMs(now),
+                    Warm::Done,
+                );
+                assert_eq!(
+                    a.as_ref().map(|a| a.slot),
+                    b.as_ref().map(|b| b.slot),
+                    "seed {seed} step {step}: {} {class:?} {holder}",
+                    p.id
+                );
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        granted += 1;
+                        held.push((a, b));
                     }
+                    _ => refused += 1,
                 }
-                5..=6 if !held.is_empty() => {
-                    let (a, b) = &held[rng.next(held.len() as u64) as usize];
-                    let x = rows.renew_permit(a, UnixMs(now)).await.unwrap();
-                    let y = core.renew(b, 1, UnixMs(now));
-                    assert_eq!(x, y, "seed {seed} step {step}: renew {}", a.provider);
-                }
-                7 if !held.is_empty() => {
-                    let (a, b) = held.swap_remove(rng.next(held.len() as u64) as usize);
-                    rows.release_permit(&a).await.unwrap();
-                    core.release(&b, 1);
-                }
-                _ => now += rng.next(30_000) as i64,
             }
+            5..=6 if !held.is_empty() => {
+                let (a, b) = &held[rng.next(held.len() as u64) as usize];
+                let x = rows.renew_permit(a, UnixMs(now)).await.unwrap();
+                let y = core.renew(b, 1, UnixMs(now));
+                assert_eq!(x, y, "seed {seed} step {step}: renew {}", a.provider);
+            }
+            7 if !held.is_empty() => {
+                let (a, b) = held.swap_remove(rng.next(held.len() as u64) as usize);
+                rows.release_permit(&a).await.unwrap();
+                core.release(&b, 1);
+            }
+            _ => now += rng.next(30_000) as i64,
         }
-        assert!(granted > 300 && refused > 300, "{granted} / {refused}");
     }
+    assert!(granted > 300 && refused > 300, "{granted} / {refused}");
+}
+
+#[test]
+fn memory_and_slot_rows_decide_alike() {
+    std::thread::scope(|scope| {
+        for seed in 1..=6 {
+            scope.spawn(move || memory_and_slot_rows(seed));
+        }
+    });
 }
 
 #[tokio::test]
@@ -1142,6 +1169,7 @@ async fn a_pool_changes_hands_as_a_whole() {
     assert!(take(&new, &w, &b, JOB, "new-job").await.is_none());
     assert!(take(&new, &w, &other, JOB, "new-job").await.is_some());
     assert_eq!(w.held("permits:account.other:0", "other").await, 1);
+    assert!(old.renew_permit(&held, w.now()).await.unwrap());
 
     old.release_permit(&held).await.unwrap();
     w.pass(SEIZE_EVERY_MS);
@@ -1154,6 +1182,70 @@ async fn a_pool_changes_hands_as_a_whole() {
         w.held("permits:pool.bundle:0", "a").await + w.held("permits:pool.bundle:0", "b").await,
         3
     );
+}
+
+/// The renewals of a job, the seizure of a gate and an acquire each change
+/// several slots, and at once each could hold a row that another one needs.
+#[tokio::test]
+async fn writes_of_several_slots_at_once_all_end() {
+    if !TestSql::postgres_selected() || TestSql::compares_transports() {
+        return;
+    }
+    let w = World::new();
+    let [a, b] = ["a", "b"].map(|id| pooled(id, 4, "bundle", 8));
+    let old = w.old_catalog();
+    old.seed_permits(&[a.clone(), b.clone()]).await.unwrap();
+    // Each row that a statement changes keeps it busy for a while.
+    let slow_rows = "CREATE SEQUENCE row_taken; \
+        CREATE FUNCTION slow_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            PERFORM nextval('row_taken'), pg_sleep(0.3); RETURN NEW; END $$; \
+        CREATE TRIGGER slow_row BEFORE UPDATE ON provider_permits FOR EACH ROW \
+            WHEN (OLD.lease_until > 0) EXECUTE FUNCTION slow_row()";
+    w.db.0.fixture_script(slow_rows).unwrap();
+    // A scan of the table finds the last slot first.
+    let turn = "CREATE TABLE turned AS TABLE provider_permits; TRUNCATE provider_permits; \
+        INSERT INTO provider_permits SELECT * FROM turned ORDER BY slot DESC; \
+        DROP TABLE turned; ALTER SEQUENCE row_taken RESTART";
+    // The acquire comes once the other write has its first row.
+    let ask = |class| {
+        let (w, old, b) = (&w, &old, &b);
+        async move {
+            while w
+                .count("SELECT count(*) FROM row_taken WHERE is_called")
+                .await
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            take(old, w, b, class, "other").await
+        }
+    };
+
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.insert(0, take(&old, &w, &a, JOB, "job").await.unwrap());
+    }
+    w.db.0.fixture_script(turn).unwrap();
+    w.pass(JOB_MS + 1);
+    let (lease, late) = (no_lease(), UnixMs(w.now().0 - 2));
+    let renewals = old.renew_all(&lease, &held, late);
+    let (renewed, asked) = futures_util::future::join(renewals, ask(JOB)).await;
+    assert_eq!(renewed.unwrap().1, [true, true]);
+    assert!(asked.is_some());
+
+    w.pass(JOB_MS + 1);
+    for _ in 0..2 {
+        take(&old, &w, &a, READ, "read").await.unwrap();
+    }
+    w.db.0.fixture_script(turn).unwrap();
+    w.pass(READ_MS + 1);
+    let new = w.catalog(
+        PermitMode::Gate,
+        GateSharding::Account,
+        &[a.clone(), b.clone()],
+    );
+    let seizure = take(&new, &w, &a, READ, "gated");
+    futures_util::future::join(seizure, ask(READ)).await;
 }
 
 #[tokio::test]
@@ -1571,19 +1663,29 @@ async fn an_account_has_no_more_gates_than_its_smallest_limit() {
     );
 }
 
-#[tokio::test]
-async fn slot_rows_and_several_gates_keep_the_limits_together() {
+#[tokio::main(flavor = "current_thread")]
+async fn slot_rows_and_gates_storms(cases: &[(u32, u64)]) -> u32 {
     let mut gates_took = 0;
-    for shards in [2, 3] {
-        for seed in 1..=12u64 {
-            let taken = storm(
-                &[(PermitMode::Catalog, 1), (PermitMode::Gate, shards)],
-                seed,
-            )
-            .await;
-            gates_took += taken[1];
-        }
+    for &(shards, seed) in cases {
+        let kinds = [(PermitMode::Catalog, 1), (PermitMode::Gate, shards)];
+        gates_took += storm(&kinds, seed).await[1];
     }
+    gates_took
+}
+
+#[test]
+fn slot_rows_and_several_gates_keep_the_limits_together() {
+    let cases: Vec<(u32, u64)> = [2, 3]
+        .into_iter()
+        .flat_map(|shards| (1..=12).map(move |seed| (shards, seed)))
+        .collect();
+    let gates_took: u32 = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(6)
+            .map(|cases| scope.spawn(move || slot_rows_and_gates_storms(cases)))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
     assert!(gates_took > 0, "the gates never took charge");
 }
 
@@ -2061,11 +2163,11 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     w.opens.set(0);
 
     w.stall.set(true);
-    let mut release = Box::pin(c.release_permit(&first));
+    let mut release = std::pin::pin!(c.release_permit(&first));
     for _ in 0..4 {
         assert!(step(release.as_mut()).is_pending());
     }
-    let mut one = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut one = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(one.as_mut()).is_pending());
     }
@@ -2077,7 +2179,7 @@ async fn calls_that_cross_the_end_of_a_session_share_the_next() {
     assert_eq!(w.sessions(name), 0);
     w.stall.set(true);
     assert!(step(one.as_mut()).is_pending());
-    let mut two = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut two = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(two.as_mut()).is_pending());
         assert!(step(one.as_mut()).is_pending());
@@ -2140,7 +2242,7 @@ async fn a_call_that_crosses_a_forgotten_session_asks_again() {
     let name = "permits:all:0";
     let a = take(&c, &w, &p, JOB, "job-1").await.unwrap();
     w.late.set(true);
-    let mut more = Box::pin(c.acquire_permit(&p, JOB, "job-1", w.now()));
+    let mut more = std::pin::pin!(c.acquire_permit(&p, JOB, "job-1", w.now()));
     for _ in 0..4 {
         assert!(step(more.as_mut()).is_pending());
     }

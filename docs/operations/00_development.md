@@ -12,11 +12,11 @@ make check          # the whole workspace: fmt, clippy, cargo check, tests, carg
 
 Tools:
 
-- Rust stable with rustfmt and clippy.
-- The `wasm32-unknown-unknown` target for the Worker crates.
+- rustup. `rust-toolchain.toml` gives it the Rust release, rustfmt, clippy and the `wasm32-unknown-unknown` target. If `rustup show active-toolchain` names another reason than that file, run `unset RUSTUP_TOOLCHAIN` and `rustup override unset`, because both outrank it.
 - Rust 1.89 and 1.91 for the MSRV checks.
 - Node 24 for the Workers' own tests and Wrangler.
-- Python 3 for the deploy and tool tests.
+- Python 3.11 or newer for the commit hook, deploy and tool tests. The workflow tests in `.github/scripts` also need PyYAML.
+- Docker when your branch changes PostgreSQL migrations in `workers/s3-bridge/pg`. The commit hook checks the branch, including staged changes, in a disposable PostgreSQL 18 container.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
 ### Push hook problems
@@ -57,7 +57,7 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
 
 ## What CI runs
 
-`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` on every push to `main`):
+`.github/workflows/ci.yml` (production deploys from `.github/workflows/deploy-production.yml` when a maintainer [starts it](../internals/01_architecture.md#deploy-path)):
 
 1. The `gitleaks` job scans the full history and maps changed paths to areas.
 2. Per area, it runs:
@@ -70,5 +70,5 @@ FAKESRV_BIN="$PWD/../../target/debug/fakesrv" bash e2e/slice.sh http://127.0.0.1
    - The Worker build and size check.
    - The console and alerts Node tests.
 3. Both Worker end-to-end legs run on `main` and on manual dispatch.
-4. On pull requests, `diff rules` fails a migration that is not rollback-safe (expand/contract) and a new comment block longer than 4 lines.
+4. On pull requests, `diff rules` fails a PostgreSQL migration that is not rollback-safe (expand/contract) and a new comment block longer than 4 lines. For a D1 migration it only warns, and [the deploy](../internals/01_architecture.md#migrations) stops.
 5. `Check` passes only when every job reported the result its area calls for.

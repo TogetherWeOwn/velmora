@@ -247,25 +247,35 @@ fn multipart_uppercase_hex_pcrc_decodes() {
 
 #[test]
 fn multipart_size_and_destination_bounds_still_enforced() {
-    let wrong_size = with_trailer(
-        &multipart(1, PART1),
-        &format!(
-            "=yend size={} part=1 crc32={:08x}\r\n",
-            WHOLE.len(),
-            crc32(WHOLE)
-        ),
+    let article = multipart(1, PART1);
+    let with_size = |size| {
+        with_trailer(
+            &article,
+            &format!("=yend size={size} part=1 crc32={:08x}\r\n", crc32(WHOLE)),
+        )
+    };
+    assert_malformed(
+        &with_size(WHOLE.len()),
+        PART1.len(),
+        "trailer size naming the whole file",
     );
-    let mut dst = vec![0u8; WHOLE.len() + 64];
-    assert!(
-        decode_to("part-crc-scope", &wrong_size, &mut dst).is_err(),
-        "trailer size naming the whole file must still be rejected for a part"
+    assert_decodes_to(
+        &with_size(PART1.len()),
+        PART1,
+        "trailer size naming the part",
     );
 
-    let mut too_small = vec![0u8; PART1.len() - 1];
+    let mut too_small = [0u8; PART1.len() - 1];
+    let err = decode_to("part-crc-scope", &article, &mut too_small).unwrap_err();
     assert!(
-        decode_to("part-crc-scope", &multipart(1, PART1), &mut too_small).is_err(),
-        "destination smaller than the part must still be rejected"
+        matches!(err, Error::Malformed(_)),
+        "short destination: {err:?}"
     );
+
+    let mut dst = [0u8; PART1.len()];
+    let n = decode_to("part-crc-scope", &article, &mut dst).unwrap();
+    assert_eq!(n, PART1.len());
+    assert_eq!(dst, PART1);
 }
 
 #[test]
