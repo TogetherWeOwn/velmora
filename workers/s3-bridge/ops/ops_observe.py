@@ -1630,15 +1630,25 @@ def _resolve_executable(spec: str) -> str | None:
 def _write_exec_shim(shim_dir: Path, name: str, target: str) -> None:
     shim_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     shim = shim_dir / name
-    # Remove only this tool's shim directory from PATH so sibling tool overrides (e.g. --psql-bin) remain visible
-    # while a wrapper invoking the next binary of the same name on PATH cannot recurse back here.
+    # Remove only this tool's shim directory from PATH while preserving empty PATH entries (leading/middle/trailing colons)
+    # and sibling tool overrides (e.g. --psql-bin), so a wrapper calling the next binary on PATH cannot recurse.
     shim.write_text(
         f"#!/bin/sh\n"
         f"_drop={shlex.quote(str(shim_dir))}\n"
+        f'_rest=$PATH\n'
         f'_new=""\n'
-        f'_old_ifs=$IFS; IFS=:\n'
-        f'for _d in $PATH; do [ "$_d" = "$_drop" ] || _new="${{_new:+$_new:}}$_d"; done\n'
-        f'IFS=$_old_ifs\n'
+        f'_sep=""\n'
+        f"while :; do\n"
+        f"  case $_rest in\n"
+        f"    *:*) _entry=${{_rest%%:*}}; _rest=${{_rest#*:}}; _more=1 ;;\n"
+        f"    *)   _entry=$_rest; _more=0 ;;\n"
+        f"  esac\n"
+        f'  if [ "$_entry" != "$_drop" ]; then\n'
+        f'    _new="${{_new}}${{_sep}}${{_entry}}"\n'
+        f'    _sep=":"\n'
+        f"  fi\n"
+        f'  [ "$_more" = 1 ] || break\n'
+        f"done\n"
         f'PATH="$_new" exec {shlex.quote(target)} "$@"\n',
         encoding="utf-8",
     )

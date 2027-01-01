@@ -3000,13 +3000,25 @@ class Group2OpsTest(unittest.TestCase):
         )
         os.chmod(wrap_with_psql, 0o755)
         captured.clear()
-        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{os.environ.get('PATH', '')}"}):
+        with mock.patch.dict(os.environ, {"PATH": f":{bin_real}::"}):
             with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
-                rc_outside = ops_observe.main(
+                rc_empty = ops_observe.main(
                     ["local-ci-omitted", "--pg-host", "127.0.0.1", "--psql-bin", str(custom_psql), "--cargo-bin", str(wrap_with_psql)]
                 )
-        self.assertEqual(rc_outside, 0)
+        self.assertEqual(rc_empty, 0)
         self.assertEqual(captured, ["CUSTOM_PSQL:--version\nOUTSIDE_WRAP:--version\n"])
+
+        # Verify empty PATH entries (leading/middle/trailing colons) are preserved verbatim when stripping the shim dir.
+        path_printer = psql_wrap / "cargo_path"
+        path_printer.write_text("#!/bin/sh\nprintf '%s' \"$PATH\"\n", encoding="utf-8")
+        os.chmod(path_printer, 0o755)
+        captured.clear()
+        orig_path_val = f":{bin_real}:{os.environ.get('PATH', '')}:"
+        with mock.patch.dict(os.environ, {"PATH": orig_path_val}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_path = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(path_printer)])
+        self.assertEqual(rc_path, 0)
+        self.assertEqual(captured, [orig_path_val])
 
         # Part 2: if writing env.sh fails after stand-in is ready, launch must terminate the spawned stand-in.
         verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
