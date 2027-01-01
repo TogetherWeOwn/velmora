@@ -2801,8 +2801,10 @@ copy) goes extent by extent, over `COLD_SOCKETS` connections at once:
   taken waits for its room the same way before it tries again, inside
   its forty seconds. A download that has begun waits up to a minute for
   room before it ends short, and no longer once those forty seconds are
-  over; a request that has sent nothing waits twenty seconds and
-  answers `503 SlowDown`.
+  over. A request that has sent nothing waits up to twenty seconds for
+  memory, even when it needs to reclaim that memory after waiting for
+  a provider connection. If memory is still unavailable, it answers
+  `503 SlowDown`.
 - **The log.** Each invocation that read from Usenet writes one line,
   `cold read: extents=64 opened=8 open_ms=70 broken=0 slow=0
   refetched=0 p1=1536/1074007040 warm_ms=... read_ms=... wait_ms=...
