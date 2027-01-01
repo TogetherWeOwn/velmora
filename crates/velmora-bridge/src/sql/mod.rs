@@ -129,8 +129,8 @@ use std::rc::Rc;
 use crate::gate::PermitGate;
 use crate::plan::{PackReport, StoredPlan};
 use crate::ports::{
-    Catalog, GrantPut, Guard, KeyHead, Lease, Permit, PermitClass, PublishOutcome, Sql, SqlValue,
-    UploadTarget, VerifyRecord,
+    Catalog, DeleteView, GrantPut, Guard, KeyHead, Lease, Permit, PermitClass, PublishOutcome, Sql,
+    SqlValue, UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
@@ -747,6 +747,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn newest_id(&self, bucket: &BucketId, key: &str) -> Result<Option<GenerationId>> {
         objects::newest_id(self, bucket, key).await
     }
+    async fn delete_view(&self, bucket: &BucketId, key: &str) -> Result<DeleteView> {
+        objects::delete_view(self, bucket, key).await
+    }
     async fn raise_floor(
         &self,
         bucket: &BucketId,
@@ -901,6 +904,12 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         t: &UploadTarget<'_>,
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
+    }
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        uploads::upload_row(self, t).await
+    }
+    async fn upload_parts(&self, id: &crate::types::UploadId) -> Result<Vec<UploadPartRow>> {
+        uploads::upload_parts(self, id).await
     }
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
         uploads::upload_status(self, t).await
@@ -1414,6 +1423,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>> {
         replay::replay_unchecked_page(self, after, limit).await
+    }
+    async fn replay_unchecked_among(&self, extents: &[String]) -> Result<Vec<ExtentRow>> {
+        replay::replay_unchecked_among(self, extents).await
     }
     async fn extent_files(
         &self,
@@ -1988,7 +2000,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 443, "background inventory entry count");
+        assert_eq!(statements.len(), 444, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }

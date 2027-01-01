@@ -39,14 +39,14 @@ use velmora_s3_proto::{storable_key, ChecksumAlgorithm, ErrorCode, UploadValidat
 
 use super::common::{
     authenticate_observed, catalog_error, conditional_gate, if_match, internal, mutation_gate,
-    policy_with, precondition_error, restore_gate, s3_error, signed_host, writes_refused,
+    policy_with, precondition_error, restore_gate, s3_error, signed_host, writes_refused, KeyRetry,
 };
 use super::generation_delete::{delete_generation, destinations, Destinations, Hold};
 use crate::ingress::{read_upload, upload_lengths, UploadReadError};
 use crate::keepalive::Deferred;
 use crate::metrics::RequestObservation;
 use crate::ports::Guard;
-use crate::ports::{BlobStore, Bridge, Catalog, Clock, JobSink, Kek, NntpConnector};
+use crate::ports::{BlobStore, Bridge, Catalog, Clock, DeleteView, JobSink, Kek, NntpConnector};
 use crate::recovery::id_after;
 use crate::recovery::{tombstone_id, write_tombstone, write_tombstones, NewTombstone};
 use crate::types::{
@@ -178,23 +178,39 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
     } else {
         None
     };
-    let status = if versions {
-        bridge
+    let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket);
+    let (status, first) = if !versions {
+        (None, None)
+    } else if version.is_none() && matches!(condition, Ok(None)) {
+        let view = bridge
+            .catalog
+            .delete_view(&bucket.id, key)
+            .await
+            .map_err(catalog_error)?;
+        (view.versioning, Some(view))
+    } else {
+        let status = bridge
             .catalog
             .bucket_versioning(&bucket.id)
             .await
-            .map_err(catalog_error)?
-    } else {
-        None
+            .map_err(catalog_error)?;
+        (status, None)
     };
+    let condition = condition?;
     if status.is_some() || version.is_some() {
-        let condition = conditional_gate(&bridge.cfg, &authed.headers, bucket)?;
         if condition.is_some() {
             return Err(S3Response::not_implemented());
         }
-        let removed = delete_versioned(bridge, bucket, key, status, version.as_ref())
-            .await
-            .map_err(|e| e.response())?;
+        let removed = delete_versioned(
+            bridge,
+            bucket,
+            key,
+            status,
+            version.as_ref(),
+            KeyRetry::Contended,
+        )
+        .await
+        .map_err(|e| e.response())?;
         let mut response = S3Response {
             status: 204,
             headers: Vec::new(),
@@ -210,8 +226,8 @@ async fn delete<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, 
         }
         return Ok(response);
     }
-    match conditional_gate(&bridge.cfg, &authed.headers, bucket)? {
-        None => delete_key(bridge, bucket, key)
+    match condition {
+        None => delete_key(bridge, bucket, key, KeyRetry::Contended, first)
             .await
             .map_err(|e| e.response())?,
         Some(Precondition::Absent) => return Err(S3Response::not_implemented()),
@@ -255,16 +271,16 @@ async fn delete_versioned<
     key: &str,
     status: Option<VersioningStatus>,
     version: Option<&VersionRef>,
+    plain_retry: KeyRetry,
 ) -> Result<Removed, DeleteError> {
     match (version, status) {
-        // A DeleteObjects entry without a version id, in a request that
-        // names one for another key, on a bucket that never had
-        // versioning: a plain delete. A marker attempt there could not
-        // apply, yet would leave its tombstone above the live object.
-        (None, None) => {
-            delete_key(bridge, bucket, key).await?;
+        // On a never-versioned bucket, versionId=null names the same
+        // object as a plain DELETE. An entry without an id in a mixed
+        // DeleteObjects request does too. Only the single request waits.
+        (None | Some(VersionRef::Null), None) => {
+            delete_key(bridge, bucket, key, plain_retry, None).await?;
             Ok(Removed {
-                version_id: None,
+                version_id: version.map(|v| v.as_str().to_owned()),
                 delete_marker: false,
                 delete_marker_version_id: None,
             })
@@ -275,14 +291,6 @@ async fn delete_versioned<
                 version_id: None,
                 delete_marker: true,
                 delete_marker_version_id: stamp.header().map(str::to_owned),
-            })
-        }
-        (Some(VersionRef::Null), None) => {
-            delete_key(bridge, bucket, key).await?;
-            Ok(Removed {
-                version_id: Some("null".into()),
-                delete_marker: false,
-                delete_marker_version_id: None,
             })
         }
         (Some(v @ VersionRef::Id(_)), None) => Ok(Removed {
@@ -397,26 +405,22 @@ async fn delete_key<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: K
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
+    policy: KeyRetry,
+    mut first: Option<DeleteView>,
 ) -> Result<(), DeleteError> {
-    delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS).await
-}
-
-async fn delete_key_in<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>(
-    bridge: &Bridge<C, B, N, J, K, T>,
-    bucket: &Bucket,
-    key: &str,
-    attempts: usize,
-) -> Result<(), DeleteError> {
-    for _ in 0..attempts {
-        if delete_key_once(bridge, bucket, key).await? {
-            return Ok(());
+    let mut attempts = 0;
+    while !delete_key_once(bridge, bucket, key, first.take()).await? {
+        attempts += 1;
+        if !policy.retry(attempts, &bridge.budget).await {
+            return Err(DeleteError::Busy);
         }
     }
-    Err(DeleteError::Busy)
+    Ok(())
 }
 
-/// One attempt of [`delete_key`]. `false` = the key took a newer id
-/// than the tombstone of this attempt, and nothing was changed.
+/// One attempt of [`delete_key`], on `view` when the caller read it.
+/// `false` = the key took a newer id than the tombstone of this attempt,
+/// and nothing was changed.
 async fn delete_key_once<
     C: Catalog,
     B: BlobStore,
@@ -428,30 +432,29 @@ async fn delete_key_once<
     bridge: &Bridge<C, B, N, J, K, T>,
     bucket: &Bucket,
     key: &str,
+    view: Option<DeleteView>,
 ) -> Result<bool, DeleteError> {
     let failed = DeleteError::from;
-    if bridge.catalog.restore_pending().await.map_err(failed)? {
+    let view = match view {
+        Some(view) => view,
+        None => bridge
+            .catalog
+            .delete_view(&bucket.id, key)
+            .await
+            .map_err(failed)?,
+    };
+    if view.replaying {
         return Err(DeleteError::Refused);
     }
-    let live = bridge
-        .catalog
-        .live_generation(&bucket.id, key)
-        .await
-        .map_err(failed)?;
-    let seen = match live {
-        Some(live) => live.id,
+    let seen = match view.live.transpose().map_err(failed)? {
+        Some(live) => live,
         // Nothing live. A write that was not published may still have
         // its record (its batch failed, or the record could not be
         // removed): a replay would publish it, over this delete. The
         // floor of the key says so, and then the delete leaves a
         // tombstone as if the object were live. Otherwise there is
         // nothing to delete and nothing to record.
-        None => match bridge
-            .catalog
-            .unpublished_floor(&bucket.id, key)
-            .await
-            .map_err(failed)?
-        {
+        None => match view.unpublished_floor {
             Some(floor) => floor,
             None => return Ok(true),
         },
@@ -460,12 +463,7 @@ async fn delete_key_once<
     // it, left by the record of a write or a delete that did not commit.
     // The tombstone sorts after that record too, so a replay cannot
     // apply it over this delete.
-    let newest = bridge
-        .catalog
-        .newest_id(&bucket.id, key)
-        .await
-        .map_err(failed)?
-        .map_or(seen.clone(), |n| n.max(seen.clone()));
+    let newest = view.newest.map_or(seen.clone(), |n| n.max(seen.clone()));
     let now = bridge.clock.now();
     let mut rand = [0u8; 8];
     SystemRng
@@ -678,11 +676,12 @@ async fn delete_chunk<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
     let alone: Vec<(usize, Result<(), DeleteError>)> = stream::iter(alone)
         .map(|(place, tombstone, unanswered)| async move {
             let key = tombstone.key;
+            let policy = KeyRetry::Immediate(DELETE_ATTEMPTS - 1);
             let result =
                 match commit_delete(bridge, bucket, key, &tombstone.id, tombstone.now).await {
                     Ok(true) => Ok(()),
                     Ok(false) if unanswered => after_unanswered(bridge, bucket, key).await,
-                    Ok(false) => delete_key_in(bridge, bucket, key, DELETE_ATTEMPTS - 1).await,
+                    Ok(false) => delete_key(bridge, bucket, key, policy, None).await,
                     Err(e) => Err(e),
                 };
             (place, result)
@@ -1120,7 +1119,8 @@ async fn delete_versions<
                     }
                 }
             };
-            match delete_versioned(bridge, bucket, key, status, version.as_ref()).await {
+            let policy = KeyRetry::Immediate(DELETE_ATTEMPTS);
+            match delete_versioned(bridge, bucket, key, status, version.as_ref(), policy).await {
                 Ok(removed) => removed.outcome(),
                 Err(e) => e.outcome(),
             }

@@ -8,13 +8,22 @@ set -euo pipefail
 set +x
 umask 077
 
+SCRIPT=$(realpath -- "${BASH_SOURCE[0]}")
+# shellcheck source-path=SCRIPTDIR
+source "${SCRIPT%/*}/catalog-common.sh"
+
 BASE=${1:?usage: ops/catalog-check.sh <base-url>}
 BASE=${BASE%/}
+catalog_init_admin_curl "$BASE"
 : "${VELMORA_ADMIN_TOKEN_FILE:?file with the admin bearer}"
 [ "$(stat -c %a "$VELMORA_ADMIN_TOKEN_FILE")" = 600 ] || {
   echo "catalog-check: $VELMORA_ADMIN_TOKEN_FILE must have mode 0600" >&2
   exit 1
 }
+
+# How often it asks again, only for the extents that a provider failed to answer for.
+ROUNDS=${VELMORA_CHECK_ROUNDS:-6}
+case "$ROUNDS" in '' | *[!0-9]*) echo "catalog-check: VELMORA_CHECK_ROUNDS is a whole number" >&2; exit 1 ;; esac
 
 WORK=$(mktemp -d)
 trap 'rm -r -- "$WORK"' EXIT
@@ -25,16 +34,22 @@ trap 'rm -r -- "$WORK"' EXIT
   printf '\n'
 } >"$WORK/auth"
 
-echo '{"whole":0,"lost":[],"unresolved":[],"totals":[]}' >"$WORK/total.json"
+# `cursor` is the next call to send, `todo` what is left of this round, and
+# `again` what the next round asks for. The route reads 16 named extents a call.
+echo '{"whole":0,"lost":[],"unresolved":[],"totals":[],"cursor":null,"todo":[],"again":[]}' >"$WORK/total.json"
+TAKE='def take: if .todo == [] then .cursor = null
+  else .cursor = {run_ms, only: .todo[:16]} | .todo |= .[16:] end;'
+report() {
+  jq '{whole, lost, unresolved, totals} | .lost_files = ([.lost[].files[]] | unique_by(.id))
+    | .lost_files_unlisted = ([.lost[] | .files_total - (.files | length)] | add // 0)' "$WORK/total.json"
+}
 body='{}'
 calls=0
+round=0
 while :; do
   calls=$((calls + 1))
   for try in 1 2 3 4 5 6; do
-    : >"$WORK/step.json"
-    status=$(curl -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
-      -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
-      --data-binary "$body" "$BASE/_admin/restore/check") || status=000
+    catalog_admin_post "$body" "$BASE/_admin/restore/check"
     case "$status" in 000 | 5??) ;; *) break ;; esac
     [ "$try" = 6 ] || {
       echo "catalog-check: call $calls answered $status; sent again in 35 s" >&2
@@ -45,11 +60,17 @@ while :; do
     echo "catalog-check: call $calls answered $status:" >&2
     head -c 600 "$WORK/step.json" >&2 2>/dev/null || true
     echo >&2
+    case "$round:$status" in
+    [1-9]*:000 | [1-9]*:5??)
+      echo "catalog-check: not asked again; what was not read stays unresolved" >&2
+      break
+      ;;
+    esac
     exit 1
   fi
   # The first and the last answer must have the total. Slurped, so that an
   # empty answer is refused too.
-  if ! jq -c -s --slurpfile t "$WORK/total.json" --argjson c "$calls" '
+  if ! jq -c -s --slurpfile t "$WORK/total.json" --argjson c "$calls" "$TAKE"'
     (if length == 1 then .[0] else error("not one answer") end) as $s
     | $s
     | if ([.whole, .lost, .unresolved] | map(type)) == ["number", "array", "array"] and has("next")
@@ -57,8 +78,12 @@ while :; do
       then $t[0] else error("not an answer of the check") end
     | .whole += $s.whole
     | .lost += $s.lost
-    | .unresolved += $s.unresolved
-    | .totals += [$s.unchecked_total | values]' "$WORK/step.json" >"$WORK/total.next"; then
+    | ((.cursor.only // []) - ($s.next.only // [])) as $read
+    | .unresolved |= map(select(.extent | IN($read[]) | not)) + $s.unresolved
+    | .again += ($s.again.only // [])
+    | .run_ms = ($s.again.run_ms // .run_ms)
+    | .totals += [$s.unchecked_total | values]
+    | if $s.next then .cursor = $s.next else take end' "$WORK/step.json" >"$WORK/total.next"; then
     echo "catalog-check: call $calls gave no whole answer" >&2
     exit 1
   fi
@@ -66,12 +91,21 @@ while :; do
   jq -r --argjson c "$calls" '
     "catalog-check: call \($c): \(.whole) of \(.totals[0]) extents whole, \(.lost | length) lost, \(.unresolved | length) unresolved"' \
     "$WORK/total.json" >&2
-  [ "$(jq -r '.next == null' "$WORK/step.json")" != true ] || break
-  body=$(jq -c '{cursor: .next}' "$WORK/step.json")
+  if [ "$(jq -r '.cursor == null' "$WORK/total.json")" = true ]; then
+    again=$(jq -r '.again | length' "$WORK/total.json")
+    if [ "$again" = 0 ] || [ "$round" -ge "$ROUNDS" ]; then break; fi
+    # Stopped while it waits, the script would lose what this pass has found.
+    [ "$round" != 0 ] || report >&2
+    round=$((round + 1))
+    echo "catalog-check: $again extents are asked for again in 35 s ($round of $ROUNDS)" >&2
+    sleep 35
+    jq -c "$TAKE"' .todo = .again | .again = [] | take' "$WORK/total.json" >"$WORK/total.next"
+    mv "$WORK/total.next" "$WORK/total.json"
+  fi
+  body=$(jq -c '{cursor}' "$WORK/total.json")
 done
 
-jq '.lost_files = ([.lost[].files[]] | unique_by(.id))
-  | .lost_files_unlisted = ([.lost[] | .files_total - (.files | length)] | add // 0)' "$WORK/total.json"
+report
 if [ "$(jq -r '(.whole + (.lost | length) + (.unresolved | length)) as $n
     | (.totals | length) > 0 and all(.totals[]; . == $n)' "$WORK/total.json")" != true ]; then
   echo "catalog-check: the number of unchecked extents does not match what was read; run it again" >&2

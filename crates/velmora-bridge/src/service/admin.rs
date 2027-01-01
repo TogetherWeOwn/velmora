@@ -20,7 +20,7 @@
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
 //! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. The catalogue keeps which of the two a replay is, and a cursor of the other kind is refused (`409`). With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
-//! | `POST /_admin/restore/check` `{}` or `{cursor}` | `200` with `next` and, for a page of the extents that the last replay left unchecked, how many were read back whole from Usenet and which are `lost` or `unresolved`, with their files; `409` unless `MAINTENANCE=restore` and the last replay has ended |
+//! | `POST /_admin/restore/check` `{}` or `{cursor}` | `200` with `next` and, for a page of the extents that the last replay left unchecked, how many were read back whole from Usenet and which are `lost` or `unresolved`, with their files. `again`, sent as the `cursor`, reads only the `unresolved` ones whose read failed; `409` unless `MAINTENANCE=restore` and the last replay has ended |
 //! | `GET /_admin/write-fence` | `200` `{fence}`: the mark of the write fence that stands, or `null` ([`crate::stamp`]) |
 //! | `POST /_admin/write-fence` `{action: "raise"}` or `{action: "lift", fence}` | `raise`: `200` `{fence}` with the mark of the fence, the same one while it stands; `409` unless `MAINTENANCE=restore`, during a replay, or behind the rollback stamp. `lift`: `200` `{lifted}` only to the call that takes the fence with that mark down, which then stood without a break since it was raised; `409` `WriteFenceLost` to any other, a second one with the same mark included, and nothing changes |
 //! | `POST /_admin/pack-plans[?limit=<n>]` | `200` `{looked, packed, end}`: one step of packing the article plans that are still rows; `409` unless `PACKED_PLANS=on` |
@@ -2056,7 +2056,8 @@ async fn drill_extent<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K:
             }
             *charge = Some(taken);
         }
-        let read = match bridge.catalog.stored_plan(&extent.id).await {
+        let plan = bridge.catalog.stored_plan(&extent.id);
+        let read = match reader.between_reads(plan).await {
             Ok(plan) if plan.rows.iter().any(|a| a.state != ArticleState::Posted) => {
                 // The room this try was given for a rebuild goes back
                 // now, not when the drill has closed its sessions.

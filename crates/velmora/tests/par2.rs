@@ -1,5 +1,7 @@
 use velmora::error::Error;
-use velmora::par2::{crc32_combine, peek_set_id, RecoverySet, RecoverySetBuilder, MAX_PAR2_FILES};
+use velmora::par2::{
+    crc32_combine, peek_set_id, BlockSize, RecoverySet, RecoverySetBuilder, MAX_PAR2_FILES,
+};
 
 const BLOCK_SIZE: u64 = 256;
 const FILENAME: &str = "track.flac";
@@ -223,7 +225,7 @@ fn builder_rejects_mixed_sets_and_finish_without_main() {
 fn parses_minimal_set_and_marks_file_protected() {
     let f = fixture();
     let set = RecoverySet::parse(&f.set_bytes).expect("valid set parses");
-    assert_eq!(set.block_size, BLOCK_SIZE);
+    assert_eq!(set.block_size, BlockSize::new(BLOCK_SIZE).unwrap());
     assert_eq!(set.recovery_blocks, 1);
     assert_eq!(set.files.len(), 1);
     let file = set.protected_file_by_name(FILENAME).expect("protected");

@@ -91,32 +91,38 @@ macro_rules! adopt_pg {
 
 const ADOPT_RECORD_PG: &str = adopt_pg!(placed_pg!(), "");
 const ADOPT_UPLOAD_PG: &str = concat!(
-    adopt_pg!(
-        placed_pg!(),
-        " AND EXISTS (SELECT 1 FROM (SELECT upload_id FROM upload_parts WHERE extent_id = m.extent_id \
-           UNION ALL SELECT upload_id FROM upload_part_extents WHERE extent_id = m.extent_id \
-           OFFSET 0) o WHERE o.upload_id = ?4)"
-    ),
+    placed_pg!(),
+    ", owned(extent_id) AS (SELECT extent_id FROM upload_parts WHERE upload_id = ?4 \
+      UNION SELECT extent_id FROM upload_part_extents WHERE upload_id = ?4), \
+      staged AS MATERIALIZED (SELECT m.extent_id, m.seq, m.off, e.ctid FROM m \
+      JOIN owned o ON o.extent_id = m.extent_id \
+      CROSS JOIN LATERAL (SELECT ctid, bucket_id, state, generation_id FROM extents \
+        WHERE id = m.extent_id OFFSET 0) e \
+      WHERE e.bucket_id = ?3 AND e.state = 'staged' AND e.generation_id IS NULL) \
+      UPDATE extents SET generation_id = ?1, seq = s.seq, plain_offset = s.off, state = 'committed' \
+      FROM staged s WHERE extents.ctid = s.ctid AND extents.id = s.extent_id",
     has_copy!()
 );
 
 // Each selected part contributes its first extent and its later pieces.
 // The first id ties the statement to the exact part validated by Complete.
 // The upload revision guard runs before this statement in the same batch.
+// `CROSS JOIN` makes each selected part seek its rows. Else SQLite reads the
+// whole upload for every chunk.
 macro_rules! placed_parts {
     ($selected:literal) => {
         concat!(
             "WITH selected(number, first_id, seq, off) AS (", $selected, "), ",
             "parts AS (SELECT p.part_number, p.extent_id, s.seq, s.off FROM selected s \
-                JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
+                CROSS JOIN upload_parts p ON p.upload_id = ?4 AND p.part_number = s.number \
                                    AND p.extent_id = s.first_id), \
              pieces AS (SELECT part_number, extent_id, seq, off, 0 AS piece FROM parts \
                  UNION ALL SELECT p.part_number, x.extent_id, p.seq, p.off, x.piece FROM parts p \
-                     JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
+                     CROSS JOIN upload_part_extents x ON x.upload_id = ?4 AND x.part_number = p.part_number), \
              m AS (SELECT p.extent_id, p.seq + p.piece AS seq, \
                      p.off + CAST(COALESCE(SUM(e.plain_size) OVER (PARTITION BY p.part_number \
                         ORDER BY p.piece ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS BIGINT) AS off \
-                     FROM pieces p JOIN extents e ON e.id = p.extent_id) "
+                     FROM pieces p CROSS JOIN extents e ON e.id = p.extent_id) "
         )
     };
 }

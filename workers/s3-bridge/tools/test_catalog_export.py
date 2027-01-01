@@ -1,7 +1,8 @@
 """Exercise the catalogue scripts against local Wrangler and rclone stubs."""
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,9 @@ import random
 import runpy
 import select
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -1733,6 +1736,267 @@ class CatalogueScripts(unittest.TestCase):
                 subprocess.run(["bash", "-n", ROOT / "ops" / f"catalog-{action}.sh"], check=True)
 
 
+class CatalogueCurlConfig(unittest.TestCase):
+    """Observe the two commands at the origin and at the CONNECT proxy."""
+
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        home = cls.home = Path(directory.name)
+        (home / "token").write_text("fixture-bearer")
+        (home / "token").chmod(0o600)
+        (home / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (home / "sleep").chmod(0o700)
+
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=home, capture_output=True, check=True)
+
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-x509",
+                "-subj", "/CN=root", "-keyout", "ca.key", "-out", "root ca.pem")
+        (home / "extensions").write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+        for name in ("origin", "proxy", "client"):
+            openssl("req", "-newkey", "rsa:2048", "-nodes", "-new",
+                    "-subj", "/CN=" + name, "-keyout", name + ".key", "-out", name + ".csr")
+            openssl("x509", "-req", "-in", name + ".csr", "-days", "1", "-CA", "root ca.pem",
+                    "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "extensions", "-out", name + ".pem")
+            openssl("pkey", "-in", name + ".key", "-pubout", "-out", name + ".pub")
+        (home / "pair.pem").write_bytes((home / "client.pem").read_bytes() + (home / "client.key").read_bytes())
+        openssl("pkey", "-in", "client.key", "-aes256", "-passout", "pass:fixture", "-out", "locked.key")
+        (home / "store").mkdir()
+        shutil.copy(home / "root ca.pem", home / "store/root.pem")
+        openssl("rehash", "store")
+        (home / "index").touch()
+        (home / "issuer").write_text("[ca]\ndefault_ca=issuer\n[issuer]\ndatabase=index\n"
+                                     "certificate=root ca.pem\nprivate_key=ca.key\n"
+                                     "default_md=sha256\ndefault_crl_days=1\n")
+        openssl("ca", "-config", "issuer", "-gencrl", "-out", "clean.crl")
+        for name in ("origin", "proxy"):
+            openssl("ca", "-config", "issuer", "-revoke", name + ".pem")
+        openssl("ca", "-config", "issuer", "-gencrl", "-out", "revoked.crl")
+
+        cls.posts, cls.tunnels = [], []
+
+        class Listener(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def log_request(self, *_args):
+                if self.command not in ("POST", "CONNECT"):
+                    cls.posts.append((self.server.server_port, self.requestline))
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                cls.posts.append((self.server.server_port, self.path, self.headers.get("Authorization"),
+                                  json.loads(body)))
+                if self.server.server_port == cls.redirect:
+                    self.send_response(307)
+                    self.send_header("Location", f"https://127.0.0.1:{cls.other}/extra")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = b'{"unchecked_total":0,"whole":0,"lost":[],"unresolved":[],"next":null}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_CONNECT(self):
+                auth = self.headers.get("Proxy-Authorization")
+                cls.tunnels.append((self.server.server_port, self.path, self.request_version, auth,
+                                    b"fixture-bearer" in self.headers.as_bytes()))
+                if self.path != f"127.0.0.1:{cls.origin}":
+                    self.send_error(403)
+                    return
+                if self.server.server_port == cls.auth_proxy and auth != cls.basic:
+                    self.send_error(407)
+                    return
+                with socket.create_connection(("127.0.0.1", cls.origin)) as upstream:
+                    self.send_response(200)
+                    self.end_headers()
+                    client = self.connection
+                    while True:
+                        ready, _, _ = select.select([client, upstream], [], [], 5)
+                        if not ready:
+                            return
+                        for source in ready:
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            (upstream if source is client else client).sendall(data)
+
+        def listen(name="origin", *, mtls=False, tls13=False):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Listener)
+            cls.addClassCleanup(server.server_close)
+            if name:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(home / (name + ".pem"), home / (name + ".key"))
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3 if tls13 else ssl.TLSVersion.TLSv1_2
+                ctx.maximum_version = ctx.minimum_version
+                ctx.set_ciphers(cls.cipher)
+                ctx.set_ecdh_curve("prime256v1")
+                if mtls:
+                    ctx.load_verify_locations(home / "root ca.pem")
+                    ctx.verify_mode = ssl.CERT_REQUIRED
+                server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, args=(0.05,))
+            worker.start()
+            cls.addClassCleanup(worker.join)
+            cls.addClassCleanup(server.shutdown)
+            return server.server_port
+
+        cls.origin, cls.other, cls.redirect = listen(), listen(), listen()
+        cls.mtls, cls.tls13 = listen(mtls=True), listen(tls13=True)
+        cls.proxy, cls.auth_proxy = listen(None), listen(None)
+        cls.secure = listen("proxy")
+        cls.mtls_proxy, cls.proxy13 = listen("proxy", mtls=True), listen("proxy", tls13=True)
+
+    cipher = "ECDHE-RSA-AES128-GCM-SHA256"
+    basic = "Basic " + base64.b64encode(b"fixture:synthetic").decode()
+
+    def exercise(self, config, *, target=None, proxy=None, code=0, post=True, version="HTTP/1.1",
+                 ca=True, env=None, location=".curlrc", symlink=False):
+        target = target or self.origin
+        home = self.home
+        settings = dict(PATH=f"{home}:{os.environ['PATH']}", HOME=str(home), VELMORA_REPLAY_RETRIES="0",
+                        VELMORA_ADMIN_TOKEN_FILE=str(home / "token"), **(env or {}))
+        if ca:
+            settings["CURL_CA_BUNDLE"] = "root ca.pem"
+        path = home / location
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(config + "\n")
+        try:
+            for command in ("replay", "check"):
+                with self.subTest(command=command, config=config, location=location):
+                    self.posts.clear()
+                    self.tunnels.clear()
+                    script = ROOT / "ops" / f"catalog-{command}.sh"
+                    if symlink:
+                        link = home / script.name
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(script)
+                        script = script.name
+                    args = [script, f"https://127.0.0.1:{target}/mount/"]
+                    route, body = "/mount/_admin/restore", {}
+                    if command == "replay":
+                        args.append("1729")
+                        body = {"since_ms": 1729}
+                    else:
+                        route += "/check"
+                    result = subprocess.run(args, cwd=home, env=settings, text=True, timeout=15,
+                                            stdin=subprocess.DEVNULL, capture_output=True)
+                    expected = [(target, route, "Bearer fixture-bearer", body)] if post else []
+                    auth = self.basic if proxy == self.auth_proxy else None
+                    tunnels = [(proxy, f"127.0.0.1:{target}", version, auth, False)] if proxy else []
+                    self.assertEqual((result.returncode, self.posts, self.tunnels),
+                                     (code, expected, tunnels), result.stderr)
+                    for marker in ("fixture-bearer", "synthetic"):
+                        self.assertNotIn(marker, result.stdout + result.stderr)
+        finally:
+            path.unlink()
+
+    def test_clients(self):
+        for config in ("-E pair.pem", "-Epair.pem", "cert = pair.pem", "-E client.pem\nkey = client.key",
+                       "cert = client.pem\nkey = locked.key\npass = fixture"):
+            self.exercise(config, target=self.mtls)
+        self.exercise("", target=self.mtls, post=False, code=1)
+
+    def test_proxies(self):
+        url = f"http://127.0.0.1:{self.proxy}"
+        for option in ("-x", "proxy", "proxy1.0"):
+            self.exercise(f"{option} {url}", proxy=self.proxy,
+                          version="HTTP/1.0" if option == "proxy1.0" else "HTTP/1.1")
+        self.exercise("", env={"https_proxy": url}, proxy=self.proxy)
+        self.exercise(f"proxy = {url}\nnoproxy = 127.0.0.1")
+        for option in ("-U", "proxy-user"):
+            self.exercise(f"{option} fixture:synthetic", proxy=self.auth_proxy,
+                          env={"https_proxy": f"http://127.0.0.1:{self.auth_proxy}"})
+        for cert in ("proxy-cert = pair.pem", "proxy-cert = client.pem\nproxy-key = client.key",
+                     "proxy-cert = client.pem\nproxy-key = locked.key\nproxy-pass = fixture"):
+            self.exercise(self.proxy_config(self.mtls_proxy) + cert, proxy=self.mtls_proxy)
+        self.exercise(self.proxy_config(self.mtls_proxy), code=1, post=False)
+        for option in ("proxy-cert-type", "proxy-key-type"):
+            pair = "proxy-cert = client.pem\nproxy-key = client.key\n"
+            self.exercise(self.proxy_config(self.mtls_proxy) + pair + option + " = PEM", proxy=self.mtls_proxy)
+            self.exercise(self.proxy_config(self.mtls_proxy) + pair + option + " = DER", code=1, post=False)
+        self.exercise(f"proxy = https://127.0.0.1:{self.secure}\nproxy-capath = store", proxy=self.secure)
+
+    @staticmethod
+    def proxy_config(port):
+        return f'proxy = https://127.0.0.1:{port}\nproxy-cacert = "root ca.pem"\n'
+
+    def test_restrictions(self):
+        good13 = "tls13-ciphers = TLS_AES_128_GCM_SHA256"
+        bad13 = "tls13-ciphers = TLS_AES_128_CCM_SHA256"
+        for good, bad in (("crlfile = clean.crl", "crlfile = revoked.crl"),
+                          ("ciphers = " + self.cipher, "ciphers = ECDHE-ECDSA-AES128-GCM-SHA256"),
+                          (good13, bad13)):
+            tls13 = good == good13
+            proxy = self.proxy13 if tls13 else self.secure
+            for option, valid in ((good, True), (bad, False)):
+                self.exercise(option, target=self.tls13 if tls13 else self.origin,
+                              code=0 if valid else 1, post=valid)
+                self.exercise(self.proxy_config(proxy) + "proxy-" + option, proxy=proxy if valid else None,
+                              code=0 if valid else 1, post=valid)
+        for port in (self.origin, self.tls13):
+            self.exercise("curves = prime256v1", target=port)
+            self.exercise("curves = X25519", target=port, code=1, post=False)
+        self.exercise("pinnedpubkey = origin.pub")
+        self.exercise("tlsv1.2\ntls-max = 1.2")
+        self.exercise("tlsv1.3", target=self.tls13)
+        for config in ("pinnedpubkey = client.pub", "cert-status", "tls-max = 1.1", "tlsv1.3",
+                       "tls13-ciphers = unknown", "cert = pair.pem\ncert-type = DER",
+                       "cert = client.pem\nkey = client.key\nkey-type = DER"):
+            self.exercise(config, code=1, post=False)
+        self.exercise(self.proxy_config(self.secure) + "proxy-tls13-ciphers = unknown", code=1, post=False)
+        # curl 8.5 accepted both pins even when the proxy key differed.
+        for key in ("proxy.pub", "client.pub"):
+            self.exercise(self.proxy_config(self.secure) + "proxy-pinnedpubkey = " + key, code=1, post=False)
+
+    def test_ambiguous_settings(self):
+        for option in ("pinnedpubke", "cert-statu", "crlfil", "cipher", "tls13-cipher", "tls-ma",
+                       "cert-typ", "key-typ", "cacer", "capat", "noprox", "proxy-cacer", "proxy-capat",
+                       "proxy-use", "pas", "proxy-crlfil", "proxy-cipher", "proxy-tls13-cipher"):
+            self.exercise(f"-x http://127.0.0.1:{self.proxy}\n{option} = invalid", code=1, post=False)
+
+        for bad in ("cert-statu", "--pinnedpubke origin.pub", "proxy-unsupported", "tls-max = bogus",
+                    "crlfile", "proxy-insecure", "insecure", "pinnedpubkey = \"\"", "proxy = \"unterminated",
+                    "cert-status = yes", "--cacert=missing", "-K other", "conf = other", "-kx"):
+            self.exercise(bad, env={"https_proxy": f"http://127.0.0.1:{self.proxy}"}, code=1, post=False)
+
+    def test_destination(self):
+        extra = f"https://127.0.0.1:{self.other}/extra"
+        for config in (f'url = "{extra}"', f'--url "{extra}"\nnext', f'connect-to = "::127.0.0.1:{self.other}"'):
+            self.exercise(config)
+        proxy = f"-x http://127.0.0.1:{self.proxy}"
+        self.exercise(f'url = "{extra}"\n{proxy}\nnext')
+        self.exercise(f'pinnedpubkey = client.pub\nurl = "{extra}"\nnext\n{proxy}', proxy=self.proxy)
+        self.exercise(f'{proxy}\nnext', proxy=self.proxy)
+        self.exercise(f'url = "{extra}"\nnext\n{proxy}\nnext', proxy=self.proxy)
+        self.exercise(f'url = "{extra}"\n-x http://127.0.0.1:{self.proxy}', proxy=self.proxy)
+        self.exercise(f'resolve = "127.0.0.1:{self.origin}:127.0.0.2"')
+        self.exercise(f'url = "{extra}"\nnext\npinnedpubkey = client.pub', code=1, post=False)
+        (self.home / "other").write_text(f'url = "{extra}"\n')
+        self.exercise("config = other", code=1, post=False)
+        self.exercise("location-trusted", target=self.redirect, code=1)
+        self.exercise("", target=self.redirect, code=1)
+
+    def test_private_trust(self):
+        self.exercise("", ca=False, code=1, post=False)
+        self.exercise('  cacert: "root ca.pem"\r', ca=False, symlink=True)
+        self.exercise('--cacert "root ca.pem"', ca=False, location=".config/curlrc")
+        self.exercise("capath = store", ca=False)
+        self.exercise("", ca=False, env={"SSL_CERT_FILE": "root ca.pem"})
+        self.exercise("", ca=False, env={"SSL_CERT_DIR": "store"})
+        self.exercise('cacert = "root ca.pem"', ca=False, env={"CURL_CA_BUNDLE": "missing"})
+        for key in ("CURL_HOME", "XDG_CONFIG_HOME"):
+            directory = str(self.home / key)
+            self.exercise('cacert = "root ca.pem"', ca=False, env={key: directory},
+                          location=key + "/.curlrc")
+            self.exercise(f'url = "https://127.0.0.1:{self.other}/extra"', env={key: directory},
+                          location=key + "/.curlrc")
+
+
 class CatalogueReplayScript(unittest.TestCase):
     def test_lost_damage_response_does_not_exit_clean(self):
         requests = []
@@ -1787,7 +2051,8 @@ class CatalogueReplayScript(unittest.TestCase):
         self.assertIn("damage diagnostics may be incomplete", result.stderr)
         self.assertEqual(json.loads(result.stdout.split("\n", 1)[1])["damaged_unpublished"], [])
 
-    def run_replay(self, handler, retries="1", script=("catalog-replay.sh", "0")):
+    def run_replay(self, handler, retries="1", script=("catalog-replay.sh", "0"), *,
+                   base=None, relative=False, symlink=False, tls=None, curlrc="", proxy=None):
         """Runs the real script against `handler` on loopback; `sleep` is a
         stub that records each call."""
         with tempfile.TemporaryDirectory() as directory:
@@ -1799,22 +2064,126 @@ class CatalogueReplayScript(unittest.TestCase):
             sleep = tmp / "sleep"
             sleep.write_text(f"#!/bin/sh\necho \"$1\" >>{slept}\nexit 0\n")
             sleep.chmod(0o700)
-            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}",
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", HOME=directory, CURL_HOME=directory,
                        VELMORA_ADMIN_TOKEN_FILE=str(token), VELMORA_REPLAY_RETRIES=retries,
                        NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+            if proxy:
+                env.update(http_proxy=proxy, NO_PROXY="", no_proxy="")
+            script_dir = Path("ops") if relative else ROOT / "ops"
+            command = ["bash", script_dir / script[0]]
+            if symlink:
+                (tmp / script[0]).symlink_to(ROOT / "ops" / script[0])
+                command = [script[0]]
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-                worker = threading.Thread(target=server.serve_forever)
+                loopback = f"http://127.0.0.1:{server.server_port}"
+                if tls is not None:
+                    context, cert = tls
+                    server.socket = context.wrap_socket(server.socket, server_side=True)
+                    loopback = f"https://127.0.0.1:{server.server_port}"
+                    env.pop("CURL_CA_BUNDLE", None)
+                    curlrc = f'cacert = "{cert}"\n' + curlrc
+                (tmp / ".curlrc").write_text(curlrc)
+                # Catch requests for synthetic hostnames here without resolving them.
+                if base is not None:
+                    env["http_proxy"] = loopback
+                worker = threading.Thread(target=server.serve_forever, args=(0.05,))
                 worker.start()
                 try:
                     result = subprocess.run(
-                        ["bash", ROOT / "ops" / script[0],
-                         f"http://127.0.0.1:{server.server_port}", *script[1:]],
-                        capture_output=True, text=True, env=env, timeout=120,
+                        [*command, base or loopback, *script[1:]],
+                        cwd=ROOT, capture_output=True, text=True, env=env, timeout=120,
                     )
                 finally:
                     server.shutdown()
                     worker.join()
             return result, (slept.read_text().split() if slept.exists() else [])
+
+    def assert_restore_commands(self, **options):
+        for script, expected in ((("catalog-replay.sh", "0"), {"since_ms": 0}),
+                                 (("catalog-check.sh",), {})):
+            with self.subTest(script=script[0]):
+                bodies = []
+                worker = self.answering([dict(unchecked_total=0, whole=0, lost=[], unresolved=[])],
+                                        bodies=bodies)
+                result, _ = self.run_replay(worker, script=script, **options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(bodies, [expected])
+
+    @patch.dict(os.environ, CDPATH=".")
+    def test_relative_restore_commands_with_cdpath(self):
+        self.assert_restore_commands(relative=True)
+
+    def test_restore_commands_symlinked_on_path(self):
+        self.assert_restore_commands(symlink=True)
+
+    @contextmanager
+    def restore_tls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cert = Path(directory) / "cert.pem"
+            key = Path(directory) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", key, "-out", cert], check=True, capture_output=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(cert, key)
+            yield context, cert
+
+    def test_https_restore_uses_curlrc_cacert(self):
+        with self.restore_tls() as tls:
+            self.assert_restore_commands(tls=tls)
+
+    @contextmanager
+    def unused_listener(self):
+        requests = []
+
+        class Listener(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def log_request(self, *_args):
+                requests.append(self.requestline)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Listener) as server:
+            worker = threading.Thread(target=server.serve_forever, args=(0.05,))
+            worker.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_port}"
+            finally:
+                server.shutdown()
+                worker.join()
+                self.assertEqual(requests, [])
+
+    def test_https_restore_blocks_configured_http_url(self):
+        with self.restore_tls() as tls:
+            for script in (("catalog-replay.sh", "0"), ("catalog-check.sh",)):
+                with self.subTest(script=script[0]), self.unused_listener() as plain:
+                    bodies = []
+                    worker = self.answering([dict(unchecked_total=0, whole=0, lost=[], unresolved=[])],
+                                            bodies=bodies)
+                    result, _ = self.run_replay(worker, script=script, tls=tls, retries="0",
+                                                curlrc=f'url = "{plain}/extra"\n')
+                    self.assertTrue(bodies, result.stderr)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_loopback_restore_ignores_proxy_and_curlrc(self):
+        with self.unused_listener() as proxy:
+            self.assert_restore_commands(proxy=proxy)
+        with self.unused_listener() as other:
+            self.assert_restore_commands(curlrc=f'url = "{other}/extra"\n')
+
+    def test_insecure_base_sends_no_request(self):
+        for script in (("catalog-replay.sh", "0"), ("catalog-check.sh",)):
+            for base in ("http://catalog.invalid", "catalog.invalid",
+                         "http://localhost.catalog.invalid", "http://127.0.0.1@catalog.invalid",
+                         "http://127.0.0.1.example.com", "http://localhost@example.com"):
+                with self.subTest(script=script[0], base=base):
+                    bodies = []
+                    worker = self.answering([{}], bodies=bodies)
+                    result, _ = self.run_replay(worker, script=script, base=base)
+                    self.assertEqual(bodies, [])
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("https://", result.stderr.lower())
 
     @staticmethod
     def report(**fields):
@@ -1828,7 +2197,7 @@ class CatalogueReplayScript(unittest.TestCase):
         return base
 
     @classmethod
-    def answering(cls, answers, whole=None):
+    def answering(cls, answers, whole=None, bodies=None):
         """Answers each call with the next report; `None` is a 500, bytes are a 200 as they are."""
         whole = whole or cls.report
         left = iter(answers)
@@ -1838,7 +2207,9 @@ class CatalogueReplayScript(unittest.TestCase):
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if bodies is not None:
+                    bodies.append(json.loads(body))
                 fields = next(left)
                 if isinstance(fields, bytes):
                     data = fields
@@ -1989,6 +2360,72 @@ class CatalogueReplayScript(unittest.TestCase):
         found = json.loads(result.stdout)
         self.assertEqual(found["lost_files"], extent("a")["files"])
         self.assertEqual(found["lost_files_unlisted"], 4)
+
+    def test_a_check_asks_again_only_for_what_a_provider_failed_to_answer(self):
+        def step(**fields):
+            return dict(dict(whole=0, lost=[], unresolved=[], next=None, again=None), **fields)
+
+        def extents(*names):
+            return [{"extent": n, "files_total": 1,
+                     "files": [{"id": f"g-{n}", "bucket": "b", "key": n}]} for n in names]
+
+        def only(names):
+            return {"run_ms": 7, "only": list(names)}
+
+        def run(*answers):
+            bodies = []
+            worker = self.answering(answers, step, bodies)
+            result, slept = self.run_replay(worker, script=("catalog-check.sh",))
+            return result, slept, [b.get("cursor") for b in bodies]
+
+        names = [f"x{n:02}" for n in range(20)]
+        more = {"run_ms": 7, "after": "x15"}
+        pages = [
+            dict(unchecked_total=30, whole=0, unresolved=extents(*names[:16]), again=only(names[:16]), next=more),
+            dict(unchecked_total=30, whole=10, unresolved=extents(*names[16:]), again=only(names[16:])),
+        ]
+        # The first call of a round runs out of time after 6 extents, and one fails again.
+        result, slept, asked = run(
+            *pages,
+            dict(whole=5, unresolved=extents("x03"), again=only(["x03"]), next=only(names[6:16])),
+            dict(unchecked_total=30, whole=10),
+            dict(unchecked_total=30, whole=4),
+            dict(unchecked_total=30, whole=1))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(asked, [None, more, only(names[:16]), only(names[6:16]), only(names[16:]), only(["x03"])])
+        self.assertEqual(slept, ["35", "35"])
+        found = json.loads(result.stdout)
+        self.assertEqual((found["whole"], found["unresolved"]), (30, []))
+        self.assertNotIn("again", found)
+
+        # Before the first wait the names are out, for a script that is stopped in it.
+        known = dict(unchecked_total=2, lost=extents("b"), unresolved=extents("a"), again=only("a"))
+        result, _, _ = run(known, dict(unchecked_total=2, whole=1))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        before = result.stderr.split("asked for again")[0]
+        early = json.JSONDecoder().raw_decode(before, before.index("{"))[0]
+        self.assertEqual([f["key"] for f in early["lost_files"]], ["b"])
+        self.assertEqual([e["extent"] for e in early["unresolved"]], ["a"])
+        self.assertEqual(json.loads(result.stdout)["unresolved"], [])
+
+        one = dict(unchecked_total=2, whole=1, unresolved=extents("a"), again=only("a"))
+        still = dict(one, whole=0)
+        for answers, code, said in (
+            ([one, dict(unchecked_total=2, lost=extents("a"))], 2, "files are lost"),
+            ([one, *[still] * 6], 4, "may be lost"),
+            ([one, dict(unchecked_total=2)], 1, "does not match"),
+            ([one, dict(unchecked_total=3, whole=1)], 1, "does not match"),
+            ([one, *[None] * 6], 4, "stays unresolved"),
+            ([dict(one, again=None)], 4, "may be lost"),
+        ):
+            with self.subTest(answers=answers):
+                result, _, asked = run(*answers)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(said, result.stderr)
+                self.assertEqual(len(asked), len(answers))
+                self.assertTrue(all(c == only("a") for c in asked[1:]))
+                left = [e["extent"] for e in json.loads(result.stdout)["unresolved"]]
+                self.assertEqual(left, ["a"] if code == 4 else [])
 
     def test_a_real_5xx_is_still_sent_again_after_a_wait(self):
         flaky = self.answering([None, dict(unchecked_total=0)])

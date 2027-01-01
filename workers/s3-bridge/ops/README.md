@@ -208,7 +208,9 @@ Limits to know:
      still to be read;
   3. run the replay again from the same `since_ms`: it makes the bucket
      of the records and publishes them, and `other_bucket` is empty;
-  4. turn `MAINTENANCE` off, make new access keys for the bucket
+  4. turn `MAINTENANCE` off, during a hold on the safety copies only as
+     "Deploying another setting during a hold" says, under "Scrub". Then
+     make new access keys for the bucket
      (`POST /_admin/keys`, or grant an existing key with
      `POST /_admin/keys/<id>/grants`) and give them to the clients:
      grants are not in the records.
@@ -601,6 +603,31 @@ Deploy a Worker revision with the incomplete-import replay guard before
 using the batched importer. The arming SQL also checks the marker, but an
 older Worker cannot enforce it on a direct replay call.
 
+**Before running `catalog-replay.sh` or `catalog-check.sh`**, use the
+Worker's HTTPS base URL, including any path prefix. Both commands keep
+requests on that destination. They ignore extra HTTPS URLs, `connect-to`,
+and `resolve` in the curl config and never follow redirects. When `next`
+ends a transfer with a configured URL, its TLS and proxy settings stay
+with that transfer. Put settings for the Worker after that `next`.
+HTTP works only for `127.0.0.1`, `localhost`, or `[::1]`. Those HTTP
+requests bypass proxies and ignore the curl config.
+
+For HTTPS, install Python 3 with isolated mode (`python3 -I`) and keep
+`catalog_curl_config.py` beside the shell scripts, even without a curl
+config. The helper reads the first config in Linux curl 8.5 search order.
+Use one supported TLS or proxy option per line. Use full names such as
+`cacert`, `cert`, `key`, `proxy`, and `proxy-user`, or supported short
+forms such as `-E`, `-x`, and `-U`. Abbreviations, nested configs, and
+unsupported settings stop the command before it connects.
+
+Both commands refuse `proxy-pinnedpubkey` even when the pin is correct.
+An origin pin (`pinnedpubkey`) checks only the Worker. If your policy
+requires proxy pinning, do not use these commands through that proxy.
+
+**Check the outcome before retrying.** If the curl config adds an HTTP
+URL, the command skips that URL but can send the intended HTTPS POST
+and then exit 1. Check the Worker's logs and restore state first.
+
 1. Set `MAINTENANCE = "restore"` and deploy. Every write now answers 503,
    and the jobs and the cron do nothing.
    Before bringing back an older catalogue, identify every key narrowed
@@ -690,6 +717,8 @@ older Worker cannot enforce it on a direct replay call.
         `ops/pg-migrate.sh <branch connection file>`, then
         `ops/pg-migrate.sh <branch connection file> --verify` must pass
         and `--pending` must print nothing.
+        If production has the permit pool guard, install it here too:
+        `ops/pg-migrate.sh <branch connection file> --permit-guard install`.
      4. Close the catalogue:
         `psql -X -v ON_ERROR_STOP=1 -f ops/pg-restore-arm.sql` as the
         migration role on the branch.
@@ -778,7 +807,7 @@ older Worker cannot enforce it on a direct replay call.
    reads each of those extents back from Usenet, so it takes as long as
    downloading them, and it changes no file. Its exit status:
    - 0: every one was read back whole. Go on.
-   - 1: the check did not finish. Run it again.
+   - 1: check the outcome before retrying, as described above.
    - 2: `lost_files` names the files that are lost: every configured
      provider was asked, and the parity does not cover what is missing,
      or no record has an article plan for it, so that it was never
@@ -801,9 +830,16 @@ older Worker cannot enforce it on a direct replay call.
      ones. `files_total` above the number of `files` means that some
      are not named.
 
-   The check starts from the first extent each time, and a replay that is
-   started later ends it. An extent that is `released` in the catalogue
-   has the evidence of its verification there, and is not read again.
+   Before it ends, the check asks again for the extents that a provider
+   failed to answer for, and only for those: 6 times, 35 seconds apart.
+   `VELMORA_CHECK_ROUNDS=<n>` changes the 6. If a provider will be away
+   for longer, a higher number saves the second download, because a new
+   run of the script starts from the first extent and reads everything.
+   Each round reads all of the extents that are left. What the first pass
+   found is printed to stderr before the first wait, so it is not lost if
+   the script is stopped then. A replay that is started later ends the
+   check. An extent that is `released` in the catalogue has the evidence
+   of its verification there, and is not read again.
 
    - If the copy is more than 30 days old, always replay twice.
      `held_missing_total` does not decide this: it can be 0 while parts
@@ -962,12 +998,12 @@ repository (unset, empty or `flat`: flat; `tenant`; any other value
 fails the job before the deploy). Step 2 in production:
 
 1. Let nothing else merge to `main` until step 6 has passed.
-2. Check that the version that serves production was deployed by the
-   push run of the tip of `main`: its message is `ci <run>.<attempt>
+2. Check that the version that serves production was deployed by a
+   run of the tip of `main`: its message is `ci <run>.<attempt>
    <commit>`, and the commit is the tip. If the tip was not deployed
    (its deploy failed or was rolled back), stop: the switch would then
    deploy other code together with the variable.
-3. Check that this push run is younger than 7 days: the job `deploy
+3. Check that this run is younger than 7 days: the job `deploy
    (production)` takes the release artifact the run built, and it is
    kept for 7 days. If it is older, wait for the next deploy.
 4. Check the other variables of the `production` environment that the
@@ -981,10 +1017,9 @@ fails the job before the deploy). Step 2 in production:
    any difference right, or confirm it is meant, before going on. Then
    set `VELMORA_RECORD_LAYOUT` to `tenant` in the `production`
    environment.
-5. Run the job `deploy (production)` of that push run again, and that
+5. Run the job `deploy (production)` of that run again, and that
    job only. Running `deploy-build` again builds a new bundle from the
-   same commit with the toolchain of that day, which is not the bundle
-   that serves. (A `workflow_dispatch` of `Deploy production` deploys the
+   same commit instead of deploying the one that this run archived. (A `workflow_dispatch` of `Deploy production` deploys the
    tip of `main` from a fresh build.)
 6. Read the deploy log: the step "Generate the production wrangler
    config" names the layout the generated config carries, `tenant`,
@@ -993,12 +1028,12 @@ fails the job before the deploy). Step 2 in production:
    version that serves production carries this run's message. A job
    that fails after the deploy rolls back to the version before it,
    but not always: with no version recorded before the deploy, the
-   rollback is skipped; when this run's version is not known and the
-   serving one is not the one before, or when a third version serves,
-   the step stops with an error and rolls nothing back; and the
-   rollback command itself can fail. When this run's version is known
-   but the serving one could not be read, it rolls back without that
-   check. A failed job sends the deploy alert only where its settings
+   rollback is skipped; when Cloudflare does not confirm just before the
+   rollback that this run's version serves alone, the step stops with an
+   error and rolls nothing back ("The rollback is not confirmed" in
+   `pg/README.md` says what to do then); the pool guard check can refuse
+   it; and the rollback command itself can fail.
+   A failed job sends the deploy alert only where its settings
    are present, and a failed send is only a warning in the log. So
    after a failed job, read which version serves before taking
    production as restored.
@@ -1148,7 +1183,9 @@ Use it when a look at the catalogue has to stay true for a time. The case it was
 
 The fence is a mark in the catalogue. Every write of a client that adds a reference to an extent, or changes which version of a key is seen, checks for the mark in the transaction that commits it. It does so under the writer lock, which raising the fence takes too. So each such write has either committed before the fence, and a look after the fence finds it, or it is refused with `503`. The mark is that of the rollback stamp (`rolled_back_at`), so a request of an older Worker that is still under way obeys it as well. The row `write_fence` in `meta` tells the fence from a rollback.
 
-While the fence stands every write answers `503`, and a job that starts then posts, releases and deletes nothing, also when `MAINTENANCE` is lost. A job that was under way before is not stopped (below). Reads are served.
+While the fence stands every write of a client that starts answers `503`, and a job that starts then posts, releases and deletes nothing, also when `MAINTENANCE` is lost. A job that was under way before is not stopped (below). Reads are served. `DELETE /_admin/keys/<id>` still revokes a key, as it does under maintenance, so a leaked key can be shut off at any time. It changes no use.
+
+A request that was let in before the fence can still finish under it when it adds no use and does not change which version of a key is seen. On the S3 API these are CreateMultipartUpload (`200`), AbortMultipartUpload (`204`), a part that is stored as one extent (`200`), and CreateBucket (`200`). The look stays true. The upload can only be completed after the fence is lifted: until then CompleteMultipartUpload answers `503`. On the management plane and under `/_admin` it is the same for the calls that make or change tenants, buckets, keys, grants, presigned addresses, pack plans and usage counts. `/_admin/replan` and `/_admin/evict` change more than that ("What the fence does not cover", below).
 
 One operator does all of the steps and keeps the number. Every caller has the same bearer, so the Worker cannot tell them apart: anyone who has it can lift the fence, and `raise` gives everyone the number of the one that stands.
 
@@ -1222,11 +1259,26 @@ What the fence does not cover:
 - **SQL sent by hand.** It takes no writer lock and checks no mark. Send none that writes, from before step 2 until the fence is lifted.
 - **A replay.** It writes under a mark of its own. Starting one ends the fence, and `lift` says so. A call of an earlier replay that is still active is another matter: in a version from before the fence it can add a use, or change which version is seen, under the fence, and `lift` does not say so. See "After a replay, first", above.
 - **A restore of the database.** One to a time when this fence stood brings its number back, also when the fence was lifted since and writes were made. `lift` refuses when the rollback stamp shows that, but the stamp does not see every rollback (above). So after any restore of the database the look is void: run the restore steps and begin again.
+- **A call of `/_admin/replan` (`arm`, `undo`) or `/_admin/evict` that was let in before.** It looks at `MAINTENANCE` and at the fence once, when it starts. It adds no use and no version, so the look stays true, but under the fence it can still change the plan of an extent or delete a copy. Send none from before step 1 until the fence is lifted, and have the answer of every one that was sent earlier. One without an answer counts as a job that was under way (next point).
 - **Jobs that were under way when it was raised.** A job looks at `MAINTENANCE` and at the fence when it starts, and before most of its writes not again. One that goes on adds no use and no version, so the look stays true. It can still change the state or the plan of an extent, and release or delete a copy. It does that by the settings it started with, and step 1 leaves those of the hold as they are.
 
   No time proves that these jobs have ended. A queue job is given up 13 minutes after it began (`JOB_WAIT_MS`), by a timer in its own invocation, and what it has sent by then is not called back. The code relies on the platform to end such an invocation after 15 minutes, and does not check it. After 16 minutes (`JOB_MAX_AGE_MS`) a later invocation in the same isolate drops what a dead one left in memory. That stops nothing that still runs. GC deletes a copy at any age of its job: the catalogue sets no limit there. For a run of the cron and a call to `/_admin` the code has none at all.
 
-Do not deploy a Worker from before the fence while one stands. It keeps to the mark, but shows it as `"catalogue_rolled_back": true` and has no call to lift it. Deploy the newer version again and lift it there. A fence that is forgotten stops every write: once `MAINTENANCE` is `off`, the cron logs `dispatch: the write fence stands` on every run.
+Do not deploy a Worker from before the fence ([#598](https://github.com/TogetherWeOwn/velmora/pull/598)) while one stands, except to serve reads (below). It keeps to the mark, but shows it as `"catalogue_rolled_back": true` and has no call to lift it. Deploy a version that has the fence and lift it there. A fence that is forgotten stops every write: once `MAINTENANCE` is `off`, the cron logs `dispatch: the write fence stands` on every run.
+
+*When the newer version does not answer.* The fence is in the catalogue, not in the Worker. It stands until a version that has it lifts it, and any such version can. Do not start a replay for this. It ends the fence, so the look is void, and on a Worker from before the fence it does not bring writes back (below). All of this is for a database that was not brought back. If it was, follow all of "Restore" from its restore point instead.
+
+Check "Rollback floor" below and "Restricting a managed S3 grant to a path" above before deploying older code. Never deploy a Worker that cannot read the restricted keys in the catalogue. Every version deployed here needs `MAINTENANCE = "restore"`. When the look was for a hold, it needs both settings of the hold too, `SAFETY_MIN_AGE_SECS` and `EVICTION=paused`: put them back if step 4 had ended it, and follow "Deploying another setting during a hold" under "Scrub" for each deploy. `wrangler versions view <id> --json` must show all of them for every version that takes traffic. A rollback by hand brings the settings of the version it goes to, so use it only when those are the ones needed. Otherwise deploy the older code with these settings.
+
+1. *Deploy another version that has the fence.* That is the code of any commit on `main` that contains #598. Take the newest one that answered before. When `GET /_admin/write-fence` answers the number, nothing was lost: the look is still true. After any other number, or `null`, go on with "When a check fails". Otherwise go on with the step of the fence that was next. When step 4 had been done and you put the hold back, do step 4 again. Then lift the fence as step 5 says. Its `200` is the proof, whichever version gives it, and writes come back as step 5 says.
+2. *When none of them answers, writes stay off* until one does. A Worker from before the fence can serve reads until then. It answers `503` to every write of a client, and `404` to `/_admin/write-fence`. `/_admin/status` shows `"catalogue_rolled_back": true` and `"replay_unfinished": true`: here that is the fence and not a rollback, so leave it. Raise `SAFETY_MIN_AGE_SECS` in time during a hold ("Holding every safety copy", 4, under "Scrub"). Repair the newer version, deploy it, and go on with 1.
+
+*When a replay was run on a Worker from before the fence all the same.* `ops/catalog-replay.sh` ends with status 1 there every time, also after it printed `complete`: such a Worker does not say how many extents are unchecked (`unchecked_total`), and running it there again changes nothing. The fence is gone, and `/_admin/status` shows `false` for both. That is no leave to take writes:
+
+1. Leave `MAINTENANCE` at `restore`. Keep the whole output and the exit status of each run.
+2. Deploy the code of a commit that contains [#707](https://github.com/TogetherWeOwn/velmora/pull/707), with the settings named above. It sends `unchecked_total`, and it can answer `ops/catalog-check.sh`, which versions a little older cannot. Run the same command there, to its end. Until such a version answers, writes stay off. For its exit status do what step 4 of "Restore" says: go on only after status 0, or after status 4 and a `catalog-check.sh` that ended with 0.
+3. When the look had nothing to do with a hold, set `MAINTENANCE` to `off`. If you still need a look, begin again with "After a replay, first".
+4. When it was for a hold, keep the hold and go on with "When a check fails", or with "When `MAINTENANCE` and the fence were both lost after step 4" where that applies. Both come back to "After a replay, first", and the calls of the older Worker count there too: if one of them got no answer or was sent again, or if the output was not kept, stop there. Before `MAINTENANCE` goes to `off` for any reason, check both settings of the hold and read the first `next_at` of the rows that wait ("Holding every safety copy", 4). With `off`, the next job releases every copy that is due, and `EVICTION=paused` does not keep it from that.
 
 ## Rollback floor
 
@@ -1342,6 +1394,10 @@ the code real data relies on. Never roll back past the floor:
 
 Above the floor a rollback is still not free:
 
+- A version from before #538 can put a provider pool over its limit. The
+  permit pool guard in PostgreSQL prevents it. Before a rollback by hand,
+  run the check in "The permit pool guard" in `pg/README.md`. The automatic
+  rollback runs it itself and is refused without the guard.
 - A version from before `REAL_DATA_READY` was set refuses PutObject,
   CopyObject and DeleteObject on a real bucket (403), while multipart
   uploads still go through. Clients see failed writes until the
@@ -1438,9 +1494,8 @@ For either change, follow the switch-only procedure in [Record
 layout](#record-layout): first check the other variables read by the deploy
 config generator (including the `VELMORA_*` variables) against the serving
 version with `wrangler versions view <id> --json`. Use the next normal
-`main` deploy, or rerun only `deploy (production)` of the tip-of-`main`
-push run while its bundle artifact is still available, or run
-`Deploy production` with `workflow_dispatch`. Read the `management entry in the generated config:` log
+`main` deploy, or rerun only `deploy (production)` of the run for the
+tip of `main` while its bundle artifact is still available. Read the `management entry in the generated config:` log
 line, then confirm the serving version carries this run's message and
 shows the expected value with `wrangler versions view <id> --json`.
 
@@ -2483,9 +2538,9 @@ deploy of its own, in this order. Production now declares the class
 | 3 | the `PERMIT_GATE` binding and `[version_metadata]` | to deploy 2 | its deploy job is green and the active version has the binding |
 | 4 | `PERMITS = "do"` (step 2 above) | `PERMITS = "d1"`, or to deploy 3 | n/a |
 
-Merge each one only when the deploy before it is live and green. The
-deploy job ships the tip of main and rolls back to the version it
-replaced, so two of these merged close together go out as one deploy:
+Merge each one only when the deploy before it is live and green, then
+deploy it. The deploy job ships the tip of main and rolls back to the
+version it replaced, so two of these on main go out as one deploy:
 2 with 3 would put the binding into the one deploy that has no
 rollback, and 3 with 4 would
 make the job's rollback target a version without the binding, which
@@ -2827,13 +2882,13 @@ Steps:
 
 **Due loss confirmations and catch-up (stage `0020`).** Each run first looks at up to 4 due loss confirmations (fewer when a quarter of `SCRUB_EXTENTS_PER_RUN` is less), taking the backbones in turn, a different one first in each run, and starting none after a quarter of `SCRUB_RUN_SECS`. The rest of the run is the due work as before, the one due longest first, which can hold more confirmations. A confirmation is found by the deadline of the check that saw the loss, never by another check of the same copy, and is not looked at before it. These looks count toward the quota, the breaker and `SCRUB_REPAIRS_PER_RUN` as any other. When one breaks off, that backbone gets no more of them in the run, the other work still tries it, and the confirmation goes behind the other due ones with the time of its loss kept. A STAT check due on several backbones asks them at the same time once their connections are open, and a healthy check writes its clocks and its result together.
 
-**Merging this change to `main` deploys it to production at once: no step after the merge waits for a person or checks for the migration.** All of these must hold before the merge:
+**The next production deploy ships this change, and no step in it checks for the migration.** All of these must hold before that deploy:
 
 1. `0020` is applied with `ops/pg-migrate.sh`, and a `--verify` after it passes. It builds two partial indexes concurrently, `scrub_copies_stat_loss_due` and `scrub_copies_full_loss_due`, and `SCRUB` can stay on. If a build fails, drop the INVALID index by its name as described above and run it again. The Worker from before this change does not use them. Without them the new Worker gives the same answers, but every run scans the whole of `scrub_copies` twice for each backbone.
-2. Engineering has cleared the merge.
-3. The merge falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
+2. Engineering has cleared the deploy.
+3. The deploy falls in a gap between repair batches, that is, batches of `SCRUB_REPLAN_RECOVERY` ("A repair no provider can post", below). The gap is open when every use of every extent of the last batch is proven (its step 5), nothing is stopped, and no row of the next batch is armed. It lasts until this deploy has passed and an hour of runs looks right under "Watching it": arm nothing before that. A hold on the safety copies stays on through it. Check after the deploy that it is still on ("Holding every safety copy", 2). The scrub's own repairs (`SCRUB_REPAIRS_PER_RUN`) are no batch and go on.
 
-Take the first snapshot under "Watching it" before the merge, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
+Take the first snapshot under "Watching it" before the deploy, the next an hour after the deploy, then one each day until nothing is overdue. No setting changes.
 
 Turn `SCRUB_REPAIRS_PER_RUN` to `0` through the fence and look for the cause when a `scrub-incident` is logged, `suspect` or `unrecoverable` rises much faster than before, or runs end `stopped`. If fewer due checks are answered than come due over a day ("Watching it" has both in the same unit), the backlog is not shrinking: compare `ms=` and `ended=` of the runs with the count of `runs` a day (288 when none is missed).
 
@@ -2940,17 +2995,33 @@ npx wrangler deployments status --json --env="" | jq -r '.versions[].version_id'
 
 1. *Before.* Read the deployed settings and keep the output. Then compare the age and `EVICTION` in four places: as recorded for the hold, with each later change of it; as deployed, in every version that takes traffic; the age in the `[vars]` of `wrangler.toml` in the commit that will be deployed; and `VELMORA_EVICTION`. **Stop and do not deploy when they are not the same in all four, or when one cannot be read.** When only the file or the variable is wrong, the deployed hold still stands: put it right, or report it, and begin again. When what is deployed is not as recorded, do what 4 says. Look at the other two settings as well: only the one you mean to change may differ from what is deployed.
 2. *Deploy* that one change. Do not change a setting of the hold in the same deploy.
-3. *After.* Read the deployed settings again, whatever the run says. A run that is no longer at the tip of `main` skips its deploy and is still green, and a run that fails can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
+3. *After.* Read the deployed settings again, whatever the run says. A run whose commit is no longer at the tip of `main` fails before it deploys, and a run that fails later can put the version before back. The setting you changed must have its new value, and the other three must be as in the output from before, in every version that takes traffic.
 4. **Stop when the age or `EVICTION` is not as before, or cannot be read.** The hold may be off, and jobs that started since work without it. Do not go on with the work, and send no `arm` and no `undo`:
-   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy.
+   - Put both settings of the hold back at once, and deploy. When `MAINTENANCE` is `restore`, leave it there until that deploy is checked: a job that starts under it releases and deletes no copy. When more than one version takes traffic, the deploy job refuses to run: first do what "When traffic is split" says, below.
    - Begin again with step 2 of the hold: check the settings, wait, and check every copy that the work depends on. The jobs from the gap are older jobs now.
    - Report the gap, also when every copy passes. Go on only when Engineering has agreed.
 
    When only the setting you changed is not as meant, the hold still stands. Find out why, and begin again with 1.
 
+*When traffic is split.* While more than one version takes traffic, the deploy job stops with "active deployment is not a single version at 100%; refusing to deploy" and the settings stay as they are. A version without the hold goes on working without it, however small its share is. So give one version all the traffic by hand:
+
+1. Read the deployed settings. Choose among the versions they list, which take traffic already:
+   - *One has the hold:* the age and `EVICTION` as recorded. Take that one. When writes must stay stopped, its `MAINTENANCE` must be `restore` as well.
+   - *None has all of that.* Take the first of these that there is: a version with `MAINTENANCE` at `restore`, under which no job that starts releases or deletes a copy (clients then get `503` for each write); one with `EVICTION: paused`, which keeps the bytes of every copy (of several, the one that also has the recorded age, or if none has it, the one with the longest age: under a shorter age more copies become `released`, and `undo` no longer works for those); the one with the longest age. Unless the version has both the recorded age and the pause, this is no hold. It only lets the deploy job run.
+2. First keep merges and new deploys away as 3 says, and let every "Deploy production" run that is running or waiting finish: one that has read a wrong value can still deploy it once the split has ended. Then read the deployed settings again and choose again by 1, because a run that passed its version check before the split began can deploy and end the split itself. When only one version is left, go on with 3. Otherwise give the chosen version all the traffic, in `workers/s3-bridge` and in a terminal (without one, the command answers its own questions with yes):
+
+   ```sh
+   npx wrangler rollback '<version id>' --env=""
+   ```
+
+   This also works for the newer version. All settings of the version come with it. When the command says that secrets have changed since that version, type `n` (Enter means yes), take the next version by 1, and report it. Then read the deployed settings again. They must list the chosen version alone.
+3. Put the file and `VELMORA_EVICTION` right in either case, because the next deploy writes the hold from them. From step 2 on the deploy job can run again, and a deploy ends the hold while one of them is wrong. So until both are right, let no production deploy start, and let nothing merge to `main` but the change that puts the file right. Put the variable right first and then the file. The first deploy after that merge then finds both right, whether the merge starts it or a person does. When the version has the hold, it is on now, and no deploy is needed for it. When it does not, a deploy must run as soon as both are right: start it by hand, unless the merge that put the file right has started one. The hold is back only when the deployed settings show it. If that deploy fails, the job can put back the version you chose, which has no hold: read the settings again, find out why it failed, and deploy again.
+
+Then go on with 4: wait, check every copy, and report the gap. Report the split too, because you ended it.
+
 There is one exception. When writes must stop at once, as for a restore of the database, deploy `MAINTENANCE = "restore"` first. No job that starts under it releases or deletes a copy, so make the comparison after it, and put the hold right before `MAINTENANCE` goes back to `off`.
 
-After the steps that end a hold, the values to compare with are the ones those steps left. Every other merge to `main` deploys the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it: deploy the older code with the settings of the hold.
+After the steps that end a hold, the values to compare with are the ones those steps left. Every other production deploy ships the Worker too, with the same effect. So during a hold read the deployed settings after each of them, and do what 4 says when the age or `EVICTION` is not as recorded. A rollback by hand brings back the settings of the version it goes to, so read those with `wrangler versions view <id> --json` first. When its age or `EVICTION` is not that of the hold, do not roll back to it, except to end a split (above): deploy the older code with the settings of the hold.
 
 The storage in R2 grows during a hold, and each row that waits sends itself two queue messages a day. `scrub-stalled` comes later for a repair that is stuck, by the length of the age, so look at the `dead` rows in `/_admin/status`. It can also name a replaced plan that only waits, with "safety copy intact". A hold does not keep the copy of an object that is deleted or overwritten where GC runs (`GC_MODE`), or of an upload that never finished.
 
@@ -3069,10 +3140,10 @@ These rows can wait. A `dead` row keeps its copy `held` until it is armed, with 
 
 **Part 2 needs the write fence ("The write fence", under "The rollback stamp"). Until a version with it is deployed and Engineering has approved its use for this hold ([#570](https://github.com/TogetherWeOwn/velmora/issues/570)), do not go past step 6: keep the hold, raise the age before the first date, and report it.** For as long as that lasts, the operator who armed the rows tracks the first `next_at` of the rows of this work and gets the longer age deployed and checked in time ("Holding every safety copy", 4). The report names that operator and the date. Whoever takes the work over is named there before the first one leaves it.
 
-After a replay, keep the hold and stop if any call of it could still be active ("After a replay, first", there). Otherwise, with that approval and a time agreed for it (every write answers `503`, and no job runs), one operator does all parts:
+After a replay, keep the hold and stop if any call of it could still be active ("After a replay, first", there). Otherwise, with that approval and a time agreed for it (writes of clients answer `503`, and no new job runs), one operator does all parts:
 
 1. *Stop new writes.* Set `MAINTENANCE = "restore"` in `wrangler.toml`, leave the settings of the hold as they are, and deploy. Compare the age and `EVICTION` before and after this deploy, and stop where "Deploying another setting during a hold" says so (above). `wrangler versions view <id> --json` must show `restore` for every version that takes traffic, and a signed PUT to a test bucket must answer `503`. No replay and no SQL by hand may write either.
-2. *Raise the write fence*, and write its number down. From here on no earlier write of a client can commit. Nothing else shows that: a request looks at `MAINTENANCE` once, when it starts, and a CopyObject that started before can commit long after. The 16 minutes are for queue jobs and do not cover it. Neither `0` for `open_writes` in `/_admin/status` nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
+2. *Raise the write fence*, and write its number down. From here on no earlier write of a client can add a use or change which version of a key is seen. Nothing else shows that: a request looks at `MAINTENANCE` once, when it starts, and a CopyObject that started before can commit long after. The 16 minutes are for queue jobs and do not cover it. Neither `0` for `open_writes` in `/_admin/status` nor a quiet catalogue proves that every earlier write has ended. (A replay does refuse such commits. It is for a restore: do not start one for this.)
 3. *Look for the last time.* Run the query for the uses in the transaction of step 3 there, for all extents of this work. `fence` must be the number. Every line must be one that was proven, in a version that was read in full, and none may be new or changed. Then record the row, the answer of `inspect` and the digest of the copy for each extent, as step 3 there says.
 4. *End the hold* as in "Holding every safety copy", 5, with `MAINTENANCE` still `restore`. Check the number before the deploy, and again after the deployed version was checked.
 5. *Lift the fence* with the number. Only its own `200` completes the proof. After any other answer, or none, put the hold back before anything else, with `MAINTENANCE` at `restore`, and go on with "When a check fails" there. After the `200`, set `MAINTENANCE` to `off`, in a deploy of its own, with the same comparison: the age and `EVICTION` must stay as part 4 left them.
@@ -3959,7 +4030,8 @@ and `WP5_TEST_WRANGLER` to a local Wrangler executable. Do not point the tests a
 an existing shared or production cluster.
 `tools/test_pg_rollback.py` takes the same cluster. It kills a migration of
 synthetic files at each step, rolls back with R0 and compares every file and key;
-`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps.
+`WP5_TEST_EVERY_STEP=1` also cuts at the repeated steps. CI runs both files with all
+of these set and `psycopg` from `tools/requirements-pg.txt`, and fails if a test skips.
 
 ### Rolling back grouped queue notifications
 
@@ -4339,8 +4411,8 @@ PlanetScale backup restored into a new branch, both Hyperdrive pools
 fenced, the recovery records replayed, and every acknowledged write
 checked. It runs on an isolated drill Worker (`velmora-drill-<stamp>`)
 built from the **pre-merge** release modules: the CI artifact
-`s3-bridge-release-<attempt>` of the main push run before the change
-under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
+`s3-bridge-release-<attempt>` of the production deploy run before the
+change under test (`gh run download <run> -n s3-bridge-release-<attempt>`;
 check its digest with `tools/release_digest.py`). The production Worker,
 its two Hyperdrive configs and the `main` branch are never changed, so
 a drill costs customers nothing and has no fail-back step.
@@ -4986,9 +5058,9 @@ it as a durability fault, not as a drill result.
 
 ### Checks CI omits
 
-CI's worker build runs `python3 -I -m unittest discover` in `tools`,
-`ops` and `ops/canary` with no PostgreSQL and no boundary records. It
-skips every class that needs them: `Catalogue` and `Histories` in
+CI runs `python3 -I tools/run_tests.py` on `tools` and `ops/canary`
+(worker build) and on `ops` (bridge native tests) with no PostgreSQL
+and no boundary records. It skips every class that needs them: `Catalogue` and `Histories` in
 `test_pg_inventory.py`, all of `test_pg_inventory_integrity.py`,
 `LedgerLinkTest` in `test_dr_drill.py`, and `test_pg_inventory_boundary.py`.
 It never runs `segment_boundary.sh`. Run them before a change to
