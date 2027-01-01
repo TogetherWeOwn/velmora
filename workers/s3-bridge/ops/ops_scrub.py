@@ -692,20 +692,24 @@ def cmd_replan_batch(args: argparse.Namespace) -> int:
         return [CheckResult(f"{action}_ok", True, "completed")]
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
-        undo_targets = ctx.get("proof_verdict", {}).get("undo_targets") or []
-        if action == "prove-uses" and undo_targets:
-            command = (
-                f"Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming; write {json.dumps(undo_targets, sort_keys=True)} "
-                "to a single-row JSON file and run ops_scrub.py replan-batch --action undo --targets-json <undo-targets.json>"
+        if action == "prove-uses":
+            return RollbackPlan(
+                command="Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming. No undo authorized.",
+                notes=(
+                    "Complete drill history under this live_at cannot be established from the CLI (Worker and catalogue "
+                    "do not record prior, concurrent, or interrupted /_admin/drill reads), so prove-uses keeps "
+                    "undo_authorized false and emits no undo targets or ready undo command. Never undo on a "
+                    "digest-matching answer with rebuilt>0, 503/exhausted attempts, overwritten generation, healed row, "
+                    "or full-read mismatch. Manual operator recovery per ops/README.md step 5 requires verifying from "
+                    "complete operator records that no attempt at any use of the extent matched under this live_at."
+                ),
             )
-        else:
-            command = (
+        return RollbackPlan(
+            command=(
                 "Set VELMORA_SCRUB_REPLAN_RECOVERY=0 to stop arming; for a confirmed 2nd-attempt mismatch on a new plan only, "
                 "write a single-row targets file including the captured live_at from part 1 and run "
                 "ops_scrub.py replan-batch --action undo --targets-json <undo-targets.json>"
-            )
-        return RollbackPlan(
-            command=command,
+            ),
             notes=(
                 "Never undo on a digest-matching answer with rebuilt>0, 503/exhausted attempts, overwritten generation, "
                 "healed row, or full-read mismatch. A confirmed 2nd-attempt mismatch on a new plan authorizes undo "
@@ -774,16 +778,18 @@ def _run_prove_uses(
 ) -> list[ActionRecord]:
     extent_ids = [t["extent"] for t in targets]
     by_target = {t["extent"]: t for t in targets}
-    matched_any_under_live_at: dict[tuple[str, int], bool] = {}
     results: list[dict] = []
     all_proven = True
-    undo_targets: list[dict] = []
     record: dict[str, object] = {
         "all_proven": False,
         "uses": results,
         "extents_checked": extent_ids,
         "transient_mismatches": [],
-        "undo_targets": undo_targets,
+        "undo_targets": [],
+        "history_complete": False,
+        "history_status": (
+            "complete drill history cannot be established from the CLI; undo_authorized stays false"
+        ),
     }
     action = ActionRecord("prove-uses 4-part drill", True, f"stopped before all {len(recorded_uses)} use(s) had a verdict", data=record)
     # Filled in as the work goes on, so the report has the finished uses however the command stops.
@@ -796,7 +802,6 @@ def _run_prove_uses(
         mismatches = 0
         seen_live_at: object = _UNSET
         verdict = "stopped_without_verdict"
-        undo_authorized = False
         entry: dict[str, object] = {
             "extent": ext,
             "generation": use["generation"],
@@ -805,7 +810,7 @@ def _run_prove_uses(
             "mismatches": mismatches,
             "live_at": None,
             "verdict": verdict,
-            "undo_authorized": undo_authorized,
+            "undo_authorized": False,
         }
         results.append(entry)
 
@@ -890,8 +895,6 @@ def _run_prove_uses(
             digest = str(body.get("plaintext_sha256") or "")
             digest_matches = body.get("match") is True and digest == use["plain_sha256"]
             if digest_matches:
-                if live_at is not None:
-                    matched_any_under_live_at[(ext, live_at)] = True
                 if rebuilt == 0:
                     verdict = "proven"
                     break
@@ -910,8 +913,15 @@ def _run_prove_uses(
                     verdict = "unconfirmed_mismatch"
                     break
                 verdict = "confirmed_mismatch"
-                if is_new_plan and live_at is not None and not matched_any_under_live_at.get((ext, live_at)):
-                    undo_authorized = True
+                if not is_new_plan:
+                    entry["undo_refusal_reason"] = "not a new plan"
+                elif live_at is None:
+                    entry["undo_refusal_reason"] = "missing live_at; complete drill history cannot be established"
+                else:
+                    # The CLI cannot establish that no prior, concurrent, or interrupted drill matched under live_at.
+                    entry["undo_refusal_reason"] = (
+                        "complete drill history under this live_at cannot be established from the CLI"
+                    )
                 break
             verdict = "unclear_answer"
             all_proven = False
@@ -920,9 +930,6 @@ def _run_prove_uses(
         if verdict != "proven":
             all_proven = False
         entry["verdict"] = verdict
-        entry["undo_authorized"] = undo_authorized
-        if undo_authorized:
-            undo_targets.append({**target, "live_at": live_at})
         if verdict == "proven" and mismatches > 0:
             entry["transient_mismatch"] = True
             entry["warning"] = "attempt mismatched before matching; report this case"
