@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { adoptAllowed, adoptEnabled, handle } from "../src/worker.js";
+import { createClient, UpstreamError } from "../src/s3.js";
 import { EMPTY_SHA256, sha256Base64, sha256Hex, sign } from "../src/sigv4.js";
 import { ADMIN, EMAIL, NOW, SECRET, env, fakeUpstream, makeIssuer } from "./helpers.js";
 
@@ -83,6 +84,40 @@ test("unexpected upstream failures log only a fixed event", async (t) => {
   assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
     [JSON.stringify({ event: "api-error" })],
   ]);
+});
+
+test("asset failures do not expose the binding exception", async () => {
+  const ASSETS = { async fetch() { throw new Error("private-key owner@example.invalid token-marker"); } };
+  const res = await call(fakeUpstream(), "/app.js", {}, { ASSETS });
+  assert.equal(res.status, 500);
+  assert.doesNotMatch(await res.text(), /private-key|owner@example|token-marker/);
+});
+
+test("upstream details stay in the API response and out of exception messages and stacks", async () => {
+  const detail = { error: "Refused", message: "private-bucket/private-key" };
+  const upstream = fakeUpstream(() => Response.json(detail, { status: 403 }));
+  const client = createClient({ upstream, host: "s3.example.test", adminToken: ADMIN });
+  await assert.rejects(client.status(), (error) => {
+    assert.ok(error instanceof UpstreamError);
+    assert.doesNotMatch(error.message, /private-/);
+    assert.doesNotMatch(error.stack, /private-/);
+    return true;
+  });
+  const res = await call(upstream, "/api/status");
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), detail);
+});
+
+const emptyListing = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+
+test("an empty folder requires an explicit last page from S3", async () => {
+  const list = (xml) => call(fakeUpstream(() => new Response(xml)), "/api/list?bucket=files");
+  assert.deepEqual(await (await list(emptyListing)).json(), { folders: [], files: [], truncated: false, next: null });
+  for (const xml of [null, "", "  \n", "<ListBucketResult/>", emptyListing.replace("false", "7")]) {
+    const res = await list(xml);
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).error, "IncompleteListing");
+  }
 });
 
 test("ListObjectsV2 sends a signed, encoded query and decodes url-encoded keys", async () => {
@@ -585,7 +620,7 @@ test("only the release check is told which version answered", async () => {
 });
 
 test("a query value with ( ) ! * is sent encoded exactly as it was signed", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("Photos (2019)!*/"));
   const raw = up.calls[0].url.search;
   assert.match(raw, /prefix=Photos%20%282019%29%21%2A%2F/);
@@ -695,7 +730,7 @@ test("a source deleted by someone else after the copy counts as moved", async ()
 });
 
 test("a list prefix with dot segments is allowed (it travels in the query)", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   const res = await call(up, "/api/list?bucket=files&prefix=" + encodeURIComponent("a/./"));
   assert.equal(res.status, 200);
   assert.equal(up.calls[0].url.searchParams.get("prefix"), "a/./");
@@ -813,7 +848,7 @@ test("a smoke service token is refused when the deploy configures no client id",
 });
 
 test("a human session is not confined to the smoke routes", async () => {
-  const up = fakeUpstream(() => new Response("<ListBucketResult></ListBucketResult>"));
+  const up = fakeUpstream(() => new Response(emptyListing));
   const res = await call(up, "/api/list?bucket=files", {}, { SMOKE_ACCESS_CLIENT_ID: SMOKE_ID });
   assert.notEqual(res.status, 403);
 });

@@ -9,6 +9,17 @@
 //! decoded upload bytes may enter the retained-cache commit. These types neither
 //! prove encryption nor grant a durable commit.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
+
 mod auth;
 mod checksum;
 pub mod chunked;
@@ -248,6 +259,15 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) fn unhex(value: &str) -> Result<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return Err(ErrorCode::InvalidRequest);
@@ -258,13 +278,9 @@ pub(crate) fn unhex(value: &str) -> Result<Vec<u8>> {
         .0
         .iter()
         .map(|pair| {
-            let a = (pair[0] as char)
-                .to_digit(16)
-                .ok_or(ErrorCode::InvalidRequest)?;
-            let b = (pair[1] as char)
-                .to_digit(16)
-                .ok_or(ErrorCode::InvalidRequest)?;
-            Ok((a * 16 + b) as u8)
+            let a = hex_nibble(pair[0]).ok_or(ErrorCode::InvalidRequest)?;
+            let b = hex_nibble(pair[1]).ok_or(ErrorCode::InvalidRequest)?;
+            Ok((a << 4) | b)
         })
         .collect()
 }

@@ -157,6 +157,7 @@ class Release:
         self.route = route or (lambda _: self.active)
         self.routed = []
         self.active = PREVIOUS
+        self.commit = None
         self.now = 0
         self.upload_seconds = 5
         self.requests = []
@@ -213,6 +214,7 @@ class Release:
                 *({"name": name, "type": kind} for name, kind in kinds.items()),
                 {"name": "ACCESS_TEAM_DOMAIN", "type": "plain_text", "text": TEAM},
                 {"name": "TELEMETRY", "type": "service", "service": deploy.COLLECTOR},
+                *([] if self.commit is None else [{"name": "RELEASE_SHA", "type": "plain_text", "text": self.commit}]),
             ]},
             f"{SCRIPT}/subdomain": {"enabled": False, "previews_enabled": False},
             "workers/domains": [{"hostname": HOST, "service": deploy.PRODUCTION}],
@@ -225,9 +227,11 @@ class Release:
             files = {file.name: file.read_text() for file in output.parent.iterdir()}
             if command[1:3] == ["versions", "upload"]:
                 self.now += self.upload_seconds
+                self.uploaded = next((word.removeprefix("RELEASE_SHA:") for word in command if word.startswith("RELEASE_SHA:")), None)
                 output.write_text(json.dumps({"type": "version-upload", "version_id": CANDIDATE}))
             elif command[1:3] == ["versions", "deploy"]:
                 self.active = CANDIDATE
+                self.commit = self.uploaded
             elif command[1] == "rollback":
                 self.active = command[2]
         self.launches.append((command, env, files))
@@ -343,6 +347,16 @@ class ProductionSmokeTests(unittest.TestCase):
             release.start()
         self.assertEqual(release.active, PREVIOUS)
         self.assertLessEqual(release.now, 5 + deploy.VERIFY_SECONDS + 1)
+
+    def test_each_release_is_marked_with_its_commit(self):
+        release = Release()
+        for commit in ("first", "second"):
+            release.active = PREVIOUS
+            release.start(GITHUB_SHA=commit)
+            self.assertEqual(release.commit, commit)
+            upload = [command for command, _, _ in release.launches if command[1:3] == ["versions", "upload"]][-1]
+            self.assertEqual(upload[upload.index("--tag") + 1], commit)
+            self.assertEqual(upload[upload.index("--var") + 1], f"RELEASE_SHA:{commit}")
 
     def test_a_newer_release_is_left_alone(self):
         for when in (0, 3):
