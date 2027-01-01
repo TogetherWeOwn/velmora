@@ -662,6 +662,27 @@ else:
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
 });
 
+test("staged and full checks type Python under .agents", () => {
+  const dir = makeSyntheticRepo({});
+  try {
+    mkdirSync(join(dir, ".agents", "skills"), { recursive: true });
+    const config = ".agents/pyrightconfig.json";
+    copyFileSync(join(ROOT, config), join(dir, config));
+    git(dir, ["add", config]);
+    const setup = gitCommit(dir, "add agent config");
+    assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+    const file = ".agents/skills/check.py";
+    writeFileSync(join(dir, file), 'count: int = "wrong"\n');
+    git(dir, ["add", file]);
+    for (const result of [gitCommit(dir, "bad agent type"), runLint(dir)]) {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stdout + result.stderr, /reportAssignmentType/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("real git commit and full lint refuse unsafe JSON lookups and ruff bugs while valid controls pass under 3 seconds", () => {
   const dir = makeSyntheticRepo({
     ".github/scripts/probe.py": VALID_PROBE,

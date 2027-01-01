@@ -262,6 +262,10 @@ run_checks() {
       run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py" --writebaseline >/dev/null || true
       compact_baseline "$workdir/.basedpyright/github-scripts-baseline.json"
     fi
+    if [[ -f "$workdir/.agents/pyrightconfig.json" ]]; then
+      run_bp "$workdir/.agents" "$bp_entry" "$stdlib_py" --writebaseline >/dev/null || true
+      compact_baseline "$workdir/.basedpyright/agents-baseline.json"
+    fi
     if [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]]; then
       run_bp "$workdir/workers/telemetry" "$bp_entry" "$stdlib_py" --writebaseline >/dev/null || true
       compact_baseline "$workdir/.basedpyright/telemetry-baseline.json"
@@ -272,6 +276,9 @@ run_checks() {
     if [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
       run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py"
     fi
+    if [[ -f "$workdir/.agents/pyrightconfig.json" ]]; then
+      run_bp "$workdir/.agents" "$bp_entry" "$stdlib_py"
+    fi
     if [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]]; then
       run_bp "$workdir/workers/telemetry" "$bp_entry" "$stdlib_py"
     fi
@@ -280,6 +287,7 @@ run_checks() {
 
   local has_root=0
   local has_gh=0
+  local has_agents=0
   local has_telemetry=0
   local path
 
@@ -289,11 +297,12 @@ run_checks() {
       [[ -n "$path" ]] || continue
       case "$path" in
         .github/scripts/*) has_gh=1 ;;
+        .agents/*) has_agents=1 ;;
         workers/telemetry/*) has_telemetry=1 ;;
         *) has_root=1 ;;
       esac
     done < <(list_py_files0 "$workdir")
-    if [[ "$has_root" -eq 1 || "$has_gh" -eq 1 || "$has_telemetry" -eq 1 ]]; then
+    if [[ "$has_root" -eq 1 || "$has_gh" -eq 1 || "$has_agents" -eq 1 || "$has_telemetry" -eq 1 ]]; then
       [[ -f "$workdir/ruff.toml" ]] || { echo "lint-python: missing ruff.toml" >&2; return 1; }
     fi
     (
@@ -308,6 +317,10 @@ run_checks() {
       [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
       run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py"
     fi
+    if [[ "$has_agents" -eq 1 ]]; then
+      [[ -f "$workdir/.agents/pyrightconfig.json" ]] || { echo "lint-python: missing .agents/pyrightconfig.json" >&2; return 1; }
+      run_bp "$workdir/.agents" "$bp_entry" "$stdlib_py"
+    fi
     if [[ "$has_telemetry" -eq 1 ]]; then
       [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]] || { echo "lint-python: missing workers/telemetry/pyrightconfig.json" >&2; return 1; }
       run_bp "$workdir/workers/telemetry" "$bp_entry" "$stdlib_py"
@@ -317,12 +330,15 @@ run_checks() {
 
   local root_py=()
   local gh_py=()
+  local agents_py=()
   local telemetry_py=()
   local norm_paths=()
   local entry sub_path
   route_py_path() {
     local p="$1"
     case "$p" in
+      .agents) agents_py+=(".") ;;
+      .agents/*) agents_py+=("${p#.agents/}") ;;
       .github/scripts) gh_py+=(".") ;;
       .github/scripts/*) gh_py+=("${p#.github/scripts/}") ;;
       workers/telemetry) telemetry_py+=(".") ;;
@@ -363,6 +379,10 @@ run_checks() {
   if [[ "${#gh_py[@]}" -gt 0 ]]; then
     [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
     run_bp "$workdir/.github/scripts" "$bp_entry" "$stdlib_py" "${gh_py[@]}"
+  fi
+  if [[ "${#agents_py[@]}" -gt 0 ]]; then
+    [[ -f "$workdir/.agents/pyrightconfig.json" ]] || { echo "lint-python: missing .agents/pyrightconfig.json" >&2; return 1; }
+    run_bp "$workdir/.agents" "$bp_entry" "$stdlib_py" "${agents_py[@]}"
   fi
   if [[ "${#telemetry_py[@]}" -gt 0 ]]; then
     [[ -f "$workdir/workers/telemetry/pyrightconfig.json" ]] || { echo "lint-python: missing workers/telemetry/pyrightconfig.json" >&2; return 1; }

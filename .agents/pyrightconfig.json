@@ -1,0 +1,6 @@
+{
+	"extends": "../pyrightconfig.json",
+	"include": ["."],
+	"extraPaths": ["../workers/s3-bridge/ops", "../.github/scripts"],
+	"baselineFile": "../.basedpyright/agents-baseline.json"
+}
