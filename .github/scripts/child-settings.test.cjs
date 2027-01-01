@@ -165,13 +165,19 @@ class Analyzer(ast.NodeVisitor):
         return ("module", name) if name in IMPLICIT_MODULES else None
 
     def resolve(self, expr):
-        if isinstance(expr, ast.IfExp):
-            choices = combine(identities(self.resolve(expr.body)) + identities(self.resolve(expr.orelse)))
+        if isinstance(expr, (ast.IfExp, ast.BoolOp)):
+            values = expr.values if isinstance(expr, ast.BoolOp) else (expr.body, expr.orelse)
+            choices = combine(item for value in values for item in identities(self.resolve(value)))
             return ("maybe_none", choices) if self.is_nullable_env(expr) else choices
         if isinstance(expr, ast.Name):
             return self.lookup(expr.id)
         if isinstance(expr, ast.Attribute):
-            return member_of(self.resolve(expr.value), expr.attr)
+            owner = self.resolve(expr.value)
+            # Opaque factories and wrappers do not prove that a literal
+            # subprocess.run or os.environ reference has been replaced.
+            if isinstance(expr.value, ast.Name) and expr.value.id in IMPLICIT_MODULES and not identities(owner):
+                owner = ("module", expr.value.id)
+            return member_of(owner, expr.attr)
         if (
             isinstance(expr, ast.Call)
             and isinstance(expr.func, ast.Name)
@@ -869,6 +875,10 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
 
 test("launcher bindings and environment arguments follow Python evaluation order", () => {
   const cases = [
+    ["fallback module", "import subprocess as real\ndef launch(subprocess=None):\n    subprocess = subprocess or real\n    subprocess.run(cmd)\nlaunch()", "missing-env"],
+    ["boolean alias", "launch = override or subprocess.run\nlaunch(cmd)", "missing-env"],
+    ["opaque module", "subprocess = identity(subprocess)\nsubprocess.run(cmd)", "missing-env"],
+    ["opaque module explicit env", "subprocess = identity(subprocess)\nsubprocess.run(cmd, env={})"],
     ["module parameter", "def launch(subprocess):\n    subprocess.run(cmd)\nlaunch(subprocess)", "missing-env"],
     ["optional keyword module", "def launch(*, subprocess=None):\n    if subprocess is not None:\n        subprocess.run(cmd)\nlaunch(subprocess=subprocess)", "missing-env"],
     ["safe module parameter", "def launch(subprocess):\n    subprocess.run(cmd, env={})\nlaunch(subprocess)"],
