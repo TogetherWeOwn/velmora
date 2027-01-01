@@ -454,6 +454,12 @@ class Analyzer(ast.NodeVisitor):
             self.visit(handler)
             if not terminates(handler.body):
                 exits = merge_scopes(exits, self.current_scope())
+        # An unhandled exception also runs finally, then propagates. Check
+        # that path separately so its bindings cannot escape past the try.
+        if node.finalbody and exceptional != exits:
+            self.scopes[-1] = (is_class, exceptional)
+            for stmt in node.finalbody:
+                self.visit(stmt)
         self.scopes[-1] = (is_class, exits)
         for stmt in node.finalbody:
             self.visit(stmt)
@@ -866,6 +872,10 @@ test("launcher bindings and environment arguments follow Python evaluation order
     ["conditional module explicit env", "import fake_subprocess\nsubprocess = subprocess if live else fake_subprocess\nsubprocess.run(cmd, env={})"],
     ["conditional function explicit env", "launch = print if dry_run else subprocess.run\nlaunch(cmd, env={})"],
     ["nullable conditional launcher", "launch = subprocess.run if live else None\nif launch is not None:\n    launch(cmd)", "missing-env"],
+    ["finally after failed import", "try:\n    import fake_subprocess as subprocess\nfinally:\n    subprocess.run(cmd)", "missing-env"],
+    ["finally after failed alias", "launch = subprocess.run\ntry:\n    from fake_subprocess import run as launch\nfinally:\n    launch(cmd)", "missing-env"],
+    ["finally after failed import explicit env", "try:\n    import fake_subprocess as subprocess\nfinally:\n    subprocess.run(cmd, env={})"],
+    ["exception does not fall through", "try:\n    import fake_subprocess as subprocess\nfinally:\n    cleanup()\nsubprocess.run(cmd)"],
     ["suppressed import", "from contextlib import suppress\nwith suppress(ImportError):\n    import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["suppressed alias replacement", "import contextlib as ctx\nlaunch = print\nwith ctx.suppress(ImportError):\n    launch = subprocess.run\n    from fake_subprocess import run as launch\nlaunch(cmd)", "missing-env"],
     ["suppressed import explicit env", "from contextlib import suppress\nwith suppress(ImportError):\n    import fake_subprocess as subprocess\nsubprocess.run(cmd, env={})"],
