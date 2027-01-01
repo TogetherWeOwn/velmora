@@ -15,8 +15,8 @@ from unittest import util
 class Result(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.ran = []
-        self.seen = set()
+        self.ran: list[str] = []
+        self.seen: set[int] = set()
 
     def startTest(self, test):
         super().startTest(test)
@@ -52,6 +52,8 @@ def run(number: int):
     unit = UNITS[number]
     out = io.StringIO()
     result = unittest.TextTestRunner(out, resultclass=Result).run(unittest.TestSuite(unit))
+    if not isinstance(result, Result):
+        raise TypeError(f"expected Result, got {type(result).__name__}")
     skipped_fixtures = {test.id() for test, _ in result.skipped}
     ran: list[str] = list(result.ran)
     fixture_skipped: list[str] = []
