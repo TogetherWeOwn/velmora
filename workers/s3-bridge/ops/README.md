@@ -3782,14 +3782,17 @@ the `cf-ray` header (`a634c543b84792ce-CDG`) gives the same ID with the suffix.
 A request whose `cf-ray` header has the suffix gets the ID without it; any other
 value than these two forms is no ray ID, and the request gets a `-local` ID.
 
-The fetch handler writes one JSON record per answered request
-(`src/request_log.rs`, built by `ingress::record`):
+The fetch handler writes one JSON record per answered S3 request when the response
+headers are ready (`src/request_log.rs`, built by `ingress::record`).
+`bytesOut` does not measure how many bytes the client received. If a stream
+fails or the client disconnects after headers, the record can still show
+a successful status and the full declared length.
 
 | Field                   | Value                                                                                  |
 | ----------------------- | -------------------------------------------------------------------------------------- |
 | `msg`                   | `req`                                                                                  |
 | `requestId`             | the `x-amz-request-id` the client got                                                  |
-| `cfRay`                 | the ray ID with its data center, as the client's `cf-ray` header shows it              |
+| `cfRay`                 | the ray ID with the runtime's data center suffix when available, the bare ID otherwise, or `null` for a local ID |
 | `op`                    | the S3 operation (`PutObject`, `CopyObject`, `ListObjectsV2`, `PreflightRequest`, `FanoutSubrange` for a sub-range read, `unrouted`, ...) |
 | `method`                | the HTTP method                                                                        |
 | `bucketHash`            | the first 8 bytes of SHA-256 of the bucket name, in hex                                |
@@ -3797,7 +3800,7 @@ The fetch handler writes one JSON record per answered request
 | `status`                | the HTTP status the client received                                                    |
 | `durationMs`            | receipt to the answer's headers; a streamed body may continue after it                 |
 | `bytesIn`               | the request's `Content-Length`; 0 when unknown                                         |
-| `bytesOut`              | the size of a buffered body, or the `Content-Length` of a streamed one (0 when unknown); 0 for HEAD |
+| `bytesOut`              | 0 for HEAD or an empty body, the buffer size for a buffered body, or the declared `Content-Length` for a stream (0 when unknown) |
 | `errorClass`            | `null` below 400; otherwise the S3 error code, the observed failure or `http_<status>` |
 | `stage`, `err`, `code`  | for a 5xx or a child grant refusal only: see "S3 failure stages"                       |
 

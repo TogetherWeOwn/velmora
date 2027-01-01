@@ -25,6 +25,13 @@ export default class extends Bridge {
   async fetch(request) {
     const via = request.headers.get("x-e2e-via");
     if (via) return viaBinding(this.env, request, via);
+    if (request.headers.has("x-e2e-record")) {
+      const response = await super.fetch(request);
+      // Mark the end of fetch before workerd adds a length to buffered bodies.
+      const length = response.headers.get("content-length");
+      console.log(`Record probe: ${request.cf?.colo ?? "-"} ${length}`);
+      return response;
+    }
     const mode = request.headers.get("x-e2e-byob");
     if (!mode) return super.fetch(request);
 
