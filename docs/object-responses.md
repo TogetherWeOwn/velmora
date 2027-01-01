@@ -3,7 +3,7 @@
 GetObject and HeadObject answers pass through the Cloudflare edge before
 they reach the client. Two settings keep them byte-exact, with the
 `Content-Length` and the strong `ETag` that S3 clients read the size and
-the MD5 from.
+the MD5 from. Browser policy headers isolate documents opened from storage.
 
 ## `Cache-Control: no-transform` (bridge, `service/get.rs`)
 
@@ -30,6 +30,29 @@ The stored metadata is not changed, and the directive only forbids changing
 the bytes. This is a deliberate deviation from returning the stored value
 verbatim: a client that compares HeadObject's `CacheControl` with what it
 uploaded sees the appended directive.
+
+## Browser policy on object reads (bridge, `service/get.rs`)
+
+GET and HEAD responses, including ranges and cache revalidation (`200`,
+`206`, `304`), carry these headers regardless of stored metadata.
+
+- `X-Content-Type-Options: nosniff` asks browsers to respect the declared
+  type and reject mismatched script and stylesheet types. The service
+  leaves an absent type absent. How a browser displays a download or a
+  direct navigation can vary.
+- `Content-Security-Policy: sandbox; default-src 'none'` gives a document
+  an opaque origin, disables scripts and forms, and blocks subresource
+  loads such as external images and stylesheets. A document preview
+  that depends on those resources or scripts may appear incomplete.
+- Only objects with a [JavaScript MIME type](https://mimesniff.spec.whatwg.org/#javascript-mime-type)
+  also carry `Cross-Origin-Resource-Policy: same-origin`. This prevents
+  another origin from embedding the object as a script in `no-cors` mode.
+  It leaves explicit CORS permissions and ordinary media embedding alone.
+  Pages should still restrict their script sources to trusted hosts.
+
+The bridge sets the policy even when a 304 omits the content type. It
+preserves the stored bytes, content type and disposition. Error responses
+are unchanged.
 
 ## `encodeBody: "manual"` (Worker, `workers/s3-bridge/src/http.rs`)
 
