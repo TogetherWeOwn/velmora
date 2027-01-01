@@ -1,6 +1,7 @@
 use velmora::error::Error;
 use velmora::nzb::{
-    Limits, Parser, MAX_DOCUMENT_BYTES, MAX_FILES, MAX_SEGMENTS_PER_FILE, MAX_SEGMENT_BYTES,
+    EncodedBytes, Limits, Parser, MAX_DOCUMENT_BYTES, MAX_FILES, MAX_SEGMENTS_PER_FILE,
+    MAX_SEGMENT_BYTES,
 };
 
 const FILES_CAP: usize = 1024;
@@ -110,7 +111,8 @@ fn literals_are_pinned() {
         "crate document-bytes cap moved; this pin exists to catch exactly that"
     );
     assert_eq!(
-        MAX_SEGMENT_BYTES, SEGMENT_BYTES_CAP,
+        MAX_SEGMENT_BYTES.get(),
+        SEGMENT_BYTES_CAP as u64,
         "crate segment-bytes cap moved; this pin exists to catch exactly that"
     );
     assert_eq!(
@@ -195,13 +197,15 @@ fn segments_limits_validate_boundary() {
         ..Limits::default()
     })
     .expect("at-cap segments limit must validate");
+    let err = Parser::new(Limits {
+        segments_per_file: SEGMENTS_CAP + 1,
+        ..Limits::default()
+    })
+    .err()
+    .expect("one past the segments cap must fail Limits validation");
     assert!(
-        Parser::new(Limits {
-            segments_per_file: SEGMENTS_CAP + 1,
-            ..Limits::default()
-        })
-        .is_err(),
-        "one past the segments cap must fail Limits validation"
+        matches!(err, Error::Malformed(_)),
+        "expected malformed parser limits, got {err:?}"
     );
 }
 
@@ -252,8 +256,9 @@ fn segment_bytes_at_cap_parses() {
         .unwrap()
         .parse(xml.as_slice())
         .expect("segment at exactly i32::MAX bytes must parse");
-    assert_eq!(doc.files[0].segments[0].encoded_bytes, SEGMENT_BYTES_CAP);
-    assert_eq!(doc.encoded_bytes, SEGMENT_BYTES_CAP);
+    let want = EncodedBytes::from_declared(SEGMENT_BYTES_CAP as u64);
+    assert_eq!(doc.files[0].segments[0].encoded_bytes, want);
+    assert_eq!(doc.encoded_bytes, want);
 }
 
 #[test]

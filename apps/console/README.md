@@ -76,9 +76,11 @@ the access away.
 
 ## Deploy
 
-Every push to `main` promotes the console to production in the
-`deploy-console` job of `.github/workflows/deploy-production.yml`, after the
-S3 Worker has deployed. There is no staging stage and no manual approval.
+A merge to `main` changes nothing in production. A maintainer starts
+`.github/workflows/deploy-production.yml` for the head of `main`
+([Deploy path](../../docs/internals/01_architecture.md#deploy-path)), and its
+`deploy-console` job promotes the console after the S3 Worker has deployed.
+There is no staging stage.
 
 A pull request labeled `preview` runs `.github/workflows/preview.yml`. It
 tests the console, deploys the PR head to an isolated `*.workers.dev`
@@ -110,15 +112,14 @@ serves one beacon), and the smoke service token as the secrets
 plain-text Worker variable `SMOKE_ACCESS_CLIENT_ID` on `velmora-console` is set
 to the same client id. While any of the three secrets is unset, the S3 Worker
 still deploys, but `deploy-console` fails and names the missing one, and the
-`deploy / production` status is a failure that says so. A run superseded by a
-newer push skips the console instead. The smoke runs as a machine identity,
+`deploy / production` status is a failure that says so. The smoke runs as a machine identity,
 never a human session: every authenticated check sends the token as Access
 headers straight to the console hostname. It relies on no cookie, follows no
 redirect and never passes the token to a child process. The job
 checks the workflow's version and Access smoke readback before and after
 promotion and rolls back automatically if verification of the new version
 fails. After a deploy, watch production errors and health; on a regression, fix
-forward or merge a revert, which deploys the same way.
+forward or merge a revert, then start a deploy of the result.
 
 For a while after a promotion Cloudflare still sends some requests to the
 previous version. The console therefore names its version in the

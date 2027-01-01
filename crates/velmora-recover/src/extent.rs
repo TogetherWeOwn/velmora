@@ -181,8 +181,13 @@ impl Extent {
         }
         if let Some(p) = &self.parity {
             let mut seen = std::collections::BTreeSet::new();
+            let span_lens = spans
+                .iter()
+                .map(|s| usize::try_from(s.len))
+                .collect::<Result<Vec<_>, _>>()
+                .ok();
             if p.k != spans.len()
-                || Some(p.shard_len) != rs::shard_len(spans.iter().map(|s| s.len as usize))
+                || Some(p.shard_len) != span_lens.and_then(rs::shard_len)
                 || p.rows.is_empty()
                 || p.rows.len() > rs::MAX_PARITY_SHARDS
                 || p.rows.iter().any(|(row, a)| {
@@ -196,6 +201,10 @@ impl Extent {
         }
         Ok(())
     }
+}
+
+fn to_usize(n: u64) -> Result<usize, ExtentError> {
+    usize::try_from(n).map_err(|_| ExtentError::InvalidPlan)
 }
 
 pub async fn open_extent(
@@ -220,18 +229,20 @@ pub async fn open_extent(
         .map_err(|_| ExtentError::AuthenticationFailed)?;
 
     let spans = article_spans(extent.cipher_size);
-    let mut cipher = vec![0; extent.cipher_size as usize];
+    let mut cipher = vec![0; to_usize(extent.cipher_size)?];
     let mut lost = Vec::new();
     for (i, (span, article)) in spans.iter().zip(&extent.articles).enumerate() {
+        let start = to_usize(span.start)?;
+        let len = to_usize(span.len)?;
         let place = Placement {
             offset: span.start,
-            len: span.len as usize,
+            len,
             total: extent.cipher_size,
             number: (i + 1) as u64,
             parity: false,
         };
         if let Some(bytes) = fetch(source, article, place).await {
-            cipher[span.start as usize..][..place.len].copy_from_slice(&bytes);
+            cipher[start..][..place.len].copy_from_slice(&bytes);
         } else {
             lost.push(i);
         }
@@ -262,26 +273,26 @@ pub async fn open_extent(
             .iter()
             .map(|(row, bytes)| rs::ParityShard { row: *row, bytes })
             .collect();
-        let data: Vec<_> = spans
-            .iter()
-            .enumerate()
-            .map(|(i, span)| {
-                let len = span.len as usize;
-                if lost.binary_search(&i).is_ok() {
-                    rs::DataShard::Lost { len }
-                } else {
-                    rs::DataShard::Present(&cipher[span.start as usize..][..len])
-                }
-            })
-            .collect();
+        let mut data = Vec::with_capacity(spans.len());
+        for (i, span) in spans.iter().enumerate() {
+            let len = to_usize(span.len)?;
+            if lost.binary_search(&i).is_ok() {
+                data.push(rs::DataShard::Lost { len });
+            } else {
+                let start = to_usize(span.start)?;
+                data.push(rs::DataShard::Present(&cipher[start..][..len]));
+            }
+        }
         let rebuilt =
             rs::reconstruct(&data, &parity_shards).map_err(|_| ExtentError::MissingArticle)?;
         for (i, bytes) in lost.into_iter().zip(rebuilt) {
             let span = spans[i];
-            if bytes.len() != span.len as usize || sha256(&bytes) != extent.articles[i].sha256 {
+            let span_len = to_usize(span.len)?;
+            if bytes.len() != span_len || sha256(&bytes) != extent.articles[i].sha256 {
                 return Err(ExtentError::MissingArticle);
             }
-            cipher[span.start as usize..][..bytes.len()].copy_from_slice(&bytes);
+            let start = to_usize(span.start)?;
+            cipher[start..][..bytes.len()].copy_from_slice(&bytes);
         }
     }
     if sha256(&cipher) != extent.cipher_sha256 {
@@ -291,7 +302,7 @@ pub async fn open_extent(
         .check_wire_header(&cipher[..extent.media_header.len()])
         .map_err(|_| ExtentError::AuthenticationFailed)?;
 
-    let mut plaintext = Zeroizing::new(vec![0; extent.plain_size as usize]);
+    let mut plaintext = Zeroizing::new(vec![0; to_usize(extent.plain_size)?]);
     if plaintext.is_empty() {
         // read_at does not open chunks for empty ranges. The final empty tag
         // must still authenticate before an empty object can be recovered.

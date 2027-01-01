@@ -181,6 +181,7 @@ impl Fault {
         let (variant, code) = match error {
             BridgeError::GuardFailed => ("GuardFailed", ProviderCode::None),
             BridgeError::CatalogueClosed => ("CatalogueClosed", ProviderCode::None),
+            BridgeError::ReplayOver => ("ReplayOver", ProviderCode::None),
             BridgeError::CustomerQuota(reason) => (
                 match reason {
                     CustomerQuotaRefusal::BucketLimit => "CustomerBucketLimit",

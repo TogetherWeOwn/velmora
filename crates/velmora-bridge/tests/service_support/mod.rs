@@ -102,6 +102,8 @@ pub struct Tripwire(Rc<TripState>);
 struct TripState {
     armed: Cell<Option<(u64, Trip)>>,
     held: Cell<bool>,
+    // A stalled call inside a `buffered` stream is polled again only when woken.
+    stalled: Cell<Option<std::task::Waker>>,
     calls: Cell<u64>,
     jitter: Cell<Option<u64>>,
 }
@@ -113,7 +115,7 @@ impl Tripwire {
 
     pub fn disarm(&self) {
         self.0.armed.set(None);
-        self.0.held.set(false);
+        self.release();
     }
 
     pub fn tripped(&self) -> bool {
@@ -122,6 +124,9 @@ impl Tripwire {
 
     pub fn release(&self) {
         self.0.held.set(false);
+        if let Some(waker) = self.0.stalled.take() {
+            waker.wake();
+        }
     }
 
     pub fn jitter(&self, seed: u64) {
@@ -154,8 +159,9 @@ impl Tripwire {
                     return Some(trip);
                 }
                 self.0.held.set(true);
-                std::future::poll_fn(|_| {
+                std::future::poll_fn(|cx| {
                     if self.0.held.get() {
+                        self.0.stalled.set(Some(cx.waker().clone()));
                         std::task::Poll::Pending
                     } else {
                         std::task::Poll::Ready(())
@@ -236,6 +242,8 @@ pub struct Blobs {
     pub fail_gets: RefCell<Option<(String, u32)>>,
     pub fail_head: RefCell<Option<String>>,
     pub lose_after_get: RefCell<Option<String>>,
+    /// The next streamed read of this key ends halfway.
+    pub cut_stream: RefCell<Option<String>>,
 }
 
 pub type PieceHook = Box<dyn FnMut(usize)>;
@@ -482,6 +490,19 @@ impl BlobStore for Blobs {
         }
         answer
     }
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let Some(mut bytes) = self.get(key, Some(span)).await? else {
+            return Ok(None);
+        };
+        let cut = self
+            .cut_stream
+            .borrow_mut()
+            .take_if(|cut| cut.as_str() == key);
+        if cut.is_some() {
+            bytes.truncate(bytes.len() / 2);
+        }
+        Ok(Some(testkit::streamed_blob(bytes)))
+    }
     async fn get_for_read_ahead(
         &self,
         key: &str,
@@ -619,6 +640,7 @@ pub struct FailSql {
     pub trip: Tripwire,
     pub round_trips: Cell<u32>,
     pub no_versioning: Cell<bool>,
+    pub delays: RefCell<Option<Rc<velmora_bridge::testkit::Delays>>>,
 }
 
 /// How a publication batch fails: D1 may answer with an error before it
@@ -672,6 +694,14 @@ impl FailSql {
         }
     }
 
+    async fn delayed<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let delays = self.delays.borrow().clone();
+        match delays {
+            Some(delays) => Box::pin(delays.spend(delays.catalogue_ms, call)).await,
+            None => Box::pin(call).await,
+        }
+    }
+
     fn over_budget(&self) -> Result<()> {
         match self.overloaded.get() {
             0 => Ok(()),
@@ -704,7 +734,7 @@ impl Sql for FailSql {
     }
 
     async fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query(sql, params), params)
+        self.delayed(self.faulted_query(sql, self.inner.query(sql, params), params))
             .await
     }
     async fn query_locking(
@@ -713,11 +743,12 @@ impl Sql for FailSql {
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
-        self.faulted_query(sql, self.inner.query_locking(table, sql, params), params)
+        self.delayed(self.faulted_query(sql, self.inner.query_locking(table, sql, params), params))
             .await
     }
     async fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec(sql, params)).await
+        self.delayed(self.faulted_exec(sql, self.inner.exec(sql, params)))
+            .await
     }
     async fn exec_locking(
         &self,
@@ -725,21 +756,21 @@ impl Sql for FailSql {
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_locking(table, sql, params))
+        self.delayed(self.faulted_exec(sql, self.inner.exec_locking(table, sql, params)))
             .await
     }
     async fn exec_unserialized(&self, sql: &str, params: &[SqlValue]) -> Result<u64> {
-        self.faulted_exec(sql, self.inner.exec_unserialized(sql, params))
+        self.delayed(self.faulted_exec(sql, self.inner.exec_unserialized(sql, params)))
             .await
     }
     async fn batch(&self, stmts: Vec<(&'static str, Vec<SqlValue>)>) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, true).await
+        self.delayed(self.faulted_batch(stmts, true)).await
     }
     async fn batch_unserialized(
         &self,
         stmts: Vec<(&'static str, Vec<SqlValue>)>,
     ) -> Result<Vec<u64>> {
-        self.faulted_batch(stmts, false).await
+        self.delayed(self.faulted_batch(stmts, false)).await
     }
 }
 
@@ -831,6 +862,7 @@ impl FailSql {
             let _hanging = Reading(&self.hanging_execs);
             return std::future::pending().await;
         }
+        self.interleave(sql);
         let call = self.trip.guard(sql_down, sent);
         if self
             .stall_exec_matching
@@ -970,6 +1002,7 @@ pub fn config(providers: Vec<ProviderConfig>) -> BridgeConfig {
         defer_part_stamps: false,
         records: velmora_bridge::recovery::Layout::flat(),
         replay_read_ahead: false,
+        safety_read_only: false,
         packed_plans: false,
         parity: false,
         required_backbones: 1,
@@ -1091,6 +1124,7 @@ fn rig_on<N: NntpConnector + 'static>(
         overloaded: Cell::new(0),
         round_trips: Cell::new(0),
         no_versioning: Cell::new(false),
+        delays: RefCell::new(None),
     });
     if versioning_puts {
         catalog.enable_bucket_versioning().unwrap();
@@ -1114,6 +1148,11 @@ fn rig_on<N: NntpConnector + 'static>(
 }
 
 impl<N: NntpConnector + 'static> Rig<N> {
+    /// See [`velmora_bridge::testkit::RusqliteSql::in_replay`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.bridge.catalog.sql.inner.in_replay(step).await
+    }
+
     pub async fn bucket(&self, name: &str, disposable: bool) -> Bucket {
         self.bucket_owned(name, disposable, LEGACY_OWNER).await
     }
@@ -1417,6 +1456,7 @@ pub struct Signer {
     pub region: String,
 }
 
+#[derive(Clone)]
 pub struct Req {
     pub method: Method,
     pub target: String,

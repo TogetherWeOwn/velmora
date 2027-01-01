@@ -1,6 +1,7 @@
 mod service_support;
 
 use service_support::*;
+use velmora_bridge::recovery::write_key_revocation;
 use velmora_bridge::*;
 
 const BUCKET: &str = "write-trips";
@@ -82,6 +83,22 @@ async fn a_pending_replay_refuses_put_and_upload_part() {
     upload_part(&rig, &signer, "parted", &id)
         .await
         .expect_error(503, "SlowDown");
+
+    write_key_revocation(&rig.bridge.safety, &rig.bridge.kek, &signer.akid, rig.now())
+        .await
+        .unwrap();
+    for (who, part_status, part_code) in [
+        (&signer, 503, "SlowDown"),
+        (&forged, 403, "SignatureDoesNotMatch"),
+    ] {
+        rig.put(who, BUCKET, "refused", b"no")
+            .await
+            .expect_error(403, "InvalidAccessKeyId");
+        upload_part(&rig, who, "parted", &id)
+            .await
+            .expect_error(part_status, part_code);
+    }
+    assert!(rig.live(&bucket, "refused").await.is_none());
 }
 
 /// The status of the upload comes with the authority, and each answer
@@ -156,7 +173,7 @@ async fn the_upload_of_a_key_that_may_be_limited_is_not_read_with_its_authority(
     let id = UploadId::new(create_upload(&rig, &signer, "k").await);
     let catalog = &rig.bridge.catalog;
 
-    let (authority, _, status) = catalog
+    let (authority, status) = catalog
         .part_authority(&signer.akid, BUCKET, "k", &id)
         .await
         .unwrap();
@@ -173,7 +190,7 @@ async fn the_upload_of_a_key_that_may_be_limited_is_not_read_with_its_authority(
         )
         .await
         .unwrap();
-    let (authority, _, status) = catalog
+    let (authority, status) = catalog
         .part_authority(&signer.akid, BUCKET, "k", &id)
         .await
         .unwrap();

@@ -1,0 +1,7 @@
+# The one place that names the Rust release that CI, previews and the production deploy build with.
+# Move it in a pull request of its own, so that new lints fail there and nowhere else.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

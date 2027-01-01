@@ -10,15 +10,15 @@ use super::ChecksumAlgorithm;
 
 const fn table32(poly: u32) -> [u32; 256] {
     let mut table = [0u32; 256];
-    let mut i = 0;
+    let mut i: u32 = 0;
     while i < 256 {
-        let mut c = i as u32;
+        let mut c = i;
         let mut k = 0;
         while k < 8 {
             c = if c & 1 == 1 { (c >> 1) ^ poly } else { c >> 1 };
             k += 1;
         }
-        table[i] = c;
+        table[i as usize] = c;
         i += 1;
     }
     table
@@ -48,7 +48,8 @@ const fn tables64(poly: u64) -> [[u64; 256]; 8] {
         let mut byte = 0;
         while byte < tables[lane].len() {
             let previous = tables[lane - 1][byte];
-            tables[lane][byte] = tables[0][previous as u8 as usize] ^ (previous >> 8);
+            let low = previous.to_le_bytes()[0] as usize;
+            tables[lane][byte] = tables[0][low] ^ (previous >> 8);
             byte += 1;
         }
         lane += 1;
@@ -74,7 +75,7 @@ fn crc64nvme_update(crc: &mut u64, bytes: &[u8]) {
             ^ CRC64NVME[0][usize::from(word[7])];
     }
     for byte in tail {
-        *crc = CRC64NVME[0][usize::from((*crc as u8) ^ byte)] ^ (*crc >> 8);
+        *crc = CRC64NVME[0][usize::from(crc.to_le_bytes()[0] ^ byte)] ^ (*crc >> 8);
     }
 }
 

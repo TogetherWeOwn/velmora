@@ -266,6 +266,24 @@ async fn postgres_testkit_preserves_private_type_lookup_statements() {
 }
 
 #[tokio::test]
+async fn synchronous_fixture_releases_the_catalogue_writer() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let key = db.postgres_lock_key().unwrap();
+    let lock = format!("SELECT CASE WHEN pg_try_advisory_lock({key}::bigint) THEN 1 ELSE 0 END");
+    let rows = db.fixture_query_now(&lock, &[]).unwrap();
+    assert_eq!(rows, vec![vec![SqlValue::Int(1)]]);
+    db.settle().await;
+    let written = db
+        .exec("DELETE FROM extents WHERE FALSE", &[])
+        .await
+        .unwrap();
+    assert_eq!(written, 0);
+}
+
+#[tokio::test]
 async fn postgres_testkit_fixture_locks_do_not_remain_held_after_return() {
     if !TestSql::postgres_selected() {
         return;
@@ -320,6 +338,45 @@ async fn postgres_testkit_fixtures_do_not_leave_custom_guc_placeholders() {
         .await
         .unwrap();
     assert_eq!(rows, vec![vec![SqlValue::Null]]);
+}
+
+#[tokio::test]
+async fn postgres_testkit_fixtures_do_not_leak_trigger_guc_placeholders() {
+    if !TestSql::postgres_selected() {
+        return;
+    }
+    let db = TestSql::with_schema_unrecorded().unwrap();
+    let as_bool = "SELECT current_setting('velmora.usage_last_error_set', true)::boolean";
+    let raw = "SELECT current_setting('velmora.usage_last_error_set', true)";
+    let before_bool = db.fixture_query(as_bool, &[]).await.unwrap();
+    let before_raw = db.fixture_query(raw, &[]).await.unwrap();
+    assert_eq!(before_bool, vec![vec![SqlValue::Null]]);
+    assert_eq!(before_raw, vec![vec![SqlValue::Null]]);
+
+    db.fixture_exec("UPDATE outbox SET last_error = NULL WHERE FALSE", &[])
+        .await
+        .unwrap();
+    assert_eq!(db.fixture_query(as_bool, &[]).await.unwrap(), before_bool);
+    assert_eq!(db.fixture_query(raw, &[]).await.unwrap(), before_raw);
+
+    db.fixture_batch(vec![(
+        "UPDATE outbox SET last_error = NULL WHERE FALSE",
+        vec![],
+    )])
+    .await
+    .unwrap();
+    assert_eq!(db.fixture_query(as_bool, &[]).await.unwrap(), before_bool);
+    assert_eq!(db.fixture_query(raw, &[]).await.unwrap(), before_raw);
+
+    db.fixture_query(
+        "WITH u AS (UPDATE outbox SET last_error = NULL WHERE FALSE RETURNING extent_id) \
+         SELECT count(*) FROM u",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.fixture_query(as_bool, &[]).await.unwrap(), before_bool);
+    assert_eq!(db.fixture_query(raw, &[]).await.unwrap(), before_raw);
 }
 
 #[tokio::test]

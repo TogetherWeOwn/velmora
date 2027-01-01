@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -327,8 +327,12 @@ struct FileGroup {
 
 pub struct Downloads {
     files: BTreeMap<u64, FileGroup>,
-    scanned: BTreeSet<Span>,
-    indices: BTreeMap<(Span, [u8; 32]), PathBuf>,
+    indices: BTreeMap<Span, SpanIndex>,
+}
+
+struct SpanIndex {
+    paths: BTreeMap<[u8; 32], usize>,
+    pending: Vec<usize>,
 }
 
 impl Downloads {
@@ -366,7 +370,6 @@ impl Downloads {
         }
         Ok(Self {
             files,
-            scanned: BTreeSet::new(),
             indices: BTreeMap::new(),
         })
     }
@@ -400,16 +403,18 @@ impl Downloads {
                 }
             }
         }
-        if self.scanned.insert(span) {
-            for path in &group.paths {
-                if let Ok(bytes) = Self::read(path, span) {
-                    self.indices
-                        .entry((span, sha256(&bytes)))
-                        .or_insert_with(|| path.clone());
-                }
-            }
-        }
-        Self::read(self.indices.get(&(span, article.sha256))?, span).ok()
+        let index = self.indices.entry(span).or_insert_with(|| SpanIndex {
+            paths: BTreeMap::new(),
+            pending: (0..group.paths.len()).collect(),
+        });
+        index.pending.retain(|&i| {
+            let Ok(bytes) = Self::read(&group.paths[i], span) else {
+                return true;
+            };
+            index.paths.entry(sha256(&bytes)).or_insert(i);
+            false
+        });
+        Self::read(&group.paths[*index.paths.get(&article.sha256)?], span).ok()
     }
 }
 

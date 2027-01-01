@@ -1,9 +1,11 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{params_from_iter, Connection, StatementStatus};
+use rusqlite::{params_from_iter, Connection, Statement, StatementStatus};
 use sha2::{Digest, Sha256};
 
 use crate::meter::Meter;
@@ -15,8 +17,8 @@ use crate::ports::{
 };
 use crate::recovery::{is_protected_key, tombstone_id, Recorded, Unpublished, ERR_RECORD_DELETE};
 use crate::types::{
-    BridgeError, BucketId, ByteSpan, CommitGeneration, CompleteUpload, CopyGeneration, ExtentId,
-    Job, KekBytes, Precondition, Result, UnixMs,
+    BridgeError, BucketId, ByteSpan, ByteStream, CommitGeneration, CompleteUpload, CopyGeneration,
+    ExtentId, Job, KekBytes, Precondition, Result, UnixMs,
 };
 
 #[cfg(feature = "testkit-pg")]
@@ -105,6 +107,14 @@ impl TestSql {
     }
 
     #[cfg(feature = "testkit-pg")]
+    pub fn postgres_mut(&mut self) -> Option<&mut TestPostgres> {
+        match self {
+            Self::Sqlite(_) => None,
+            Self::Postgres(pg) => Some(pg),
+        }
+    }
+
+    #[cfg(feature = "testkit-pg")]
     pub fn postgres_lock_key(&self) -> Option<i64> {
         self.postgres().map(TestPostgres::lock_key)
     }
@@ -165,6 +175,25 @@ impl TestSql {
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => db.fixture_script(script),
         }
+    }
+
+    /// See [`RusqliteSql::in_replay`]. A replay with the mark 0 that the
+    /// test has put on record itself stays there.
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        let armed = "SELECT 1 FROM restore_state WHERE state = 'replaying' AND started_at = 0";
+        if !self
+            .fixture_query_now(armed, &[])
+            .expect("the state is read")
+            .is_empty()
+        {
+            return step.await;
+        }
+        self.fixture_script(REPLAY_BEGINS)
+            .expect("no replay before");
+        let answer = step.await;
+        self.fixture_script(REPLAY_IS_GONE)
+            .expect("the replay ends");
+        answer
     }
 
     pub fn sqlite(&self) -> &RusqliteSql {
@@ -359,6 +388,10 @@ pub const MIGRATION_BUCKET_VERSIONING: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0015_bucket_versioning.sql");
 pub const MIGRATION_GENERATIONS_VERSIONS_INDEX: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0016_generations_versions_index.sql");
+const MIGRATION_GC_TOMBSTONE_PROOF: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0017_gc_tombstone_proof.sql");
+const MIGRATION_SCRUB_LOSS_DUE_INDEX: &str =
+    include_str!("../../../workers/s3-bridge/migrations-local/0020_scrub_loss_due_index.sql");
 /// The quota guard table: the twin of PostgreSQL stage 0019.
 pub const MIGRATION_CUSTOMER_QUOTAS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0019_customer_quotas.sql");
@@ -367,6 +400,10 @@ pub const MIGRATION_BUCKET_CORS: &str =
     include_str!("../../../workers/s3-bridge/migrations-local/0004_bucket_cors.sql");
 
 pub const ARM_USAGE: &str = "UPDATE usage_global SET all_x = 1, all_o = 1, all_g = 1 WHERE id = 1";
+
+const REPLAY_BEGINS: &str =
+    "INSERT INTO restore_state(id, state, since_ms, started_at) VALUES (1, 'replaying', 0, 0)";
+const REPLAY_IS_GONE: &str = "DELETE FROM restore_state WHERE id = 1 AND started_at = 0";
 
 /// `Sql` over SQLite. Foreign keys are enforced, as on D1.
 pub struct RusqliteSql {
@@ -445,15 +482,46 @@ fn check_params(params: &[SqlValue]) -> Result<()> {
     Ok(())
 }
 
+/// More statements than the catalogue has, so no test evicts one it runs again.
+const CACHED_STATEMENTS: usize = 1024;
+
+/// Runs `f` on `sql`, prepared once per connection. A metered connection
+/// prepares it each time: the meter reads what the authorizer reports then.
+fn with_statement<R>(
+    conn: &Connection,
+    metered: bool,
+    sql: &str,
+    f: impl FnOnce(&mut Statement<'_>) -> Result<R>,
+) -> Result<R> {
+    if metered {
+        return f(&mut conn.prepare(sql).map_err(map_err)?);
+    }
+    let mut stmt = conn.prepare_cached(sql).map_err(map_err)?;
+    // A cached statement still has the count of its last run.
+    stmt.reset_status(StatementStatus::VmStep);
+    f(&mut stmt)
+}
+
+fn steps_of(stmt: &Statement<'_>) -> u64 {
+    u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0)
+}
+
 fn run_to_completion(
     conn: &Connection,
+    metered: bool,
     sql: &str,
     params: &[SqlValue],
     steps: &Cell<u64>,
 ) -> Result<u64> {
     check_params(params)?;
     let before = conn.total_changes();
-    let mut stmt = conn.prepare(sql).map_err(map_err)?;
+    with_statement(conn, metered, sql, |stmt| {
+        run_statement(stmt, params, steps)
+    })?;
+    Ok(conn.total_changes().saturating_sub(before))
+}
+
+fn run_statement(stmt: &mut Statement<'_>, params: &[SqlValue], steps: &Cell<u64>) -> Result<()> {
     let mut rows = stmt
         .query(params_from_iter(params.iter().map(to_value)))
         .map_err(map_err)?;
@@ -466,10 +534,8 @@ fn run_to_completion(
         }
     }
     drop(rows);
-    let spent = u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
-    steps.set(steps.get() + spent);
-    done?;
-    Ok(conn.total_changes().saturating_sub(before))
+    steps.set(steps.get() + steps_of(stmt));
+    done
 }
 
 impl RusqliteSql {
@@ -477,6 +543,10 @@ impl RusqliteSql {
         let conn = Connection::open_in_memory().map_err(map_err)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(map_err)?;
+        // Without this, a cached statement is prepared again for each new value.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+            .map_err(map_err)?;
+        conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         Ok(RusqliteSql {
             conn: RefCell::new(conn),
             meter: RefCell::new(None),
@@ -527,10 +597,25 @@ impl RusqliteSql {
         Ok(db)
     }
 
+    /// A copy of a database that ran every migration once on this thread.
     pub fn with_schema_unarmed() -> Result<Self> {
-        let db = Self::with_frozen_schema()?;
-        db.apply_local_migrations()?;
-        Ok(db)
+        thread_local! {
+            static MIGRATED: OnceCell<RusqliteSql> = const { OnceCell::new() };
+        }
+        MIGRATED.with(|cell| {
+            if cell.get().is_none() {
+                let db = Self::with_frozen_schema()?;
+                db.apply_local_migrations()?;
+                let _ = cell.set(db);
+            }
+            let from = cell.get().expect("just set").conn.borrow();
+            let db = Self::open_in_memory()?;
+            let copied = Backup::new(&from, &mut db.conn.borrow_mut())
+                .and_then(|copy| copy.step(-1))
+                .map_err(map_err)?;
+            assert_eq!(copied, StepResult::Done);
+            Ok(db)
+        })
     }
 
     pub fn with_frozen_schema() -> Result<Self> {
@@ -576,7 +661,9 @@ impl RusqliteSql {
         self.apply(MIGRATION_MULTIPART_SHA256)?;
         self.apply(MIGRATION_BUCKET_VERSIONING)?;
         self.apply(MIGRATION_GENERATIONS_VERSIONS_INDEX)?;
-        self.apply(MIGRATION_CUSTOMER_QUOTAS)
+        self.apply(MIGRATION_GC_TOMBSTONE_PROOF)?;
+        self.apply(MIGRATION_CUSTOMER_QUOTAS)?;
+        self.apply(MIGRATION_SCRUB_LOSS_DUE_INDEX)
     }
 
     pub fn with_contracted_schema() -> Result<Self> {
@@ -587,6 +674,16 @@ impl RusqliteSql {
 
     pub fn apply(&self, script: &str) -> Result<()> {
         self.conn.borrow().execute_batch(script).map_err(map_err)
+    }
+
+    /// Runs `step` with the replay of the mark 0 on record as under way,
+    /// and leaves none on record. A write of a replay is refused without
+    /// one. The mark is that of [`crate::replay::ReplayCursor::start`].
+    pub async fn in_replay<V>(&self, step: impl std::future::Future<Output = V>) -> V {
+        self.apply(REPLAY_BEGINS).expect("no replay before");
+        let answer = step.await;
+        self.apply(REPLAY_IS_GONE).expect("the replay ends");
+        answer
     }
 
     pub fn with_conn<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
@@ -601,26 +698,28 @@ impl RusqliteSql {
         if let Some(m) = self.meter.borrow_mut().as_mut() {
             m.discard();
         }
-        let mut stmt = conn.prepare(sql).map_err(map_err)?;
-        let cols = stmt.column_count();
-        let mut rows = stmt
-            .query(params_from_iter(params.iter().map(to_value)))
-            .map_err(map_err)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(map_err)? {
-            let mut r = Vec::with_capacity(cols);
-            for i in 0..cols {
-                r.push(from_ref(row.get_ref(i).map_err(map_err)?)?);
+        let metered = self.meter.borrow().is_some();
+        let (out, steps) = with_statement(&conn, metered, sql, |stmt| {
+            let mut rows = stmt
+                .query(params_from_iter(params.iter().map(to_value)))
+                .map_err(map_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(map_err)? {
+                let cols = row.as_ref().column_count();
+                let mut r = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    r.push(from_ref(row.get_ref(i).map_err(map_err)?)?);
+                }
+                out.push(r);
             }
-            out.push(r);
-        }
-        drop(rows);
+            drop(rows);
+            Ok((out, steps_of(stmt)))
+        })?;
         let mut reads = self.reads.get();
         reads.queries += 1;
         reads.rows += out.len() as u64;
-        reads.vm_steps += u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0);
+        reads.vm_steps += steps;
         self.reads.set(reads);
-        drop(stmt);
         if let Some(m) = self.meter.borrow_mut().as_mut() {
             let priced = m.price(&conn).map_err(map_err)?;
             m.commit(sql, priced);
@@ -640,15 +739,16 @@ impl Sql for RusqliteSql {
         if let Some(m) = meter.as_mut() {
             m.discard();
         }
-        let changed = match run_to_completion(&conn, sql, params, &self.write_steps) {
-            Ok(n) => n,
-            Err(e) => {
-                if let Some(m) = meter.as_mut() {
-                    m.discard();
+        let changed =
+            match run_to_completion(&conn, meter.is_some(), sql, params, &self.write_steps) {
+                Ok(n) => n,
+                Err(e) => {
+                    if let Some(m) = meter.as_mut() {
+                        m.discard();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         if let Some(m) = meter.as_mut() {
             let priced = m.price(&conn).map_err(map_err)?;
             m.commit(sql, priced);
@@ -666,7 +766,7 @@ impl Sql for RusqliteSql {
         let mut changed = Vec::with_capacity(stmts.len());
         let mut priced = Vec::new();
         for (sql, params) in &stmts {
-            match run_to_completion(&tx, sql, params, &self.write_steps) {
+            match run_to_completion(&tx, meter.is_some(), sql, params, &self.write_steps) {
                 Ok(n) => changed.push(n),
                 Err(e) => {
                     if let Some(m) = meter.as_mut() {
@@ -702,17 +802,27 @@ pub struct StoredBlob {
 /// stores nothing (an existing blob under the key is left untouched).
 #[derive(Default)]
 pub struct MemBlobStore {
-    blobs: RefCell<BTreeMap<String, StoredBlob>>,
+    blobs: Rc<RefCell<BTreeMap<String, StoredBlob>>>,
     gets: Cell<u64>,
     got: RefCell<Vec<String>>,
     refuse_puts: Cell<bool>,
     read_time: RefCell<Option<(FixedClock, i64)>>,
-    unchecked: RefCell<std::collections::BTreeSet<String>>,
+    unchecked: Rc<RefCell<std::collections::BTreeSet<String>>>,
+    put_pace: RefCell<Option<(FixedClock, BTreeMap<String, i64>)>>,
 }
 
 impl MemBlobStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Another handle on the same blobs: one bucket that two Workers bind.
+    pub fn same_bucket(&self) -> Self {
+        MemBlobStore {
+            blobs: Rc::clone(&self.blobs),
+            unchecked: Rc::clone(&self.unchecked),
+            ..Self::default()
+        }
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -725,6 +835,12 @@ impl MemBlobStore {
 
     pub fn advance_reads_on(&self, clock: &FixedClock, ms: i64) {
         self.read_time.replace(Some((clock.clone(), ms)));
+    }
+
+    /// Refuses a second put of a name within a second on `clock`, as R2 may.
+    pub fn pace_puts_on(&self, clock: &FixedClock) {
+        let paced = (clock.clone(), BTreeMap::new());
+        self.put_pace.replace(Some(paced));
     }
 
     pub fn gets(&self) -> u64 {
@@ -745,6 +861,7 @@ impl MemBlobStore {
     }
 
     pub fn lose(&self, key: &str) -> bool {
+        self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().remove(key).is_some()
     }
 
@@ -768,6 +885,13 @@ impl MemBlobStore {
             None => false,
         }
     }
+}
+
+/// A stored blob as a store streams it, in items that are not whole
+/// media chunks.
+pub fn streamed_blob(bytes: Vec<u8>) -> ByteStream {
+    let items: Vec<_> = bytes.chunks(65_536).map(|c| Ok(c.to_vec())).collect();
+    Box::pin(futures_util::stream::iter(items))
 }
 
 impl BlobStore for MemBlobStore {
@@ -806,6 +930,13 @@ impl BlobStore for MemBlobStore {
         if self.refuse_puts.get() {
             return Err(BridgeError::Blob("mem: put refused".into()));
         }
+        if let Some((clock, last)) = self.put_pace.borrow_mut().as_mut() {
+            let now = clock.now().0;
+            if last.get(key).is_some_and(|at| now - at < 1000) {
+                return Err(BridgeError::Blob("r2: put failed (10058)".into()));
+            }
+            last.insert(key.to_owned(), now);
+        }
         self.unchecked.borrow_mut().remove(key);
         self.blobs.borrow_mut().insert(
             key.to_string(),
@@ -841,6 +972,11 @@ impl BlobStore for MemBlobStore {
                 ))
             }
         }
+    }
+
+    async fn get_stream(&self, key: &str, span: ByteSpan) -> Result<Option<ByteStream>> {
+        let bytes = self.get(key, Some(span)).await?;
+        Ok(bytes.map(streamed_blob))
     }
 
     async fn get_for_read_ahead(
@@ -888,7 +1024,9 @@ impl BlobStore for MemBlobStore {
     }
 
     async fn delete_record(&self, refused: &Unpublished) -> Result<()> {
-        self.blobs.borrow_mut().remove(&refused.key());
+        let key = refused.key();
+        self.blobs.borrow_mut().remove(&key);
+        self.unchecked.borrow_mut().remove(&key);
         Ok(())
     }
 
@@ -934,6 +1072,58 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> UnixMs {
         self.now.get()
+    }
+}
+
+/// Virtual waiting time of outside calls, on a [`FixedClock`]. Calls that
+/// overlap wait together: the clock moves only once every open call waits.
+pub struct Delays {
+    clock: FixedClock,
+    pub catalogue_ms: i64,
+    pub network_ms: i64,
+    open: Cell<usize>,
+    waiting: RefCell<Vec<UnixMs>>,
+}
+
+impl Delays {
+    pub fn new(clock: &FixedClock, catalogue_ms: i64, network_ms: i64) -> Rc<Self> {
+        Rc::new(Delays {
+            clock: clock.clone(),
+            catalogue_ms,
+            network_ms,
+            open: Cell::new(0),
+            waiting: RefCell::default(),
+        })
+    }
+
+    pub async fn spend<T>(&self, ms: i64, call: impl core::future::Future<Output = T>) -> T {
+        let wake = self.clock.now().plus_ms(ms);
+        self.open.set(self.open.get() + 1);
+        let out = call.await;
+        self.waiting.borrow_mut().push(wake);
+        loop {
+            let mut yielded = false;
+            core::future::poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return core::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            })
+            .await;
+            if self.clock.now() >= wake {
+                break;
+            }
+            let waiting = self.waiting.borrow();
+            if waiting.len() == self.open.get() && waiting.iter().min() == Some(&wake) {
+                self.clock.set(wake);
+            }
+        }
+        let mut waiting = self.waiting.borrow_mut();
+        let at = waiting.iter().position(|at| *at == wake);
+        waiting.swap_remove(at.expect("this call waits"));
+        self.open.set(self.open.get() - 1);
+        out
     }
 }
 
@@ -1213,6 +1403,8 @@ pub fn post_jobs(
 
 #[cfg(test)]
 mod tests {
+    use super::{RusqliteSql, Sql, SqlValue};
+
     #[test]
     fn the_worker_build_never_enables_the_testkit() {
         let manifest = include_str!("../../../workers/s3-bridge/Cargo.toml");
@@ -1220,5 +1412,54 @@ mod tests {
             .split_once("[dev-dependencies]")
             .map_or(manifest, |(build, _)| build);
         assert!(!build.contains("testkit"));
+    }
+
+    #[tokio::test]
+    async fn repeated_select_star_reflects_columns_after_schema_change() {
+        let db = RusqliteSql::with_frozen_schema().unwrap();
+        db.apply(
+            "INSERT INTO buckets VALUES (1, 2, 3, zeroblob(73), 1, 0, 0);
+             INSERT INTO generations(
+                 id, bucket_id, key, state, size, etag,
+                 content_json, user_meta_json, extent_count, created_at
+             ) VALUES (4, 1, 5, 'live', 4, 6, 7, 8, 0, 0);",
+        )
+        .unwrap();
+
+        let q = "SELECT * FROM generations";
+        let before = db.query(q, &[]).await.unwrap();
+        db.apply_local_migrations().unwrap();
+        let after = db.query(q, &[]).await.unwrap();
+        let fresh = db
+            .query("SELECT * FROM generations AS g", &[])
+            .await
+            .unwrap();
+
+        assert!(after[0].len() > before[0].len());
+        assert_eq!(after, fresh);
+
+        let scratch = RusqliteSql::open_in_memory().unwrap();
+        scratch
+            .apply("CREATE TABLE items (a INTEGER NOT NULL); INSERT INTO items VALUES (1);")
+            .unwrap();
+        let select_all = "SELECT * FROM items";
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
+
+        scratch
+            .apply("ALTER TABLE items ADD COLUMN b INTEGER NOT NULL DEFAULT 2;")
+            .unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1), SqlValue::Int(2)]]
+        );
+
+        scratch.apply("ALTER TABLE items DROP COLUMN b;").unwrap();
+        assert_eq!(
+            scratch.query(select_all, &[]).await.unwrap(),
+            vec![vec![SqlValue::Int(1)]]
+        );
     }
 }
