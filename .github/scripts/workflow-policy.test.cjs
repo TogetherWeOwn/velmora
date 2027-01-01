@@ -128,7 +128,7 @@ function shellCommands(script, quoted = false) {
   };
   const endCommand = (open) => {
     endWord();
-    if (words.length > 0) found.push({ words, open });
+    if (words.length > 0) found.push({ words, open, quoted });
     words = [];
     redirect = false;
   };
@@ -182,27 +182,36 @@ function unpinnedRust(node) {
   const fixedMin = /^1\.(?:89|91)$/;
   const loopMin = /^(?:1\.89|1\.91|\$version)$/;
   for (const text of strings(node)) {
-    // `$version` counts only inside a loop reading `.rust_version` where `read` is its sole setter.
+    // `$version` counts only inside a loop reading `.rust_version` where the loop header's `read` is its sole setter.
     const hasRustVersion = text.includes(".rust_version");
     const commands = shellCommands(text);
-    const versionAssigned = commands.some(({ words }) => words.some((w) => /(?:^|;)version=/.test(w)));
     let inVersionLoop = false;
+    let versionMutated = false;
     let loopDepth = 0;
-    for (const { words, open } of commands) {
+    for (const { words, open, quoted } of commands) {
       const first = words[0];
       const setsVersionViaRead =
         hasRustVersion &&
-        !versionAssigned &&
         words.includes("while") &&
         words.includes("read") &&
         words.includes("version");
       if (setsVersionViaRead) {
         inVersionLoop = true;
+        versionMutated = false;
         loopDepth = 0;
-      } else if (inVersionLoop && (first === "while" || first === "for" || first === "until")) {
-        loopDepth++;
+      } else if (inVersionLoop) {
+        if (first === "while" || first === "for" || first === "until") loopDepth++;
+        if (!quoted) {
+          if (
+            words.some((w) => /(?:^|;)version=/.test(w)) ||
+            (words.includes("read") && words.includes("version")) ||
+            (first === "for" && words[1] === "version")
+          ) {
+            versionMutated = true;
+          }
+        }
       }
-      const minimum = inVersionLoop ? loopMin : fixedMin;
+      const minimum = inVersionLoop && !versionMutated ? loopMin : fixedMin;
       const bad = words.some((word, i) => {
         const [tool, next] = [word.replace(/^.*[^\w-]/s, ""), words[i + 1]];
         if (/RUSTUP_TOOLCHAIN|\+(?:stable|beta|nightly)\b/.test(word)) return true;
@@ -213,8 +222,12 @@ function unpinnedRust(node) {
       });
       if (bad) found.push(words.join(" "));
       if (inVersionLoop && first === "done") {
-        if (loopDepth === 0) inVersionLoop = false;
-        else loopDepth--;
+        if (loopDepth === 0) {
+          inVersionLoop = false;
+          versionMutated = false;
+        } else {
+          loopDepth--;
+        }
       }
     }
   }
@@ -287,6 +300,8 @@ test("Rust: the check finds each way to another release", () => {
     block('version=stable\nrustup toolchain install "$version"\ncargo "+$version" build'),
     block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone\nversion=stable\ncargo "+$version" check'),
     block('jq .rust_version | while read -r version; do\nversion=stable\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\nread -r version <<< stable\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\nfor version in stable; do\ncargo "+$version" check\ndone\ndone'),
     step("true && $HOME/.cargo/bin/rustup override set stable"),
     step("bash -c 'rustup update stable'"),
     step('echo "$(rustup default "stable")"'),
@@ -312,6 +327,7 @@ test("Rust: the check accepts the pin, a minimum version and comments", () => {
     step(`>-\n          ${PIN}\n          --component clippy --target=wasm32-unknown-unknown`),
     block("if ! rustup toolchain install 1.91 --profile minimal >log 2>&1; then exit 1; fi\nrustup override set 1.91"),
     block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\necho "$(version=stable)"\ncargo "+$version" check\ndone'),
     "jobs:\n  a:\n    steps:\n      - name: Use rustup to install pinned Rust\n        run: true\n",
     step("command -v rustup && date +%s && echo stable"),
   ];
