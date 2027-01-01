@@ -25,7 +25,7 @@ All hashes below are SHA-256 of file bytes, not Git object hashes.
 
 | Destination (relative to `crates/`) | SHA-256 | Comparison |
 | --- | --- | --- |
-| `velmora-ssrf-guard/src/lib.rs` | `a027eb3f1ddafe6aec55e01dbf6736688e68f869bc5e0344f78f2e40bde40997` | Byte-identical predicate, vectors and tests |
+| `velmora-ssrf-guard/src/lib.rs` | `fa6003c65230312dbee8d88e4705f949ed4476ec1c341460560771170f94fb82` | Source (SHA-256 `a027eb3f1ddafe6aec55e01dbf6736688e68f869bc5e0344f78f2e40bde40997`) plus `#![cfg_attr(not(test), deny(...))]` lint header only; byte-identical predicate, vectors and tests |
 | `velmora/src/transports/mod.rs` | `07be5efe6bc5a51e4582352d66f1338b2d24b4820d75c5f284338eac10fea99e` | Source (SHA-256 `17896cd32b9bc23b88889004f67fc97e38976bb584486387f4ca23a91c58a30d`) plus the declarations and one doc line for the `worker_socks5` and `proxy_tls` modules, and `peer_tls` also built for the feature `worker-socks5-tls` (2026-11-15); then the declarations of the `chunk_reader` and `worker_stream` modules (2026-11-22); then the declaration of the `x25519_mlkem768` module (2026-12-04) |
 | `velmora/src/transports/peer_tls.rs` | `2dd585b588bf959006ea18feb14dad69bc9b16c101a226d7ee8fbd09d9947b07` | Source (SHA-256 `93846315476f0132cbf90db3b109fbdcc6be833809925050c55b8f3b411f5ebb` after the import rename below) plus ChaCha20-Poly1305 offered first in the client's suite list (every target, the native transport included), AES-GCM kept as fallback, same suites, roots, name and time checks and protocol versions, and tests for the order and the negotiated suite (2026-11-16); then the hybrid post-quantum group X25519MLKEM768 (new module `x25519_mlkem768`, not preserved source) offered first ahead of ring's X25519, P-256 and P-384, `nntp_crypto_provider` made public, and tests for the groups, the ClientHello, a hybrid server and the classic fallback (2026-12-04) |
 | `velmora/src/transports/tokio_tls.rs` | `a85904f74b7741df9f0f5aa254483301895466301460da9269c26c3ba95080b0` | Byte-identical |
@@ -35,7 +35,7 @@ All hashes below are SHA-256 of file bytes, not Git object hashes.
 | `velmora/tests/fixtures/peer_tls/ca.der` | `bbfb04f3867caca38b21d157fe6fe8a084068909e94b2b21b38f540dd6451eeb` | Byte-identical |
 | `velmora/tests/fixtures/peer_tls/server-key.der` | `080982fbd94977236b37188850c5d04d95bd443fc816d544942e8d80cf0e0673` | Byte-identical public test key |
 | `velmora/tests/fixtures/peer_tls/server.der` | `f4489c01b2d72fa50cc96fed7d45cf0a062c489e13eab4d79ed626af50efccb5` | Byte-identical |
-| `velmora-ssrf-guard/Cargo.toml` | `eee57918a82fb4a62df6f0be5956114eaa068858523f3ffb855f6d83d5501361` | Package/library name and repository URL only |
+| `velmora-ssrf-guard/Cargo.toml` | `bc6dffb2e067ad8520c4e0bcf2bb42e2a8309d1c447bc5d5b04271721c2f9f08` | Package/library name and repository URL changes from source (`8cf0944c65f87a04229fd8c34a90d0a8debe4042957a7f596a37cd5163209a86`, pre-lint destination SHA-256 `eee57918a82fb4a62df6f0be5956114eaa068858523f3ffb855f6d83d5501361`), plus `[lints] workspace = true` only |
 
 The source `peer_tls.rs` hash is
 `c53e18716d67424be5c5f6315ded6a8a2aa6c5f18cffb456f53676ee3875a0c0`;

@@ -14,7 +14,7 @@ mod value;
 mod wire_tests;
 
 use crate::{Dialect, Result, Row, Sql, SqlValue};
-use batch::{Lock, Prepared};
+use batch::{Lock, LockTimeout, Prepared};
 use params::Kind;
 use std::cell::Cell;
 
@@ -44,6 +44,7 @@ pub fn single_sync_request_bytes(
     let lock = lock_key.map(Lock::Writer);
     Ok(batch::single_sync_bytes(
         lock.as_ref(),
+        LockTimeout::Default,
         &prepared,
         batch::COMMIT,
     ))
@@ -141,6 +142,7 @@ pub struct PgSql<C: PgConnect> {
     unlocked: bool,
     #[cfg(feature = "pg-test-record")]
     record: bool,
+    lock_timeout: LockTimeout,
 }
 
 impl<C: PgConnect> PgSql<C> {
@@ -201,7 +203,13 @@ impl<C: PgConnect> PgSql<C> {
             unlocked: false,
             #[cfg(feature = "pg-test-record")]
             record: false,
+            lock_timeout: LockTimeout::Default,
         }
+    }
+
+    #[cfg(feature = "testkit-pg")]
+    pub(crate) fn disable_lock_timeout_for_test(&mut self) {
+        self.lock_timeout = LockTimeout::Disabled;
     }
 
     #[cfg(feature = "pg-test-unlocked")]
@@ -258,6 +266,7 @@ impl<C: PgConnect> PgSql<C> {
         let result = batch::transaction(
             conn.client(),
             lock.as_ref(),
+            self.lock_timeout,
             write_tx,
             prepared,
             collect_rows,

@@ -313,7 +313,7 @@ const VERSIONS_FROM: &str = listed!("key >= ?2 AND key > ?3 ORDER BY key, id DES
 const VERSIONS_FROM_BELOW: &str =
     listed!("key >= ?2 AND key > ?3 AND key < ?5 ORDER BY key, id DESC LIMIT ?4");
 
-fn status_text(status: Option<String>) -> Result<Option<VersioningStatus>> {
+pub(super) fn status_text(status: Option<String>) -> Result<Option<VersioningStatus>> {
     status
         .map(|s| VersioningStatus::parse(&s).ok_or_else(|| bad("versioning status")))
         .transpose()
@@ -586,7 +586,7 @@ pub(super) async fn replay_marker<S: Sql>(
     run: UnixMs,
     bucket: &BucketId,
     key: &str,
-    marker: &GenerationId,
+    (marker, deleted_at): (&GenerationId, UnixMs),
     now: UnixMs,
 ) -> Result<bool> {
     unsupported_unless(c)?;
@@ -614,7 +614,7 @@ pub(super) async fn replay_marker<S: Sql>(
     stmts.extend(replaced_in(bucket, key, marker, now));
     stmts.push((
         INSERT_MARKER,
-        vec![text(marker.as_str()), b(), text(key), ms(now)],
+        vec![text(marker.as_str()), b(), text(key), ms(deleted_at)],
     ));
     stmts.push((DELETE_POINTER, vec![b(), text(key)]));
     stmts.extend(stamp_stmts(bucket, marker));

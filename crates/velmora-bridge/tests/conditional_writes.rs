@@ -51,6 +51,28 @@ async fn delete_if(rig: &Rig, signer: &Signer, key: &str, headers: &[(&str, &str
     rig.send(delete_req(rig, signer, key, headers)).await
 }
 
+fn entry(key: &str, etag: &str) -> String {
+    let etag = etag.replace('"', "&quot;");
+    format!("<Object><Key>{key}</Key><ETag>{etag}</ETag></Object>")
+}
+
+fn delete_objects_req(rig: &Rig, signer: &Signer, objects: &str) -> Req {
+    let xml = format!("<Delete>{objects}</Delete>");
+    let md5 = base64::engine::general_purpose::STANDARD.encode(md5::compute(xml.as_bytes()).0);
+    signer.sign(
+        rig.now(),
+        Method::Post,
+        &format!("/{BUCKET}"),
+        &[("delete", "")],
+        &[("content-md5", &md5)],
+        xml.into_bytes(),
+    )
+}
+
+async fn delete_objects(rig: &Rig, signer: &Signer, objects: &str) -> Resp {
+    rig.send(delete_objects_req(rig, signer, objects)).await
+}
+
 fn copy_req(rig: &Rig, signer: &Signer, from: &str, to: &str, extra: &[(&str, &str)]) -> Req {
     let source = format!("/{BUCKET}/{}", uri_encode(from, true));
     let mut headers = vec![("x-amz-copy-source", source.as_str())];
@@ -296,7 +318,7 @@ async fn a_condition_that_is_not_understood_is_501_on_every_write() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_other_multipart_calls_and_delete_objects_take_no_condition() {
+async fn the_other_multipart_calls_take_no_condition_and_delete_objects_only_an_etag() {
     let rig = small_rig();
     let (_, signer) = rig.standard(BUCKET).await;
     put_if(&rig, &signer, "k", &small(1), &[]).await.expect(200);
@@ -359,9 +381,9 @@ async fn the_other_multipart_calls_and_delete_objects_take_no_condition() {
             .expect_error(501, "NotImplemented");
     }
     for condition in [
-        format!("<ETag>{}</ETag>", etag.replace('"', "&quot;")),
         "<LastModifiedTime>Fri, 15 Jan 2027 08:00:00 GMT</LastModifiedTime>".to_string(),
         "<Size>700</Size>".to_string(),
+        format!("<ETag>{etag}</ETag><Size>700</Size>"),
     ] {
         let xml = format!(
             "<Delete><Object><Key>other</Key></Object>\
@@ -678,6 +700,113 @@ async fn delete_if_match_deletes_the_object_it_names() {
     get(&rig, &lose_and_replay(&rig).await, "k")
         .await
         .expect(404);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_objects_holds_each_key_to_its_etag() {
+    let rig = small_rig();
+    let (_, signer) = rig.standard(BUCKET).await;
+    for key in ["bare", "changed", "live", "plain", "star", "twice"] {
+        put_if(&rig, &signer, key, &small(1), &[]).await.expect(200);
+    }
+    let open = upload(&rig, &signer, "parts", &small(3)).await;
+    let resp = rig
+        .send(complete_req(&rig, &signer, "parts", &open, &[]))
+        .await;
+    let parts = resp.expect(200).values("ETag").remove(0);
+    assert!(parts.contains("-1"), "{parts}");
+    tick(&rig);
+    put_if(&rig, &signer, "changed", &small(2), &[])
+        .await
+        .expect(200);
+    tick(&rig);
+    let etag = md5_etag(&small(1));
+    let bare = etag.trim_matches('"');
+
+    let objects = [
+        entry("live", &etag),
+        entry("changed", &etag),
+        entry("none", &etag),
+        "<Object><Key>plain</Key></Object>".to_string(),
+        entry("bare", bare),
+        "<Object><Key>none-plain</Key></Object>".to_string(),
+        entry("star", "*"),
+        entry("twice", &etag),
+        entry("twice", bare),
+        entry("parts", &parts.replace("&quot;", "\"")),
+    ]
+    .concat();
+    let resp = delete_objects(&rig, &signer, &objects).await;
+    assert_eq!(
+        resp.expect(200).text(),
+        "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Deleted><Key>live</Key></Deleted>\
+         <Error><Key>changed</Key><Code>PreconditionFailed</Code>\
+         <Message>At least one of the preconditions you specified did not hold.</Message></Error>\
+         <Error><Key>none</Key><Code>NoSuchKey</Code>\
+         <Message>The specified key does not exist.</Message></Error>\
+         <Deleted><Key>plain</Key></Deleted>\
+         <Deleted><Key>bare</Key></Deleted>\
+         <Deleted><Key>none-plain</Key></Deleted>\
+         <Deleted><Key>star</Key></Deleted>\
+         <Deleted><Key>twice</Key></Deleted>\
+         <Deleted><Key>twice</Key></Deleted>\
+         <Deleted><Key>parts</Key></Deleted></DeleteResult>"
+    );
+    assert_eq!(tombstones(&rig), 6, "one per deleted key, none per refusal");
+    assert_eq!(
+        column(&rig, "SELECT key FROM objects ORDER BY key"),
+        ["changed"]
+    );
+    assert_eq!(
+        get(&rig, &signer, "changed").await.expect(200).body,
+        small(2)
+    );
+
+    let before = footprint(&rig);
+    let quiet = [
+        "<Quiet>true</Quiet>".to_string(),
+        entry("changed", &etag),
+        entry("live", &etag),
+    ]
+    .concat();
+    let resp = delete_objects(&rig, &signer, &quiet).await;
+    assert_eq!(resp.values("Key"), ["changed", "live"]);
+    assert_eq!(resp.values("Code"), ["PreconditionFailed", "NoSuchKey"]);
+    assert_eq!(footprint(&rig), before);
+    replay_gives_the_same(&rig, "delete objects").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_objects_with_an_etag_it_cannot_honour_deletes_nothing() {
+    let rig = small_rig();
+    let (_, signer) = rig.standard(BUCKET).await;
+    put_if(&rig, &signer, "a", &small(1), &[]).await.expect(200);
+    put_if(&rig, &signer, "k", &small(1), &[]).await.expect(200);
+    let etag = md5_etag(&small(1));
+    let before = footprint(&rig);
+    let other = "\"0123456789abcdef0123456789abcdef\"";
+    let plain = "<Object><Key>k</Key></Object>";
+    for refused in [
+        entry("k", ""),
+        entry("k", "\"\""),
+        entry("k", &format!("W/{etag}")),
+        entry("k", &format!("{etag}, {other}")),
+        entry("k", "\"unbalanced"),
+        entry("k", "2027-01-15T08:00:00Z 700"),
+        [entry("k", &etag), entry("k", other)].concat(),
+        [entry("k", &etag), plain.to_string()].concat(),
+        [plain.to_string(), entry("k", &etag)].concat(),
+    ] {
+        let objects = format!("<Object><Key>a</Key></Object>{refused}");
+        delete_objects(&rig, &signer, &objects)
+            .await
+            .expect_error(501, "NotImplemented");
+        assert_eq!(footprint(&rig), before, "{refused}");
+    }
+    let twice = format!("<Object><Key>k</Key><ETag>{etag}</ETag><ETag>{etag}</ETag></Object>");
+    delete_objects(&rig, &signer, &twice).await.expect(400);
+    assert_eq!(footprint(&rig), before);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1133,6 +1262,38 @@ async fn an_overwrite_under_a_conditional_delete_is_seen_by_its_batch() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_overwrite_under_a_conditional_delete_objects_survives() {
+    let mut stops = 0;
+    for n in 0.. {
+        let s = scene().await;
+        let rig = &s.rig;
+        let etag = md5_etag(&small(1));
+
+        let objects = format!("{}<Object><Key>src</Key></Object>", entry("k", &etag));
+        let delete = start(rig, delete_objects_req(rig, &s.signer, &objects));
+        let Ran::Stalled(delete) = run_until(rig, delete, n, Trip::Stall).await else {
+            rig.trip().disarm();
+            break;
+        };
+        stops += 1;
+        rig.trip().disarm();
+        put_if(rig, &s.signer, "k", &small(9), &[])
+            .await
+            .expect(200);
+        let answer = delete.await;
+
+        let what = format!("call {n}: {}", answer.text());
+        assert_eq!(answer.status, 200, "{what}");
+        assert_eq!(answer.values("Code"), ["PreconditionFailed"], "{what}");
+        assert_eq!(answer.values("Key"), ["k", "src"], "{what}");
+        assert_eq!(get(rig, &s.signer, "k").await.expect(200).body, small(9));
+        get(rig, &s.signer, "src").await.expect(404);
+        replay_gives_the_same(rig, &what).await;
+    }
+    assert!(stops > 10, "the delete made {stops} calls");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_refused_write_that_keeps_its_record_does_not_answer_412() {
     for writer in WRITERS {
         for (condition, absent) in [("if-match", false), ("if-none-match", true)] {
@@ -1172,6 +1333,98 @@ async fn a_refused_write_that_keeps_its_record_does_not_answer_412() {
 }
 
 const SEEDS: u64 = 150;
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_deletes_and_puts_settle_and_survive_replay() {
+    for (seed, timer) in [(37, true), (17, false), (127, false), (138, false)] {
+        race_deletes_and_puts(seed, timer, None).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn null_version_deletes_settle_beside_retrying_puts() {
+    // At seed 12, spreading only the PUT retries can exhaust a null
+    // delete's four immediate attempts on a never-versioned bucket.
+    for seed in [12, 20] {
+        race_deletes_and_puts(seed, true, Some("null")).await;
+    }
+}
+
+async fn race_deletes_and_puts(seed: u64, timer: bool, version: Option<&str>) {
+    use std::future::poll_fn;
+    use std::rc::Rc;
+    use velmora_bridge::ingress::ByteBudget;
+
+    let cfg = config(Vec::new());
+    let mut budget = ByteBudget::new(cfg.inflight_budget_bytes);
+    if timer {
+        budget = budget.with_sleeper(Rc::new(|_| {
+            Box::pin(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            })
+        }));
+    }
+    let rig = &rig_with_budget(NoNntp, cfg, budget);
+    let (_, signer) = rig.standard(BUCKET).await;
+    rig.put(&signer, BUCKET, "k", b"old").await.expect(200);
+    tick(rig);
+    rig.trip().jitter(seed);
+
+    let bodies = [small(1), small(2), small(3)];
+    let query = version.map(|id| ("versionId", id));
+    let deletes = (0..4).map(|_| {
+        signer.sign(
+            rig.now(),
+            Method::Delete,
+            &path(BUCKET, "k"),
+            query.as_slice(),
+            &[],
+            Vec::new(),
+        )
+    });
+    let puts = bodies
+        .iter()
+        .map(|body| put_req(rig, &signer, "k", body, &[]));
+    let requests = deletes.chain(puts).map(|req| {
+        let mut request = start(rig, req);
+        poll_fn(move |cx| {
+            rig.bridge.clock.advance_ms(1);
+            request.as_mut().poll(cx)
+        })
+    });
+    let replies = futures_util::future::join_all(requests).await;
+    let statuses: Vec<_> = replies.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [204, 204, 204, 204, 200, 200, 200],
+        "seed {seed}, timer {timer}"
+    );
+
+    for reply in &replies[..4] {
+        assert_eq!(reply.header("x-amz-version-id"), version);
+        assert_eq!(reply.header("x-amz-delete-marker"), None);
+    }
+
+    let before = get(rig, &signer, "k").await;
+    let live = live_ids(rig);
+    let signer = lose_and_replay(rig).await;
+    assert_eq!(live_ids(rig), live, "seed {seed}");
+    let after = get(rig, &signer, "k").await;
+    if before.status == 200 {
+        assert!(bodies.contains(&before.body));
+        assert_eq!(after.expect(200).body, before.body);
+    } else {
+        before.expect_error(404, "NoSuchKey");
+        after.expect_error(404, "NoSuchKey");
+    }
+
+    delete_if(rig, &signer, "k", &[]).await.expect(204);
+    get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
+    let signer = lose_and_replay(rig).await;
+    get(rig, &signer, "k").await.expect_error(404, "NoSuchKey");
+}
 
 struct Raced {
     s: Scene,

@@ -1233,7 +1233,7 @@ mod postgres {
             let (rig, signer, extent) = site().await;
             let sql = &rig.bridge.catalog.sql.inner;
             let Some(db) = sql.postgres() else { return };
-            let writer = db.lock_key();
+            let writer = velmora_bridge::pg::queue_key(db.lock_key());
             sql.fixture_script(&format!(
                 "CREATE FUNCTION held_commit() RETURNS trigger LANGUAGE plpgsql AS \
                  $$ BEGIN PERFORM pg_advisory_xact_lock({HOLD}); RETURN NEW; END $$; \

@@ -192,7 +192,7 @@ fn head_names(text: &str, named: &str) -> bool {
 
 fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported> {
     let text = core::str::from_utf8(block).ok()?;
-    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let mut lines = text.lines();
     let number = |v: &str| {
         let v = v.trim();
         (!v.is_empty() && v.len() <= 15 && v.bytes().all(|b| b.is_ascii_digit()))
@@ -201,7 +201,6 @@ fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported
     };
     match how {
         SizeCommand::Hdr => {
-            let mut lines = lines.filter(|l| !l.is_empty());
             let (line, more) = (lines.next()?, lines.next());
             let mut words = line.split_whitespace();
             let (_, value, rest) = (words.next()?, words.next()?, words.next());
@@ -211,7 +210,6 @@ fn reported_size(block: &[u8], named: &str, how: SizeCommand) -> Option<Reported
             }
         }
         SizeCommand::Over => {
-            let mut lines = lines.filter(|l| !l.is_empty());
             let (line, more) = (lines.next()?, lines.next());
             let fields: Vec<&str> = line.split('\t').collect();
             match more.is_none() && fields.get(4).map(|f| f.trim()) == Some(named) {
@@ -675,7 +673,7 @@ where
         // job here, before it reads the extent.
         let kept_at = match lease.fresh_at(self.clock.now()) {
             true => Some(lease.claimed_at),
-            false => match self.renew_held(lease, &held).await {
+            false => match self.renew_held(lease, &mut held).await {
                 Ok(kept_at) => kept_at,
                 Err(stop) => {
                     close_all(held).await;
@@ -727,14 +725,21 @@ where
     async fn renew_held<'a>(
         &self,
         lease: &Lease,
-        sessions: &[ProviderSession<'a, C, N, T>],
+        sessions: &mut [ProviderSession<'a, C, N, T>],
     ) -> core::result::Result<Option<UnixMs>, Stop> {
         let now = self.clock.now();
         let permits: Vec<Permit> = sessions.iter().map(|s| s.permit().clone()).collect();
         let confirmed = match self.catalog.renew_all(lease, &permits, now).await {
             Ok((false, _)) => return Err(Stop::Fenced),
-            Ok((true, held)) => held.len() == permits.len() && held.iter().all(|h| *h),
-            Err(_) => false,
+            Ok((true, held)) if held.len() == permits.len() => {
+                for (session, &renewed) in sessions.iter_mut().zip(&held) {
+                    if renewed {
+                        session.permit_renewed(now);
+                    }
+                }
+                held.iter().all(|h| *h)
+            }
+            _ => false,
         };
         let in_time = self.clock.now().own_wait_under(now, KEEP_EVERY_MS);
         Ok((confirmed && in_time).then_some(now))
@@ -1530,6 +1535,7 @@ impl Fatal {
 struct Socket<'a> {
     provider: &'a str,
     permit: Option<Permit>,
+    renewed_at: Option<UnixMs>,
     logged_in: bool,
 }
 
@@ -1644,6 +1650,7 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
                 state.sockets.push(Socket {
                     provider,
                     permit: Some(session.permit().clone()),
+                    renewed_at: None,
                     logged_in: session.connected(),
                 });
             }
@@ -1726,7 +1733,6 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
                 Ok(()) => {
                     state.accepted[at] = Some(provider);
                     if state.sockets[slot].permit.is_none() {
-                        session.discard();
                         break Some(Stop::NoPermit);
                     }
                 }
@@ -1747,7 +1753,12 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
         };
         {
             let mut state = self.state.borrow_mut();
-            state.sockets[slot].permit = None;
+            let socket = &mut state.sockets[slot];
+            if socket.permit.take().is_none() {
+                session.discard();
+            } else if let Some(at) = socket.renewed_at {
+                session.permit_renewed(at);
+            }
             state.idle.drain(..).for_each(Waker::wake);
         }
         let health = session.finish().await;
@@ -1899,7 +1910,9 @@ impl<'a, C: Catalog, T: Clock> Round<'a, C, T> {
             match renewed {
                 Ok((true, held)) if held.len() == slots.len() => {
                     for (slot, held) in slots.into_iter().zip(held) {
-                        if !held {
+                        if held {
+                            state.sockets[slot].renewed_at = Some(now);
+                        } else {
                             state.sockets[slot].permit = None;
                             state.idle.drain(..).for_each(Waker::wake);
                         }

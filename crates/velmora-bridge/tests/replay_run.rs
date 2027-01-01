@@ -1039,7 +1039,7 @@ mod postgres {
         let (rig, _, signer, extent) = site(55, true).await;
         let sql = &rig.bridge.catalog.sql.inner;
         let Some(db) = sql.postgres() else { return };
-        let writer = db.lock_key();
+        let writer = velmora_bridge::pg::queue_key(db.lock_key());
         let old = deploy(&rig, Maintenance::Off, false);
         old.gate.hold(PUBLISH);
         let copy = old.start(copy_of_doc(&rig, &signer));

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 "use strict";
 
-// Fails a pull request whose SQL migration is not rollback-safe.
+// Finds SQL migrations that are not rollback-safe.
 //
-// Every merge to main deploys production, and a database change cannot be taken back
+// A deploy ships everything on main, and a database change cannot be taken back
 // by redeploying the previous commit. So a migration may only expand the schema
 // (expand/contract): the release that stops using a table or column is never the
 // release that drops or renames it, and a new column cannot be NOT NULL without a

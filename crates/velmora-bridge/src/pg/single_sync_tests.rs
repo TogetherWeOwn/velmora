@@ -1,4 +1,4 @@
-use super::batch::{message_error, prelude, prelude_statements, Lock};
+use super::batch::{message_error, prelude, prelude_statements, Lock, LockTimeout};
 use super::{PgConfig, PgConnect, PgConnection, PgSql, WriteTx};
 use crate::{Sql, SqlValue, MAX_SQL_INT};
 
@@ -47,15 +47,30 @@ fn the_prelude_statement_count_matches_the_prelude() {
     let w1 = Lock::Writer(7_413_000_001);
     let w1 = Some(&w1);
     for lock in [w1, None] {
-        let statements = prelude(lock).split("; ").count();
+        let statements = prelude(lock, LockTimeout::Default).split("; ").count();
         assert_eq!(prelude_statements(lock), statements);
     }
     let names = Lock::names(1, "m", &["a", "b"]);
-    assert_eq!(prelude(Some(&names)).split("; DO $$").count(), 2);
+    assert_eq!(
+        prelude(Some(&names), LockTimeout::Default)
+            .split("; DO $$")
+            .count(),
+        2
+    );
     assert_eq!(prelude_statements(Some(&names)), 6);
     assert_eq!(prelude_statements(w1), 6);
     assert_eq!(prelude_statements(None), 5);
-    assert!(prelude(w1).contains("SET LOCAL log_parameter_max_length_on_error = 0"));
+    let default = prelude(w1, LockTimeout::Default);
+    assert!(default.contains("SET LOCAL lock_timeout = '2s'"));
+    assert!(default.contains("SET LOCAL log_parameter_max_length_on_error = 0"));
+    #[cfg(feature = "testkit-pg")]
+    {
+        let disabled = prelude(w1, LockTimeout::Disabled);
+        assert_eq!(prelude_statements(w1), disabled.split("; ").count());
+        assert!(disabled.contains("SET LOCAL lock_timeout = '0'"));
+        assert!(disabled.contains("SET LOCAL statement_timeout = '20s'"));
+        assert!(!disabled.contains("SET LOCAL lock_timeout = '2s'"));
+    }
 }
 
 #[test]

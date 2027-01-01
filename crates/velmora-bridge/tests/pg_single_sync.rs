@@ -81,6 +81,34 @@ async fn an_exec_is_one_request_with_one_sync() {
 }
 
 #[tokio::test]
+async fn each_named_permit_write_uses_one_sync() {
+    let Some(s) = schema().await else { return };
+    let (proxy, pg) = proxied(&s, Fault::None).await;
+    let names = ["provider", "pool"];
+    let rows = pg
+        .query_locking(
+            "m",
+            &names,
+            "INSERT INTO m(n) VALUES (?1) RETURNING n",
+            &[int(1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, [[int(1)]]);
+    {
+        let trace = proxy.trace.lock().unwrap();
+        assert_eq!((trace.single_syncs, trace.syncs, trace.queries), (1, 1, 0));
+    }
+    let released = pg
+        .exec_locking("m", &[], "DELETE FROM m WHERE n = ?1", &[int(1)])
+        .await
+        .unwrap();
+    assert_eq!(released, 1);
+    let trace = proxy.trace.lock().unwrap();
+    assert_eq!((trace.single_syncs, trace.syncs, trace.queries), (2, 2, 0));
+}
+
+#[tokio::test]
 async fn a_guard_at_statement_k_is_a_refusal_and_leaves_no_rows() {
     let Some(s) = schema().await else { return };
     let pg = s.pg(Direct(s.config()), WriteTx::SingleSync);
