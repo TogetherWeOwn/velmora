@@ -11,7 +11,9 @@ use crate::ingress::ByteBudget;
 use crate::plan::{PackReport, StoredPlan};
 use crate::recovery::{Recorded, Unpublished};
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::R2Copies;
 pub use crate::types::Result;
 use crate::types::{
@@ -28,6 +30,7 @@ use crate::types::{
     BridgeError, BucketUsage, ByteStream, RecountState, RecountStep, ScrubCandidate, ScrubResult,
     ScrubRun, ScrubState, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -729,6 +732,22 @@ pub struct KeyHead {
     pub unpublished: bool,
 }
 
+/// What a DeleteObject reads of one key before it records its tombstone
+/// ([`Catalog::delete_view`]).
+#[derive(Debug, Default)]
+pub struct DeleteView {
+    /// [`Catalog::bucket_versioning`] of the bucket.
+    pub versioning: Option<VersioningStatus>,
+    /// [`Catalog::restore_pending`].
+    pub replaying: bool,
+    /// Only a plain delete consumes the decode result, after the replay gate.
+    pub live: Option<Result<GenerationId>>,
+    /// [`Catalog::unpublished_floor`] of the key.
+    pub unpublished_floor: Option<GenerationId>,
+    /// [`Catalog::newest_id`] of the key.
+    pub newest: Option<GenerationId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyOwnership {
     pub principal: String,
@@ -1428,6 +1447,41 @@ pub trait Catalog {
     /// The newest id on `(bucket, key)`: its live generation or its
     /// floor. A publication or a tombstone must sort after it.
     async fn newest_id(&self, bucket: &BucketId, key: &str) -> Result<Option<GenerationId>>;
+    /// The bucket's versioning status, the replay flag and the ids of
+    /// `key` that a DeleteObject decides on. By default these are read
+    /// in turn; a catalogue may read them with one statement.
+    async fn delete_view(&self, bucket: &BucketId, key: &str) -> Result<DeleteView> {
+        let mut view = DeleteView {
+            versioning: if self.bucket_versioning_enabled() {
+                self.bucket_versioning(bucket).await?
+            } else {
+                None
+            },
+            replaying: self.restore_pending().await?,
+            ..DeleteView::default()
+        };
+        // In the order a delete decides: nothing more under a replay, and
+        // no newest id for a key with nothing live and nothing on record.
+        if view.replaying {
+            return Ok(view);
+        }
+        view.live = self
+            .live_generation(bucket, key)
+            .await
+            .map(|row| row.map(|g| g.id))
+            .transpose();
+        if matches!(view.live, Some(Err(_))) {
+            return Ok(view);
+        }
+        if view.live.is_none() {
+            view.unpublished_floor = self.unpublished_floor(bucket, key).await?;
+            if view.unpublished_floor.is_none() {
+                return Ok(view);
+            }
+        }
+        view.newest = self.newest_id(bucket, key).await?;
+        Ok(view)
+    }
     /// Raises the floor of `(bucket, key)` to `id`, if it is lower: the
     /// highest id a recovery record of the key may be stored under. The
     /// record writers call it before they store anything
@@ -1486,6 +1540,40 @@ pub trait Catalog {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool>;
+    /// Whether the catalogue can hold a delete to one generation. Without
+    /// it such a delete is refused, never weakened to another condition.
+    fn generation_deletes_enabled(&self) -> bool {
+        false
+    }
+    async fn generation_delete_state(
+        &self,
+        _delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// Deletes the generation, in one batch with every condition of
+    /// `delete`. `false` = nothing changed. The record of `before` is only
+    /// held by then ([`crate::recovery::hold_tombstone`]), and the mark of
+    /// [`Self::unpublished_floor`] stays until it is a tombstone.
+    async fn delete_generation(
+        &self,
+        _delete: &GenerationDelete,
+        _before: &GenerationId,
+        _now: UnixMs,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
+    /// The generation stays deleted, under `next` in place of `owed`, whose
+    /// record a replay made void. `false` = nothing changed: the catalogue
+    /// does not say that `owed` is still to be recorded.
+    async fn owe_tombstone(
+        &self,
+        _delete: &GenerationDelete,
+        _owed: &GenerationId,
+        _next: &GenerationId,
+    ) -> Result<bool> {
+        Err(BridgeError::NotImplemented("generation deletes"))
+    }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>>;
     /// [`Self::raise_floor`] for the tombstone of every `(key, id)`, in
     /// one batch: all floors are raised or, on an error, none.
@@ -1514,6 +1602,10 @@ pub trait Catalog {
     async fn create_upload(&self, u: &UploadRow) -> Result<()>;
     async fn upload(&self, t: &UploadTarget<'_>)
         -> Result<Option<(UploadRow, Vec<UploadPartRow>)>>;
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        Ok(self.upload(t).await?.map(|(upload, _)| upload))
+    }
+    async fn upload_parts(&self, id: &UploadId) -> Result<Vec<UploadPartRow>>;
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>>;
     async fn upload_state(&self, t: &UploadTarget<'_>) -> Result<Option<UploadState>> {
         Ok(self.upload_status(t).await?.map(|(state, _)| state))
@@ -1909,7 +2001,10 @@ pub trait Catalog {
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>>;
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>>;
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>>;
+    /// The staged extents that an open upload lists and whose pinned copy
+    /// a replay found gone (`deleted`): how many, and the first `limit`.
+    async fn lost_parts(&self, limit: u32) -> Result<(u32, Vec<ExtentId>)>;
     /// A replay starts: writes are refused until [`Self::restore_finish`].
     /// `Ok` = the mark of this replay: later than that of every replay
     /// before it. `Err` = refused: a replay from the restore point in
@@ -1922,8 +2017,18 @@ pub trait Catalog {
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>>;
+    /// As [`Self::restore_begin`], for a replay that may not write: the
+    /// catalogue records that in the same batch, and
+    /// [`Self::restore_finish`] never ends this replay. Only a new one
+    /// that is not read-only opens the catalogue again.
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>>;
     /// The replay with the mark `run` ran to its end. `false` = another
-    /// replay was started since; that one is not ended by this.
+    /// replay was started since, or this one may not write: neither is
+    /// ended by this.
     /// In the same batch the rollback stamp is made level: the counter
     /// becomes at least `stamp` (the newest stamp object) and a recorded
     /// rollback is cleared. Only the call that ends the replay does
@@ -2003,17 +2108,20 @@ pub trait Catalog {
     /// has come. `None` = `run` is not the replay that was started last.
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>>;
     /// The replay with the mark `run` has come as far as `next`. Never
-    /// moves the place backwards.
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()>;
+    /// moves the place backwards, and moves nothing if `read_only` is not
+    /// what the replay was started as.
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()>;
     /// Applies a tombstone record in a replay: raises the floor of the
     /// key to `id`, then retires the live generation if its id sorts
-    /// before `id`. `true` = a generation was retired.
+    /// before `id`. `true` = a generation was retired. A delete marker
+    /// gets `deleted_at` as its time, as the delete gave it.
     async fn replay_tombstone(
         &self,
         run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
+        deleted_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool>;
     /// [`Self::raise_floor`] for a record that a replay found damaged and
@@ -2028,6 +2136,22 @@ pub trait Catalog {
     /// Live generations with an extent that has neither a pinned copy
     /// nor an article plan: their number and the first `limit` ids.
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)>;
+    /// The number of extents of live generations, kept versions too, whose
+    /// pinned copy is gone without evidence that their articles were read.
+    async fn replay_unchecked(&self) -> Result<u64>;
+    /// Those extents, in the order of their ids: the first `limit` after `after`.
+    async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>>;
+    /// Those of the named extents that are still unchecked.
+    async fn replay_unchecked_among(&self, extents: &[String]) -> Result<Vec<ExtentRow>>;
+    /// The live generations that use an extent: their number, and the
+    /// first `limit` by name.
+    async fn extent_files(
+        &self,
+        extent: &ExtentId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::replay::RecordRef>)>;
+    /// The mark of the replay that was started last, if it has ended.
+    async fn replay_ended(&self) -> Result<Option<UnixMs>>;
     /// Publishes the generation over the extents `replay_extents` left.
     /// A generation with an extent that has no copy anywhere is not
     /// published on a key that has an older generation.
