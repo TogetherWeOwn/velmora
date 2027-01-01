@@ -17,6 +17,8 @@ import tempfile
 import time
 from typing import TypedDict
 import urllib.parse
+import http.client
+from typing import cast
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -355,19 +357,24 @@ def cmd_launch(args: argparse.Namespace) -> int:
     try:
         while time.monotonic() < deadline:
             try:
-                st = json.loads(state_file.read_text(encoding="utf-8"))
+                st_raw = cast(object, json.loads(state_file.read_text(encoding="utf-8")))
             except (OSError, json.JSONDecodeError):
                 time.sleep(0.05)
                 continue
+            if not isinstance(st_raw, dict):
+                time.sleep(0.05)
+                continue
+            st = cast(dict[str, object], st_raw)
             if st.get("ready") and st.get("pid") == proc.pid:
-                req = urllib.request.Request(st["base_url"] + "/_admin/status", headers={"Authorization": "Bearer " + "v" * 40})
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                base_url = str(st.get("base_url", ""))
+                req = urllib.request.Request(base_url + "/_admin/status", headers={"Authorization": "Bearer " + "v" * 40})
+                with cast(http.client.HTTPResponse, urllib.request.urlopen(req, timeout=2.0)) as resp:
                     if resp.status == 200:
                         (run_dir / "env.sh").write_text(
-                            f"export BASE_URL={shlex.quote(st['base_url'])}\n"
-                            f"export TOKEN_FILE={shlex.quote(st['token_file'])}\n"
-                            f"export PG_ENV={shlex.quote(st['pg_env'])}\n"
-                            f"export PSQL_BIN={shlex.quote(st['psql_bin'])}\n",
+                            f"export BASE_URL={shlex.quote(base_url)}\n"
+                            f"export TOKEN_FILE={shlex.quote(str(st.get('token_file', '')))}\n"
+                            f"export PG_ENV={shlex.quote(str(st.get('pg_env', '')))}\n"
+                            f"export PSQL_BIN={shlex.quote(str(st.get('psql_bin', '')))}\n",
                             encoding="utf-8",
                         )
                         print(json.dumps(st, indent=2, sort_keys=True))

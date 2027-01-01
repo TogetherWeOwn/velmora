@@ -2960,9 +2960,12 @@ class Group2OpsTest(unittest.TestCase):
         captured: list[str] = []
         real_run = subprocess.run
 
-        def _fake_run(cmd, **kwargs):
+        from typing import cast
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if cmd[0] == "bash":
-                p = real_run(["cargo", "--version"], env=kwargs["env"], capture_output=True, text=True, timeout=5, check=False)
+                env_obj = kwargs.get("env")
+                assert isinstance(env_obj, dict)
+                p = real_run(["cargo", "--version"], env=cast(dict[str, str], env_obj), capture_output=True, text=True, timeout=5, check=False)
                 captured.append(p.stdout)
                 return subprocess.CompletedProcess(cmd, p.returncode, stdout=p.stdout, stderr=p.stderr)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -2974,11 +2977,36 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
 
         captured.clear()
-        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{os.environ.get('PATH', '')}"}):
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{bin_wrap}:{os.environ.get('PATH', '')}"}):
             with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
                 rc_second = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(wrap_cargo)])
         self.assertEqual(rc_second, 0)
         self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
+
+        # Outside PATH, with an explicit --psql-bin override that must remain visible to the cargo wrapper.
+        bin_psql = self.tmp / "custom_psql_bin"
+        bin_psql.mkdir()
+        custom_psql = bin_psql / "psql"
+        custom_psql.write_text("#!/bin/sh\necho CUSTOM_PSQL:$*\n", encoding="utf-8")
+        os.chmod(custom_psql, 0o755)
+        psql_wrap = self.tmp / "outside_wrap"
+        psql_wrap.mkdir()
+        wrap_with_psql = psql_wrap / "cargo"
+        wrap_with_psql.write_text(
+            "#!/bin/sh\n"
+            'psql --version\n'
+            'echo OUTSIDE_WRAP:$*\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrap_with_psql, 0o755)
+        captured.clear()
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_outside = ops_observe.main(
+                    ["local-ci-omitted", "--pg-host", "127.0.0.1", "--psql-bin", str(custom_psql), "--cargo-bin", str(wrap_with_psql)]
+                )
+        self.assertEqual(rc_outside, 0)
+        self.assertEqual(captured, ["CUSTOM_PSQL:--version\nOUTSIDE_WRAP:--version\n"])
 
         # Part 2: if writing env.sh fails after stand-in is ready, launch must terminate the spawned stand-in.
         verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
@@ -3007,8 +3035,11 @@ class Group2OpsTest(unittest.TestCase):
         )
         self.assertNotEqual(p_fail.returncode, 0, p_fail.stdout + p_fail.stderr)
         self.assertIn("disk full", p_fail.stderr)
-        st = json.loads((rd / "state.json").read_text(encoding="utf-8"))
-        pid = int(st["pid"])
+        st_raw = cast(object, json.loads((rd / "state.json").read_text(encoding="utf-8")))
+        assert isinstance(st_raw, dict)
+        pid_raw = cast(dict[object, object], st_raw).get("pid")
+        assert isinstance(pid_raw, int)
+        pid = pid_raw
         alive = True
         try:
             os.kill(pid, 0)
