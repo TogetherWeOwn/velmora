@@ -172,6 +172,7 @@ async fn release_waits_for_every_parity_article_on_the_second_backbone() {
 async fn verify_release_records_presence_of_every_parity_article() {
     let mut rig = parity_rig(false).await;
     rig.bridge.cfg.release_at_verify = true;
+    rig.bridge.cfg.providers[1].id = "mirror".into();
     let (s, parity) = rig.posted(7).await;
     rig.propagate(&s, 0, 1).await;
     for row in &parity.articles {
@@ -195,7 +196,18 @@ async fn verify_release_records_presence_of_every_parity_article() {
     let evidence: serde_json::Value =
         serde_json::from_str(extent.release_evidence.as_deref().unwrap()).unwrap();
     let evidence = evidence.as_array().unwrap();
-    assert_eq!(evidence.len(), 2);
+    let mut checks: Vec<_> = evidence
+        .iter()
+        .map(|entry| {
+            (
+                entry["backbone"].as_str().unwrap(),
+                entry["provider"].as_str().unwrap(),
+                entry["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    checks.sort_unstable();
+    assert_eq!(checks, [("bb0", "p0", "body"), ("bb1", "mirror", "stat")]);
     assert!(evidence
         .iter()
         .all(|entry| entry["total"] == ALL && entry["parity"] == PARITY));

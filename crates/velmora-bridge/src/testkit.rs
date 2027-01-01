@@ -277,15 +277,16 @@ impl Sql for TestSql {
     async fn exec_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
         match self {
-            Self::Sqlite(db) => db.exec_locking(table, sql, params).await,
+            Self::Sqlite(db) => db.exec_locking(table, names, sql, params).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => {
                 Box::pin(db.differential(&[(sql, params.to_vec())], false)).await;
-                db.sql.exec_locking(table, sql, params).await
+                db.sql.exec_locking(table, names, sql, params).await
             }
         }
     }
@@ -293,15 +294,16 @@ impl Sql for TestSql {
     async fn query_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
         match self {
-            Self::Sqlite(db) => db.query_locking(table, sql, params).await,
+            Self::Sqlite(db) => db.query_locking(table, names, sql, params).await,
             #[cfg(feature = "testkit-pg")]
             Self::Postgres(db) => {
                 Box::pin(db.differential(&[(sql, params.to_vec())], true)).await;
-                db.sql.query_locking(table, sql, params).await
+                db.sql.query_locking(table, names, sql, params).await
             }
         }
     }

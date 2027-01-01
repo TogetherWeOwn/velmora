@@ -227,14 +227,40 @@ async fn every_copy_alias_needs_its_own_aged_tombstone() {
 
 #[tokio::test]
 async fn full_final_window_reaches_the_resting_cursor() {
+    check_final_window(1, 8).await;
+    check_final_window(8, 1).await;
+}
+
+async fn check_final_window(keys: usize, overwrites_per_key: usize) {
     let (rig, bucket, signer) = setup(GcMode::Full, Layout::flat()).await;
-    for _ in 0..9 {
-        put(&rig, &bucket, &signer, "overwritten").await;
+    for n in 0..keys {
+        let key = format!("overwritten-{n}");
+        put(&rig, &bucket, &signer, &key).await;
+        for _ in 0..overwrites_per_key {
+            put(&rig, &bucket, &signer, &key).await;
+        }
     }
+    let due = rig
+        .bridge
+        .catalog
+        .gc_due(rig.now(), 16, false)
+        .await
+        .unwrap();
+    let mut expected: Vec<_> = due.iter().map(|row| row.id).collect();
+    expected.sort_unstable();
+
     rig.bridge.clock.advance_ms(FULL_GC_GRACE_MS);
+    put(&rig, &bucket, &signer, "overwritten-0").await;
     let page = report(&rig, REPORT, 200).await;
     assert_eq!(page["scanned"], 16);
-    assert_eq!(page["held"].as_array().unwrap().len(), 16);
+    let held = page["held"].as_array().unwrap();
+    assert_eq!(held.len(), 16);
+    let mut ids: Vec<_> = held
+        .iter()
+        .map(|row| row["row_id"].as_i64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, expected);
     let next = page["next"].as_str().unwrap();
     let end = report(&rig, &format!("{REPORT}?after={next}"), 200).await;
     assert_eq!(end["scanned"], 0);

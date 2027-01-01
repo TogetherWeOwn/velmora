@@ -99,12 +99,15 @@ fn over_cap_text_split_across_two_events_still_rejects() {
 
 #[test]
 fn small_valid_nzb_parses() {
-    let xml = doc_with_segment_text("seg-1@example.com");
-    let doc = Parser::with_default_limits()
-        .unwrap()
-        .parse(xml.as_slice())
-        .unwrap();
-    assert_eq!(doc.files.len(), 1);
-    assert_eq!(doc.files[0].segments.len(), 1);
-    assert_eq!(doc.files[0].segments[0].message_id, "seg-1@example.com");
+    let parser = Parser::with_default_limits().unwrap();
+    for (inner, expected_id) in [
+        ("seg-1@example.com", "seg-1@example.com"),
+        ("alt-<![CDATA[seg-1@example.com]]>", "alt-seg-1@example.com"),
+    ] {
+        let xml = doc_with_segment_text(inner);
+        let doc = parser.parse(xml.as_slice()).unwrap();
+        assert_eq!(doc.files.len(), 1);
+        assert_eq!(doc.files[0].segments.len(), 1);
+        assert_eq!(doc.files[0].segments[0].message_id, expected_id);
+    }
 }

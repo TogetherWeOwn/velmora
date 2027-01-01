@@ -18,7 +18,7 @@ use batch::{Lock, LockTimeout, Prepared};
 use params::Kind;
 use std::cell::Cell;
 
-pub use batch::{oversize_fallbacks, ErrorPosition, MAX_SINGLE_SYNC_BYTES};
+pub use batch::{oversize_fallbacks, queue_key, ErrorPosition, MAX_SINGLE_SYNC_BYTES};
 
 #[doc(hidden)]
 pub const TEST_UNLOCKED: bool = cfg!(feature = "pg-test-unlocked");
@@ -43,7 +43,7 @@ pub fn single_sync_request_bytes(
         .collect::<Result<Vec<_>>>()?;
     let lock = lock_key.map(Lock::Writer);
     Ok(batch::single_sync_bytes(
-        lock,
+        lock.as_ref(),
         LockTimeout::Default,
         &prepared,
         batch::COMMIT,
@@ -265,7 +265,7 @@ impl<C: PgConnect> PgSql<C> {
         let conn = self.writer.connect().await.map_err(error::without_guard)?;
         let result = batch::transaction(
             conn.client(),
-            lock,
+            lock.as_ref(),
             self.lock_timeout,
             write_tx,
             prepared,
@@ -381,21 +381,24 @@ impl<C: PgConnect> Sql for PgSql<C> {
     async fn exec_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<u64> {
-        self.exec_under(Some(Lock::Table(table)), sql, params).await
+        let lock = Lock::names(self.config.lock_key, table, names);
+        self.exec_under(Some(lock), sql, params).await
     }
 
     async fn query_locking(
         &self,
         table: &'static str,
+        names: &[&str],
         sql: &str,
         params: &[SqlValue],
     ) -> Result<Vec<Row>> {
         Box::pin(async {
             let stmt = Prepared::new(sql, params)?;
-            let lock = Some(Lock::Table(table));
+            let lock = Some(Lock::names(self.config.lock_key, table, names));
             self.write_ending(lock, &[stmt], true, self.config.write_tx, batch::COMMIT)
                 .await?
                 .pop()

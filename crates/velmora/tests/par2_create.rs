@@ -74,8 +74,13 @@ fn slice_size_rounds_article_payload_down_to_128() {
         slice_size_for_article_payload(256).unwrap(),
         block_size(256)
     );
-    assert!(slice_size_for_article_payload(127).is_err());
-    assert!(slice_size_for_article_payload(0).is_err());
+    for payload in [127, 0] {
+        let result = slice_size_for_article_payload(payload);
+        assert!(
+            matches!(result, Err(velmora::Error::Malformed(_))),
+            "payload {payload} returned {result:?}"
+        );
+    }
 }
 
 #[test]

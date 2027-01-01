@@ -263,12 +263,16 @@ async fn pipelined_fetch_many_reads_in_order() {
     let script = Script::new(
         "200 ready\r\n500 no\r\n281 ok\r\n\
          220 1 <one@x>\r\none-body\r\n.\r\n\
-         220 2 <two@x>\r\ntwo-body\r\n.\r\n",
+         220 2 <two@x>\r\ntwo-body\r\n.\r\n\
+         220 2 <two@x>\r\ntwo-body\r\n.\r\n\
+         220 1 <one@x>\r\none-body\r\n.\r\n",
         &[
             "MODE READER\r\n",
             "AUTHINFO USER user\r\n",
             "ARTICLE <one@x>\r\n",
             "ARTICLE <two@x>\r\n",
+            "ARTICLE <two@x>\r\n",
+            "ARTICLE <one@x>\r\n",
         ],
     );
     let mut client = NntpClient::connect(script, &config_auth_user_only())
@@ -280,6 +284,13 @@ async fn pipelined_fetch_many_reads_in_order() {
     assert_eq!(out[0].article, b"one-body\r\n");
     assert_eq!(out[1].message_id, "two@x");
     assert_eq!(out[1].article, b"two-body\r\n");
+
+    let reversed = client.fetch_many(&["two@x", "one@x"]).await.unwrap();
+    assert_eq!(reversed.len(), 2);
+    assert_eq!(reversed[0].message_id, "two@x");
+    assert_eq!(reversed[0].article, b"two-body\r\n");
+    assert_eq!(reversed[1].message_id, "one@x");
+    assert_eq!(reversed[1].article, b"one-body\r\n");
 }
 
 #[tokio::test]

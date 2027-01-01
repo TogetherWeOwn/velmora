@@ -74,6 +74,7 @@ async fn write_line_rejects_embedded_line_breaks() {
         b"AB\rCD".as_slice(),
         b"AB\nCD".as_slice(),
         b"AB\r\nCD".as_slice(),
+        b"A\r\nB".as_slice(),
         b"\r".as_slice(),
         b"\n".as_slice(),
     ] {

@@ -128,7 +128,11 @@ async fn zero_limit_allows_only_empty_dot_block() {
     for chunk in [1, 4096] {
         let (mut t, trace) = wire_with_limit(b"a\r\n.\r\n", chunk, 0);
         let mut out = b"prefix:".to_vec();
-        assert!(t.read_dot_block(&mut out).await.is_err());
+        let err = t.read_dot_block(&mut out).await.unwrap_err();
+        assert!(
+            velmora::transport::is_article_limit_error(&err),
+            "chunk {chunk}: {err:?}"
+        );
         assert_eq!(out, b"prefix:");
         assert!(t.read_line().await.is_err());
         assert!(t.write_line(b"NOOP").await.is_err());
