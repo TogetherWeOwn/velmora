@@ -352,26 +352,36 @@ def cmd_launch(args: argparse.Namespace) -> int:
         start_new_session=True,
     )
     deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        try:
-            st = json.loads(state_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    try:
+        while time.monotonic() < deadline:
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                time.sleep(0.05)
+                continue
+            if st.get("ready") and st.get("pid") == proc.pid:
+                req = urllib.request.Request(st["base_url"] + "/_admin/status", headers={"Authorization": "Bearer " + "v" * 40})
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        (run_dir / "env.sh").write_text(
+                            f"export BASE_URL={shlex.quote(st['base_url'])}\n"
+                            f"export TOKEN_FILE={shlex.quote(st['token_file'])}\n"
+                            f"export PG_ENV={shlex.quote(st['pg_env'])}\n"
+                            f"export PSQL_BIN={shlex.quote(st['psql_bin'])}\n",
+                            encoding="utf-8",
+                        )
+                        print(json.dumps(st, indent=2, sort_keys=True))
+                        return 0
             time.sleep(0.05)
-            continue
-        if st.get("ready") and st.get("pid") == proc.pid:
-            req = urllib.request.Request(st["base_url"] + "/_admin/status", headers={"Authorization": "Bearer " + "v" * 40})
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                if resp.status == 200:
-                    (run_dir / "env.sh").write_text(
-                        f"export BASE_URL={shlex.quote(st['base_url'])}\n"
-                        f"export TOKEN_FILE={shlex.quote(st['token_file'])}\n"
-                        f"export PG_ENV={shlex.quote(st['pg_env'])}\n"
-                        f"export PSQL_BIN={shlex.quote(st['psql_bin'])}\n",
-                        encoding="utf-8",
-                    )
-                    print(json.dumps(st, indent=2, sort_keys=True))
-                    return 0
-        time.sleep(0.05)
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        raise
     proc.terminate()
     print("launch timed out waiting for stand-in readiness", file=sys.stderr)
     return 1

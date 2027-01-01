@@ -2935,6 +2935,87 @@ class Group2OpsTest(unittest.TestCase):
                             break
         _ = pg
 
+    def test_cargo_wrapper_no_recursion_and_launch_cleanup_on_env_write_failure(self) -> None:
+        # Part 1: a cargo wrapper calling the next `cargo` on PATH must not recurse when passed via --cargo-bin.
+        bin_real = self.tmp / "real_bin"
+        bin_wrap = self.tmp / "wrap_bin"
+        bin_real.mkdir()
+        bin_wrap.mkdir()
+        real_cargo = bin_real / "cargo"
+        real_cargo.write_text("#!/bin/sh\necho REAL_CARGO:$*\n", encoding="utf-8")
+        os.chmod(real_cargo, 0o755)
+        wrap_cargo = bin_wrap / "cargo"
+        wrap_cargo.write_text(
+            "#!/bin/sh\n"
+            'self_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)\n'
+            'next_path=""\n'
+            'OLD_IFS=$IFS; IFS=:\n'
+            'for d in $PATH; do [ "$d" = "$self_dir" ] || next_path="${next_path:+$next_path:}$d"; done\n'
+            'IFS=$OLD_IFS\n'
+            'echo WRAP_CARGO:$*\n'
+            'PATH="$next_path" exec cargo "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrap_cargo, 0o755)
+        captured: list[str] = []
+        real_run = subprocess.run
+
+        def _fake_run(cmd, **kwargs):
+            if cmd[0] == "bash":
+                p = real_run(["cargo", "--version"], env=kwargs["env"], capture_output=True, text=True, timeout=5, check=False)
+                captured.append(p.stdout)
+                return subprocess.CompletedProcess(cmd, p.returncode, stdout=p.stdout, stderr=p.stderr)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_wrap}:{bin_real}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_first = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(wrap_cargo)])
+        self.assertEqual(rc_first, 0)
+        self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
+
+        captured.clear()
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_real}:{os.environ.get('PATH', '')}"}):
+            with mock.patch.object(ops_observe.subprocess, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()):
+                rc_second = ops_observe.main(["local-ci-omitted", "--pg-host", "127.0.0.1", "--cargo-bin", str(wrap_cargo)])
+        self.assertEqual(rc_second, 0)
+        self.assertEqual(captured, ["WRAP_CARGO:--version\nREAL_CARGO:--version\n"])
+
+        # Part 2: if writing env.sh fails after stand-in is ready, launch must terminate the spawned stand-in.
+        verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
+        rd = self.tmp / "env_write_fail"
+        p_fail = subprocess.run(
+            [
+                PYTHON,
+                "-I",
+                "-B",
+                "-c",
+                (
+                    "import importlib.util, pathlib, sys\n"
+                    f"s = importlib.util.spec_from_file_location('vo', {str(verify_script)!r})\n"
+                    "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                    "orig = pathlib.Path.write_text\n"
+                    "def fail_env(self, *a, **k):\n"
+                    "    if self.name == 'env.sh': raise OSError('disk full')\n"
+                    "    return orig(self, *a, **k)\n"
+                    "pathlib.Path.write_text = fail_env\n"
+                    f"sys.exit(m.main(['launch', '--run-dir', {str(rd)!r}]))\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(p_fail.returncode, 0, p_fail.stdout + p_fail.stderr)
+        self.assertIn("disk full", p_fail.stderr)
+        st = json.loads((rd / "state.json").read_text(encoding="utf-8"))
+        pid = int(st["pid"])
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        self.assertFalse(alive, f"stand-in pid {pid} still alive after launch env.sh failure")
+
     def test_coderabbit_6d825cdbe_six_threads(self) -> None:
         verify_script = OPS_DIR.parents[2] / ".agents/skills/verify-velmora-ops/verify_ops.py"
 
