@@ -1503,6 +1503,125 @@ class Group1OpsTest(unittest.TestCase):
         logged_cwds = [line.strip() for line in cwd_file.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(logged_cwds, [str(OPS_DIR.parent)] * 3)
 
+    def test_switch_check_ignores_release_sha_drift_and_verifies_main_sha(self) -> None:
+        main_sha = "abc12345deadbeef"
+        serving = self.tmp / "serving_rel.json"
+        serving.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": f"ci 100.1 {main_sha}"},
+                    "vars": {
+                        "RECORD_LAYOUT": "flat",
+                        "EVICTION": "paused",
+                        "CATALOG_BACKEND": "pg",
+                        "RELEASE_SHA": main_sha,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        desired = self.tmp / "desired_rel.json"
+        desired.write_text(
+            json.dumps({"RECORD_LAYOUT": "tenant", "EVICTION": "paused", "CATALOG_BACKEND": "pg"}),
+            encoding="utf-8",
+        )
+        secrets = self.tmp / "secrets_rel.json"
+        secrets.write_text(json.dumps([{"name": "ADMIN_TOKEN"}]), encoding="utf-8")
+        after = self.tmp / "after_rel.json"
+        after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": f"ci 100.2 {main_sha}"},
+                    "vars": {
+                        "RECORD_LAYOUT": "tenant",
+                        "EVICTION": "paused",
+                        "CATALOG_BACKEND": "pg",
+                        "RELEASE_SHA": main_sha,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, rep = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var", "RECORD_LAYOUT",
+                "--target-value", "tenant",
+                "--desired-vars-json", str(desired),
+                "--serving-version-json", str(serving),
+                "--secrets-json", str(secrets),
+                "--main-sha", main_sha,
+                "--push-run-created-at", "2027-01-01T00:00:00Z",
+                "--after-version-json", str(after),
+            ],
+        )
+        self.assertEqual(rc, 0, rep)
+        # Mismatched RELEASE_SHA on serving or after version MUST still be refused.
+        bad_after = self.tmp / "bad_after_rel.json"
+        bad_after.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": f"ci 100.2 {main_sha}"},
+                    "vars": {
+                        "RECORD_LAYOUT": "tenant",
+                        "EVICTION": "paused",
+                        "CATALOG_BACKEND": "pg",
+                        "RELEASE_SHA": "deadbeef00000000",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_bad, rep_bad = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var", "RECORD_LAYOUT",
+                "--target-value", "tenant",
+                "--desired-vars-json", str(desired),
+                "--serving-version-json", str(serving),
+                "--secrets-json", str(secrets),
+                "--main-sha", main_sha,
+                "--push-run-created-at", "2027-01-01T00:00:00Z",
+                "--after-version-json", str(bad_after),
+            ],
+        )
+        self.assertEqual(rc_bad, 1, rep_bad)
+        self.assertIn("after_release_sha_matches_main", rep_bad.get("error", ""))
+
+        # Mismatched RELEASE_SHA on serving version MUST fail pre-check (rc=2).
+        bad_serving = self.tmp / "bad_serving_rel.json"
+        bad_serving.write_text(
+            json.dumps(
+                {
+                    "annotations": {"workers/message": f"ci 100.1 {main_sha}"},
+                    "vars": {
+                        "RECORD_LAYOUT": "flat",
+                        "EVICTION": "paused",
+                        "CATALOG_BACKEND": "pg",
+                        "RELEASE_SHA": "deadbeef00000000",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_sbad, rep_sbad = _run_cli(
+            "ops_deploy.py",
+            [
+                "switch-check",
+                "--switch-var", "RECORD_LAYOUT",
+                "--target-value", "tenant",
+                "--desired-vars-json", str(desired),
+                "--serving-version-json", str(bad_serving),
+                "--secrets-json", str(secrets),
+                "--main-sha", main_sha,
+                "--push-run-created-at", "2027-01-01T00:00:00Z",
+            ],
+        )
+        self.assertEqual(rc_sbad, 2, rep_sbad)
+        self.assertIn("release_sha_matches_main", rep_sbad.get("error", ""))
+
     def test_deploy_switch_guard_rollback_floor_and_probes(self) -> None:
         serving = self.tmp / "serving.json"
         serving.write_text(

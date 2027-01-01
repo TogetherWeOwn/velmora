@@ -169,11 +169,11 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 else f"Worker secret {args.switch_var} shadows vars",
             )
         )
-        # Refuse unintended drift on every var other than the target switch.
+        # Refuse unintended drift on every var other than the target switch and deploy-injected RELEASE_SHA.
         drift: dict[str, dict] = {}
         all_keys = set(serving_vars) | set(desired)
         for k in sorted(all_keys):
-            if k == args.switch_var:
+            if k == args.switch_var or k == "RELEASE_SHA":
                 continue
             sv_eff = _effective_var(serving_vars, k)
             dv_eff = _effective_var(desired, k)
@@ -187,6 +187,21 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 data=drift or None,
             )
         )
+        serving_rel = serving_vars.get("RELEASE_SHA")
+        if serving_rel is not None and args.main_sha:
+            rel_s = str(serving_rel)
+            rel_ok = bool(
+                HEX_SHA_RE.fullmatch(args.main_sha)
+                and HEX_SHA_RE.fullmatch(rel_s)
+                and (args.main_sha.lower().startswith(rel_s.lower()) or rel_s.lower().startswith(args.main_sha.lower()))
+            )
+            checks.append(
+                CheckResult(
+                    "release_sha_matches_main",
+                    rel_ok,
+                    f"RELEASE_SHA={rel_s!r} main_sha={args.main_sha}",
+                )
+            )
         # Cross-variable safety invariants from config.rs, env.rs, catalog_sql.rs, gate.rs, and deploy-production.yml.
         eff = dict(desired)
         eff[args.switch_var] = args.target_value
@@ -221,9 +236,9 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
         after_drift = {
             k: {"expected": _effective_var(expected, k), "after": _effective_var(after_vars, k)}
             for k in sorted(set(expected) | set(after_vars))
-            if k != args.switch_var and _effective_var(expected, k) != _effective_var(after_vars, k)
+            if k != args.switch_var and k != "RELEASE_SHA" and _effective_var(expected, k) != _effective_var(after_vars, k)
         }
-        return [
+        after_checks = [
             CheckResult(
                 "after_ci_message_matches_main",
                 after_sha_ok,
@@ -241,6 +256,22 @@ def cmd_switch_check(args: argparse.Namespace) -> int:
                 data=after_drift or None,
             ),
         ]
+        after_rel = after_vars.get("RELEASE_SHA")
+        if after_rel is not None and args.main_sha:
+            after_rel_s = str(after_rel)
+            after_rel_ok = bool(
+                HEX_SHA_RE.fullmatch(args.main_sha)
+                and HEX_SHA_RE.fullmatch(after_rel_s)
+                and (args.main_sha.lower().startswith(after_rel_s.lower()) or after_rel_s.lower().startswith(args.main_sha.lower()))
+            )
+            after_checks.append(
+                CheckResult(
+                    "after_release_sha_matches_main",
+                    after_rel_ok,
+                    f"RELEASE_SHA={after_rel_s!r} main_sha={args.main_sha}",
+                )
+            )
+        return after_checks
 
     def rollback_builder(ctx: dict) -> RollbackPlan:
         if "serving_vars" not in ctx:
