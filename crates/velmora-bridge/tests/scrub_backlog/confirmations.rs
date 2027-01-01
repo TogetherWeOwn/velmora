@@ -342,6 +342,7 @@ async fn repeated_runs_under_a_failing_network_preserve_retry_order_loss_time_an
 
     w.servers[1].drop_next_logins(usize::MAX).await;
     let run1 = w.scrub().await;
+    assert_eq!(w.clocks(b_early, "beta").await.0, UnixMs(t0 + HOUR_MS));
     assert_eq!(
         (run1.ended, &run1.incident, run1.checked, run1.ok),
         (ScrubEnd::Quota, &None, 24, 24),
@@ -365,6 +366,7 @@ async fn repeated_runs_under_a_failing_network_preserve_retry_order_loss_time_an
     w.advance_secs(TICK_SECS);
     let t1 = w.now_ms();
     let run2 = w.scrub().await;
+    assert_eq!(w.clocks(b_early, "beta").await.0, UnixMs(t0 + HOUR_MS));
     assert_eq!(
         (run2.ended, &run2.incident, run2.checked, run2.ok),
         (ScrubEnd::Quota, &None, 24, 24),
@@ -388,6 +390,7 @@ async fn repeated_runs_under_a_failing_network_preserve_retry_order_loss_time_an
     w.advance_secs(TICK_SECS);
     w.servers[1].drop_next_logins(0).await;
     let run3 = w.scrub().await;
+    assert_eq!(w.clocks(b_early, "beta").await.0, UnixMs(t0 + HOUR_MS));
     assert_eq!(
         (
             run3.ended,
@@ -414,6 +417,7 @@ async fn repeated_runs_under_a_failing_network_preserve_retry_order_loss_time_an
 
     w.advance_secs(TICK_SECS);
     let run4 = w.scrub().await;
+    assert_eq!(w.clocks(b_early, "beta").await.0, UnixMs(t0 + HOUR_MS));
     assert_eq!(
         (
             run4.ended,
