@@ -3784,7 +3784,7 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         .await;
         end_backoff.notify_one();
         eventually("the cold read queues behind the fourth piece", || {
-            backoffs.get() == 2 && budget.waiting() == 1
+            backoffs.get() == 1 && budget.waiting() == 1
         })
         .await;
         assert_eq!(budget.in_use(), other.bytes() + 100_000);
@@ -3794,7 +3794,7 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         })
         .await;
 
-        end_backoff.notify_one();
+        charge_polls.notify_waiters();
         eventually("the cold read finishes after four pieces", || {
             read.is_finished()
         })
@@ -3851,66 +3851,59 @@ async fn a_charge_yields_to_an_earlier_waiter_for_five_seconds() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_last_look_of_a_cold_read_for_room_keeps_its_place_in_line() {
-    for (came_first, status) in [(false, 200), (true, 503)] {
-        let local = tokio::task::LocalSet::new();
+async fn a_cold_read_reclaiming_room_keeps_its_place_in_line() {
+    async fn pending_once<F: std::future::Future>(mut f: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(f.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await
+    }
+
+    async fn drive_until<F: std::future::Future>(
+        mut f: std::pin::Pin<&mut F>,
+        ready: impl Fn() -> bool,
+    ) {
+        std::future::poll_fn(|cx| {
+            if ready() {
+                return std::task::Poll::Ready(());
+            }
+            assert!(f.as_mut().poll(cx).is_pending());
+            if ready() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
+    for came_first in [false, true] {
         let test = async {
-            let weak: Rc<RefCell<Weak<TestBridge<TcpConnector>>>> =
-                Rc::new(RefCell::new(Weak::new()));
-            let held: Rc<RefCell<Vec<Permit>>> = Rc::default();
-            let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
             let backoffs = Rc::new(Cell::new(0u32));
+            let backoff = Rc::new(tokio::sync::Notify::new());
             let looks = Rc::new(tokio::sync::Notify::new());
             let real = real_sleeper();
             let sleeper: Sleeper = {
-                let (weak, held, taken) = (Rc::clone(&weak), Rc::clone(&held), Rc::clone(&taken));
-                let (backoffs, looks) = (Rc::clone(&backoffs), Rc::clone(&looks));
+                let (backoffs, backoff, looks) = (backoffs.clone(), backoff.clone(), looks.clone());
                 Rc::new(move |ms| {
-                    if is_watch(ms) {
+                    let wake = if ms == CHARGE_POLL_MS {
+                        looks.clone()
+                    } else if cold_get_backoff(ms) {
+                        backoffs.set(backoffs.get() + 1);
+                        backoff.clone()
+                    } else {
                         return real(ms);
-                    }
-                    if ms == CHARGE_POLL_MS {
-                        // No look but the one at the end of the backoff.
-                        let looks = Rc::clone(&looks);
-                        return Box::pin(async move { looks.notified().await });
-                    }
-                    backoffs.set(backoffs.get() + 1);
-                    let backoff = backoffs.get();
-                    let bridge = weak.borrow().upgrade().expect("rig is alive");
-                    let (held, taken) = (Rc::clone(&held), Rc::clone(&taken));
-                    Box::pin(async move {
-                        let budget = &bridge.budget;
-                        if backoff == 1 {
-                            let all = budget.capacity() - budget.in_use();
-                            *taken.borrow_mut() = budget.try_charge(all);
-                            let permits = core::mem::take(&mut *held.borrow_mut());
-                            for permit in &permits {
-                                bridge.catalog.release_permit(permit).await.unwrap();
-                            }
-                        } else {
-                            eventually("the read waits for room", || budget.waiting() > 0).await;
-                        }
-                        if came_first == (backoff == 1) {
-                            let (waiting, bridge) = (budget.waiting(), Rc::clone(&bridge));
-                            tokio::task::spawn_local(async move {
-                                drop(bridge.budget.charge_in_turn(100_000).await);
-                            });
-                            eventually("another waits", || budget.waiting() > waiting).await;
-                        }
-                        if backoff == 2 {
-                            assert_eq!(budget.waiting(), 2);
-                            taken.borrow_mut().take();
-                        }
-                    })
+                    };
+                    Box::pin(async move { wake.notified().await })
                 })
             };
-            let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+            let cold = cold_rig_with(4, Some(sleeper)).await;
             let rig = &cold.rig;
-            *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
             let body = pattern(158, 200_000);
             let extent = cold.put_and_post("cold.bin", &body).await;
             evict(rig, &extent).await;
-            *held.borrow_mut() = hold_all_slots(rig).await;
+            let held = hold_all_slots(rig).await;
             let budget = &rig.bridge.budget;
             let sockets = rig.bridge.cfg.cold_sockets;
             let need = velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, sockets);
@@ -3918,19 +3911,48 @@ async fn the_last_look_of_a_cold_read_for_room_keeps_its_place_in_line() {
                 .try_charge(budget.capacity() - need - 50_000)
                 .unwrap();
 
-            let resp = get(rig, &cold.signer, "cold.bin", &[]).await;
-            assert_eq!(resp.status, status, "came first: {came_first}");
-            assert_eq!(backoffs.get(), 2);
-            if status == 200 {
-                assert!(resp.body == body);
-            } else {
-                resp.expect_error(503, "SlowDown");
+            let mut read = Box::pin(get(rig, &cold.signer, "cold.bin", &[]));
+            drive_until(read.as_mut(), || backoffs.get() == 1).await;
+            let taken = budget
+                .try_charge(budget.capacity() - budget.in_use())
+                .unwrap();
+            for permit in held {
+                rig.bridge.catalog.release_permit(&permit).await.unwrap();
             }
+            let mut peer = Box::pin(budget.charge_in_turn(100_000));
+            if came_first {
+                pending_once(peer.as_mut()).await;
+            }
+            backoff.notify_one();
+            let after_read = usize::from(came_first) + 1;
+            drive_until(read.as_mut(), || budget.waiting() == after_read).await;
+            if !came_first {
+                pending_once(peer.as_mut()).await;
+            }
+            assert_eq!(budget.waiting(), 2);
+            drop(taken);
             looks.notify_waiters();
-            eventually("the other is served", || budget.waiting() == 0).await;
+            // Poll the younger request first. It must yield to the older one.
+            if came_first {
+                pending_once(read.as_mut()).await;
+                drop(peer.as_mut().await.unwrap());
+                looks.notify_waiters();
+            } else {
+                pending_once(peer.as_mut()).await;
+            }
+            let resp = read.await;
+            resp.expect(200);
+            assert!(resp.body == body);
+            if !came_first {
+                looks.notify_waiters();
+                drop(peer.await.unwrap());
+            }
+            assert_eq!(budget.waiting(), 0);
             assert_eq!(budget.in_use(), other.bytes());
         };
-        local.run_until(test).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), test)
+            .await
+            .expect("queued reads did not finish");
     }
 }
 
@@ -4445,42 +4467,89 @@ async fn cold_read_waits_for_a_slot_then_slows_down() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_wait_for_a_slot_that_is_over_does_not_go_on_as_a_wait_for_room() {
-    let asked = Rc::new(Cell::new(0u64));
-    let polls = Rc::new(Cell::new(0u32));
-    let weak = Rc::new(RefCell::new(Weak::new()));
-    let hook = PollHook::default();
-    let sleeper = fake_cold_sleeper(asked.clone(), polls.clone(), weak.clone(), hook.clone(), 0);
-    let cold = cold_rig_with(4, Some(sleeper)).await;
-    let rig = &cold.rig;
-    *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
-    let body = pattern(48, 300_000);
-    let extent = cold.put_and_post("cold.bin", &body).await;
-    evict(rig, &extent).await;
+async fn cold_read_reacquires_memory_after_provider_contention() {
+    for release in [true, false] {
+        let asked = Rc::new(Cell::new(0u64));
+        let polls = Rc::new(Cell::new(0u32));
+        let weak = Rc::new(RefCell::new(Weak::new()));
+        let hook = PollHook::default();
+        let backoff =
+            fake_cold_sleeper(asked.clone(), polls.clone(), weak.clone(), hook.clone(), 0);
+        let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
+        let waited = Rc::new(Cell::new(0));
+        let sleeper: Sleeper = {
+            let taken = taken.clone();
+            let waited = waited.clone();
+            let weak = weak.clone();
+            Rc::new(move |ms| {
+                if ms != CHARGE_POLL_MS || taken.borrow().is_none() {
+                    return backoff(ms);
+                }
+                waited.set(waited.get() + ms);
+                assert!(waited.get() <= CHARGE_WAIT_MS);
+                weak.borrow()
+                    .upgrade()
+                    .unwrap()
+                    .clock
+                    .advance_ms(i64::from(ms));
+                if release && waited.get() >= 2_000 {
+                    taken.borrow_mut().take();
+                }
+                Box::pin(async {})
+            })
+        };
+        let cold = cold_rig_with(4, Some(sleeper)).await;
+        let rig = &cold.rig;
+        *weak.borrow_mut() = Rc::downgrade(&rig.bridge);
+        let body = pattern(48, 300_000);
+        let extent = cold.put_and_post("cold.bin", &body).await;
+        evict(rig, &extent).await;
+        let hot = pattern(49, 300_000);
+        cold.put_and_post("hot.bin", &hot).await;
 
-    let held = hold_all_slots(rig).await;
-    let taken: Rc<RefCell<Option<Charge>>> = Rc::default();
-    let (renew, slot) = (renewing(held), Rc::clone(&taken));
-    *hook.borrow_mut() = Some(Box::new(move |poll, bridge| {
-        if poll == 2 {
-            *slot.borrow_mut() = bridge.budget.try_charge(bridge.budget.capacity());
+        let mut held = hold_all_slots(rig).await;
+        let hit = get(rig, &cold.signer, "hot.bin", &[]).await;
+        hit.expect(200);
+        assert!(hit.body == hot);
+        assert_eq!(polls.get(), 0);
+
+        let permit = held.pop().unwrap();
+        let slot = taken.clone();
+        *hook.borrow_mut() = Some(Box::new(move |poll, bridge| {
+            let permit = permit.clone();
+            let slot = slot.clone();
+            Box::pin(async move {
+                if poll == 2 {
+                    bridge.catalog.release_permit(&permit).await.unwrap();
+                    *slot.borrow_mut() =
+                        Some(bridge.budget.try_charge(bridge.budget.capacity()).unwrap());
+                }
+            })
+        }));
+
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            get(rig, &cold.signer, "cold.bin", &[]),
+        )
+        .await
+        .expect("cold read did not finish");
+        if release {
+            resp.expect(200);
+            assert!(resp.body == body);
+            assert_eq!(waited.get(), 2_000);
+        } else {
+            resp.expect_error(503, "SlowDown");
+            assert_eq!(waited.get(), CHARGE_WAIT_MS);
+            taken.borrow_mut().take();
         }
-        renew(poll, bridge)
-    }));
-
-    let req = cold.signer.sign(
-        rig.now(),
-        Method::Get,
-        &path(BUCKET, "cold.bin"),
-        &[],
-        &[],
-        Vec::new(),
-    );
-    let resp = observed_get(rig, req.into_request(), "budget", "le_1gib").await;
-    resp.expect_error(503, "SlowDown");
-    assert!(taken.borrow().is_some(), "the budget was not taken");
-    assert!(asked.get() <= 1_200);
-    assert!(rig.bridge.cache.keys().is_empty());
+        assert_eq!(polls.get(), 2);
+        assert!(asked.get() <= 1_200);
+        assert_eq!(rig.bridge.budget.in_use(), 0);
+        for permit in held {
+            rig.bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+        assert_eq!(free_slots(rig).await, 4);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -2423,6 +2423,16 @@ where
                         }
                         work
                     }
+                    // The retry deadline bounds provider backoff. Before
+                    // sending headers, reclaim memory on the normal budget
+                    // timer even if this is the last provider attempt.
+                    None if !self.mid && wait_stage == Stage::SlotWait => Spent::time(
+                        &bridge.clock,
+                        &self.spent.wait,
+                        room.charge_in_turn(need.saturating_add(rebuild)),
+                    )
+                    .await
+                    .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?,
                     None => {
                         wait_stage = Stage::Budget;
                         continue;
