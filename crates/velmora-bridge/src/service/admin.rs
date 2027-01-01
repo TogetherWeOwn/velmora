@@ -19,7 +19,7 @@
 //! | `POST /_admin/drill/<bucket>/<key>[?range=<first>-[<last>]][&sockets=<n>][&state=<token>]` | `200` read-back from Usenet only, with the SHA-256 and MD5 of the range; `503` `SlowDown` (with a `class`) when it could not be read now; `400` bad `range`, `sockets` or `state`; `416` a range past the end |
 //! | `GET /_admin/status` | `200` |
 //! | `GET /_admin/gc-dry-run[?after=<cursor>]` | `200` for one read-only page of full GC, `409` if the page had to stop |
-//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. The catalogue keeps which of the two a replay is, and a cursor of the other kind is refused (`409`). With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
+//! | `POST /_admin/restore` `{since_ms[, margin_ms]}` or `{cursor}` | `200` with the counts of one replay step and `next`; `409` unless `MAINTENANCE=restore`. A missing KEK version or a replay that opens none of the records it finds leaves the catalogue closed and returns `409 OperationAborted`. With `SAFETY_READ_ONLY=on` it takes only bodies with `read_only: true`, and without it none (`409`): such a replay writes no record, counts the deletes it left undecided and leaves the catalogue closed at its end. The catalogue keeps which of the two a replay is, and a cursor of the other kind is refused (`409`). With the tenancy catalogue, a replay begins with the tenant state: the token disables and tenants of the records, a page per call, before the objects; `409` with `tenant_conflicts` when the catalogue contradicts a tenant record |
 //! | `POST /_admin/restore/check` `{}` or `{cursor}` | `200` with `next` and, for a page of the extents that the last replay left unchecked, how many were read back whole from Usenet and which are `lost` or `unresolved`, with their files. `again`, sent as the `cursor`, reads only the `unresolved` ones whose read failed; `409` unless `MAINTENANCE=restore` and the last replay has ended |
 //! | `GET /_admin/write-fence` | `200` `{fence}`: the mark of the write fence that stands, or `null` ([`crate::stamp`]) |
 //! | `POST /_admin/write-fence` `{action: "raise"}` or `{action: "lift", fence}` | `raise`: `200` `{fence}` with the mark of the fence, the same one while it stands; `409` unless `MAINTENANCE=restore`, during a replay, or behind the rollback stamp. `lift`: `200` `{lifted}` only to the call that takes the fence with that mark down, which then stood without a break since it was raised; `409` `WriteFenceLost` to any other, a second one with the same mark included, and nothing changes |
@@ -85,7 +85,7 @@ use crate::recovery::{
     delete_blob, revoked_key_id, valid_key_id, write_key_revocation, REVOKED_KEY_PREFIX,
 };
 use crate::replan::{Action, Target};
-use crate::replay::{ReplayCursor, ReplayPhase, ReplayReport};
+use crate::replay::{ReplayCursor, ReplayPhase, ReplayRecords, ReplayReport};
 use crate::service::INTERRUPTED_RETRIES;
 use crate::types::{
     AccessKeyRow, ArticleState, Body, BridgeError, Bucket, BucketId, ExtentRow, KeyStatus, Method,
@@ -914,8 +914,30 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
         };
         return replay_answer(&report, read_only);
     }
-    let report = match bridge.replay_step(cursor.clone()).await {
+    if cursor.phase == ReplayPhase::Held && cursor.records == ReplayRecords::AllUnreadable {
+        return Err(fail(
+            409,
+            "OperationAborted",
+            "This cursor cannot confirm the KEK. Start a new replay from the same restore point.",
+        ));
+    }
+    let mut report = match bridge.replay_step(cursor.clone()).await {
         Ok(report) => report,
+        Err(BridgeError::Crypto(crate::crypto::KEK_VERSION_UNAVAILABLE)) => {
+            return Err(fail(
+                409,
+                "OperationAborted",
+                "A recovery record needs a KEK version this Worker does not have. Keep maintenance on, restore all KEK versions and start a new replay from the same restore point.",
+            ));
+        }
+        // Tenant state must open before replay can move on to objects.
+        Err(BridgeError::Crypto(crate::crypto::MANIFEST_AUTH_FAILED)) => {
+            return Err(fail(
+                409,
+                "OperationAborted",
+                "The Worker could not authenticate a recovery record. Keep maintenance on, check the KEK and start a new replay from the same restore point.",
+            ));
+        }
         // Another call ended the replay, or a later one took its place,
         // while this call was under way. What it had left to write was
         // refused. It gets the answer of a call that comes now.
@@ -952,14 +974,29 @@ async fn restore<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek,
             }),
         ));
     }
-    match &report.next {
+    match &mut report.next {
         // Recorded before the caller gets it: the next call may start
         // from here and no further.
-        Some(next) => bridge
-            .catalog
-            .restore_advance(run, &next.mark(), read_only)
-            .await
-            .or_internal()?,
+        Some(next) => {
+            if report.opened_record {
+                next.records = ReplayRecords::Opened;
+            } else if next.records == ReplayRecords::Empty && !report.unreadable.is_empty() {
+                next.records = ReplayRecords::AllUnreadable;
+            }
+            // Held checks pinned copies. No later step can open a record.
+            if next.phase == ReplayPhase::Held && next.records == ReplayRecords::AllUnreadable {
+                return Err(fail(
+                    409,
+                    "OperationAborted",
+                    "The KEK opened none of the recovery records. Keep maintenance on, check the KEK and start a new replay from the same restore point.",
+                ));
+            }
+            bridge
+                .catalog
+                .restore_advance(run, &next.mark(), read_only)
+                .await
+                .or_internal()?;
+        }
         // Only the replay that is recorded as under way is ended: the
         // last step of an older cursor must not open the catalogue for
         // writes while a replay that was started after it still runs.
