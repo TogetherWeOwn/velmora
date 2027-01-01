@@ -113,7 +113,8 @@ fn fixture_file_id() -> [u8; 16] {
 fn cap_value_is_pinned() {
     assert_eq!(CAP, 256 << 20, "local literal must be 256 MiB");
     assert_eq!(
-        MAX_BLOCK_SIZE, CAP,
+        MAX_BLOCK_SIZE.as_u64(),
+        CAP,
         "crate cap moved; this pin exists to catch exactly that"
     );
     assert_eq!(CAP % 4, 0, "cap must stay a multiple of 4");
@@ -127,7 +128,7 @@ fn main_packet_at_cap_is_accepted_and_verifies() {
     let crc = padded_block_crc(&data, CAP);
     let set_bytes = set_bytes_for(CAP, crc);
     let set = RecoverySet::parse(&set_bytes).expect("cap-sized Main must parse");
-    assert_eq!(set.block_size, CAP);
+    assert_eq!(set.block_size, MAX_BLOCK_SIZE);
     set.verify(FILENAME, &data)
         .expect("cap-sized set must verify");
 }

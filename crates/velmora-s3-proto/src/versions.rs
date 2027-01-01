@@ -9,6 +9,9 @@ const MAX_KEYS: u32 = 1000;
 pub struct VersionRow {
     pub key: String,
     pub version_id: String,
+    /// The row's own id, null version or not: the next page starts below
+    /// it even when the row is deleted before that page is asked for.
+    pub position: String,
     pub is_latest: bool,
     pub delete_marker: bool,
     pub last_modified_ms: i64,
@@ -25,7 +28,7 @@ enum Entry {
 impl Entry {
     fn marker(&self) -> (&str, Option<&str>) {
         match self {
-            Self::Version(v) => (&v.key, Some(&v.version_id)),
+            Self::Version(v) => (&v.key, Some(&v.position)),
             Self::CommonPrefix(p) => (p, None),
         }
     }
@@ -52,7 +55,9 @@ impl ListObjectVersions {
             .one("max-keys")?
             .map(decimal)
             .transpose()?
-            .map_or(MAX_KEYS, |n| n.min(u64::from(MAX_KEYS)) as u32);
+            .map_or(MAX_KEYS, |n| {
+                u32::try_from(n.min(u64::from(MAX_KEYS))).unwrap_or(MAX_KEYS)
+            });
         let encoding = target.one("encoding-type")?;
         if !matches!(encoding, None | Some("url")) {
             return Err(ErrorCode::InvalidArgument);
@@ -110,7 +115,7 @@ impl ListObjectVersions {
         self.max_keys > 0 && self.entries.len() <= self.max_keys as usize
     }
     pub fn wanted(&self) -> u32 {
-        (self.max_keys + 1).saturating_sub(self.entries.len() as u32)
+        (self.max_keys + 1).saturating_sub(u32::try_from(self.entries.len()).unwrap_or(u32::MAX))
     }
 
     pub fn push(&mut self, row: VersionRow) -> Result<()> {

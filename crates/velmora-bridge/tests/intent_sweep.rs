@@ -1248,6 +1248,38 @@ async fn a_sweep_job_that_fails_says_so_once_with_the_class_of_the_error() {
     }
     assert_eq!(classes.into_iter().collect::<Vec<_>>(), ["blob", "catalog"]);
 
+    // A named generation must be probed before its slices can be kept or swept.
+    for (fail_head, expected_outcome, expected_alerts) in [
+        (false, JobOutcome::Ack, vec![]),
+        (
+            true,
+            JobOutcome::Retry {
+                delay_secs: jobs::INFRA_RETRY_SECS,
+            },
+            vec![format!("{LINE}blob")],
+        ),
+    ] {
+        let s = setup().await;
+        drop(s.put_stopped(|p| p.record).await);
+        s.rig.trip().disarm();
+        s.rig.bridge.clock.advance_ms(DAY_MS);
+        let write = s.write();
+        let generation = GenerationId::new(unpublished(&s.rig)[0].clone());
+        if fail_head {
+            *s.rig.bridge.safety.fail_head.borrow_mut() =
+                Some(recovery::generation_key(&generation));
+        }
+        take_alerts();
+        for attempt in 0..2 {
+            let what = format!("record HEAD fails={fail_head}, attempt {attempt}");
+            assert_eq!(s.sweep(&write).await, expected_outcome, "{what}");
+            assert_eq!(take_alerts(), expected_alerts, "{what}");
+        }
+        *s.rig.bridge.safety.fail_head.borrow_mut() = None;
+        assert_eq!(s.sweep(&write).await, JobOutcome::Ack);
+        assert_eq!(take_alerts(), [""; 0], "a recovered probe is silent");
+    }
+
     let mut cfg = small_config();
     cfg.intent_sweep = false;
     let s = setup_with(cfg).await;

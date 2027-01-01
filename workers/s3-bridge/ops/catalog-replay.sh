@@ -29,16 +29,24 @@
 #   VELMORA_REPLAY_RETRIES    times one call is sent again (default 5)
 #
 # The bearer reaches curl through a 0600 header file, never through argv.
-# Exit status: 0 = complete and no damage; 1 = replay did not finish;
+# Exit status: 0 = complete, no damage and nothing unchecked; 1 = replay did
+# not finish, or its last answer does not say how much is unchecked;
 # 2 = complete with damage (see the lists); 3 = complete after a retry,
-# so damage diagnostics may be incomplete (even if the lists are empty).
+# so damage diagnostics may be incomplete (even if the lists are empty);
+# 4 = complete without damage, but `unchecked_total` extents in service have
+# no pinned copy, and no replay can tell whether their articles were posted.
 
 set -euo pipefail
 set +x
 umask 077
 
+SCRIPT=$(realpath -- "${BASH_SOURCE[0]}")
+# shellcheck source-path=SCRIPTDIR
+source "${SCRIPT%/*}/catalog-common.sh"
+
 BASE=${1:?usage: ops/catalog-replay.sh <base-url> <restore point ms> [margin ms]}
 BASE=${BASE%/}
+catalog_init_admin_curl "$BASE"
 SINCE=${2:?restore point in ms (0 = every record)}
 MARGIN=${3:-}
 case "$SINCE$MARGIN" in *[!0-9]*) echo "catalog-replay: times are whole milliseconds" >&2; exit 1 ;; esac
@@ -75,10 +83,7 @@ while :; do
   calls=$((calls + 1))
   tries=0
   while :; do
-    : >"$WORK/step.json"
-    status=$(curl -sS -o "$WORK/step.json" -w '%{http_code}' --max-time 300 \
-      -X POST -H @"$WORK/auth" -H 'content-type: application/json' \
-      --data-binary "$body" "$BASE/_admin/restore") || status=000
+    catalog_admin_post "$body" "$BASE/_admin/restore"
     case "$status" in 000 | 5??) ;; *) break ;; esac
     [ "$tries" -lt "$RETRIES" ] || break
     tries=$((tries + 1))
@@ -126,7 +131,8 @@ while :; do
     | .twins = (((.twins // []) + ($s.twins // [])) | unique)
     | .held_missing = ((.held_missing // []) + $s.held_missing)
     | .damaged_total = $s.damaged_total
-    | .damaged = $s.damaged' "$WORK/step.json" >"$WORK/total.next"
+    | .damaged = $s.damaged
+    | .unchecked_total = $s.unchecked_total' "$WORK/step.json" >"$WORK/total.next"
   mv "$WORK/total.next" "$WORK/total.json"
   jq -r --argjson c "$calls" --argjson t "$(($(date +%s) - started))" --slurpfile s "$WORK/step.json" '
     "catalog-replay: call \($c), \($t) s: \(.disables) disables, \(.tenants) tenants, \(.manifests) records, \(.extents) extents, \(.tombstones) tombstones, \(.held_checked) pinned copies checked"
@@ -141,19 +147,33 @@ done
 echo "catalog-replay: complete after $calls calls"
 jq . "$WORK/total.json"
 outcome=0
-if [ "$(jq -r '.held_missing_total' "$WORK/total.json")" != 0 ]; then
+unchecked=$(jq -r '.unchecked_total' "$WORK/total.json")
+case "$unchecked" in '' | *[!0-9]*)
+  echo "catalog-replay: the last answer does not say how many extents are unchecked: the replay was ended by another call, or the Worker is older than this script" >&2
+  echo "catalog-replay: run the same command again, on a current Worker" >&2
+  outcome=1
+  ;;
+*)
+  if [ "$unchecked" != 0 ]; then
+    echo "catalog-replay: $unchecked extents in service have no pinned copy and were not checked on Usenet" >&2
+    echo "catalog-replay: a file among them may never have finished posting; keep maintenance on" >&2
+    outcome=4
+  fi
+  ;;
+esac
+if [ "$(jq -r '.held_missing_total // 0' "$WORK/total.json")" != 0 ]; then
   echo "catalog-replay: the catalogue is older than the release of some pinned copies" >&2
   echo "catalog-replay: run it again with restore point 0 before leaving maintenance" >&2
-  outcome=2
+  [ "$outcome" = 1 ] || outcome=2
 fi
-if [ "$(jq -r '(.unpublishable | length) + (.damaged_unpublished | length) + (.unreadable | length) + (.twins | length) + .damaged_total + .other_bucket_total' "$WORK/total.json")" != 0 ]; then
+if [ "$(jq -r '(.unpublishable | length) + (.damaged_unpublished | length) + (.unreadable | length) + (.twins | length) + (.damaged_total // 0) + (.other_bucket_total // 0)' "$WORK/total.json")" != 0 ]; then
   echo "catalog-replay: finished with damage, see the lists above" >&2
-  outcome=2
+  [ "$outcome" = 1 ] || outcome=2
 fi
 # If a response was lost, the retry can see a later state and omit damage
 # that the original attempt reported. Never report a clean replay then.
 if [ "$resent" != 0 ]; then
   echo "catalog-replay: $resent calls were sent again; damage diagnostics may be incomplete" >&2
-  exit 3
+  [ "$outcome" = 1 ] || exit 3
 fi
 exit "$outcome"

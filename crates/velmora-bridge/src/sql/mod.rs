@@ -70,6 +70,7 @@ mod auth;
 mod cors;
 mod gc;
 mod gc_full;
+mod generation_delete;
 mod health;
 mod hot;
 mod hotctl;
@@ -128,12 +129,14 @@ use std::rc::Rc;
 use crate::gate::PermitGate;
 use crate::plan::{PackReport, StoredPlan};
 use crate::ports::{
-    Catalog, GrantPut, Guard, KeyHead, Lease, Permit, PermitClass, PublishOutcome, Sql, SqlValue,
-    UploadTarget, VerifyRecord,
+    Catalog, DeleteView, GrantPut, Guard, KeyHead, Lease, Permit, PermitClass, PublishOutcome, Sql,
+    SqlValue, UploadTarget, VerifyRecord,
 };
 use crate::recovery::Recorded;
 use crate::replan::{PlanForm, ReplanCut, ReplanFacts, ReplanMove};
-use crate::replay::{ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress};
+use crate::replay::{
+    HeldExtent, ReplayExtent, ReplayMark, ReplayProbe, ReplayPublish, RestoreProgress,
+};
 use crate::types::{
     AccessKeyRow, AccessKeySummary, ArticleRow, BackboneStatus, BridgeError, Bucket, BucketId,
     CommitGeneration, CompleteUpload, CompleteUploadParts, CopyGeneration, DueRow, EvictCandidate,
@@ -146,6 +149,7 @@ use crate::types::{
 use crate::types::{
     BucketUsage, RecountState, RecountStep, UsageCounters, UsageRecount, UsageSnapshot,
 };
+use crate::types::{GenerationDelete, GenerationDeleteState};
 use crate::types::{
     ListedVersion, ObjectHead, ObjectVersion, VersionDeleted, VersionQuery, VersionRef,
     VersionStamp, VersioningStatus,
@@ -615,9 +619,10 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_owner_change(
         &self,
+        run: UnixMs,
         change: &crate::reassign::OwnerChangeRecorded,
     ) -> Result<bool> {
-        reassign::replay_owner_change(self, change).await
+        reassign::replay_owner_change(self, run, change).await
     }
 
     async fn live_object(
@@ -742,6 +747,9 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn newest_id(&self, bucket: &BucketId, key: &str) -> Result<Option<GenerationId>> {
         objects::newest_id(self, bucket, key).await
     }
+    async fn delete_view(&self, bucket: &BucketId, key: &str) -> Result<DeleteView> {
+        objects::delete_view(self, bucket, key).await
+    }
     async fn raise_floor(
         &self,
         bucket: &BucketId,
@@ -792,7 +800,7 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         before: &GenerationId,
         now: UnixMs,
     ) -> Result<bool> {
-        recovery::delete_object_before(self, bucket, key, before, None, now, true).await
+        recovery::delete_object_before(self, bucket, key, before, None, now, None).await
     }
     async fn delete_object_if(
         &self,
@@ -802,7 +810,32 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         condition: &Precondition,
         now: UnixMs,
     ) -> Result<bool> {
-        recovery::delete_object_before(self, bucket, key, before, Some(condition), now, true).await
+        recovery::delete_object_before(self, bucket, key, before, Some(condition), now, None).await
+    }
+    fn generation_deletes_enabled(&self) -> bool {
+        generation_delete::enabled(self)
+    }
+    async fn generation_delete_state(
+        &self,
+        delete: &GenerationDelete,
+    ) -> Result<GenerationDeleteState> {
+        generation_delete::state(self, delete).await
+    }
+    async fn delete_generation(
+        &self,
+        delete: &GenerationDelete,
+        before: &GenerationId,
+        now: UnixMs,
+    ) -> Result<bool> {
+        generation_delete::delete(self, delete, before, now).await
+    }
+    async fn owe_tombstone(
+        &self,
+        delete: &GenerationDelete,
+        owed: &GenerationId,
+        next: &GenerationId,
+    ) -> Result<bool> {
+        generation_delete::owe(self, delete, owed, next).await
     }
     async fn key_heads(&self, bucket: &BucketId, keys: &[&str]) -> Result<Vec<KeyHead>> {
         objects::key_heads(self, bucket, keys).await
@@ -826,19 +859,24 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_tombstone(
         &self,
+        run: UnixMs,
         bucket: &BucketId,
         key: &str,
         id: &GenerationId,
+        deleted_at: UnixMs,
         now: UnixMs,
     ) -> Result<bool> {
-        objects::raise_floor(self, bucket, key, id, false).await?;
-        objects::settle_floor(self, bucket, key, id).await?;
+        let floor = vec![
+            objects::raise_floor_stmt(self.sql.dialect(), bucket, key, id, false),
+            objects::settle_floor_stmt(bucket, key, id),
+        ];
+        replay::replay_batch(self, run, floor).await?;
         // On a bucket with versioning configured (a restored branch) the
         // tombstone is the delete marker it was written for.
         if versioning::status(self, bucket).await?.is_some() {
-            return versioning::replay_marker(self, bucket, key, id, now).await;
+            return versioning::replay_marker(self, run, bucket, key, (id, deleted_at), now).await;
         }
-        recovery::delete_object_before(self, bucket, key, id, None, now, false).await
+        recovery::delete_object_before(self, bucket, key, id, None, now, Some(run)).await
     }
     async fn list(&self, bucket: &BucketId, q: &ListQuery) -> Result<ListPage> {
         objects::list(self, bucket, q).await
@@ -866,6 +904,12 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
         t: &UploadTarget<'_>,
     ) -> Result<Option<(UploadRow, Vec<UploadPartRow>)>> {
         uploads::upload(self, t).await
+    }
+    async fn upload_row(&self, t: &UploadTarget<'_>) -> Result<Option<UploadRow>> {
+        uploads::upload_row(self, t).await
+    }
+    async fn upload_parts(&self, id: &crate::types::UploadId) -> Result<Vec<UploadPartRow>> {
+        uploads::upload_parts(self, id).await
     }
     async fn upload_status(&self, t: &UploadTarget<'_>) -> Result<Option<(UploadState, bool)>> {
         uploads::upload_status(self, t).await
@@ -1262,21 +1306,32 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn replay_extents(
         &self,
+        run: UnixMs,
         bucket: &Bucket,
         extents: &[ReplayExtent],
         now: UnixMs,
     ) -> Result<Vec<ExtentId>> {
-        replay::replay_extents(self, bucket, extents, now).await
+        replay::replay_extents(self, run, bucket, extents, now).await
     }
-    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<ExtentId>> {
+    async fn held_extents(&self, after: &str, limit: u32) -> Result<Vec<HeldExtent>> {
         replay::held_extents(self, after, limit).await
+    }
+    async fn lost_parts(&self, limit: u32) -> Result<(u32, Vec<ExtentId>)> {
+        replay::lost_parts(self, limit).await
     }
     async fn restore_begin(
         &self,
         since: UnixMs,
         now: UnixMs,
     ) -> Result<std::result::Result<UnixMs, UnixMs>> {
-        replay::restore_begin(self, since, now).await
+        replay::restore_begin(self, since, now, false).await
+    }
+    async fn restore_begin_read_only(
+        &self,
+        since: UnixMs,
+        now: UnixMs,
+    ) -> Result<std::result::Result<UnixMs, UnixMs>> {
+        replay::restore_begin(self, since, now, true).await
     }
     async fn restore_finish(
         &self,
@@ -1304,6 +1359,15 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     }
     async fn restore_pending(&self) -> Result<bool> {
         replay::restore_pending(self).await
+    }
+    async fn write_fence(&self) -> Result<Option<UnixMs>> {
+        replay::write_fence(self).await
+    }
+    async fn raise_write_fence(&self, now: UnixMs, catalogue: &str) -> Result<Guard<UnixMs>> {
+        replay::raise_write_fence(self, now, catalogue).await
+    }
+    async fn lift_write_fence(&self, mark: UnixMs) -> Result<Guard<()>> {
+        replay::lift_write_fence(self, mark).await
     }
 
     async fn capture_quota_replay_fence(
@@ -1336,19 +1400,51 @@ impl<S: Sql> Catalog for SqlCatalog<S> {
     async fn restore_progress(&self, run: UnixMs) -> Result<Option<RestoreProgress>> {
         replay::restore_progress(self, run).await
     }
-    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark) -> Result<()> {
-        replay::restore_advance(self, run, next).await
+    async fn restore_advance(&self, run: UnixMs, next: &ReplayMark, read_only: bool) -> Result<()> {
+        replay::restore_advance(self, run, next, read_only).await
+    }
+    async fn replay_floor(
+        &self,
+        run: UnixMs,
+        bucket: &BucketId,
+        key: &str,
+        id: &GenerationId,
+    ) -> Result<()> {
+        let floor = objects::raise_floor_stmt(self.sql.dialect(), bucket, key, id, true);
+        replay::replay_batch(self, run, vec![floor])
+            .await
+            .map(|_| ())
     }
     async fn replay_damaged(&self, limit: u32) -> Result<(u64, Vec<GenerationId>)> {
         replay::replay_damaged(self, limit).await
     }
+    async fn replay_unchecked(&self) -> Result<u64> {
+        replay::replay_unchecked(self).await
+    }
+    async fn replay_unchecked_page(&self, after: &str, limit: u32) -> Result<Vec<ExtentRow>> {
+        replay::replay_unchecked_page(self, after, limit).await
+    }
+    async fn replay_unchecked_among(&self, extents: &[String]) -> Result<Vec<ExtentRow>> {
+        replay::replay_unchecked_among(self, extents).await
+    }
+    async fn extent_files(
+        &self,
+        extent: &ExtentId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::replay::RecordRef>)> {
+        replay::extent_files(self, extent, limit).await
+    }
+    async fn replay_ended(&self) -> Result<Option<UnixMs>> {
+        replay::replay_ended(self).await
+    }
     async fn replay_publish(
         &self,
+        run: UnixMs,
         g: &GenerationRow,
         placements: &[ExtentPlacement],
         now: UnixMs,
     ) -> Result<ReplayPublish> {
-        replay::replay_publish(self, g, placements, now).await
+        replay::replay_publish(self, run, g, placements, now).await
     }
     async fn replay_twin(
         &self,
@@ -1858,6 +1954,7 @@ pub fn pg_datapath_statements() -> Vec<(&'static str, Vec<SqlValue>)> {
         read::pg_statements(),
         reassign::pg_statements(),
         recovery::pg_statements(),
+        generation_delete::pg_statements(),
         versioning::pg_statements(),
         #[cfg(feature = "tenancy-catalogue")]
         idem::pg_statements(),
@@ -1903,7 +2000,7 @@ mod pg_manifest_tests {
     #[test]
     fn declared_background_binds_cover_every_statement_position() {
         let statements = pg_background_statements();
-        assert_eq!(statements.len(), 427, "background inventory entry count");
+        assert_eq!(statements.len(), 444, "background inventory entry count");
         for (sql, params) in statements {
             assert_bind_arity(&sql, params.len());
         }
