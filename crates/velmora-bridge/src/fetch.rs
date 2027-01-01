@@ -20,8 +20,8 @@ use crate::plan::StoredPlan;
 use crate::pool::Pool;
 use crate::ports::{
     BlobMeta, BlobStore, BodyOutcome, Bridge, Catalog, Clock, JobSink, Kek, Lease, NntpConnector,
-    NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_PERMIT_SECS,
-    READ_RENEW_SECS, READ_SLACK_SECS,
+    NntpSession, Permit, PermitClass, SizeOutcome, ASK_MANY, QUIT_SECS, READ_RENEW_SECS,
+    READ_SLACK_SECS,
 };
 use crate::post::{sha256, Stop, KEEP_EVERY_MS};
 use crate::types::{
@@ -312,6 +312,22 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ProviderSession<'a, C, N, T> {
         self.session.as_mut().ok_or(Stop::fail(FailClass::Internal))
     }
 
+    // A late connect can leave us with a renewed permit but no socket.
+    // Check every replacement before handing it to a read.
+    async fn read_session(
+        &mut self,
+        lease: Option<&Lease>,
+    ) -> core::result::Result<&mut N::Session, Stop> {
+        for _ in 0..=MAX_READ_RECONNECTS {
+            if self.connected() {
+                break;
+            }
+            self.session().await?;
+            self.keep(lease).await?;
+        }
+        self.session.as_mut().ok_or(Stop::NoPermit)
+    }
+
     pub(crate) fn forgive_refusal(&mut self) {
         self.health = forgiven(self.health);
     }
@@ -574,41 +590,27 @@ async fn read_one<C: Catalog, N: NntpConnector, T: Clock>(
 ) -> core::result::Result<Checked, Stop> {
     loop {
         wire.clear();
-        let fresh = !session.connected();
-        let connected = match session.session().await {
-            Ok(_) => Ok(()),
+        let clock = session.clock;
+        let result = match session.read_session(lease).await {
+            Ok(s) => {
+                crate::trace::observe_wire(clock, async {
+                    match ask {
+                        Ask::Body | Ask::Wire => s.body(&row.message_id, wire).await.map(Got::Body),
+                        Ask::Stat => s.stat(&row.message_id).await.map(|there| match there {
+                            true => Got::Present,
+                            false => Got::Body(BodyOutcome::Missing),
+                        }),
+                        Ask::Size(how) => s.size(&row.message_id, how).await.map(|o| match o {
+                            SizeOutcome::Present(size) => Got::Size(size),
+                            SizeOutcome::Carried(size) => Got::Carried(size),
+                            SizeOutcome::Missing => Got::Body(BodyOutcome::Missing),
+                        }),
+                    }
+                })
+                .await
+            }
             Err(Stop::Session(e)) => Err(e),
             Err(stop) => return Err(stop),
-        };
-        if fresh && connected.is_ok() {
-            session.keep(lease).await?;
-        }
-        let clock = session.clock;
-        let result = match connected {
-            Ok(()) => match session.session().await {
-                Ok(s) => {
-                    crate::trace::observe_wire(clock, async {
-                        match ask {
-                            Ask::Body | Ask::Wire => {
-                                s.body(&row.message_id, wire).await.map(Got::Body)
-                            }
-                            Ask::Stat => s.stat(&row.message_id).await.map(|there| match there {
-                                true => Got::Present,
-                                false => Got::Body(BodyOutcome::Missing),
-                            }),
-                            Ask::Size(how) => s.size(&row.message_id, how).await.map(|o| match o {
-                                SizeOutcome::Present(size) => Got::Size(size),
-                                SizeOutcome::Carried(size) => Got::Carried(size),
-                                SizeOutcome::Missing => Got::Body(BodyOutcome::Missing),
-                            }),
-                        }
-                    })
-                    .await
-                }
-                Err(Stop::Session(e)) => Err(e),
-                Err(stop) => return Err(stop),
-            },
-            Err(e) => Err(e),
         };
         let err = match result {
             Ok(found) => {
@@ -785,21 +787,9 @@ async fn ask_together<C: Catalog, N: NntpConnector, T: Clock>(
     how: Option<SizeCommand>,
 ) -> core::result::Result<Option<Vec<SizeOutcome>>, Stop> {
     session.keep(lease).await?;
-    let fresh = !session.connected();
-    match session.session().await {
-        Ok(_) => {}
-        Err(Stop::Session(_)) => {
-            session.discard();
-            return Ok(None);
-        }
-        Err(stop) => return Err(stop),
-    }
-    if fresh {
-        session.keep(lease).await?;
-    }
     let ids: Vec<&str> = rows.iter().map(|r| r.message_id.as_str()).collect();
     let clock = session.clock;
-    let answers = match session.session().await {
+    let answers = match session.read_session(lease).await {
         Ok(s) => crate::trace::observe_wire(clock, s.ask_many(&ids, how)).await,
         Err(Stop::Session(_)) => {
             session.discard();
@@ -1440,7 +1430,7 @@ fn pool_siblings(a: &ProviderConfig, b: &ProviderConfig) -> bool {
 
 fn free_pool_slot(provider: &ProviderConfig, order: &[&ProviderConfig], full: &mut [bool]) {
     for (p, full) in order.iter().zip(full) {
-        if *full && pool_siblings(p, provider) {
+        if *full && (p.id == provider.id || pool_siblings(p, provider)) {
             *full = false;
         }
     }
@@ -1490,10 +1480,17 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     }
 
     pub(crate) async fn close(mut self) {
-        ProviderSession::close_all(core::mem::take(&mut self.sessions)).await;
+        self.hang_up().await;
     }
 
     pub(crate) async fn hang_up(&mut self) {
+        self.hang_up_pool(&[], &mut []).await;
+    }
+
+    async fn hang_up_pool(&mut self, order: &[&ProviderConfig], full: &mut [bool]) {
+        for session in &self.sessions {
+            free_pool_slot(session.provider, order, full);
+        }
         ProviderSession::close_all(core::mem::take(&mut self.sessions)).await;
     }
 
@@ -1501,16 +1498,25 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     /// have idled for [`Self::idle_ms`]. `f` is polled meanwhile: it may
     /// be the goodbye of other sessions, whose sockets must close too.
     pub(crate) async fn between_reads<F: core::future::Future>(&mut self, f: F) -> F::Output {
+        self.wait_with_pool(f, &[], &mut []).await
+    }
+
+    async fn wait_with_pool<F: core::future::Future>(
+        &mut self,
+        f: F,
+        order: &[&ProviderConfig],
+        full: &mut [bool],
+    ) -> F::Output {
         let mut f = core::pin::pin!(f);
         if let (Some(timer), Some(ms)) = (self.timer.clone(), self.idle_ms()) {
             match select(f.as_mut(), timer(ms)).await {
                 Either::Left((out, _)) => {
                     if self.idle_ms() == Some(0) {
-                        self.hang_up().await;
+                        self.hang_up_pool(order, full).await;
                     }
                     return out;
                 }
-                Either::Right(_) => return join(f, self.hang_up()).await.0,
+                Either::Right(_) => return join(f, self.hang_up_pool(order, full)).await.0,
             }
         }
         f.await
@@ -1522,6 +1528,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     fn close_rest<'s>(
         &'s mut self,
         rest: Vec<ProviderSession<'a, C, N, T>>,
+        order: &'s [&'a ProviderConfig],
+        full: &'s mut [bool],
     ) -> LocalBoxFuture<'s, ()> {
         if rest.is_empty() {
             return Box::pin(core::future::ready(()));
@@ -1529,6 +1537,9 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         // Boxed here, not by its callers: by value it is 9 KB in the future of
         // every read, and unoptimized code copies that in each frame above it.
         Box::pin(async move {
+            for session in &rest {
+                free_pool_slot(session.provider, order, full);
+            }
             let mut closing = core::pin::pin!(maybe_done(ProviderSession::close_all(rest)));
             let mut lost = Vec::new();
             // The renewal of a background permit has no time limit.
@@ -1543,8 +1554,14 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 }
             }
             self.stats.borrow_mut().broken += lost.len() as u32;
-            let lost = lost.into_iter().map(|(session, _)| session).collect();
-            self.between_reads(join(closing, ProviderSession::close_all(lost)))
+            let lost = lost
+                .into_iter()
+                .map(|(session, _)| {
+                    free_pool_slot(session.provider, order, full);
+                    session
+                })
+                .collect();
+            self.wait_with_pool(join(closing, ProviderSession::close_all(lost)), order, full)
                 .await;
         })
     }
@@ -1571,12 +1588,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
     }
 
     pub(crate) fn idle_ms(&self) -> Option<u32> {
-        let oldest = self.sessions.iter().map(|s| s.held_from.0).min()?;
-        let life = i64::from(READ_PERMIT_SECS - QUIT_SECS - READ_SLACK_SECS) * 1000;
-        let left = oldest
-            .saturating_add(life)
-            .saturating_sub(self.clock.now().0);
-        Some(u32::try_from(left.clamp(0, life)).unwrap_or(0))
+        self.sessions.iter().map(ProviderSession::idle_ms).min()
     }
 
     pub(crate) fn holder(&self) -> &str {
@@ -1610,11 +1622,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             let mut fatal = false;
             for (session, stop) in self.renew_open().await {
                 fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
-                free_pool_slot(session.provider, order, full);
                 lost.push(session);
             }
             self.stats.borrow_mut().broken += lost.len() as u32;
-            self.close_rest(lost).await;
+            self.close_rest(lost, order, full).await;
             fatal
         })
     }
@@ -1662,11 +1673,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     Stop::NoPermit => Out::Busy,
                     _ => Out::Broken,
                 });
-                free_pool_slot(session.provider, order, full);
                 ended.push(session);
             }
             self.stats.borrow_mut().broken += ended.len() as u32;
-            self.close_rest(ended).await;
+            self.close_rest(ended, order, full).await;
             fatal
         })
     }
@@ -1729,8 +1739,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     return Ok(());
                 };
                 let idle = self.sessions.swap_remove(idle);
-                free_pool_slot(idle.provider, order, full);
-                self.close_rest(vec![idle]).await;
+                self.close_rest(vec![idle], order, full).await;
             }
             let need = self.sockets - self.sessions.len();
             let mut asked: Vec<usize> = Vec::with_capacity(need);
@@ -1766,13 +1775,16 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 )
             }));
             let open = !self.sessions.is_empty();
-            let opened = self.between_reads(opening).await;
+            let opened = self.wait_with_pool(opening, order, full).await;
             let hung_up = open && self.sessions.is_empty();
             self.stats.borrow_mut().open_ms += self.clock.now().0 - began.0;
             let mut failed = None;
+            let mut fallback_failed = false;
             let mut first = Vec::new();
             for (&i, opened) in asked.iter().zip(opened) {
-                if retry_slot.get(i) == Some(&SlotRetry::Pending) {
+                // Only a definitive answer spends the one fallback request.
+                // Catalogue errors share the bounded retry below.
+                if opened.is_ok() && retry_slot.get(i) == Some(&SlotRetry::Pending) {
                     retry_slot[i] = SlotRetry::Spent;
                 }
                 match opened {
@@ -1785,6 +1797,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                     Ok(None) => full[i] = true,
                     Err(e) => {
+                        fallback_failed |= retry_slot.get(i) == Some(&SlotRetry::Pending);
                         failed.get_or_insert(e);
                     }
                 }
@@ -1795,7 +1808,11 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 let from: UnixMs = *failing.get_or_insert(began);
                 let spent = self.clock.now().0 - from.0 >= i64::from(READ_RENEW_SECS) * 1000;
                 match &self.timer {
-                    Some(sleep) if !self.background && !spent && tries < PERMIT_TRIES => {
+                    Some(sleep)
+                        if (!self.background || fallback_failed)
+                            && !spent
+                            && tries < PERMIT_TRIES =>
+                    {
                         pause = Some(sleep(ASK_AGAIN_MS));
                     }
                     _ => return Err(e),
@@ -1817,7 +1834,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 }
             }
             if let Some(pause) = pause {
-                self.between_reads(pause).await;
+                self.wait_with_pool(pause, order, full).await;
                 continue;
             }
             // Another round could end these sessions too, and so on for as
@@ -1929,13 +1946,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                                 && !lends_slot(s, out, full, retry_slot)
                         });
                     self.sessions = kept;
-                    for s in &other {
-                        if let Some(i) = index(s) {
-                            full[i] = false;
-                        }
-                        free_pool_slot(s.provider, order, full);
-                    }
-                    self.close_rest(other).await;
+                    self.close_rest(other, order, full).await;
                     if let Err(e) = self.staff(order, &work, out, full, retry_slot, until).await {
                         failure = Some(e);
                         break 'phases;
@@ -1974,10 +1985,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     .into_iter()
                     .partition(|s| index(s).is_some_and(|i| out[i].is_none()));
                 self.sessions = kept;
-                for s in &other {
-                    free_pool_slot(s.provider, order, full);
-                }
-                self.close_rest(other).await;
+                self.close_rest(other, order, full).await;
                 let ended = join_all(self.sessions.iter_mut().map(|session| {
                     let (offered, out) = (&offered, &*out);
                     let provider = index(session).filter(|&i| out[i].is_none());
@@ -2028,9 +2036,6 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 }
                 self.sessions = live;
                 stats.borrow_mut().broken += dead.len() as u32;
-                for s in &dead {
-                    free_pool_slot(s.provider, order, full);
-                }
                 let mut fatal = false;
                 for (i, stop) in stops {
                     fatal |= matches!(stop, Stop::Fenced | Stop::Catalog);
@@ -2043,19 +2048,13 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                         });
                     }
                 }
-                for i in 0..order.len() {
-                    full[i] &= !slow.iter().any(|s| s.provider.id == order[i].id);
-                }
                 (self.sockets, self.replacements) =
                     after_slow(self.sockets, self.replacements, slow.len());
                 stats.borrow_mut().slow += slow.len() as u32;
-                for s in &slow {
-                    free_pool_slot(s.provider, order, full);
-                }
                 // In one wait, so that no open session is out of its sight,
                 // and after `held` was asked: it may end the live ones.
                 dead.append(&mut slow);
-                self.close_rest(dead).await;
+                self.close_rest(dead, order, full).await;
                 if fatal {
                     failure = Some(BridgeError::Sql(CATALOGUE_FAILED.into()));
                     break 'phases;
@@ -2382,7 +2381,7 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             .into_iter()
             .partition(|s| order.iter().any(|p| p.id == s.provider.id));
         self.sessions = kept;
-        self.close_rest(gone).await;
+        self.close_rest(gone, &[], &mut []).await;
 
         let mut desk = Desk {
             drill,
@@ -2405,7 +2404,10 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
         let read = self.read_rows(&mut desk, &readers, &eligibility, plan, &all, &board);
         Box::pin(read).await?;
         if let Some(fills) = fills.filter(|_| board.get_mut().first_done()) {
-            if !self.between_reads(fills).await {
+            if !self
+                .wait_with_pool(fills, &desk.order, &mut desk.full)
+                .await
+            {
                 self.stats.borrow_mut().extents += 1;
                 return Ok(RangeRead::Part(board.into_inner().cipher));
             }
@@ -2788,6 +2790,9 @@ where
         }
     }
 }
+
+#[cfg(all(test, feature = "testkit"))]
+mod permit_tests;
 
 #[cfg(test)]
 mod tests {
