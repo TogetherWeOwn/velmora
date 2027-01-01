@@ -143,6 +143,7 @@ class Analyzer(ast.NodeVisitor):
         self.parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
         self.scopes = [(False, {})]
         self.findings = []
+        self.loops = []
 
     def add(self, code, lineno, reason):
         snippet = self.lines[lineno - 1].strip() if 1 <= lineno <= len(self.lines) else ""
@@ -355,6 +356,14 @@ class Analyzer(ast.NodeVisitor):
         )
         self.scopes[-1] = (is_class, merged)
 
+    def visit_Continue(self, node):
+        if self.loops:
+            self.loops[-1]["continue"].append(dict(self.current_scope()))
+
+    def visit_Break(self, node):
+        if self.loops:
+            self.loops[-1]["break"].append(dict(self.current_scope()))
+
     def _visit_loop(self, header, target, body, orelse):
         self.visit(header)
         is_class, before_ref = self.scopes[-1]
@@ -364,15 +373,26 @@ class Analyzer(ast.NodeVisitor):
             self.scopes[-1] = (is_class, dict(before))
             if target is not None:
                 self.bind_target(target, ("other",))
+            self.loops.append({"continue": [], "break": []})
+            after = before
             for stmt in body:
                 self.visit(stmt)
-            after = merge_scopes(before, self.current_scope())
+                if terminates([stmt]):
+                    break
+            else:
+                after = merge_scopes(before, self.current_scope())
+            paths = self.loops.pop()
+            for scope in paths["continue"]:
+                after = merge_scopes(after, scope)
             if after == before:
                 break
             before = after
         self.scopes[-1] = (is_class, after)
         for stmt in orelse:
             self.visit(stmt)
+        # Only normal exhaustion runs the else suite.
+        for scope in paths["break"]:
+            self.scopes[-1] = (is_class, merge_scopes(self.current_scope(), scope))
 
     def visit_For(self, node):
         self._visit_loop(node.iter, node.target, node.body, node.orelse)
@@ -825,6 +845,11 @@ test("launcher bindings and environment arguments follow Python evaluation order
     ["conditional getattr", "if dry_run:\n    import fake_subprocess as subprocess\nlaunch = getattr(subprocess, 'run')\nlaunch(cmd)", "missing-env"],
     ["nullable module", "if disabled:\n    subprocess = None\nif subprocess is not None:\n    subprocess.run(cmd)", "missing-env"],
     ["tuple swap", "launch, other = subprocess.run, print\nlaunch, other = other, launch\nother(cmd)", "missing-env"],
+    ["continue carries env", "env = {}\nfor item in [True, False]:\n    if item:\n        env = None\n        continue\n    subprocess.run(cmd, env=env)", "none-env"],
+    ["continue carries alias", "launch = print\nwhile active:\n    if first:\n        launch = subprocess.run\n        continue\n    launch(cmd)", "missing-env"],
+    ["break skips loop else", "env = {}\nfor item in items:\n    if item:\n        env = None\n        break\nelse:\n    env = {}\nsubprocess.run(cmd, env=env)", "none-env"],
+    ["continue with reset", "for item in items:\n    env = {}\n    if item:\n        env = None\n        continue\n    subprocess.run(cmd, env=env)"],
+    ["break does not repeat", "env = {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env = None\n    break"],
     ["later iteration", "env = {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env = None", "none-env"],
     ["third iteration", "env, later = {}, {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env, later = later, None", "none-env"],
     ["normal exit", "try:\n    int('0')\nexcept ValueError:\n    subprocess = object()\nsubprocess.run(cmd)", "missing-env"],
