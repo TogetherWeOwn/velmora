@@ -3821,17 +3821,37 @@ async fn a_cold_read_reclaiming_room_keeps_its_place_in_line() {
         .await
     }
 
+    async fn drive_until<F: std::future::Future>(
+        mut f: std::pin::Pin<&mut F>,
+        ready: impl Fn() -> bool,
+    ) {
+        std::future::poll_fn(|cx| {
+            if ready() {
+                return std::task::Poll::Ready(());
+            }
+            assert!(f.as_mut().poll(cx).is_pending());
+            if ready() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
     for came_first in [false, true] {
         let test = async {
+            let backoffs = Rc::new(Cell::new(0u32));
             let backoff = Rc::new(tokio::sync::Notify::new());
             let looks = Rc::new(tokio::sync::Notify::new());
             let real = real_sleeper();
             let sleeper: Sleeper = {
-                let (backoff, looks) = (backoff.clone(), looks.clone());
+                let (backoffs, backoff, looks) = (backoffs.clone(), backoff.clone(), looks.clone());
                 Rc::new(move |ms| {
                     let wake = if ms == CHARGE_POLL_MS {
                         looks.clone()
                     } else if cold_get_backoff(ms) {
+                        backoffs.set(backoffs.get() + 1);
                         backoff.clone()
                     } else {
                         return real(ms);
@@ -3853,7 +3873,7 @@ async fn a_cold_read_reclaiming_room_keeps_its_place_in_line() {
                 .unwrap();
 
             let mut read = Box::pin(get(rig, &cold.signer, "cold.bin", &[]));
-            pending_once(read.as_mut()).await;
+            drive_until(read.as_mut(), || backoffs.get() == 1).await;
             let taken = budget
                 .try_charge(budget.capacity() - budget.in_use())
                 .unwrap();
@@ -3865,7 +3885,8 @@ async fn a_cold_read_reclaiming_room_keeps_its_place_in_line() {
                 pending_once(peer.as_mut()).await;
             }
             backoff.notify_one();
-            pending_once(read.as_mut()).await;
+            let after_read = usize::from(came_first) + 1;
+            drive_until(read.as_mut(), || budget.waiting() == after_read).await;
             if !came_first {
                 pending_once(peer.as_mut()).await;
             }

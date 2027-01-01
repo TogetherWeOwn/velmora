@@ -1416,11 +1416,9 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
         for permit in permits {
             bridge.catalog.release_permit(&permit).await.unwrap();
         }
-        if !drill {
+        if !drill && charge_at_deadline {
             *get_shortfall.borrow_mut() = Some(bridge.budget.try_charge(1).unwrap());
-            if charge_at_deadline {
-                bridge.clock.advance_ms(2_000);
-            }
+            bridge.clock.advance_ms(2_000);
             released.set(2);
             return;
         }
@@ -1438,8 +1436,8 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
         while !budget_wait.get() && backoffs.get() < 3 {
             tokio::task::yield_now().await;
         }
+        assert!(budget_wait.get(), "the retained rebuild charge must wait");
         if charge_at_deadline {
-            assert!(budget_wait.get(), "the retained rebuild charge must wait");
             bridge.clock.advance_ms(i64::from(COLD_WAIT_MS));
         }
         drop(short_after_busy);
@@ -1458,18 +1456,13 @@ async fn retry_keeps_the_rebuild_shortfall(retry: ShortfallRetry) {
     )
     .await
     .expect("the cold read and competitor finish");
-    if !drill {
+    if !drill && charge_at_deadline {
         assert_eq!(
             (response.status, response.code().as_str()),
             (503, "SlowDown")
         );
         assert_eq!(body_requests(&bridge.nntp), 4);
-        let stage = if charge_at_deadline {
-            GetFailureStage::SlotWait
-        } else {
-            GetFailureStage::Budget
-        };
-        assert_cold_get_failure(observation, stage);
+        assert_cold_get_failure(observation, GetFailureStage::SlotWait);
         drop(get_shortfall);
         drop(base);
         assert_eq!(bridge.budget.in_use(), 0);
