@@ -97,7 +97,9 @@ where
             read: Vec::new(),
             opened: Vec::new(),
             taken: 0,
-            plain: Vec::with_capacity(PLAIN_CHUNK_SIZE as usize),
+            plain: Vec::with_capacity(
+                usize::try_from(PLAIN_CHUNK_SIZE).expect("media chunk fits wasm32"),
+            ),
             _charge: charge,
         };
         source.open_next().await?;
@@ -148,7 +150,9 @@ where
                     piece,
                     from_cache,
                     body,
-                    cipher: Vec::with_capacity(CIPHER_CHUNK_SIZE as usize),
+                    cipher: Vec::with_capacity(
+                        usize::try_from(CIPHER_CHUNK_SIZE).expect("media chunk fits wasm32"),
+                    ),
                 });
                 return Some(());
             }
@@ -176,7 +180,8 @@ where
             return None;
         }
         self.opened.clear();
-        self.opened.resize((to - reading.at) as usize, 0);
+        self.opened
+            .resize(usize::try_from(to - reading.at).ok()?, 0);
         self.taken = 0;
         let opened = open_range(
             &self.bdk,

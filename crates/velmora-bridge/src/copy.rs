@@ -563,10 +563,11 @@ impl Known {
             self.plans.entry(key.to_string()).or_insert(waited);
         }
         let room = self.slots() < SWEEP_RECORDS || self.plans.contains_key(key);
-        if n == 0 || n >= of || !room || self.plans.get(key) == Some(&(n as u32)) {
+        let Ok(count) = u32::try_from(n) else { return };
+        if n == 0 || n >= of || !room || self.plans.get(key) == Some(&count) {
             return;
         }
-        self.plans.insert(key.to_string(), n as u32);
+        self.plans.insert(key.to_string(), count);
         self.changed = true;
     }
 
@@ -607,14 +608,15 @@ impl Known {
 
     fn wait(&mut self, key: &str, plan: &str, n: usize) {
         let entry = format!("{}{plan}", wait_prefix(key));
-        if self.plans.get(&entry) == Some(&(n as u32)) && !self.plans.contains_key(key) {
+        let Ok(n) = u32::try_from(n) else { return };
+        if self.plans.get(&entry) == Some(&n) && !self.plans.contains_key(key) {
             return;
         }
         self.changed |= self.plans.remove(key).is_some();
         self.unwait(key);
         let held = self.plans.contains_key(&format!("h:{key}"));
         if held || self.slots() < SWEEP_RECORDS {
-            self.plans.insert(entry, n as u32);
+            self.plans.insert(entry, n);
             self.changed = true;
         }
     }
@@ -1081,7 +1083,12 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
     }
 
     fn elapsed_ms(&self, started: UnixMs) -> u64 {
-        self.clock.now().0.saturating_sub(started.0).max(0) as u64
+        self.clock
+            .now()
+            .0
+            .saturating_sub(started.0)
+            .max(0)
+            .unsigned_abs()
     }
 
     pub async fn step(
@@ -1602,7 +1609,7 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let mut through = i64::MIN;
         for (start, end) in intervals {
             let from = start.max(through);
-            budget.timing.generation_ms += end.saturating_sub(from).max(0) as u64;
+            budget.timing.generation_ms += end.saturating_sub(from).max(0).unsigned_abs();
             through = from.max(end);
         }
         let input = ReadChunk {
@@ -1772,7 +1779,8 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
             if more {
                 if plans {
                     place.generation = key.clone();
-                    place.plans = n as u32;
+                    place.plans =
+                        u32::try_from(n).expect("plan count bounded by MAX_OBJECT_EXTENTS_LIMIT");
                     place.destination = match &known.destination {
                         Some(tag) if n > 0 => tag.clone(),
                         _ => String::new(),
@@ -1848,7 +1856,10 @@ impl<B: BlobStore, K: Kek, T: Clock, H: HttpSend> Copier<'_, B, K, T, H> {
         let Named::Segments(head) = scan.named else {
             return;
         };
-        let Some(at) = head.segment_of(scan.confirmed as u32) else {
+        let Some(at) = u32::try_from(scan.confirmed)
+            .ok()
+            .and_then(|n| head.segment_of(n))
+        else {
             scan.unread = Some(Copied::Unreadable);
             return;
         };

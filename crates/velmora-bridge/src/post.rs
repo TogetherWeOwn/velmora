@@ -1221,7 +1221,12 @@ where
         let wanted = usize::try_from(self.cfg.post_sockets)
             .unwrap_or(1)
             .clamp(1, articles.max(1));
-        crate::trace::job_note(|t| t.ask(self.clock.now(), wanted as u32));
+        crate::trace::job_note(|t| {
+            t.ask(
+                self.clock.now(),
+                u32::try_from(wanted).expect("bounded ask batch"),
+            )
+        });
         let mut busy = false;
         let mut open: Vec<&ProviderConfig> = providers.to_vec();
         let mut turn = 0;

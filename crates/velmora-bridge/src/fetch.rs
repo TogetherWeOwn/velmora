@@ -966,7 +966,9 @@ pub fn cold_poll_ms(seed: u64) -> u32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    COLD_POLL_MS + (z % u64::from(COLD_JITTER_MS + 1)) as u32
+    COLD_POLL_MS
+        + u32::try_from(z % u64::from(COLD_JITTER_MS + 1))
+            .expect("jitter bounded by COLD_JITTER_MS")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1542,7 +1544,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     };
                 }
             }
-            self.stats.borrow_mut().broken += lost.len() as u32;
+            self.stats.borrow_mut().broken +=
+                u32::try_from(lost.len()).expect("provider count bounded by MAX_PROVIDERS");
             let lost = lost.into_iter().map(|(session, _)| session).collect();
             self.between_reads(join(closing, ProviderSession::close_all(lost)))
                 .await;
@@ -1613,7 +1616,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 free_pool_slot(session.provider, order, full);
                 lost.push(session);
             }
-            self.stats.borrow_mut().broken += lost.len() as u32;
+            self.stats.borrow_mut().broken +=
+                u32::try_from(lost.len()).expect("provider count bounded by MAX_PROVIDERS");
             self.close_rest(lost).await;
             fatal
         })
@@ -1665,7 +1669,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 free_pool_slot(session.provider, order, full);
                 ended.push(session);
             }
-            self.stats.borrow_mut().broken += ended.len() as u32;
+            self.stats.borrow_mut().broken +=
+                u32::try_from(ended.len()).expect("provider count bounded by MAX_PROVIDERS");
             self.close_rest(ended).await;
             fatal
         })
@@ -2027,7 +2032,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                     }
                 }
                 self.sessions = live;
-                stats.borrow_mut().broken += dead.len() as u32;
+                stats.borrow_mut().broken +=
+                    u32::try_from(dead.len()).expect("provider count bounded by MAX_PROVIDERS");
                 for s in &dead {
                     free_pool_slot(s.provider, order, full);
                 }
@@ -2048,7 +2054,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 }
                 (self.sockets, self.replacements) =
                     after_slow(self.sockets, self.replacements, slow.len());
-                stats.borrow_mut().slow += slow.len() as u32;
+                stats.borrow_mut().slow +=
+                    u32::try_from(slow.len()).expect("provider count bounded by MAX_PROVIDERS");
                 for s in &slow {
                     free_pool_slot(s.provider, order, full);
                 }
@@ -2247,11 +2254,18 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
                 .zip(have)
                 .map(|(row, have)| match have {
                     true => {
-                        let start = row.cipher_offset as usize;
-                        DataShard::Present(&cipher[start..start + row.cipher_len as usize])
+                        let start = usize::try_from(row.cipher_offset)
+                            .expect("plan validated against addressable extent");
+                        DataShard::Present(
+                            &cipher[start
+                                ..start
+                                    + usize::try_from(row.cipher_len)
+                                        .expect("plan validated against addressable extent")],
+                        )
                     }
                     false => DataShard::Lost {
-                        len: row.cipher_len as usize,
+                        len: usize::try_from(row.cipher_len)
+                            .expect("plan validated against addressable extent"),
                     },
                 })
                 .collect();
@@ -2278,7 +2292,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             return failed_rebuild(data.get_mut());
         }
         for (&a, bytes) in gaps.iter().zip(&rebuilt) {
-            let start = plan[a].cipher_offset as usize;
+            let start = usize::try_from(plan[a].cipher_offset)
+                .expect("plan validated against addressable extent");
             cipher[start..start + bytes.len()].copy_from_slice(bytes);
         }
         Ok(None)
@@ -2393,7 +2408,12 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             struck: order.iter().map(|p| !pool.healthy(p)).collect(),
             order,
         };
-        let starts = spans.iter().map(|span| span.start as usize).collect();
+        let starts = spans
+            .iter()
+            .map(|span| {
+                usize::try_from(span.start).expect("plan validated against addressable extent")
+            })
+            .collect();
         let mut board = core::cell::RefCell::new(Board::new(size, starts, desk.order.len()));
         let (articles, fills) = first.unzip();
         board.get_mut().first = articles.filter(|a| !a.is_empty() && a.end <= plan.len());
@@ -2446,7 +2466,8 @@ impl<'a, C: Catalog, N: NntpConnector, T: Clock> ColdReader<'a, C, N, T> {
             return Ok(RangeRead::Whole(ColdFetch::Unavailable));
         }
         let mut stats = self.stats.borrow_mut();
-        stats.rebuilt += board.have.iter().filter(|have| !**have).count() as u32;
+        stats.rebuilt += u32::try_from(board.have.iter().filter(|have| !**have).count())
+            .expect("article count bounded by extent size");
         stats.extents += 1;
         drop(stats);
         Ok(RangeRead::Whole(ColdFetch::Filled(cipher)))
@@ -2588,7 +2609,8 @@ async fn read_shared<C: Catalog, N: NntpConnector, T: Clock>(
         match read? {
             Checked::Wire => {
                 let start = b.starts[article];
-                let len = row.cipher_len as usize;
+                let len = usize::try_from(row.cipher_len)
+                    .expect("plan validated against addressable extent");
                 let place = &mut b.cipher[start..start + len];
                 let good = place_payload(row, &wire, place);
                 if good {

@@ -887,7 +887,7 @@ async fn delete_many<
     let xml_policy = policy_with(
         &bridge.cfg,
         signed_host(&bridge.cfg, &req),
-        MAX_DELETE_BODY_BYTES as usize,
+        usize::try_from(MAX_DELETE_BODY_BYTES).expect("2 MiB fits wasm32"),
         MAX_DELETE_BODY_BYTES,
     )?;
     let lengths = upload_lengths(&req.headers, MAX_DELETE_BODY_BYTES).map_err(|e| e.response())?;

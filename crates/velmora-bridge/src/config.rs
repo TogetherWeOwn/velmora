@@ -23,6 +23,10 @@ pub(crate) const MAX_WRITE_SLICES: u64 = 640;
 
 pub const SINGLE_RECORD_EXTENTS: u32 = 10_000;
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "192 segments of 4096 extents fit u32"
+)]
 pub const MAX_OBJECT_EXTENTS_LIMIT: u32 =
     (crate::recovery::MAX_SEGMENTS * crate::recovery::SEGMENT_EXTENTS) as u32;
 
@@ -33,6 +37,7 @@ pub const MAX_PROVIDERS: usize = 32;
 pub const MAX_HOSTS: usize = 8;
 
 pub const MAX_PROXIES: usize = 3;
+#[expect(clippy::cast_possible_truncation, reason = "at most three proxies")]
 const _: () = assert!(
     MAX_PROXIES as u32
         * (crate::hosts::PROXY_CONNECT_SECS * 1_000 + crate::hosts::PROBE_TIMEOUT_MS)
@@ -988,7 +993,10 @@ impl BridgeConfig {
             &get,
             "POST_BATCH_SIZE",
             1,
-            (1, MAX_POSTS_PER_MESSAGE as u32),
+            (
+                1,
+                u32::try_from(MAX_POSTS_PER_MESSAGE).expect("five posts per message"),
+            ),
         )? as usize;
         let scrub = ScrubConfig::from_vars(&get, environment == Environment::Dev)?;
         let eviction_paused = match get("EVICTION").as_deref().map(str::trim) {

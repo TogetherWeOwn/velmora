@@ -54,6 +54,10 @@ impl Runtime for Clock {
     fn monotonic_ms(&self) -> f64 {
         worker::js_sys::Date::now()
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "JS Date returns integral milliseconds within ±8.64e15"
+    )]
     fn wall_ms(&self) -> i64 {
         worker::js_sys::Date::now() as i64
     }

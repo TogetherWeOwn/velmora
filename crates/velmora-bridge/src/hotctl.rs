@@ -358,6 +358,11 @@ pub fn decide(input: Inputs, state: &State, p: &Params) -> Decision {
     } else {
         (want, reason)
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "ceil to whole bytes, saturate and clamp to configured limits"
+    )]
     let wanted = (want.ceil() as u64).clamp(cfg.min_bytes, max);
     d.reason = if want > max as f64 || cap > max {
         match cfg.max_bytes {

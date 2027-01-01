@@ -113,7 +113,7 @@ impl<S: Sql> SqlCatalog<S> {
             .await?;
         match rows {
             0 | 1 => Ok(SmokeTenantCounts {
-                before: rows as u8,
+                before: u8::from(rows == 1),
                 after: u8::from(smoke_tenant_get(self, &id).await?.is_some()),
             }),
             _ => Err(BridgeError::Invalid("smoke tenant erase count")),

@@ -1062,7 +1062,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             name: String::new(),
             ..cursor
         };
-        let left = limits.records - names.len() as u32;
+        let left = limits.records - u32::try_from(names.len()).expect("bounded by record limit");
         self.replay_owner_changes(cursor, left, report).await
     }
 
@@ -1284,7 +1284,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
         }
         // A record whose generation was not published can have marked the
         // parts of an open upload `deleted`: no page above holds those.
-        let (lost, parts) = self.catalog.lost_parts(HELD_MISSING_LISTED as u32).await?;
+        let (lost, parts) = self
+            .catalog
+            .lost_parts(u32::try_from(HELD_MISSING_LISTED).expect("100 held records"))
+            .await?;
         report.held_missing_total += lost;
         let room = HELD_MISSING_LISTED - report.held_missing.len();
         let parts = parts.iter().take(room).map(|id| id.as_str().to_owned());

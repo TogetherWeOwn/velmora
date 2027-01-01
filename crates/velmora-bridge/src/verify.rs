@@ -250,7 +250,8 @@ pub fn in_sample(kek: &KekBytes, extent: &ExtentId, ppm: u32) -> bool {
 
 pub fn sample_backbone(kek: &KekBytes, extent: &ExtentId, backbones: usize) -> usize {
     let count = u64::try_from(backbones.max(1)).unwrap_or(u64::MAX);
-    (draw_word(&sample_draw(kek, extent), 8) % count) as usize
+    usize::try_from(draw_word(&sample_draw(kek, extent), 8) % count)
+        .expect("remainder below backbone count")
 }
 
 struct Overlapped<'p> {
@@ -1086,7 +1087,7 @@ where
         for (index, (name, providers)) in groups.iter().enumerate().skip(first) {
             let cursor = match index == first {
                 true => lease.cursor,
-                false => index as u32 * CURSOR_STEPS,
+                false => u32::try_from(index).expect("bounded by provider count") * CURSOR_STEPS,
             };
             let ahead = overlapped
                 .next()
@@ -1151,7 +1152,8 @@ where
                 self.sample_failed(lease, extent, &plan.rows, &[provider], name, &mut tally)
                     .await?;
             }
-            *reached = Some((index as u32 + 1) * CURSOR_STEPS);
+            *reached =
+                Some((u32::try_from(index).expect("bounded by provider count") + 1) * CURSOR_STEPS);
         }
         *reached = None;
 
