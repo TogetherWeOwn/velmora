@@ -538,7 +538,7 @@ class Group2OpsTest(unittest.TestCase):
         rc, _ = _run_cli("ops_scrub.py", ["invalid-indexes", "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql)])
         self.assertEqual(rc, 0)
 
-        # Replan batch: inspect, arm, prove-uses (proven / rebuilt=STOP no undo / overwritten=STOP no undo / mismatch=2 attempts -> undo authorized), prove-full, undo, rollback-precheck.
+        # Replan batch: inspect, arm, prove-uses (proven / rebuilt=STOP no undo / overwritten=STOP no undo / mismatch=2 attempts -> confirmed_mismatch without auto-undo), prove-full, undo, rollback-precheck.
         targets_f = self.tmp / "targets.json"
         targets_f.write_text(json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64}]), encoding="utf-8")
         base_args = ["--base-url", self.url, "--token-file", str(self.tok), "--pg-env", str(self.pg_env), "--psql-bin", str(self.fake_psql), "--targets-json", str(targets_f), "--serving-version-json", str(ver_f), "--retry-delay-s", "0"]
@@ -564,8 +564,10 @@ class Group2OpsTest(unittest.TestCase):
         self.state.drill_mode = "mismatch"
         rc, rep = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-uses", *base_args])
         self.assertEqual(rc, 1)
-        self.assertTrue(rep["actions"][0]["data"]["uses"][0]["undo_authorized"])
-        self.assertEqual(rep["actions"][0]["data"]["uses"][0]["attempts"], 2)
+        u_mm = rep["actions"][0]["data"]["uses"][0]
+        self.assertEqual((u_mm["verdict"], u_mm["attempts"], u_mm["mismatches"], u_mm["undo_authorized"]), ("confirmed_mismatch", 2, 2, False))
+        self.assertEqual(rep["actions"][0]["data"]["undo_targets"], [])
+        self.assertNotIn("--action undo", json.dumps(rep))
 
         self.state.drill_mode = "proven"
         rc, _ = _run_cli("ops_scrub.py", ["replan-batch", "--action", "prove-full", *base_args])
@@ -1418,6 +1420,49 @@ class Group2OpsTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(rep["error"], "interrupted before the end")
         self.assertEqual([u["verdict"] for u in rep["actions"][0]["data"]["uses"]], ["proven", "proven", "stopped_without_verdict"])
+
+    def test_prove_uses_never_authorizes_undo_without_authoritative_history(self) -> None:
+        # Run 1: k1 matches, k2 exhausts 5 attempts. Run 2: k2 mismatches twice. No ready undo anywhere.
+        url1, _ = self._start_drill(lambda _n, key: "ok" if key == "k1" else "lost")
+        rc1, rep1 = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url1, ["x_1"], self._uses(2)))
+        self.assertEqual(rc1, 1, rep1)
+        self.assertEqual([(u["verdict"], u["attempts"]) for u in rep1["actions"][0]["data"]["uses"]], [("proven", 1), ("no_answer_exhausted", 5)])
+
+        url2, _ = self._start_drill(lambda _n, _key: "mismatch")
+        rc2, rep2 = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url2, ["x_1"], self._uses(2)[1:]))
+        self.assertEqual(rc2, 1, rep2)
+        d2 = rep2["actions"][0]["data"]
+        u2 = d2["uses"][0]
+        self.assertEqual((u2["verdict"], u2["attempts"], u2["mismatches"], u2["live_at"], u2["undo_authorized"]), ("confirmed_mismatch", 2, 2, 5, False))
+        self.assertFalse(d2["history_complete"])
+        self.assertEqual(d2["undo_targets"], [])
+        self.assertIn("complete drill history", u2["undo_refusal_reason"])
+        self.assertIn("No undo authorized", rep2["rollback"]["command"])
+        self.assertNotIn("--action undo", json.dumps(rep2))
+        self.assertNotIn("--targets-json", json.dumps(rep2))
+
+        # Even on pre-check refusal or dry-run, prove-uses emits no ready undo command.
+        rc_dry, rep_dry = _run_cli("ops_scrub.py", [*self._replan_args("prove-uses", url2, ["x_1"], self._uses(1)), "--dry-run"])
+        self.assertEqual(rc_dry, 0, rep_dry)
+        self.assertNotIn("--action undo", json.dumps(rep_dry))
+
+        # Healed row mismatch diagnoses confirmed_mismatch and reports not a new plan.
+        def healed_reply(path: str, query: str, _body: dict) -> tuple[int, object]:
+            if path == "/_admin/replan":
+                return 200, {"action": "inspect", "rows": [{"extent": "x_1", "outcome": "running", "stage": "release", "plan_rev": 1, "step": "posted", "live_at": None}]}
+            first, last = (int(n) for n in urllib.parse.parse_qs(query)["range"][0].split("-"))
+            return 200, {"source": "nntp", "extents": 1, "generation": "g_1", "size": 100, "range": {"first": first, "last": last}, "rebuilt": 0, "plaintext_sha256": "a" * 64, "match": False}
+
+        healed_args = self._replan_args("prove-uses", self._start_replan(healed_reply), ["x_1"], self._uses(1))
+        psql_healed = Path(healed_args[healed_args.index("--psql-bin") + 1])
+        psql_healed.write_text(
+            psql_healed.read_text(encoding="utf-8").replace('"plan_rev": 2', '"plan_rev": 1'),
+            encoding="utf-8",
+        )
+        rc_h, rep_h = _run_cli("ops_scrub.py", healed_args)
+        self.assertEqual(rc_h, 1, rep_h)
+        u_h = rep_h["actions"][0]["data"]["uses"][0]
+        self.assertEqual((u_h["verdict"], u_h["undo_authorized"], u_h["undo_refusal_reason"]), ("confirmed_mismatch", False, "not a new plan"))
 
     def test_prove_full_repeats_a_range_without_an_answer(self) -> None:
         chunk = 16 * 1024 * 1024
@@ -2792,12 +2837,16 @@ class Group2OpsTest(unittest.TestCase):
                 [("proven", 2, 1, True), ("proven", 2, 1, True)],
             )
 
-            # Control: a single use reading wrong twice is still confirmed and authorizes undo.
+            # Control: a single use reading wrong twice is still diagnosed as confirmed_mismatch, with undo_authorized kept false without complete history.
             url_c, _calls_c = self._start_drill(lambda _n, _key: "mismatch")
             rc_c, rep_c = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_c, ["x_1"], self._uses(1)))
             self.assertEqual(rc_c, 1, rep_c)
-            u_c = rep_c["actions"][0]["data"]["uses"][0]
-            self.assertEqual((u_c["verdict"], u_c["attempts"], u_c["mismatches"], u_c["undo_authorized"]), ("confirmed_mismatch", 2, 2, True))
+            d_c = rep_c["actions"][0]["data"]
+            u_c = d_c["uses"][0]
+            self.assertEqual((u_c["verdict"], u_c["attempts"], u_c["mismatches"], u_c["undo_authorized"]), ("confirmed_mismatch", 2, 2, False))
+            self.assertEqual(d_c["undo_targets"], [])
+            self.assertIn("complete drill history", u_c["undo_refusal_reason"])
+            self.assertNotIn("--action undo", json.dumps(rep_c))
 
         with self.subTest("2: local-ci-omitted preserves wrapper sibling paths and multicall argv[0]"):
             real_run = subprocess.run
@@ -2982,19 +3031,25 @@ class Group2OpsTest(unittest.TestCase):
             self.assertEqual(len(rep["actions"]), 1, rep)
             self.assertEqual((rep["actions"][0]["action"], rep["actions"][0]["applied"], rep["actions"][0]["detail"]), ("test_pg_inventory", True, "passed"))
 
-        with self.subTest("Threads 3 & 4: prove-uses emits live_at undo target and scopes rebuilt>0 note"):
+        with self.subTest("Threads 3 & 4: prove-uses records live_at, refuses undo without complete history, and scopes rebuilt>0 note"):
             url_m, _calls_m = self._start_drill(lambda _n, _key: "mismatch")
             rc_m, rep_m = _run_cli("ops_scrub.py", self._replan_args("prove-uses", url_m, ["x_1"], self._uses(1)))
             self.assertEqual(rc_m, 1, rep_m)
             data_m = rep_m["actions"][0]["data"]
             self.assertEqual(data_m["uses"][0]["live_at"], 5)
-            undo_targets = data_m["undo_targets"]
-            self.assertEqual(len(undo_targets), 1, data_m)
-            self.assertEqual(undo_targets[0]["live_at"], 5)
-            self.assertIn('"live_at": 5', rep_m["rollback"]["command"])
+            self.assertFalse(data_m["uses"][0]["undo_authorized"])
+            self.assertEqual(data_m["undo_targets"], [])
+            self.assertFalse(data_m["history_complete"])
+            self.assertNotIn("--action undo", json.dumps(rep_m))
+            self.assertIn("No undo authorized", rep_m["rollback"]["command"])
+            self.assertIn("cannot be established from the CLI", rep_m["rollback"]["notes"])
             self.assertIn("digest-matching answer with rebuilt>0", rep_m["rollback"]["notes"])
+            # Positive control: operator-constructed manual undo target with live_at still works via --action undo.
             undo_file = self.tmp / "cr6_undo_targets.json"
-            undo_file.write_text(json.dumps(undo_targets), encoding="utf-8")
+            undo_file.write_text(
+                json.dumps([{"extent": "x_1", "generation": "g_1", "plan_rev": 1, "cipher_sha256": "c" * 64, "live_at": data_m["uses"][0]["live_at"]}]),
+                encoding="utf-8",
+            )
             rc_u, rep_u = _run_cli(
                 "ops_scrub.py",
                 [
