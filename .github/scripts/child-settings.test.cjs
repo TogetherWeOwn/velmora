@@ -105,6 +105,25 @@ def terminates(stmts):
     return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Break, ast.Continue))
 
 
+def identities(binding):
+    value = non_null(binding)
+    if not value or value[0] == "other":
+        return ()
+    return value[1] if value[0] == "choices" else (value,)
+
+
+def combine(values):
+    # A canonical order keeps the loop fixed point independent of branch order.
+    choices = tuple(sorted(set(values)))
+    if not choices:
+        return ("other",)
+    return choices[0] if len(choices) == 1 else ("choices", choices)
+
+
+def member_of(binding, attr):
+    return combine(resolve_member(v[1], attr) for v in identities(binding) if v[0] == "module")
+
+
 def merge_scopes(left, right):
     merged = {}
     for key in set(left) | set(right):
@@ -112,8 +131,7 @@ def merge_scopes(left, right):
         if a == b and a is not None:
             merged[key] = a
         else:
-            # Keep the identity available when a guard rules out None.
-            identity = next((v for v in (non_null(a), non_null(b)) if v and v[0] in ("module", "symbol")), ("other",))
+            identity = combine(identities(a) + identities(b))
             merged[key] = ("maybe_none", identity) if nullable(a) or nullable(b) else identity
     return merged
 
@@ -149,8 +167,7 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(expr, ast.Name):
             return self.lookup(expr.id)
         if isinstance(expr, ast.Attribute):
-            base = non_null(self.resolve(expr.value))
-            return resolve_member(base[1], expr.attr) if base and base[0] == "module" else None
+            return member_of(self.resolve(expr.value), expr.attr)
         if (
             isinstance(expr, ast.Call)
             and isinstance(expr.func, ast.Name)
@@ -160,8 +177,7 @@ class Analyzer(ast.NodeVisitor):
             and isinstance(expr.args[1], ast.Constant)
             and isinstance(expr.args[1].value, str)
         ):
-            base = non_null(self.resolve(expr.args[0]))
-            return resolve_member(base[1], expr.args[1].value) if base and base[0] == "module" else None
+            return member_of(self.resolve(expr.args[0]), expr.args[1].value)
         return None
 
     def is_nullable_env(self, expr, non_null_names=frozenset()):
@@ -184,7 +200,7 @@ class Analyzer(ast.NodeVisitor):
 
     def binding_for_expr(self, expr):
         resolved = self.resolve(expr)
-        if resolved and resolved[0] in ("module", "symbol", "maybe_none"):
+        if resolved and resolved[0] in ("module", "symbol", "choices", "maybe_none"):
             return resolved
         if is_const_none(expr):
             return ("none",)
@@ -245,9 +261,11 @@ class Analyzer(ast.NodeVisitor):
         )
 
     def check_environ_ref(self, node, resolved):
-        if resolved and resolved[0] == "symbol" and resolved[1] in OS_MODULES and resolved[2] in ENV_ATTRS:
+        for identity in identities(resolved):
+            if identity[0] != "symbol" or identity[1] not in OS_MODULES or identity[2] not in ENV_ATTRS:
+                continue
             if not self.is_safe_environ_node(node):
-                target = f"{resolved[1]}.{resolved[2]}"
+                target = f"{identity[1]}.{identity[2]}"
                 self.add(
                     "whole-environ",
                     node.lineno,
@@ -489,8 +507,9 @@ class Analyzer(ast.NodeVisitor):
                 self.visit(expr)
             return
 
-        callee = non_null(self.resolve(node.func))
-        if callee and callee[0] == "symbol":
+        for callee in identities(self.resolve(node.func)):
+            if callee[0] != "symbol":
+                continue
             key = (callee[1], callee[2])
             label = f"{callee[1]}.{callee[2]}"
             if key in ALWAYS_INHERIT_LAUNCHERS:
@@ -790,6 +809,11 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
 
 test("launcher bindings and environment arguments follow Python evaluation order", () => {
   const cases = [
+    ["dry run", "if dry_run:\n    import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
+    ["live branch first", "if live:\n    import subprocess as sp\nelse:\n    import fake_subprocess as sp\nsp.run(cmd)", "missing-env"],
+    ["live branch last", "if dry_run:\n    from fake_subprocess import run\nelse:\n    from subprocess import run\nrun(cmd)", "missing-env"],
+    ["two safe branches", "if dry_run:\n    import fake_subprocess as subprocess\nsubprocess.run(cmd, env={})"],
+    ["conditional getattr", "if dry_run:\n    import fake_subprocess as subprocess\nlaunch = getattr(subprocess, 'run')\nlaunch(cmd)", "missing-env"],
     ["nullable module", "if disabled:\n    subprocess = None\nif subprocess is not None:\n    subprocess.run(cmd)", "missing-env"],
     ["tuple swap", "launch, other = subprocess.run, print\nlaunch, other = other, launch\nother(cmd)", "missing-env"],
     ["later iteration", "env = {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env = None", "none-env"],
