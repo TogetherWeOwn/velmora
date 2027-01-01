@@ -768,10 +768,14 @@ jobs:
           PGDATABASE: velmora_test
           VELMORA_TEST_PG_MIGRATE: "1"
           TESTS: ${{ matrix.tests }}
+          PG_VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
           python3 -I workers/s3-bridge/tools/test_pg_migrate.py -v -k "$TESTS"
           python3 -I workers/s3-bridge/tools/test_permit_rollout.py -v RemovalTest
+          if [[ "$PG_VERSION" == 18 ]]; then
+            python3 -I workers/s3-bridge/ops/test_ops_group1.py -v -k round_trips_unicode -k reads_0x01
+          fi
 
   bridge-postgres-cutover:
     name: bridge PostgreSQL catalogue copy
@@ -1051,6 +1055,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check PostgreSQL migrations with the shared database check
+        run: scripts/shared-check migrations
       # Somebody applies these by hand, before any deploy can check them, so this stops an unsafe one. Main can be ahead of
       # production, but ops/pg-migrate.sh itself refuses to drop, rename or tighten anything, whatever serves.
       - name: Check that the PostgreSQL migrations are rollback-safe

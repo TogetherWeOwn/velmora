@@ -7,9 +7,10 @@ import { EMPTY_SHA256, UNSIGNED_PAYLOAD, encodeKey, sha256Base64, sha256Hex, sig
 
 export class UpstreamError extends Error {
   constructor(status, code, message) {
-    super(message || code);
+    super("Upstream request failed");
     this.status = status;
     this.code = code;
+    this.responseMessage = String(message || code);
   }
 }
 
