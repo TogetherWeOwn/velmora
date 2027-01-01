@@ -16,7 +16,7 @@ Tools:
 - Rust 1.89 and 1.91 for the MSRV checks.
 - Node 24 for the Workers' own tests and Wrangler.
 - Python 3.11 or newer for the commit hook, deploy and tool tests. The workflow tests in `.github/scripts` also need PyYAML.
-- Docker when your branch changes PostgreSQL migrations in `workers/s3-bridge/pg`. The commit hook checks the branch, including staged changes, in a disposable PostgreSQL 18.6 container.
+- Docker when your branch changes PostgreSQL migrations in `workers/s3-bridge/pg`. The commit hook checks the branch, including staged changes, in a disposable PostgreSQL 18 container.
 - Optionally cargo-deny 0.20.2 (CI pins that version).
 
 ### Push hook problems
