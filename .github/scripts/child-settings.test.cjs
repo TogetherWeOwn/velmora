@@ -356,6 +356,29 @@ class Analyzer(ast.NodeVisitor):
         )
         self.scopes[-1] = (is_class, merged)
 
+    def visit_Match(self, node):
+        self.visit(node.subject)
+        is_class, before = self.scopes[-1]
+        exits = []
+        for case in node.cases:
+            self.scopes[-1] = (is_class, dict(before))
+            self.visit(case.pattern)
+            if case.guard is not None:
+                self.visit(case.guard)
+            for stmt in case.body:
+                self.visit(stmt)
+            if not terminates(case.body):
+                exits.append(self.current_scope())
+            if case.guard is None and isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
+                break
+        else:
+            # No unconditional wildcard or capture, so no case may run.
+            exits.append(before)
+        merged = exits.pop() if exits else before
+        for scope in exits:
+            merged = merge_scopes(merged, scope)
+        self.scopes[-1] = (is_class, merged)
+
     def visit_Continue(self, node):
         if self.loops:
             self.loops[-1]["continue"].append(dict(self.current_scope()))
@@ -838,6 +861,11 @@ test("launcher bindings and environment arguments follow Python evaluation order
     ["conditional module explicit env", "import fake_subprocess\nsubprocess = subprocess if live else fake_subprocess\nsubprocess.run(cmd, env={})"],
     ["conditional function explicit env", "launch = print if dry_run else subprocess.run\nlaunch(cmd, env={})"],
     ["nullable conditional launcher", "launch = subprocess.run if live else None\nif launch is not None:\n    launch(cmd)", "missing-env"],
+    ["unmatched mode", "match mode:\n    case 'dry-run':\n        import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
+    ["guarded wildcard", "match mode:\n    case _ if dry_run:\n        import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
+    ["alternative cases", "match mode:\n    case 'live':\n        from subprocess import run\n    case _:\n        from fake_subprocess import run\nrun(cmd)", "missing-env"],
+    ["exhaustive replacement", "match mode:\n    case 'dry-run':\n        import fake_subprocess as subprocess\n    case _:\n        import other_fake as subprocess\nsubprocess.run(cmd)"],
+    ["explicit env after match", "match mode:\n    case 'dry-run':\n        import fake_subprocess as subprocess\nsubprocess.run(cmd, env={})"],
     ["dry run", "if dry_run:\n    import fake_subprocess as subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["live branch first", "if live:\n    import subprocess as sp\nelse:\n    import fake_subprocess as sp\nsp.run(cmd)", "missing-env"],
     ["live branch last", "if dry_run:\n    from fake_subprocess import run\nelse:\n    from subprocess import run\nrun(cmd)", "missing-env"],
