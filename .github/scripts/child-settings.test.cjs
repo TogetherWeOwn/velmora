@@ -474,10 +474,13 @@ class Analyzer(ast.NodeVisitor):
         for stmt in node.body:
             self.visit(stmt)
 
-    def _param_binding(self, default):
-        if default is None:
-            return ("other",)
-        binding = self.binding_for_expr(default)
+    def _param_binding(self, name, default):
+        # A caller may supply the real module even when a test double is
+        # the default. Keep the same literal module checks as at file scope.
+        binding = self.binding_for_expr(default) if default is not None else ("other",)
+        if name in IMPLICIT_MODULES:
+            possible = combine(identities(binding) + (("module", name),))
+            return ("maybe_none", possible) if nullable(binding) else possible
         return ("maybe_none", ("other",)) if binding == ("none",) else binding
 
     def _visit_args_and_scope(self, args):
@@ -491,9 +494,9 @@ class Analyzer(ast.NodeVisitor):
         offset = len(pos_args) - len(args.defaults)
         for idx, arg in enumerate(pos_args):
             default = args.defaults[idx - offset] if idx >= offset else None
-            param_scope[arg.arg] = self._param_binding(default)
+            param_scope[arg.arg] = self._param_binding(arg.arg, default)
         for arg, default in zip(args.kwonlyargs, args.kw_defaults):
-            param_scope[arg.arg] = self._param_binding(default)
+            param_scope[arg.arg] = self._param_binding(arg.arg, default)
         for extra in (args.vararg, args.kwarg):
             if extra is not None:
                 param_scope[extra.arg] = ("other",)
@@ -866,6 +869,9 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
 
 test("launcher bindings and environment arguments follow Python evaluation order", () => {
   const cases = [
+    ["module parameter", "def launch(subprocess):\n    subprocess.run(cmd)\nlaunch(subprocess)", "missing-env"],
+    ["optional keyword module", "def launch(*, subprocess=None):\n    if subprocess is not None:\n        subprocess.run(cmd)\nlaunch(subprocess=subprocess)", "missing-env"],
+    ["safe module parameter", "def launch(subprocess):\n    subprocess.run(cmd, env={})\nlaunch(subprocess)"],
     ["conditional module", "import fake_subprocess\nsubprocess = fake_subprocess if dry_run else subprocess\nsubprocess.run(cmd)", "missing-env"],
     ["conditional function", "launch = subprocess.run if live else print\nlaunch(cmd)", "missing-env"],
     ["direct conditional call", "(print if dry_run else subprocess.run)(cmd)", "missing-env"],
