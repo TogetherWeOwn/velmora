@@ -26,11 +26,11 @@
 //! read in flight does not take an address away from the jobs, and the
 //! jobs never take the last one from the reads.
 //!
-//! Before a slot is taken on such a provider, every slot of it that has
-//! expired is freed. A renewal carries the time its caller read before
+//! Before a slot is taken on such a provider or in a pool, every slot
+//! there that has expired is freed. A renewal carries the time read before
 //! the round trip, so one that arrives late could otherwise extend a
 //! slot that had expired by the time another holder was let in, and put
-//! a holder too many on the provider. A freed slot cannot be renewed.
+//! one too many there. A freed slot cannot be renewed.
 //!
 //! # Lifetimes
 //!
@@ -66,19 +66,20 @@ use crate::gate::{PermitGate, GATE_HOLDER_PREFIX, GATE_IDLE_PREFIX, SEIZED_UNTIL
 use crate::ports::{Permit, PermitClass, Sql, SqlValue};
 use crate::types::{ProviderConfig, Result, UnixMs};
 
-/// Permit lifetime of a class; holders renew on a timer or before each
-/// call to the provider.
+/// The table that orders an acquire with every renewal: one counts the slots
+/// that the other keeps. An older Worker's acquire holds only the writer lock,
+/// but its UPDATE waits for this lock before it reads. A release needs no
+/// order: a count that misses it refuses, and never grants too much.
+const PERMITS: &str = "provider_permits";
+
 const fn ttl_ms(class: PermitClass) -> i64 {
     class.permit_secs() as i64 * 1000
 }
 
-/// Slots of a pool that background jobs leave free for cold reads.
 fn read_reserve(max: u32) -> u32 {
     u32::from(max >= 2)
 }
 
-/// Inserts the missing slots `0..max_conns` of each provider. Existing
-/// slots, held or free, are left alone.
 pub(super) async fn seed_permits<S: Sql>(
     c: &SqlCatalog<S>,
     providers: &[ProviderConfig],
@@ -93,25 +94,17 @@ async fn seed<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig) -> Result<u64> {
     seed_slots(c, &p.id, SqlValue::Int(i64::from(p.max_conns))).await
 }
 
-/// Inserts the missing slots `0..conns` under `key`.
 async fn seed_slots<S: Sql>(c: &SqlCatalog<S>, key: &str, conns: SqlValue) -> Result<u64> {
     c.sql
-        .exec(
-            "INSERT OR IGNORE INTO provider_permits(provider_id, slot) \
-             WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
-             SELECT ?1, n FROM s WHERE n < ?2",
+        .exec_unserialized(
+            c.sql.dialect().pick(SEED_SLOTS, SEED_SLOTS_PG),
             &[text(key), conns],
         )
         .await
 }
 
-/// The least time between two rollout steps one catalogue runs because
-/// an acquire found nothing.
 pub(super) const NUDGE_EVERY_MS: i64 = 30_000;
 
-/// The rollout step of the permit gates ([`crate::gate`]): reads which
-/// gates hold slot rows and lets the gate client tell each one whether
-/// it is in charge. Without a gate there is nothing to do.
 pub(super) async fn sweep_gates<S: Sql>(
     c: &SqlCatalog<S>,
     gate: Option<&dyn PermitGate>,
@@ -121,16 +114,11 @@ pub(super) async fn sweep_gates<S: Sql>(
     };
     let rows = c
         .sql
-        .query(
-            "SELECT DISTINCT holder FROM provider_permits \
-             WHERE lease_until = ?1 AND holder IS NOT NULL ORDER BY holder",
-            &[SqlValue::Int(SEIZED_UNTIL_MS)],
-        )
+        .query(LIVE_GATES, &[SqlValue::Int(SEIZED_UNTIL_MS)])
         .await?;
     let mut seized_by = Vec::with_capacity(rows.len());
     for row in rows {
         let holder = Cols::new(row).text()?;
-        // A retired gate that has not freed its rows yet is told again.
         let name = holder
             .strip_prefix(GATE_HOLDER_PREFIX)
             .or_else(|| holder.strip_prefix(GATE_IDLE_PREFIX));
@@ -155,7 +143,7 @@ pub(super) async fn sweep_gates<S: Sql>(
 // and a background job (`?9` = 1) also fewer than `?10` background
 // holders. `?9` is written on the slot.
 macro_rules! take_slot {
-    ($order:literal) => {
+    ($order:literal, $pool:literal, $ip_limit:literal) => {
         concat!(
             "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3, \
                pool = ?6, background = ?9 \
@@ -164,9 +152,9 @@ macro_rules! take_slot {
                ORDER BY slot ",
             $order,
             " LIMIT 1) \
-               AND (?6 IS NULL OR (SELECT COUNT(*) FROM provider_permits \
+               AND (", $pool, " IS NULL OR (SELECT COUNT(*) FROM provider_permits \
                  WHERE pool = ?6 AND lease_until >= ?5) < ?7) \
-               AND (?8 IS NULL \
+               AND (", $ip_limit, " IS NULL \
                  OR ((EXISTS (SELECT 1 FROM provider_permits \
                        WHERE provider_id = ?1 AND holder = ?2 AND lease_until >= ?5) \
                      OR (SELECT COUNT(DISTINCT holder) FROM provider_permits \
@@ -182,17 +170,6 @@ macro_rules! take_slot {
     };
 }
 
-/// Takes a free or expired slot below the caller's limit: all
-/// `max_conns` slots for a read, and for a background job
-/// [`ProviderConfig::background_conns`]. A provider in a pool also needs
-/// room under `pool_max_conns`, counted over every account of the pool
-/// with a reserve of its own. `None` = no connection may be opened.
-///
-/// `holder` names the caller's invocation. On a provider with `max_ips`
-/// a holder that has no live slot there yet is refused while `max_ips`
-/// holders do. A background job that has no live background slot there
-/// yet is also refused while [`ProviderConfig::background_ips`] holders
-/// have one.
 pub(super) async fn acquire_permit<S: Sql>(
     c: &SqlCatalog<S>,
     p: &ProviderConfig,
@@ -208,15 +185,14 @@ pub(super) async fn acquire_permit<S: Sql>(
         PermitClass::Read | PermitClass::Drill => p.max_conns,
         PermitClass::Background => p.background_conns(),
     };
-    // The pool keeps a read reserve of its own, like each provider.
     let (pool, pool_limit) = match (&p.pool, p.pool_max_conns) {
         (Some(pool), Some(max)) if background => (text(pool), max - read_reserve(max)),
         (Some(pool), Some(max)) => (text(pool), max),
         _ => (SqlValue::Null, 0),
     };
     let opt = |n: Option<u32>| n.map_or(SqlValue::Null, |n| SqlValue::Int(i64::from(n)));
-    if p.max_ips.is_some() {
-        free_expired(c, p, now).await?;
+    if p.max_ips.is_some() || pool != SqlValue::Null {
+        free_expired(c, p, &pool, now).await?;
     }
     let params = [
         text(&p.id),
@@ -230,15 +206,12 @@ pub(super) async fn acquire_permit<S: Sql>(
         SqlValue::Int(i64::from(background)),
         opt(p.background_ips()),
     ];
-    // Reads fill from the top, so they use the reserved slot first and
-    // leave the shared ones to background jobs.
     let sql = match class {
-        PermitClass::Read | PermitClass::Drill => take_slot!("DESC"),
-        PermitClass::Background => take_slot!("ASC"),
+        PermitClass::Read | PermitClass::Drill => c.sql.dialect().pick(TAKE_DESC, TAKE_DESC_PG),
+        PermitClass::Background => c.sql.dialect().pick(TAKE_ASC, TAKE_ASC_PG),
     };
-    // A second try only when this call had to create the provider's slots.
     for attempt in 0..2 {
-        let rows = c.sql.query(sql, &params).await?;
+        let rows = c.sql.query_locking(PERMITS, sql, &params).await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -280,15 +253,8 @@ async fn acquire_drill<S: Sql>(
         conns.clone(),
         ms(now),
     ];
-    // A second try only when this call had to create the slots.
     for attempt in 0..2 {
-        let rows = c
-            .sql
-            .query(
-                "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3,                    pool = NULL, background = 0                  WHERE provider_id = ?1 AND slot = (SELECT slot FROM provider_permits                    WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5                    ORDER BY slot LIMIT 1)                  RETURNING slot, token",
-                &params,
-            )
-            .await?;
+        let rows = c.sql.query_locking(PERMITS, ACQUIRE_DRILL, &params).await?;
         if let Some(row) = rows.into_iter().next() {
             let mut r = Cols::new(row);
             return Ok(Some(Permit {
@@ -305,22 +271,17 @@ async fn acquire_drill<S: Sql>(
     Ok(None)
 }
 
-/// Frees every slot of `p` that expired before `now`, so that no late
-/// renewal can extend it (see the module docs). Free slots are not
-/// written again.
-async fn free_expired<S: Sql>(c: &SqlCatalog<S>, p: &ProviderConfig, now: UnixMs) -> Result<()> {
-    c.sql
-        .exec(
-            "UPDATE provider_permits SET lease_until = 0, holder = NULL \
-             WHERE provider_id = ?1 AND lease_until > 0 AND lease_until < ?2",
-            &[text(&p.id), ms(now)],
-        )
-        .await?;
+async fn free_expired<S: Sql>(
+    c: &SqlCatalog<S>,
+    p: &ProviderConfig,
+    pool: &SqlValue,
+    now: UnixMs,
+) -> Result<()> {
+    let params = [text(&p.id), ms(now), pool.clone()];
+    c.sql.exec_locking(PERMITS, REAP_EXPIRED, &params).await?;
     Ok(())
 }
 
-/// The name a permit's slot is kept under: the provider's id, or for a
-/// drill slot what [`ProviderConfig::drill_key`] makes of it.
 fn slot_key(p: &Permit) -> SqlValue {
     match p.class {
         PermitClass::Drill => {
@@ -346,35 +307,200 @@ pub(super) async fn renew_permit<S: Sql>(
     now: UnixMs,
 ) -> Result<bool> {
     let (sql, params) = renew_stmt(p, now)?;
-    Ok(c.sql.exec(sql, &params).await? > 0)
+    Ok(c.sql.exec_locking(PERMITS, sql, &params).await? > 0)
 }
 
-/// The renewal of one permit as a statement, for batches. The slot is
-/// extended by the lifetime of the class it was taken for, which the row
-/// records: a read cannot renew itself into the long lifetime of a job.
 pub(super) fn renew_stmt(p: &Permit, now: UnixMs) -> Result<super::uploads::Stmt> {
     let mut params = permit_params(p)?;
     params.extend([
         SqlValue::Int(ttl_ms(PermitClass::Background)),
         ms(now),
         SqlValue::Int(ttl_ms(PermitClass::Read)),
+        SqlValue::Int(SEIZED_UNTIL_MS),
     ]);
-    Ok((
-        "UPDATE provider_permits \
-         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
-         WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5",
-        params,
-    ))
+    Ok((RENEW_PERMIT, params))
 }
 
-/// Frees the slot if this permit still owns it; otherwise does nothing.
 pub(super) async fn release_permit<S: Sql>(c: &SqlCatalog<S>, p: &Permit) -> Result<()> {
     c.sql
-        .exec(
-            "UPDATE provider_permits SET lease_until = 0, holder = NULL \
-             WHERE provider_id = ?1 AND slot = ?2 AND token = ?3",
-            &permit_params(p)?,
-        )
+        .exec_unserialized(RELEASE_PERMIT, &permit_params(p)?)
         .await?;
     Ok(())
+}
+
+const SEED_SLOTS: &str = "INSERT OR IGNORE INTO provider_permits(provider_id, slot) \
+             WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
+             SELECT ?1, n FROM s WHERE n < ?2";
+
+const SEED_SLOTS_PG: &str = "INSERT INTO provider_permits(provider_id, slot) \
+             WITH RECURSIVE s(n) AS (SELECT 0::bigint UNION ALL SELECT n + 1 FROM s WHERE n + 1 < ?2) \
+             SELECT ?1, n FROM s WHERE n < ?2 ON CONFLICT DO NOTHING";
+
+const LIVE_GATES: &str = "SELECT DISTINCT holder FROM provider_permits \
+             WHERE lease_until = ?1 AND holder IS NOT NULL ORDER BY holder";
+
+const ACQUIRE_DRILL: &str = "UPDATE provider_permits SET token = token + 1, holder = ?2, lease_until = ?3,                    pool = NULL, background = 0                  WHERE provider_id = ?1 AND slot = (SELECT slot FROM provider_permits                    WHERE provider_id = ?1 AND slot < ?4 AND lease_until < ?5                    ORDER BY slot LIMIT 1)                  RETURNING slot, token";
+
+const REAP_EXPIRED: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
+             WHERE (provider_id = ?1 OR pool = ?3) AND lease_until > 0 AND lease_until < ?2";
+
+// An older Worker's acquire frees no slots of a pool. An expiry less the
+// lifetime of its class is the time of the slot's last acquire or renewal, so
+// a later time in the pool means that this lease has ended. `?7` leaves out
+// the slots that a gate has seized.
+const RENEW_PERMIT: &str = "UPDATE provider_permits \
+         SET lease_until = ?5 + CASE background WHEN 1 THEN ?4 ELSE ?6 END \
+         WHERE provider_id = ?1 AND slot = ?2 AND token = ?3 AND lease_until >= ?5 \
+           AND NOT EXISTS (SELECT 1 FROM provider_permits AS other \
+             WHERE other.pool = provider_permits.pool AND other.lease_until < ?7 \
+               AND other.lease_until - CASE other.background WHEN 1 THEN ?4 ELSE ?6 END \
+                 > provider_permits.lease_until)";
+
+const RELEASE_PERMIT: &str = "UPDATE provider_permits SET lease_until = 0, holder = NULL \
+             WHERE provider_id = ?1 AND slot = ?2 AND token = ?3";
+
+const TAKE_ASC: &str = take_slot!("ASC", "?6", "?8");
+const TAKE_DESC: &str = take_slot!("DESC", "?6", "?8");
+
+// An absent pool or IP limit binds UNKNOWN, so its IS NULL test has to
+// provide a type even though the other occurrences have a typed context.
+const TAKE_ASC_PG: &str = take_slot!("ASC", "?6::text", "?8::bigint");
+const TAKE_DESC_PG: &str = take_slot!("DESC", "?6::text", "?8::bigint");
+
+#[cfg(all(feature = "pg-test-record", not(target_arch = "wasm32")))]
+pub(super) fn pg_statements() -> Vec<(String, Vec<SqlValue>)> {
+    const I: SqlValue = SqlValue::Int(0);
+    const T: SqlValue = SqlValue::Text(String::new());
+    vec![
+        (SEED_SLOTS_PG.to_owned(), vec![T, I]),
+        (LIVE_GATES.to_owned(), vec![I]),
+        (ACQUIRE_DRILL.to_owned(), vec![T, T, I, I, I]),
+        (REAP_EXPIRED.to_owned(), vec![T, I, T]),
+        (RENEW_PERMIT.to_owned(), vec![T, I, I, I, I, I, I]),
+        (RELEASE_PERMIT.to_owned(), vec![T, I, I]),
+        (TAKE_ASC_PG.to_owned(), vec![T, T, I, I, I, T, I, I, I, I]),
+        (
+            TAKE_DESC_PG.to_owned(),
+            vec![
+                T,
+                T,
+                I,
+                I,
+                I,
+                SqlValue::Null,
+                I,
+                SqlValue::Null,
+                I,
+                SqlValue::Null,
+            ],
+        ),
+    ]
+}
+
+#[cfg(all(
+    test,
+    feature = "pg-test-record",
+    feature = "testkit-pg",
+    not(target_arch = "wasm32")
+))]
+mod postgres_tests {
+    use super::{SEED_SLOTS, SEED_SLOTS_PG, TAKE_ASC, TAKE_ASC_PG, TAKE_DESC, TAKE_DESC_PG};
+    use crate::{gate::pg_background_fixture as pg, testkit::RusqliteSql};
+    use rusqlite::{params, OptionalExtension};
+
+    #[tokio::test]
+    async fn permit_quotas_match_sqlite_and_postgres() {
+        let cases = [
+            ("p", "job1", Some("pool"), Some(2_i64), 1_i64, Some(0_i64)),
+            ("q", "job2", Some("pool"), Some(2), 1, None),
+            ("p", "job2", None, Some(2), 1, None),
+            ("p", "job1", None, Some(2), 1, Some(1)),
+            ("p", "reader", None, Some(2), 0, Some(3)),
+            ("p", "other-reader", None, Some(2), 0, None),
+            ("q", "unlimited", None, None, 0, Some(3)),
+        ];
+        let sqlite = RusqliteSql::with_schema_unarmed().unwrap();
+        sqlite.with_conn(|db| {
+            for provider in ["p", "q"] {
+                assert_eq!(db.execute(SEED_SLOTS, params![provider, 4]).unwrap(), 4);
+                assert_eq!(db.execute(SEED_SLOTS, params![provider, 4]).unwrap(), 0);
+            }
+            for (provider, holder, pool, ips, background, slot) in cases {
+                let (query, cap) = if background == 1 {
+                    (TAKE_ASC, 3)
+                } else {
+                    (TAKE_DESC, 4)
+                };
+                let found = db
+                    .query_row(
+                        query,
+                        params![
+                            provider,
+                            holder,
+                            50,
+                            cap,
+                            10,
+                            pool,
+                            1,
+                            ips,
+                            background,
+                            ips.map(|n| n - 1)
+                        ],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()
+                    .unwrap();
+                assert_eq!(found, slot.map(|s| (s, 1)), "{provider}/{holder}");
+            }
+        });
+        let Some(mut db) = pg::connect().await else {
+            return;
+        };
+        let tx = pg::transaction(&mut db).await;
+        let seed = pg::sql(SEED_SLOTS_PG);
+        for provider in ["p", "q"] {
+            assert_eq!(tx.execute(&seed, &[&provider, &4_i64]).await.unwrap(), 4);
+            assert_eq!(tx.execute(&seed, &[&provider, &4_i64]).await.unwrap(), 0);
+        }
+        use tokio_postgres::types::Type;
+        const T: Type = Type::TEXT;
+        const I: Type = Type::INT8;
+        let types = [T, T, I, I, I, T, I, I, I, I];
+        let take_asc = tx
+            .prepare_typed(&pg::sql(TAKE_ASC_PG), &types)
+            .await
+            .unwrap();
+        let take_desc = tx
+            .prepare_typed(&pg::sql(TAKE_DESC_PG), &types)
+            .await
+            .unwrap();
+        for (provider, holder, pool, ips, background, slot) in cases {
+            let (query, cap) = if background == 1 {
+                (&take_asc, 3_i64)
+            } else {
+                (&take_desc, 4_i64)
+            };
+            let found = tx
+                .query_opt(
+                    query,
+                    &[
+                        &provider,
+                        &holder,
+                        &50_i64,
+                        &cap,
+                        &10_i64,
+                        &pool,
+                        &1_i64,
+                        &ips,
+                        &background,
+                        &ips.map(|n| n - 1),
+                    ],
+                )
+                .await
+                .unwrap()
+                .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)));
+            assert_eq!(found, slot.map(|s| (s, 1)), "{provider}/{holder}");
+        }
+        tx.rollback().await.unwrap();
+    }
 }

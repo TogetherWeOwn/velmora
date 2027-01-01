@@ -1,15 +1,13 @@
-//! Self-check and CPU benchmark of the repair-parity codec
-//! ([`velmora::rs`]).
-//!
-//! Built as a plain `wasm32-unknown-unknown` module and run under node
-//! (`run.mjs`), once without and once with `target-feature=+simd128`. The
-//! codec's multiply-accumulate kernel has a scalar and a simd128 back end;
-//! [`selfcheck`] proves that the build at hand produces the bytes the
-//! native build pins ([`FINGERPRINT`]), so the two back ends are checked
-//! against each other and against the native scalar code on every change.
-//!
-//! The functions are exported by name in the wasm build only. They take and return plain integers; there is no
-//! JavaScript glue.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+    )
+)]
 
 use std::sync::Mutex;
 
@@ -19,11 +17,8 @@ use velmora::media::ciphertext_size;
 use velmora::par2::gf16;
 use velmora::rs::{encode, reconstruct, DataShard, ParityShard};
 
-/// SHA-256 over every byte [`fingerprint`] produces. Pinned by the native
-/// test; every wasm build must reproduce it.
 pub const FINGERPRINT: &str = "b848b32868cb22045e77a67eadbc50c396e4421a0592d789d69bb75e9cedf5b0";
 
-/// The configured geometries: (plain bytes of the extent, parity count).
 const GEOMETRIES: [(u64, usize); 4] = [(5, 1), (8 << 20, 2), (16 << 20, 3), (16 << 20, 4)];
 
 struct SplitMix(u64);
@@ -35,6 +30,11 @@ impl SplitMix {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    fn next_u16(&mut self) -> u16 {
+        let bytes = self.next().to_le_bytes();
+        u16::from_le_bytes([bytes[0], bytes[1]])
     }
 }
 
@@ -48,8 +48,6 @@ fn stream(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Article payload lengths of an extent with `plain` plaintext bytes (the
-/// engine's fixed cuts). Empty if the size does not fit.
 fn article_lens(plain: u64) -> Vec<usize> {
     let Some(cipher) = ciphertext_size(plain) else {
         return Vec::new();
@@ -63,7 +61,7 @@ fn article_lens(plain: u64) -> Vec<usize> {
             ARTICLE_PAYLOAD_BYTES
         };
         let len = full.min(cipher - start);
-        lens.push(len as usize);
+        lens.push(usize::try_from(len).expect("article len fits in usize"));
         start += len;
     }
     lens
@@ -80,9 +78,6 @@ fn refs(data: &[Vec<u8>]) -> Vec<&[u8]> {
     data.iter().map(|d| d.as_slice()).collect()
 }
 
-/// Loses the data shards `lost`, rebuilds them from the parity shards not
-/// listed in `lost_parity`, and returns them. `None` on any error or on a
-/// rebuilt shard that differs from the original.
 fn round_trip(
     data: &[Vec<u8>],
     parity: &[Vec<u8>],
@@ -100,15 +95,16 @@ fn round_trip(
             }
         })
         .collect();
-    let live: Vec<ParityShard<'_>> = parity
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| !lost_parity.contains(j))
-        .map(|(j, bytes)| ParityShard {
-            row: j as u16,
+    let mut live = Vec::with_capacity(parity.len());
+    for (j, bytes) in parity.iter().enumerate() {
+        if lost_parity.contains(&j) {
+            continue;
+        }
+        live.push(ParityShard {
+            row: u16::try_from(j).ok()?,
             bytes,
-        })
-        .collect();
+        });
+    }
     let rebuilt = reconstruct(&shards, &live).ok()?;
     if rebuilt.len() != lost.len() {
         return None;
@@ -121,7 +117,6 @@ fn round_trip(
     Some(rebuilt)
 }
 
-/// Every subset of `0..n` with up to `max` members.
 fn subsets_up_to(n: usize, max: usize) -> Vec<Vec<usize>> {
     let mut out = vec![Vec::new()];
     let mut at = 0;
@@ -141,16 +136,14 @@ fn subsets_up_to(n: usize, max: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// The kernel's dispatching `madd` against its scalar loop, on word counts
-/// around the 8-word vector chunk and on a long buffer.
 fn kernel_agrees() -> bool {
     let mut rng = SplitMix(0xC0FFEE);
     let mut lengths: Vec<usize> = (0..=40).collect();
     lengths.extend([255, 256, 257, 4_099, 360_560]);
     for words in lengths {
-        let src: Vec<u16> = (0..words).map(|_| rng.next() as u16).collect();
-        let start: Vec<u16> = (0..words).map(|_| rng.next() as u16).collect();
-        for factor in [1u16, 2, 0x8000, 0xFFFF, rng.next() as u16 | 1] {
+        let src: Vec<u16> = (0..words).map(|_| rng.next_u16()).collect();
+        let start: Vec<u16> = (0..words).map(|_| rng.next_u16()).collect();
+        for factor in [1u16, 2, 0x8000, 0xFFFF, rng.next_u16() | 1] {
             let mut fast = start.clone();
             gf16::madd(&mut fast, &src, factor);
             let mut slow = start.clone();
@@ -158,7 +151,6 @@ fn kernel_agrees() -> bool {
             if fast != slow {
                 return false;
             }
-            // And against the field multiplication itself.
             let direct = src
                 .iter()
                 .zip(&start)
@@ -173,21 +165,11 @@ fn kernel_agrees() -> bool {
     true
 }
 
-/// Runs the codec over fixed stripes and hashes every byte it produces:
-///
-/// 1. for each configured shard count, a stripe of small shards shaped
-///    like the real cuts: the parity shards, then the rebuilt shards of
-///    every loss pattern up to the parity count;
-/// 2. for each configured geometry at the real article sizes: the parity
-///    shards, then the rebuilt shards for the first `t` and the last `t`
-///    data shards lost, `t` from 1 to the parity count.
-///
-/// `None` if any step fails or any rebuilt shard differs from the original.
 pub fn fingerprint() -> Option<String> {
     let mut hash = Sha256::new();
     for (at, (plain, m)) in GEOMETRIES.into_iter().enumerate() {
         let k = article_lens(plain).len();
-        let rows: Vec<u16> = (0..m as u16).collect();
+        let rows: Vec<u16> = (0..u16::try_from(m).ok()?).collect();
 
         let small: Vec<usize> = (0..k)
             .map(|i| match i {
@@ -241,13 +223,11 @@ struct Bench {
 
 static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
 
-/// 1 if this build's kernel and codec produce the pinned bytes, else 0.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn selfcheck() -> u32 {
     u32::from(kernel_agrees() && fingerprint().as_deref() == Some(FINGERPRINT))
 }
 
-/// 1 if this module was built with the simd128 kernel.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn simd128() -> u32 {
     u32::from(cfg!(all(
@@ -256,18 +236,20 @@ pub extern "C" fn simd128() -> u32 {
     )))
 }
 
-/// Prepares one extent of `plain_bytes` plaintext bytes with `parity`
-/// parity shards. Returns the number of data shards (articles), 0 on
-/// failure.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn setup(plain_bytes: u32, parity: u32) -> u32 {
     let lens = article_lens(u64::from(plain_bytes));
     let data = stripe(42, &lens);
-    let rows: Vec<u16> = (0..parity as u16).collect();
+    let Ok(parity_rows) = u16::try_from(parity) else {
+        return 0;
+    };
+    let rows: Vec<u16> = (0..parity_rows).collect();
     let Ok(shards) = encode(&refs(&data), &rows) else {
         return 0;
     };
-    let articles = data.len() as u32;
+    let Ok(articles) = u32::try_from(data.len()) else {
+        return 0;
+    };
     let Ok(mut bench) = BENCH.lock() else {
         return 0;
     };
@@ -279,8 +261,6 @@ pub extern "C" fn setup(plain_bytes: u32, parity: u32) -> u32 {
     articles
 }
 
-/// Encodes every parity shard of the prepared extent. Returns the bytes
-/// produced, 0 on failure.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn bench_encode() -> u32 {
     let Ok(bench) = BENCH.lock() else {
@@ -290,13 +270,14 @@ pub extern "C" fn bench_encode() -> u32 {
         return 0;
     };
     match encode(&refs(&b.data), &b.rows) {
-        Ok(parity) => parity.iter().map(|p| p.len() as u32).sum(),
+        Ok(parity) => parity
+            .iter()
+            .map(|p| u32::try_from(p.len()).unwrap_or(u32::MAX))
+            .sum(),
         Err(_) => 0,
     }
 }
 
-/// Rebuilds the first `lost` data shards of the prepared extent from the
-/// rest. Returns the bytes rebuilt, 0 on failure.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn bench_decode(lost: u32) -> u32 {
     let Ok(bench) = BENCH.lock() else {
@@ -325,7 +306,10 @@ pub extern "C" fn bench_decode(lost: u32) -> u32 {
         .map(|(&row, bytes)| ParityShard { row, bytes })
         .collect();
     match reconstruct(&shards, &parity) {
-        Ok(rebuilt) => rebuilt.iter().map(|r| r.len() as u32).sum(),
+        Ok(rebuilt) => rebuilt
+            .iter()
+            .map(|r| u32::try_from(r.len()).unwrap_or(u32::MAX))
+            .sum(),
         Err(_) => 0,
     }
 }

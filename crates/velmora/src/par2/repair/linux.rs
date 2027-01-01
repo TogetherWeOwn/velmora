@@ -86,8 +86,6 @@ fn reaper_with(
     cache: &Mutex<Option<Reaper>>,
     start_worker: impl FnOnce(Reaper) -> io::Result<()>,
 ) -> io::Result<Reaper> {
-    // Serialize startup, but cache only success so transient thread exhaustion
-    // rejects this attempt without disabling repair for the process lifetime.
     let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = cached.as_ref() {
         return Ok(Arc::clone(pending));
@@ -161,9 +159,9 @@ impl Process {
             ProcessState::Unavailable => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
             _ => {}
         }
-        // SAFETY: zeroed siginfo_t is valid and waitid initializes it. WNOWAIT
-        // observes only our child, without releasing its PID reservation.
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: WNOWAIT observes only our child without releasing its PID.
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -196,7 +194,6 @@ impl Process {
         // process_group(0) made its PID the PGID; both IDs remain reserved.
         if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
             let err = io::Error::last_os_error();
-            // An already-exited leader or empty group needs no signal.
             if err.raw_os_error() != Some(libc::ESRCH) {
                 return Err(err);
             }
@@ -263,9 +260,9 @@ impl Drop for Process {
 
 fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     let fd = pipe.as_raw_fd();
-    // SAFETY: fd belongs to a live owned pipe. F_GETFL takes no third argument;
-    // F_SETFL receives integer flags and preserves all existing status flags.
+    // SAFETY: fd belongs to a live owned pipe and F_GETFL takes no extra arg.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: fd is live and F_SETFL preserves all existing status flags.
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(Error::Io(io::Error::last_os_error()));
     }

@@ -66,7 +66,6 @@ scan() {
 }
 : > "$work/empty-ignore"
 
-# Case 1: secret hidden behind a `-diff` attribute.
 r1="$(new_repo diff-attr)"
 printf 'creds.env -diff\n' > "$r1/.gitattributes"
 git -C "$r1" add .gitattributes
@@ -75,7 +74,6 @@ printf 'TOKEN=%s\n' "$fake_token" > "$r1/creds.env"
 git -C "$r1" add creds.env
 git -C "$r1" commit -q -m creds
 
-# Case 2: secret added only in a merge-conflict resolution.
 r2="$(new_repo merge-resolution)"
 printf 'value=base\n' > "$r2/conf"
 git -C "$r2" add conf
@@ -93,7 +91,6 @@ fi
 printf 'value=%s\n' "$fake_token" > "$r2/conf"
 git -C "$r2" add conf
 git -C "$r2" commit -q --no-edit
-# Neither parent holds the token: only the resolution adds it.
 for parent in HEAD^1 HEAD^2; do
   # Capture first: `git log | grep -q` can lose to SIGPIPE under pipefail.
   parent_log="$(git -C "$r2" log -p "$parent")"

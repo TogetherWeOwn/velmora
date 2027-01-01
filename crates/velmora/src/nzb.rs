@@ -1,21 +1,3 @@
-//! Streaming NZB parser, ported from the v1 Go worker (`worker/internal/ingest/nzb`).
-//!
-//! Event-based (`quick-xml`) with bounded buffering: the input is never
-//! materialised as a DOM, text accumulation is capped, and every resource
-//! dimension (files, segments per file, declared bytes, document bytes, XML
-//! prolog, metadata nesting) has a hard bound from [`Limits`].
-//!
-//! Two deliberate differences from v1:
-//!
-//! - No canonical-XML re-serialisation: that exists in v1 to give the ingest
-//!   pipeline a stable document hash for storage dedup. The content-addressing
-//!   primitive the data plane needs — the SHA-256 [`Document::segment_digest`]
-//!   over sorted Message-IDs — is preserved exactly (same length-prefix
-//!   scheme), and canonicalisation belongs to the ingest worker, not the
-//!   shared core.
-//! - Timestamps are Unix seconds (`i64`), not calendar types: no `time`/`chrono`
-//!   dependency on wasm.
-//
 //! ## Subject metadata contract
 //!
 //! [`File::filename`], [`File::role`] and [`File::container`] all derive from
@@ -46,35 +28,69 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
+/// Wire-encoded article byte count (headers, yEnc body, framing),
+/// distinct from decoded payload byte counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EncodedBytes(u64);
+
+impl EncodedBytes {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn from_declared(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    pub fn of_article(raw_article: &[u8]) -> Self {
+        Self(u64::try_from(raw_article.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Conservative upper bound for an encoded article from its decoded
+    /// payload length, covering yEnc escaping, CRLF, and headers.
+    pub const fn upper_bound_for_payload(decoded_payload_bytes: u64) -> Self {
+        let escaped = decoded_payload_bytes.saturating_mul(2);
+        let line_breaks = escaped.div_ceil(128).saturating_mul(2);
+        Self(escaped.saturating_add(line_breaks).saturating_add(2048))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.0.checked_add(rhs.0).map(Self)
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.0.checked_sub(rhs.0).map(Self)
+    }
+
+    fn to_bound_limit(self) -> i64 {
+        i64::try_from(self.0).unwrap_or(i64::MAX)
+    }
+}
+
+impl std::fmt::Display for EncodedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Compiled-in absolute bounds. [`Limits`] values must be positive and within
 /// these.
 pub const MAX_FILES: usize = 1024;
-/// Maximum segments accepted in one file.
 pub const MAX_SEGMENTS_PER_FILE: usize = 4096;
-/// Maximum total declared `bytes=` across the document.
-pub const MAX_ENCODED_BYTES: i64 = 64 << 30;
-/// Maximum accepted input document size.
+pub const MAX_ENCODED_BYTES: EncodedBytes = EncodedBytes::from_declared(64 << 30);
 pub const MAX_DOCUMENT_BYTES: u64 = 32 << 20;
-/// Maximum bytes before the root element (XML prolog).
 pub const MAX_PROLOG_BYTES: u64 = 4096;
-/// Maximum declared `bytes=` of a single segment.
-pub const MAX_SEGMENT_BYTES: i64 = (1 << 31) - 1;
-/// Maximum accumulated character data inside one `<segment>`.
+pub const MAX_SEGMENT_BYTES: EncodedBytes = EncodedBytes::from_declared((1 << 31) - 1);
 pub const MAX_SEGMENT_TEXT_BYTES: usize = 1 << 20;
-/// Maximum nesting depth of metadata elements (bounds quadratic expansion).
 pub const MAX_METADATA_DEPTH: usize = 64;
 
-/// Parser resource limits. Start from [`Limits::default`] (the compiled-in
-/// maxima) and tighten per call-site.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Maximum `<file>` elements.
     pub files: usize,
-    /// Maximum `<segment>` elements per file.
     pub segments_per_file: usize,
-    /// Maximum total declared segment bytes.
-    pub encoded_bytes: i64,
-    /// Maximum input document bytes.
+    pub encoded_bytes: EncodedBytes,
     pub document_bytes: u64,
 }
 
@@ -95,7 +111,7 @@ impl Limits {
             || self.files > MAX_FILES
             || self.segments_per_file == 0
             || self.segments_per_file > MAX_SEGMENTS_PER_FILE
-            || self.encoded_bytes < 1
+            || self.encoded_bytes == EncodedBytes::ZERO
             || self.encoded_bytes > MAX_ENCODED_BYTES
             || self.document_bytes == 0
             || self.document_bytes > MAX_DOCUMENT_BYTES
@@ -108,7 +124,6 @@ impl Limits {
     }
 }
 
-/// One `<segment>`: a single article reference.
 #[derive(Debug, Clone)]
 pub struct Segment {
     /// 0-based index within the file.
@@ -118,15 +133,13 @@ pub struct Segment {
     /// Normalised bare Message-ID (no brackets, no whitespace).
     pub message_id: String,
     /// Declared `bytes=` (encoded size on the wire).
-    pub encoded_bytes: i64,
+    pub encoded_bytes: EncodedBytes,
 }
 
-/// One `<file>` in the NZB document.
 #[derive(Debug, Clone)]
 pub struct File {
     /// 0-based index within the document.
     pub ordinal: usize,
-    /// Raw `subject=` attribute.
     pub subject: String,
     /// First complete, nonempty double-quoted span of the subject; `None`
     /// when the subject carries no such span (see the module contract).
@@ -137,29 +150,30 @@ pub struct File {
     /// Container hint from the same token (`flac`, `opus`, `mp3`, `rar`,
     /// `7z`, `par2`, `other`).
     pub container: String,
-    /// `date=` attribute as Unix seconds.
     pub posted_at_unix: i64,
-    /// Ordered segments.
     pub segments: Vec<Segment>,
 }
 
-/// A parsed NZB document.
 #[derive(Debug, Clone)]
 pub struct Document {
-    /// Files in document order.
     pub files: Vec<File>,
     /// SHA-256 over sorted Message-IDs (length-prefixed scheme, identical to
     /// v1's `DigestMessageIDs`): the content identity of the segment set.
     pub segment_digest: [u8; 32],
     /// Earliest file `date=` as Unix seconds.
     pub posted_at_unix: i64,
-    /// Whether `<meta type="password">` was present in `<head>`.
     pub has_password: bool,
-    /// Total declared segment bytes.
-    pub encoded_bytes: i64,
+    pub encoded_bytes: EncodedBytes,
 }
 
-/// Parses an NZB document with default [`Limits`].
+fn bound_limit_u64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn bound_limit_usize(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 pub fn parse(xml: &[u8]) -> Result<Document> {
     Parser::with_default_limits()?.parse(xml)
 }
@@ -182,7 +196,8 @@ impl<R: BufRead> BufRead for BoundedReader<R> {
                 "NZB document byte limit exceeded",
             ));
         }
-        let len = (bytes.len() as u64).min(self.remaining) as usize;
+        let len = usize::try_from((bytes.len() as u64).min(self.remaining))
+            .expect("clamped fill_buf slice fits in usize");
         Ok(&bytes[..len])
     }
 
@@ -205,13 +220,11 @@ impl<R: BufRead> Read for BoundedReader<R> {
     }
 }
 
-/// Streaming parser over any buffered byte source.
 pub struct Parser {
     limits: Limits,
 }
 
 impl Parser {
-    /// Builds a parser with default limits.
     pub fn with_default_limits() -> Result<Self> {
         Ok(Parser {
             limits: Limits::default(),
@@ -238,7 +251,7 @@ impl Parser {
         if bounded.exceeded {
             Err(Error::Bounds {
                 bound: "document bytes",
-                limit: self.limits.document_bytes as i64,
+                limit: bound_limit_u64(self.limits.document_bytes),
             })
         } else {
             result
@@ -250,15 +263,13 @@ impl Parser {
         reader.config_mut().trim_text(true);
 
         let mut buf = Vec::with_capacity(8192);
-        // The root must appear within the prolog bound; quick-xml reports the
-        // stream position so a gigabyte of comments/PIs before <nzb> fails.
         let root_name = loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                     if reader.buffer_position() > MAX_PROLOG_BYTES {
                         return Err(Error::Bounds {
                             bound: "XML prolog bytes",
-                            limit: MAX_PROLOG_BYTES as i64,
+                            limit: bound_limit_u64(MAX_PROLOG_BYTES),
                         });
                     }
                     break local_name(&e.name());
@@ -298,7 +309,7 @@ impl Parser {
             segment_digest: [0u8; 32],
             posted_at_unix: 0,
             has_password: false,
-            encoded_bytes: 0,
+            encoded_bytes: EncodedBytes::ZERO,
         };
         let mut message_ids: Vec<String> = Vec::new();
 
@@ -317,7 +328,7 @@ impl Parser {
                             if doc.files.len() >= self.limits.files {
                                 return Err(Error::Bounds {
                                     bound: "file count",
-                                    limit: self.limits.files as i64,
+                                    limit: bound_limit_usize(self.limits.files),
                                 });
                             }
                             let ordinal = doc.files.len();
@@ -380,7 +391,6 @@ impl Parser {
             buf.clear();
         }
 
-        // Trailing garbage after the root element is rejected.
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Eof) => break,
@@ -417,7 +427,7 @@ impl Parser {
         buf: &mut Vec<u8>,
         attrs: HashMap<String, String>,
         ordinal: usize,
-        total_encoded: &mut i64,
+        total_encoded: &mut EncodedBytes,
     ) -> Result<(File, Vec<String>)> {
         let date: i64 = attrs
             .get("date")
@@ -460,18 +470,28 @@ impl Parser {
                     if file.segments.len() >= self.limits.segments_per_file {
                         return Err(Error::Bounds {
                             bound: "segments in file",
-                            limit: self.limits.segments_per_file as i64,
+                            limit: bound_limit_usize(self.limits.segments_per_file),
                         });
                     }
                     let segment =
                         parse_segment(reader, buf, child_attrs, file.segments.len(), ordinal)?;
-                    if segment.encoded_bytes > self.limits.encoded_bytes - *total_encoded {
+                    let remaining = self
+                        .limits
+                        .encoded_bytes
+                        .checked_sub(*total_encoded)
+                        .unwrap_or(EncodedBytes::ZERO);
+                    if segment.encoded_bytes > remaining {
                         return Err(Error::Bounds {
                             bound: "declared encoded bytes",
-                            limit: self.limits.encoded_bytes,
+                            limit: self.limits.encoded_bytes.to_bound_limit(),
                         });
                     }
-                    *total_encoded += segment.encoded_bytes;
+                    *total_encoded = total_encoded
+                        .checked_add(segment.encoded_bytes)
+                        .ok_or_else(|| Error::Bounds {
+                            bound: "declared encoded bytes",
+                            limit: self.limits.encoded_bytes.to_bound_limit(),
+                        })?;
                     message_ids.push(segment.message_id.clone());
                     file.segments.push(segment);
                 }
@@ -526,7 +546,6 @@ impl Parser {
     }
 }
 
-/// Parses `<head>`: returns true when password metadata was seen (and skips it).
 fn parse_head<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -573,8 +592,6 @@ fn parse_head<R: BufRead>(
     Ok(has_password)
 }
 
-/// Skips one metadata element (already opened), returning true when it — or
-/// any nested element — is password metadata. Depth-bounded like v1.
 fn copy_metadata<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -585,7 +602,7 @@ fn copy_metadata<R: BufRead>(
     if depth > MAX_METADATA_DEPTH {
         return Err(Error::Bounds {
             bound: "metadata nesting depth",
-            limit: MAX_METADATA_DEPTH as i64,
+            limit: bound_limit_usize(MAX_METADATA_DEPTH),
         });
     }
     let mut has_password = is_password_meta(name, &attrs);
@@ -596,7 +613,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -612,7 +629,7 @@ fn copy_metadata<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 let child = local_name(&e.name());
@@ -642,7 +659,6 @@ fn copy_metadata<R: BufRead>(
     Ok(has_password)
 }
 
-/// Skips one already-opened element (used to drop password metadata).
 fn skip_element<R: BufRead>(
     reader: &mut Reader<R>,
     buf: &mut Vec<u8>,
@@ -656,7 +672,7 @@ fn skip_element<R: BufRead>(
                 if depth + inner_depth > MAX_METADATA_DEPTH {
                     return Err(Error::Bounds {
                         bound: "metadata nesting depth",
-                        limit: MAX_METADATA_DEPTH as i64,
+                        limit: bound_limit_usize(MAX_METADATA_DEPTH),
                     });
                 }
                 if matches!(event, Event::Start(_)) {
@@ -685,15 +701,18 @@ fn parse_segment<R: BufRead>(
     ordinal: usize,
     file_ordinal: usize,
 ) -> Result<Segment> {
-    let encoded_bytes: i64 = attrs
+    let raw_bytes: i64 = attrs
         .get("bytes")
         .and_then(|b| b.parse().ok())
         .filter(|&b| b >= 1)
         .ok_or_else(|| Error::Malformed("segment has invalid bytes".into()))?;
+    let encoded_bytes = EncodedBytes::from_declared(
+        u64::try_from(raw_bytes).expect("validated positive segment byte count fits in u64"),
+    );
     if encoded_bytes > MAX_SEGMENT_BYTES {
         return Err(Error::Bounds {
             bound: "encoded bytes in one segment",
-            limit: MAX_SEGMENT_BYTES,
+            limit: MAX_SEGMENT_BYTES.to_bound_limit(),
         });
     }
     let number: usize = attrs
@@ -729,9 +748,6 @@ fn parse_segment<R: BufRead>(
                 push_segment_text(&mut text, chunk)?;
             }
             Ok(Event::GeneralRef(e)) => {
-                // Character/predefined references are part of the ID text:
-                // resolve them (expanded output counts against the same
-                // bound) instead of silently dropping them.
                 let resolved = resolve_segment_reference(&e)?;
                 push_segment_text(&mut text, &resolved)?;
             }
@@ -781,9 +797,6 @@ fn parse_segment<R: BufRead>(
     })
 }
 
-/// Appends one piece of `<segment>` character data, enforcing
-/// [`MAX_SEGMENT_TEXT_BYTES`] on the accumulated (already reference-expanded)
-/// text.
 fn push_segment_text(text: &mut String, chunk: &str) -> Result<()> {
     if chunk.len() > MAX_SEGMENT_TEXT_BYTES - text.len() {
         return Err(Error::Malformed("segment text is too large".into()));
@@ -792,14 +805,6 @@ fn push_segment_text(text: &mut String, chunk: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a `&...;` reference inside `<segment>` text.
-///
-/// Only decimal/hex character references and the five predefined XML
-/// entities (`lt`, `gt`, `amp`, `apos`, `quot`) resolve; DTDs are rejected
-/// before this point, so nothing else is defined — unknown names, malformed
-/// numbers, non-scalars and characters outside the XML 1.0 `Char`
-/// production are explicit errors, never empty text. No external or
-/// network resolution is ever attempted.
 fn resolve_segment_reference(reference: &BytesRef<'_>) -> Result<Cow<'static, str>> {
     if reference.is_char_ref() {
         // `resolve_char_ref` also errors on malformed numbers, surrogates,
@@ -915,17 +920,14 @@ pub fn digest_message_ids(message_ids: &[String]) -> Result<[u8; 32]> {
             )));
         }
         previous = Some(id);
-        hash.update((id.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id.len())
+            .map_err(|_| Error::Malformed("Message-ID length overflows u32".into()))?;
+        hash.update(id_len.to_be_bytes());
         hash.update(id.as_bytes());
     }
     Ok(hash.finalize().into())
 }
 
-/// Filename plus role/container hints from one selected subject token.
-///
-/// The quoted filename (first complete, nonempty `"…"` span) supplies the
-/// hints when present; otherwise the first whitespace-separated token with
-/// a supported terminal extension does. See the module contract.
 fn subject_metadata(subject: &str) -> (Option<String>, String, String) {
     let filename = filename_from_subject(subject);
     let hint_source = filename.as_deref().or_else(|| unquoted_hint_token(subject));
@@ -936,10 +938,7 @@ fn subject_metadata(subject: &str) -> (Option<String>, String, String) {
     (filename, role.to_string(), container.to_string())
 }
 
-/// First complete, nonempty double-quoted span. Empty pairs are skipped; a
-/// dangling quote ends the scan because no complete span can follow it.
 fn filename_from_subject(subject: &str) -> Option<String> {
-    // `"` is one byte, so byte indexing around it is always on a boundary.
     let mut rest = subject;
     while let Some(open) = rest.find('"') {
         let after_open = &rest[open + 1..];
@@ -953,8 +952,6 @@ fn filename_from_subject(subject: &str) -> Option<String> {
     None
 }
 
-/// First token carrying a supported terminal extension. Quotes split tokens
-/// as well as whitespace so broken quoting cannot glue tokens together.
 fn unquoted_hint_token(subject: &str) -> Option<&str> {
     subject
         .split(|c: char| c.is_whitespace() || c == '"')
@@ -964,8 +961,6 @@ fn unquoted_hint_token(subject: &str) -> Option<&str> {
         })
 }
 
-/// Lowercased text after the final `.`; `None` when there is no dot or the
-/// suffix is empty.
 fn terminal_extension(name: &str) -> Option<String> {
     let dot = name.rfind('.')?;
     let ext = &name[dot + 1..];
@@ -975,8 +970,6 @@ fn terminal_extension(name: &str) -> Option<String> {
     Some(ext.to_lowercase())
 }
 
-/// Supported terminal extensions to `(role, container)`. The set is fixed:
-/// no new formats are implied by subject metadata.
 fn classify_extension(ext: &str) -> Option<(&'static str, &'static str)> {
     match ext {
         "par2" => Some(("par2", "par2")),
@@ -1052,8 +1045,6 @@ mod tests {
 
     #[test]
     fn unquoted_hint_selects_first_supported_token() {
-        // Dotted prose (versions, site names) and later supported tokens must
-        // not win: the first token with a supported terminal extension does.
         for (subject, token) in [
             (
                 "Album v2.0 - track.flac repair.par2 (1/2)",

@@ -1,56 +1,9 @@
-//! 128-column wrap and trailer line-length pin
-//! (`crates/velmora/src/yenc.rs`, `LINE_LENGTH`, `LineBuf`, `encode_body`,
-//! `encode_segment`).
-//!
-//! Contract under test (tests only; the implementation is untouched):
-//!
-//! - [`LINE_LENGTH`] is 128.
-//! - `encode_segment` records that width on the wire: the `=ybegin` header
-//!   carries `line=128` for single-part
-//!   (`=ybegin line=128 size=.. name=..`) and multi-part
-//!   (`=ybegin part=.. total=.. line=128 size=.. name=..`) segments.
-//! - `encode_body` wraps the encoded body at 128 output columns before CRLF.
-//!   Every emitted byte counts one column — including the `=` introducer of
-//!   an escape pair — so no body line exceeds 128 bytes before its CRLF.
-//! - An escape pair is never split across lines: the encoder flushes a
-//!   127-column line before starting an escape, so no body line ends with a
-//!   bare `=`.
-//!
-//! Sensitivity (verified by running this suite against local mutants and
-//! restoring the source afterwards; `git status` shows only this new test
-//! file, the implementation is untouched):
-//!
-//! - changing `LINE_LENGTH` to 64 fails 6/9 tests (constant pin, both
-//!   `line=128` header pins, exact plain splits, both escape pins);
-//! - not counting the `=` introducer as a column lets escape-heavy bodies
-//!   pack more than 128 bytes per line (e.g. 100 all-escaping bytes collapse
-//!   toward fewer, over-width lines), failing the max-width sweep, which also
-//!   asserts total columns equal plain bytes plus twice the escapable count;
-//! - deleting the `column >= LINE_LENGTH - 1` pre-flush turns the
-//!   127-plain-plus-escape case from `[127, 2]` into `[128, 1]` whose first
-//!   line ends with a bare `=`, failing the exact-split and the
-//!   never-stranded pins (the width pin alone still passes, so both pins are
-//!   needed);
-//! - relaxing the flush threshold (`>` instead of `>=`) overflows the
-//!   `LINE_LENGTH + 2` line buffer and panics (`index out of bounds: len 130`)
-//!   on the plain-boundary case instead of wrapping.
-//!
-//! Uses only the public `yenc::{LINE_LENGTH, encode_body, encode_segment,
-//! SegmentParams, decode_to}` surface; the implementation is untouched.
-
 use velmora::yenc::{decode_to, encode_body, encode_segment, SegmentParams, LINE_LENGTH};
 
-/// Raw bytes whose `+42` value needs escaping (NUL, LF, CR, `=` map to
-/// `0xD6, 0xE0, 0xE3, 0x13` respectively). Each encodes to two columns.
 const ESCAPABLE_RAW: [u8; 4] = [0xD6, 0xE0, 0xE3, 0x13];
 
-/// Plain raw byte whose `+42` value (`b'k'`) needs no escape: one raw byte
-/// is exactly one column.
 const PLAIN_RAW: u8 = 0x41;
 
-/// Split an encoded body (the raw `encode_body` output) into its CRLF
-/// content lines. Asserts the body uses CRLF exclusively: every `\n` is
-/// preceded by `\r`, and the body ends with CRLF (unless empty).
 fn body_lines(body: &[u8]) -> Vec<&[u8]> {
     if body.is_empty() {
         return Vec::new();
@@ -79,8 +32,6 @@ fn body_lines(body: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
-/// Body lines of a full `encode_segment` article: lines between `=ybegin`
-/// (plus the `=ypart` range line for multi-part) and `=yend`.
 fn segment_body_lines(article: &[u8]) -> Vec<&[u8]> {
     let mut lines: Vec<&[u8]> = Vec::new();
     for chunk in article.split(|&b| b == b'\n') {
@@ -166,8 +117,6 @@ fn multipart_header_records_line_128() {
 
 #[test]
 fn plain_body_wraps_at_exact_128_boundaries() {
-    // Below, at, and just over one line, plus two-line boundaries. Each
-    // plain byte is one column, so the splits are exact.
     for (len, expected) in [
         (0usize, vec![]),
         (1, vec![1]),
@@ -189,7 +138,6 @@ fn plain_body_wraps_at_exact_128_boundaries() {
 
 #[test]
 fn escape_introducer_counts_as_one_column() {
-    // 64 all-escaping bytes are exactly 128 columns (2 each): one full line.
     let body = encode(&[ESCAPABLE_RAW[3]; 64]);
     let lines = body_lines(&body);
     assert_eq!(
@@ -199,7 +147,6 @@ fn escape_introducer_counts_as_one_column() {
     );
     assert_width_and_no_stranded_escape(&lines, "64 escapes");
 
-    // One more escape needs a second line: 65 * 2 = 130 columns.
     let body = encode(&[ESCAPABLE_RAW[3]; 65]);
     let lines = body_lines(&body);
     assert_eq!(
@@ -209,8 +156,6 @@ fn escape_introducer_counts_as_one_column() {
     );
     assert_width_and_no_stranded_escape(&lines, "65 escapes");
 
-    // If `=` did not count as a column, 100 escapes (200 bytes) would fit
-    // in far fewer byte-lines; the width pin forces every byte to count.
     let body = encode(&[ESCAPABLE_RAW[3]; 100]);
     let lines = body_lines(&body);
     assert!(
@@ -223,8 +168,6 @@ fn escape_introducer_counts_as_one_column() {
 
 #[test]
 fn escape_pair_never_stranded_at_end_of_line() {
-    // 127 plain columns followed by one escaping byte: the pair must start
-    // a fresh line ([127, 2]), never strand `=` as column 128.
     let mut payload = vec![PLAIN_RAW; 127];
     payload.push(ESCAPABLE_RAW[3]);
     let body = encode(&payload);
@@ -236,7 +179,6 @@ fn escape_pair_never_stranded_at_end_of_line() {
     );
     assert_width_and_no_stranded_escape(&lines, "127 plain + escape");
 
-    // 126 plain columns + escape fills the line exactly ([128]).
     let mut payload = vec![PLAIN_RAW; 126];
     payload.push(ESCAPABLE_RAW[3]);
     let body = encode(&payload);
@@ -248,7 +190,6 @@ fn escape_pair_never_stranded_at_end_of_line() {
     );
     assert_width_and_no_stranded_escape(&lines, "126 plain + escape");
 
-    // Every escapable value behaves the same at the boundary.
     for &raw in &ESCAPABLE_RAW {
         let mut payload = vec![PLAIN_RAW; 127];
         payload.push(raw);
@@ -265,8 +206,6 @@ fn escape_pair_never_stranded_at_end_of_line() {
 
 #[test]
 fn body_lines_never_exceed_128_across_payloads() {
-    // Sweep plain, escape-heavy, mixed, and deterministic-pseudorandom
-    // payloads across several wrap boundaries.
     let mut x = 0x243f_6a88_85a3_08d3u64;
     let mut next = move || {
         x ^= x << 13;
@@ -303,8 +242,6 @@ fn body_lines_never_exceed_128_across_payloads() {
         let body = encode(payload);
         let lines = body_lines(&body);
         assert_width_and_no_stranded_escape(&lines, &format!("case {i} len={}", payload.len()));
-        // Column accounting is exact: total columns equal plain bytes plus
-        // twice the escapable count.
         let escapables = payload
             .iter()
             .filter(|b| {
@@ -325,7 +262,6 @@ fn body_lines_never_exceed_128_across_payloads() {
 
 #[test]
 fn wrapped_bodies_still_roundtrip() {
-    // Positive control: wrapping never corrupts the payload.
     let cases: Vec<Vec<u8>> = vec![
         vec![PLAIN_RAW; 1000],
         vec![ESCAPABLE_RAW[3]; 500],
@@ -343,8 +279,6 @@ fn wrapped_bodies_still_roundtrip() {
 
 #[test]
 fn full_segment_bodies_never_exceed_128() {
-    // The same width guarantee through the full article framing, for both
-    // single-part and multi-part segments.
     let payload: Vec<u8> = (0..1000u32)
         .map(|i| {
             if i.is_multiple_of(5) {

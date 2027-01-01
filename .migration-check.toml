@@ -1,0 +1,33 @@
+migrations = ["workers/s3-bridge/pg"]
+release-code = ["workers", "crates", "apps"]
+no-transaction = "-- velmora: no-transaction"
+large-tables = [
+  "access_keys",
+  "articles",
+  "bucket_cors",
+  "bucket_versioning",
+  "buckets",
+  "extents",
+  "gc",
+  "generation_extents",
+  "generations",
+  "grants",
+  "key_floors",
+  "mgmt_idempotency",
+  "mgmt_keys",
+  "mgmt_tokens_disabled",
+  "objects",
+  "outbox",
+  "recovery_copy_log",
+  "scrub_copies",
+  "tenants",
+  "upload_part_extents",
+  "upload_parts",
+  "uploads",
+  "usage_buckets",
+  "usage_hours",
+  "usage_recounts",
+  "verifications",
+  "verify_raises",
+  "write_intents",
+]

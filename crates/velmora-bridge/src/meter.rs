@@ -1,5 +1,3 @@
-//! "Rows written" meter for the native rig (feature `testkit`).
-//!
 //! D1 bills rows written, and an index entry counts as a row. The counter
 //! D1 reports (`meta.rows_written`) follows SQLite's write opcodes, which
 //! this meter reproduces from the outside:
@@ -17,11 +15,6 @@
 //! Rows changed by triggers count like any other. The rules were measured
 //! against the local D1 runtime, statement by statement, over this schema;
 //! `tests/rows_written.rs` pins the measured figures.
-//!
-//! How it sees the writes: SQLite's pre-update hook reports every row
-//! change with the new row, and the authorizer reports, when a statement
-//! is prepared, the columns it assigns (trigger bodies included). Which
-//! indexes exist, and what their `WHERE` says, is read from the schema.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -30,7 +23,6 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization, PreUpdateCase};
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection};
 
-/// What a row change was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WriteOp {
     Insert,
@@ -38,17 +30,13 @@ pub enum WriteOp {
     Delete,
 }
 
-/// Billed writes: table rows and index entries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
-    /// Table rows inserted, updated or deleted.
     pub rows: u64,
-    /// Index entries written.
     pub index_entries: u64,
 }
 
 impl Tally {
-    /// What D1 bills: rows plus index entries.
     pub fn billed(&self) -> u64 {
         self.rows + self.index_entries
     }
@@ -59,25 +47,18 @@ impl Tally {
     }
 }
 
-/// Everything metered since the last reset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteReport {
-    /// By table and operation.
     pub by_table: BTreeMap<(String, WriteOp), Tally>,
-    /// By statement text (whitespace collapsed); a trigger's writes are
-    /// charged to the statement that fired it.
     pub by_statement: BTreeMap<String, Tally>,
-    /// Statements that wrote at least one row.
     pub writing_statements: u64,
 }
 
 impl WriteReport {
-    /// Rows written as D1 bills them.
     pub fn billed(&self) -> u64 {
         self.by_table.values().map(Tally::billed).sum()
     }
 
-    /// Billed rows of one table, every operation.
     pub fn table(&self, table: &str) -> u64 {
         self.by_table
             .iter()
@@ -86,7 +67,6 @@ impl WriteReport {
             .sum()
     }
 
-    /// What was metered after `earlier` was taken.
     pub fn since(&self, earlier: &WriteReport) -> WriteReport {
         let mut out = WriteReport {
             writing_statements: self.writing_statements - earlier.writing_statements,
@@ -115,8 +95,6 @@ impl WriteReport {
         out
     }
 
-    /// One line per table and operation, then per statement, largest
-    /// first: for a test's failure message.
     pub fn render(&self) -> String {
         let mut out = format!("billed rows written: {}\n", self.billed());
         let mut tables: Vec<_> = self.by_table.iter().collect();
@@ -142,25 +120,19 @@ impl WriteReport {
 struct Event {
     table: String,
     op: WriteOp,
-    /// The row after the change (insert, update).
     new: Vec<Value>,
 }
 
 #[derive(Default)]
 struct Seen {
     events: Vec<Event>,
-    /// `(table, column)` the statement being prepared assigns.
     assigned: BTreeSet<(String, String)>,
-    /// Tables the statement being prepared deletes from with `DELETE`.
     deleted: BTreeSet<String>,
 }
 
 struct IndexModel {
-    /// Key columns plus the columns its `WHERE` names.
     columns: BTreeSet<String>,
-    /// An index over an expression: assume any assignment changes it.
     expression: bool,
-    /// The partial index's `WHERE`, as SQL over the table's columns.
     predicate: Option<String>,
 }
 
@@ -169,7 +141,6 @@ struct TableModel {
     indexes: Vec<IndexModel>,
 }
 
-/// The meter of one connection.
 pub(crate) struct Meter {
     seen: Arc<Mutex<Seen>>,
     tables: BTreeMap<String, TableModel>,
@@ -181,7 +152,6 @@ fn lock(seen: &Arc<Mutex<Seen>>) -> std::sync::MutexGuard<'_, Seen> {
 }
 
 impl Meter {
-    /// Installs the hooks on `conn`.
     pub(crate) fn install(conn: &mut Connection) -> rusqlite::Result<Meter> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let hook = Arc::clone(&seen);
@@ -238,8 +208,6 @@ impl Meter {
         })
     }
 
-    /// Forgets what a statement that failed, or a batch that rolled back,
-    /// reported: nothing was written.
     pub(crate) fn discard(&mut self) {
         let mut seen = lock(&self.seen);
         seen.events.clear();
@@ -247,9 +215,6 @@ impl Meter {
         seen.deleted.clear();
     }
 
-    /// Prices the row changes of the statement that just ran. Returns the
-    /// tallies instead of committing them, so a batch can drop them all
-    /// when it rolls back.
     pub(crate) fn price(
         &mut self,
         conn: &Connection,
@@ -265,7 +230,6 @@ impl Meter {
         let mut out = Vec::new();
         for ev in events {
             if ev.op == WriteOp::Delete && !deleted.contains(&ev.table) {
-                // The row a REPLACE displaced: not billed.
                 continue;
             }
             if !self.tables.contains_key(&ev.table) {
@@ -292,14 +256,10 @@ impl Meter {
             }
             out.push((ev.table, ev.op, tally));
         }
-        // The predicate probes above were prepared on this connection and
-        // may have left authorizer notes; they assign nothing, but keep
-        // the next statement's slate clean.
         self.discard();
         Ok(out)
     }
 
-    /// Adds priced writes to the report under `sql`.
     pub(crate) fn commit(&mut self, sql: &str, priced: Vec<(String, WriteOp, Tally)>) {
         if priced.is_empty() {
             return;
@@ -331,8 +291,6 @@ impl Meter {
     }
 }
 
-/// Whether the row is in the index: always for a full index, by its
-/// `WHERE` for a partial one.
 fn belongs(
     conn: &Connection,
     table: &TableModel,
@@ -343,7 +301,6 @@ fn belongs(
         return Ok(true);
     };
     if row.len() != table.columns.len() {
-        // Cannot evaluate: count the entry (the meter must not undercount).
         return Ok(true);
     }
     let cols: Vec<String> = table
@@ -449,8 +406,6 @@ fn load_table(conn: &Connection, table: &str) -> rusqlite::Result<TableModel> {
     Ok(TableModel { columns, indexes })
 }
 
-/// The text after the `WHERE` of a `CREATE INDEX` (the first `WHERE`
-/// outside parentheses and quotes).
 fn partial_where(create_sql: &str) -> Option<&str> {
     let bytes = create_sql.as_bytes();
     let mut depth = 0i32;
@@ -488,8 +443,6 @@ fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Bare and double-quoted identifiers of an expression; string literals
-/// are skipped.
 fn identifiers(expr: &str) -> Vec<String> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();

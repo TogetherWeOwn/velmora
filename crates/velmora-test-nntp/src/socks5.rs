@@ -1,38 +1,23 @@
-//! Synthetic SOCKS5 proxy (RFC 1928, username/password of RFC 1929) for
-//! tests of the client handshake. Loopback only, one login, and a set of
-//! ways to misbehave ([`ProxyMode`]).
-//!
-//! In [`ProxyMode::Relay`] it connects to the requested host and port and
-//! pipes bytes both ways. It records which targets were asked for and
-//! how many connections came in, never a payload.
-
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// What the proxy does with a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyMode {
-    /// A correct proxy: checks the login, connects, relays.
     Relay,
-    /// Selects "no authentication" although it was not offered.
     SelectsNoAuth,
-    /// Answers that none of the offered methods is acceptable.
     NoAcceptableMethod,
-    /// Refuses every login.
     RefuseLogin,
-    /// Answers the CONNECT with this reply code and connects nowhere.
     RefuseConnect(u8),
-    /// Answers the CONNECT with a reply of another protocol version.
     MalformedReply,
-    /// Answers the CONNECT with a correct reply cut short, then closes.
     TruncatedReply,
-    /// Answers the CONNECT correctly and sends these extra bytes in the
-    /// same write, before relaying.
     TrailingBytes(&'static [u8]),
-    /// Closes the connection after the client's greeting.
     CloseEarly,
 }
 
@@ -47,12 +32,9 @@ struct Shared {
     pass: String,
     mode: Mutex<ProxyMode>,
     seen: Mutex<Seen>,
-    /// Names the proxy resolves itself, like a hosts table.
     names: Mutex<Vec<(String, SocketAddr)>>,
 }
 
-/// A proxy on an ephemeral loopback port. It stops when dropped, and
-/// so does every connection it relays.
 pub struct TestSocks5Proxy {
     addr: SocketAddr,
     shared: Arc<Shared>,
@@ -66,7 +48,6 @@ impl Drop for TestSocks5Proxy {
 }
 
 impl TestSocks5Proxy {
-    /// Starts a proxy that accepts the login `user` / `pass`.
     pub async fn spawn(user: &str, pass: &str, mode: ProxyMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
         let addr = listener.local_addr().expect("proxy addr");
@@ -85,7 +66,7 @@ impl TestSocks5Proxy {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                accept.seen.lock().unwrap().connections += 1;
+                lock(&accept.seen).connections += 1;
                 let shared = Arc::clone(&accept);
                 sessions.spawn(async move {
                     let _ = serve(stream, &shared).await;
@@ -100,28 +81,24 @@ impl TestSocks5Proxy {
     }
 
     pub fn set_mode(&self, mode: ProxyMode) {
-        *self.shared.mode.lock().unwrap() = mode;
+        *lock(&self.shared.mode) = mode;
     }
 
-    /// From now on a CONNECT to `name`, on any port, goes to `addr`. A
-    /// test gives a loopback server a host name this way.
     pub fn resolve(&self, name: &str, addr: SocketAddr) {
-        self.shared.names.lock().unwrap().push((name.into(), addr));
+        lock(&self.shared.names).push((name.into(), addr));
     }
 
-    /// Connections accepted so far.
     pub fn connections(&self) -> usize {
-        self.shared.seen.lock().unwrap().connections
+        lock(&self.shared.seen).connections
     }
 
-    /// Every target a CONNECT asked for, in order.
     pub fn targets(&self) -> Vec<(String, u16)> {
-        self.shared.seen.lock().unwrap().targets.clone()
+        lock(&self.shared.seen).targets.clone()
     }
 }
 
 async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
-    let mode = *shared.mode.lock().unwrap();
+    let mode = *lock(&shared.mode);
 
     // Greeting: VER, NMETHODS, METHODS.
     let mut head = [0u8; 2];
@@ -132,7 +109,6 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
         ProxyMode::CloseEarly => return Ok(()),
         ProxyMode::SelectsNoAuth => {
             client.write_all(&[5, 0]).await?;
-            // Whatever comes next is not answered.
             let _ = client.read(&mut [0u8; 64]).await;
             return Ok(());
         }
@@ -170,12 +146,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
     client.read_exact(&mut port).await?;
     let host = String::from_utf8_lossy(&name).into_owned();
     let port = u16::from_be_bytes(port);
-    shared
-        .seen
-        .lock()
-        .unwrap()
-        .targets
-        .push((host.clone(), port));
+    lock(&shared.seen).targets.push((host.clone(), port));
 
     const OK: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     match mode {
@@ -188,10 +159,7 @@ async fn serve(mut client: TcpStream, shared: &Shared) -> std::io::Result<()> {
         ProxyMode::TruncatedReply => return client.write_all(&OK[..6]).await,
         _ => {}
     }
-    let named = shared
-        .names
-        .lock()
-        .unwrap()
+    let named = lock(&shared.names)
         .iter()
         .find(|(name, _)| *name == host)
         .map(|(_, addr)| *addr);

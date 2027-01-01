@@ -1,16 +1,3 @@
-//! Pins dot-block failure rollback and connection poisoning.
-//!
-//! `BufferedTransport::read_dot_block` (`transport.rs`) rolls back partial
-//! output (`out.truncate(start)`) and poisons the connection (`invalidate()`)
-//! when a dot-block fails mid-stream. The article-limit arm already has
-//! rollback/poisoning coverage in `review_article_direct.rs`; this file pins
-//! the non-limit arms: a truncated block (EOF before the lone `.`) and an
-//! injected transport error after a complete line. Both start from a
-//! pre-filled `out`, assert byte-exact rollback to the prefix, and assert
-//! every subsequent entrypoint fails with the unusable-connection error
-//! without touching the wire. In-memory script transport only; no network,
-//! no fixture server. Touches no transport implementation.
-
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -28,8 +15,6 @@ struct Script {
     data: Vec<u8>,
     pos: usize,
     chunk: usize,
-    /// Byte position at which reads start failing with `fail_kind`; `None`
-    /// means reads fail only at EOF (`Ok(0)`).
     fail_at: Option<usize>,
     fail_kind: io::ErrorKind,
     trace: Arc<Mutex<Trace>>,
@@ -53,8 +38,6 @@ impl Transport for Script {
             }
         }
         if n == 0 {
-            // EOF: the outer transport reports the truncated dot-block as
-            // UnexpectedEof, which triggers the rollback/poison arm.
             return Ok(0);
         }
         out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
@@ -103,7 +86,6 @@ async fn assert_every_entrypoint_unusable<T: Transport>(
     let writes = trace.lock().unwrap().written.len();
     let err = t.read_line().await.unwrap_err();
     assert_unusable(&err, "read_line after dot-block failure");
-    // A second dot-block attempt fails closed without touching its own `out`.
     let mut next = b"sentinel".to_vec();
     let err = t.read_dot_block(&mut next).await.unwrap_err();
     assert_unusable(&err, "read_dot_block after dot-block failure");
@@ -115,16 +97,12 @@ async fn assert_every_entrypoint_unusable<T: Transport>(
 
 #[tokio::test]
 async fn truncated_dot_block_rolls_back_prefill_and_poisons_connection() {
-    // "..a\r\nbb\r\n" would append ".a\r\nbb\r\n" (8 bytes) before EOF
-    // cuts the block short of its lone-`.` terminator: the failure lands
-    // after partial output exists, so exact rollback is observable.
     for chunk in [1, 4096] {
         let (mut t, trace) = transport(b"..a\r\nbb\r\n", chunk, None);
         let prefix = b"PINNED-PREFIX:";
         let mut out = prefix.to_vec();
         let err = t.read_dot_block(&mut out).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "chunk {chunk}");
-        // Byte-exact rollback: exactly the N prefilled bytes remain.
         assert_eq!(out, prefix, "chunk {chunk}");
         assert_eq!(out.len(), prefix.len(), "chunk {chunk}");
         assert_every_entrypoint_unusable(&mut t, &trace).await;
@@ -133,8 +111,6 @@ async fn truncated_dot_block_rolls_back_prefill_and_poisons_connection() {
 
 #[tokio::test]
 async fn transport_error_mid_block_rolls_back_prefill_and_poisons_connection() {
-    // First line ("aa\r\n") is delivered whole; reads then fail with
-    // ConnectionReset mid-block. Partial output must still roll back.
     let wire = b"aa\r\nbbb\r\n.\r\n";
     for chunk in [1, 4096] {
         let (mut t, trace) = transport(wire, chunk, Some(5));

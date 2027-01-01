@@ -1,9 +1,5 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/read.rs. License: MIT.
-// Copied verbatim except: this header; for S3 STANDARD semantics `plan_read` loses its
-// `available` parameter and the `!available -> InvalidObjectState` branch, emits
-// `x-amz-storage-class: STANDARD`, and two doc comments drop cold-archive wording;
-// `StoredChecksum::algorithm()` is added for the commit renderers.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -48,9 +44,9 @@ impl StoredChecksum {
 
     /// SHA256 COMPOSITE is SHA256 of binary part digests, with the part-count
     /// suffix, NOT SHA256(C). CRC32 COMPOSITE is deliberately not qualified.
-    /// Part evidence must be stored with the same immutable generation.
+    /// Compute from the part evidence selected for a single publication.
     pub fn composite_sha256(parts: Vec<String>) -> Result<Self> {
-        if parts.is_empty() {
+        if parts.is_empty() || parts.len() > 10_000 {
             return Err(ErrorCode::InvalidDigest);
         }
         let mut digest = Sha256::new();
@@ -62,6 +58,21 @@ impl StoredChecksum {
             algorithm: ChecksumAlgorithm::Sha256,
             value,
             parts,
+            composite: true,
+        })
+    }
+
+    pub fn composite_sha256_from_value(value: String) -> Result<Self> {
+        let (digest, part_count) = value.split_once('-').ok_or(ErrorCode::InvalidDigest)?;
+        digest_value(digest, ChecksumAlgorithm::Sha256.size())?;
+        let count = decimal(part_count).map_err(|_| ErrorCode::InvalidDigest)?;
+        if part_count.starts_with('0') || !(1..=10_000).contains(&count) {
+            return Err(ErrorCode::InvalidDigest);
+        }
+        Ok(Self {
+            algorithm: ChecksumAlgorithm::Sha256,
+            value,
+            parts: Vec::new(),
             composite: true,
         })
     }
@@ -96,6 +107,20 @@ pub struct ObjectMetadata {
     checksum: Option<StoredChecksum>,
 }
 
+pub(crate) fn validate_content_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    if headers.into_iter().any(|(name, value)| {
+        !super::wire::persistent_metadata(name)
+            || !super::wire::valid_header_name(name)
+            || name.bytes().any(|c| c.is_ascii_uppercase())
+            || !super::wire::valid_header_value(value)
+    }) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 impl ObjectMetadata {
     pub fn new(
         generation: String,
@@ -105,18 +130,14 @@ impl ObjectMetadata {
         content_headers: Vec<(String, String)>,
         checksum: Option<StoredChecksum>,
     ) -> Result<Self> {
-        if generation.is_empty()
-            || !valid_tag(&etag)
-            || !crate::civil::in_range(modified)
-            || content_headers.iter().any(|(k, v)| {
-                !super::wire::persistent_metadata(k)
-                    || !super::wire::valid_header_name(k)
-                    || k.bytes().any(|c| c.is_ascii_uppercase())
-                    || !super::wire::valid_header_value(v)
-            })
-        {
+        if generation.is_empty() || !valid_tag(&etag) || !crate::civil::in_range(modified) {
             return Err(ErrorCode::InvalidArgument);
         }
+        validate_content_headers(
+            content_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
         Ok(Self {
             generation,
             length,
@@ -134,6 +155,10 @@ impl ObjectMetadata {
     }
     pub fn etag(&self) -> &str {
         &self.etag
+    }
+
+    pub fn matches_if_range(&self, validator: &str) -> bool {
+        validator == self.etag
     }
 }
 
@@ -155,7 +180,6 @@ impl Conditions {
         }
     }
 
-    /// The `x-amz-copy-source-if-*` conditions of a copy request.
     pub fn from_copy_source(headers: &Headers) -> Self {
         let get = |name| headers.get(name).map(str::to_owned);
         Self {
@@ -230,16 +254,25 @@ fn matches_tag(list: &str, etag: &str, weak: bool) -> Result<bool> {
     loop {
         let is_weak = rest.starts_with("W/");
         let tag = if is_weak { &rest[2..] } else { rest };
-        if !tag.starts_with('"') {
-            return Err(ErrorCode::InvalidRequest);
-        }
-        let end = tag[1..].find('"').ok_or(ErrorCode::InvalidRequest)? + 2;
-        let current = &tag[..end];
-        if !valid_tag(current) {
+        let (opaque, after) = match tag.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').ok_or(ErrorCode::InvalidRequest)?,
+            // The AWS SDK for Java v1 hands out ETags without their quotes
+            // and sends them back that way, as Hadoop S3A does on a GET.
+            None => {
+                let (bare, after) = tag.split_at(tag.find(',').unwrap_or(tag.len()));
+                let bare = bare.trim_end();
+                if bare.is_empty() {
+                    return Err(ErrorCode::InvalidRequest);
+                }
+                (bare, after)
+            }
+        };
+        let current = format!("\"{opaque}\"");
+        if !valid_tag(&current) {
             return Err(ErrorCode::InvalidRequest);
         }
         found |= (weak || !is_weak) && current == etag;
-        rest = tag[end..].trim_start();
+        rest = after.trim_start();
         if rest.is_empty() {
             break;
         }
@@ -325,8 +358,6 @@ pub struct ReadPlan {
 }
 
 /// Call only after authentication/authorization and resolving the exact G.
-/// Preconditions and range validation precede any body fetch. HEAD never
-/// downloads.
 pub fn plan_read(
     metadata: &ObjectMetadata,
     head: bool,

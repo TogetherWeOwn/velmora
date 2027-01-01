@@ -8,8 +8,8 @@
 //! | Blob key | Record | Written |
 //! |---|---|---|
 //! | `m/<generation_id>` | [`GenerationManifest`]: bucket, generation, every extent | before the publication batch |
-//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch |
-//! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST |
+//! | `m/del/<tombstone_id>` | [`Tombstone`]: bucket, key | before the delete batch; for a delete of one generation a [`HeldTombstone`] before it, and the tombstone after it |
+//! | `m/art/<extent_id>` | [`ArticleManifest`]: the article plan | after the plan is stored, before any POST; a plan that replaces another, before its release |
 //! | `m/seg/<set id>/<index>` | [`Segment`]: one run of the extents of a segmented generation record | before the head that names it |
 //!
 //! Those are the names of the **flat layout**, which every record
@@ -23,7 +23,7 @@
 //!
 //! A generation record has one of two formats. **Format 1**
 //! ([`GenerationManifest`]) is one document with every extent, and it
-//! is what every write stores. **Format 2** is for an object of more
+//! is used for writes that fit in a single record. **Format 2** is for an object of more
 //! extents than one document should hold: the extents are cut into
 //! [`Segment`]s in `seq` order, each sealed under its own name, and a
 //! [`GenerationHead`] stands where the format-1 record stands. The head
@@ -33,7 +33,7 @@
 //! the head and believes a segment only if it is the one the head
 //! names ([`GenerationHead::open_segment`]); a record with a segment
 //! that is missing, does not open or does not match is unreadable as a
-//! whole. This version reads format 2 and does not write it.
+//! whole. Only the tenant layout can write format 2.
 //!
 //! Generation and tombstone ids start with their mint time, so the blob
 //! keys of one layout list in time order and a replay can start at a restore point.
@@ -55,7 +55,10 @@
 //!
 //! - **Record before commit.** The catalogue publishes a generation
 //!   only against a [`Recorded`], and only [`write_generation`] makes
-//!   one, after the record is stored.
+//!   one, after the record is stored. A delete of one generation stores
+//!   a record that deletes nothing ([`hold_tombstone`]). It is made a
+//!   tombstone after the batch, unless a replay came first and made it
+//!   void ([`decide_tombstone`]): then no late request can.
 //! - **No delete removes a record.** [`BlobStore::delete`] refuses every
 //!   key under `m/`, in the store adapter itself. The one way to remove
 //!   a record is [`discard_generation`], and it takes an
@@ -69,38 +72,34 @@
 //!   delete acknowledged after it.
 
 use futures_util::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use velmora::rng::SystemRng;
+use velmora::rng::{FillRandom, SystemRng};
 
-use crate::crypto::{open_manifest, seal_manifest};
+use crate::crypto::{open_manifest, seal_manifest_from};
 use crate::plan::StoredPlan;
 use crate::ports::{BlobMeta, BlobStore, Catalog, Kek};
 use crate::types::{
     valid_yenc_name, ArticleRow, ArticleState, BridgeError, Bucket, BucketId, ExtentId, ExtentRow,
-    ExtentState, GenerationId, GenerationRow, GenerationState, Result, SafetyState, UnixMs,
+    ExtentState, GenerationDelete, GenerationId, GenerationRow, GenerationState, Result,
+    SafetyState, UnixMs,
 };
 
-/// Every recovery record lives under this prefix.
 pub const RECORD_PREFIX: &str = "m/";
-/// Generation manifests of the flat layout: `m/` + a generation id
-/// (`g_…`).
 pub const GENERATION_PREFIX: &str = "m/g_";
-/// Tombstones of the flat layout: `m/del/` + a tombstone id (`g_…`).
 pub const TOMBSTONE_PREFIX: &str = "m/del/g_";
 /// The records of the tenant layout: `m/x/` + a tenant id + `/`, then
 /// what the flat layout has after its `m/`. It lies under
 /// [`RECORD_PREFIX`], so no delete removes such a key, in a Worker of
 /// any version, and the walk of the recovery copy reaches it. It sorts
 /// after every other family under `m/` (`m/art/`, `m/del/`, `m/g_`,
-/// `m/rk/`, `m/seg/`, `m/tk/`, and `m/k/`, `m/t/`, `m/tref/`, `m/u/`,
-/// which are left free for records about a tenant itself), so the sweep of the
-/// recovery copy that ends here passes over all of them, and holds
-/// nothing but these records.
+/// `m/rk/`, `m/seg/`, `m/tc/`, `m/td/`, `m/tk/`, and `m/k/`, `m/t/`,
+/// `m/tref/`, `m/u/`, which are left free for records about a tenant
+/// itself), so the sweep of the recovery copy that ends here passes
+/// over all of them, and holds nothing but these records.
 pub const TENANT_DIR: &str = "m/x/";
-/// The one tenant there is: the owner of every bucket.
 pub const DEFAULT_TENANT: &str = "t_0000000000000000";
-/// Longest tenant id a record name takes, after its `t_`.
 const MAX_TENANT_ID_LEN: usize = 64;
 
 const GENERATION_NAME: &str = "g_";
@@ -108,11 +107,11 @@ const TOMBSTONE_NAME: &str = "del/g_";
 const ARTICLE_NAME: &str = "art/";
 const SEGMENT_NAME: &str = "seg/";
 
-/// Format version of every record that is one document.
 const RECORD_VERSION: u32 = 1;
-/// Format version of a segmented generation record: of its head and of
-/// each of its segments.
 pub const SEGMENTED_VERSION: u32 = 2;
+/// A Worker that does not know it reports the record as unreadable and
+/// applies nothing.
+const HELD_VERSION: u32 = 2;
 /// Most segments one head names: a head with more is malformed, and a
 /// writer never makes one. Every reader has to get through all the
 /// segments of a head in one go (the recovery copy before it sends the
@@ -124,6 +123,11 @@ pub const SEGMENTED_VERSION: u32 = 2;
 /// extent of the record), and nothing here bounds the extents of one
 /// segment (the writer does).
 pub const MAX_SEGMENTS: usize = 192;
+pub(crate) const SEGMENT_EXTENTS: usize = 4_096;
+/// Room for the JSON of one [`ExtentRecord`] and its comma, and for the
+/// rest of a generation record without the text a client chose.
+const EXTENT_JSON_BYTES: usize = 576;
+const HEAD_JSON_BYTES: usize = 1024;
 
 const ERR_RECORD: BridgeError = BridgeError::Invalid("recovery record is malformed");
 const ERR_VERSION: BridgeError = BridgeError::Invalid("recovery record version is unknown");
@@ -131,9 +135,6 @@ const ERR_SEGMENT: BridgeError = BridgeError::Invalid("recovery record segment i
 const ERR_SEGMENT_OTHER: BridgeError =
     BridgeError::Invalid("recovery record segment is not the one its head names");
 
-/// The id of a set of segments as a segment name takes it: `s_`, then
-/// 1 to 64 lowercase ASCII letters and digits. It starts with its mint
-/// time, as a generation id does.
 pub fn valid_set_id(id: &str) -> bool {
     id.strip_prefix("s_").is_some_and(|rest| {
         (1..=64).contains(&rest.len())
@@ -143,8 +144,6 @@ pub fn valid_set_id(id: &str) -> bool {
     })
 }
 
-/// A tenant id as a record name takes it: `t_`, then 1 to 64 lowercase
-/// ASCII letters and digits.
 pub fn valid_tenant_id(id: &str) -> bool {
     id.strip_prefix("t_").is_some_and(|rest| {
         (1..=MAX_TENANT_ID_LEN).contains(&rest.len())
@@ -154,46 +153,34 @@ pub fn valid_tenant_id(id: &str) -> bool {
     })
 }
 
-/// Where the records of a write are stored: the directory their names
-/// start with. The flat layout is `m/`; the tenant layout is
-/// `m/x/<tenant id>/`. After it the names are the same in both.
-///
-/// A record is sealed under its whole name, so one moved from a layout
-/// to the other does not open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     root: String,
 }
 
 impl Layout {
-    /// The flat layout: every record written before the tenant layout.
     pub fn flat() -> Layout {
         Layout {
             root: RECORD_PREFIX.to_owned(),
         }
     }
 
-    /// The layout of `tenant`; `None` for what is not a tenant id.
     pub fn tenant(tenant: &str) -> Option<Layout> {
         valid_tenant_id(tenant).then(|| Layout {
             root: format!("{TENANT_DIR}{tenant}/"),
         })
     }
 
-    /// The layout of [`DEFAULT_TENANT`].
     pub fn default_tenant() -> Layout {
         Layout {
             root: format!("{TENANT_DIR}{DEFAULT_TENANT}/"),
         }
     }
 
-    /// Every layout a record can be in, in the order readers look: the
-    /// flat one first.
     pub fn all() -> [Layout; 2] {
         [Layout::flat(), Layout::default_tenant()]
     }
 
-    /// The directory: every name of the layout starts with it.
     pub fn root(&self) -> &str {
         &self.root
     }
@@ -202,12 +189,10 @@ impl Layout {
         self.root == RECORD_PREFIX
     }
 
-    /// Every generation record of the layout starts with it.
     pub fn generation_prefix(&self) -> String {
         format!("{}{GENERATION_NAME}", self.root)
     }
 
-    /// Every tombstone of the layout starts with it.
     pub fn tombstone_prefix(&self) -> String {
         format!("{}{TOMBSTONE_NAME}", self.root)
     }
@@ -230,8 +215,6 @@ impl Layout {
         format!("{}{SEGMENT_NAME}{set}/{index:05}", self.root)
     }
 
-    /// The key of this layout for the same record as `flat`, a key of
-    /// the flat layout.
     pub fn of_flat(&self, flat: &str) -> String {
         format!(
             "{}{}",
@@ -241,7 +224,6 @@ impl Layout {
     }
 }
 
-/// What a record name says the record is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {
     Generation,
@@ -249,19 +231,14 @@ pub enum RecordKind {
     ArticlePlan,
 }
 
-/// A record name taken apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordName<'a> {
     pub kind: RecordKind,
     pub layout: Layout,
-    /// The generation id, tombstone id or extent id.
     pub id: &'a str,
 }
 
 impl RecordName<'_> {
-    /// The name of the same record in the flat layout. Two names with
-    /// the same flat form are of one id: readers put the records of
-    /// both layouts in one order by it.
     pub fn flat(&self) -> String {
         let dir = match self.kind {
             RecordKind::Generation => "",
@@ -272,11 +249,6 @@ impl RecordName<'_> {
     }
 }
 
-/// Takes `key` apart when it is the name of a generation record, a
-/// tombstone or an article plan, of either layout and of any tenant.
-/// `None` for every other key, also for the other keys under `m/`: a
-/// segment (`seg/…`) is no record of its own, and is read only through
-/// the head that names it.
 pub fn record_name(key: &str) -> Option<RecordName<'_>> {
     let (layout, rest) = match key.strip_prefix(TENANT_DIR) {
         Some(rest) => {
@@ -299,9 +271,6 @@ pub fn record_name(key: &str) -> Option<RecordName<'_>> {
     (named && !id.contains('/')).then_some(RecordName { kind, layout, id })
 }
 
-/// The name of the article plan of the same extent in the other layout
-/// of the two that [`Layout::all`] names; `None` when `key` is no
-/// article plan of one of them.
 pub fn other_plan_key(key: &str) -> Option<String> {
     let name = record_name(key).filter(|n| n.kind == RecordKind::ArticlePlan)?;
     let [flat, tenant] = Layout::all();
@@ -315,33 +284,23 @@ pub fn other_plan_key(key: &str) -> Option<String> {
     Some(format!("{}{ARTICLE_NAME}{}", other.root, name.id))
 }
 
-/// The name of a generation record in the flat layout.
 pub fn generation_key(id: &GenerationId) -> String {
     Layout::flat().generation_key(id)
 }
 
-/// The name of a tombstone in the flat layout.
 pub fn tombstone_key(id: &GenerationId) -> String {
     Layout::flat().tombstone_key(id)
 }
 
-/// The name of an article plan in the flat layout.
 pub fn article_key(extent: &ExtentId) -> String {
     Layout::flat().article_key(extent)
 }
 
-/// The first blob key of generation manifests (or tombstones, with
-/// [`TOMBSTONE_PREFIX`]) minted at or after `since`: every such key sorts
-/// after the returned one.
 pub fn start_after(prefix: &str, since: UnixMs) -> String {
     let ms = since.0.clamp(0, 0x000f_ffff_ffff_ffff);
     format!("{prefix}{ms:013x}")
 }
 
-/// The blob keys of the article plans that a generation record names,
-/// in the order of its extents, from the plaintext of the record, as
-/// `layout` names them. `None` = the plaintext does not name its
-/// extents, or names one that is not an extent id.
 pub fn plan_keys(plain: &[u8], layout: &Layout) -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct Extent {
@@ -359,20 +318,17 @@ pub fn plan_keys(plain: &[u8], layout: &Layout) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The blob key of the article plan of the extent a record names `id`,
-/// as `layout` names it. `None` = `id` is not an extent id.
 fn plan_key(id: &str, layout: &Layout) -> Option<String> {
-    id.strip_prefix("x_")
-        .is_some_and(|rest| {
-            (1..=64).contains(&rest.len())
-                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-        .then(|| format!("{}{ARTICLE_NAME}{id}", layout.root))
+    extent_plan_id(id).then(|| format!("{}{ARTICLE_NAME}{id}", layout.root))
 }
 
-/// The blob keys of the article plans of `extents`, the extents of one
-/// segment, in their order, as `layout` names them. `None` = one of
-/// them is not named by an extent id.
+pub fn extent_plan_id(id: &str) -> bool {
+    id.strip_prefix("x_").is_some_and(|rest| {
+        (1..=64).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 pub fn segment_plan_keys(extents: &[ExtentRecord], layout: &Layout) -> Option<Vec<String>> {
     extents.iter().map(|e| plan_key(&e.id, layout)).collect()
 }
@@ -387,8 +343,24 @@ pub const TENANT_KEY_PREFIX: &str = "m/tk/";
 /// carries it, and none of the record kinds a replay reads match it.
 pub const REVOKED_KEY_PREFIX: &str = "m/rk/";
 
-/// Longest access key id the admin API takes (the ones it mints have 20
-/// characters).
+/// Created tenants: `m/tc/` + a tenant id ([`crate::tenancy`]). It lies
+/// under [`RECORD_PREFIX`], so no delete removes one and the recovery
+/// copy carries it, and none of the record kinds a replay of objects
+/// reads match it.
+pub const TENANT_CREATED_PREFIX: &str = "m/tc/";
+
+/// Disabled management tokens: `m/td/` + the lowercase hex SHA-256 of
+/// the token, never the token ([`crate::tenancy`]). Under
+/// [`RECORD_PREFIX`] for the same reasons.
+pub const TOKEN_DISABLED_PREFIX: &str = "m/td/";
+
+/// Owner changes: `m/oc/` + a sequence number, the request's digest and
+/// a nonce ([`crate::reassign`]). It lies under [`RECORD_PREFIX`], so no
+/// delete removes one and the recovery copy carries it, and none of the
+/// record kinds a replay of objects reads match it. It sorts after the
+/// tombstones (`m/del/`) and before the tenant layout ([`TENANT_DIR`]).
+pub const OWNER_CHANGE_PREFIX: &str = "m/oc/";
+
 pub const MAX_KEY_ID_LEN: usize = 128;
 
 /// An access key id the admin API accepts: 1 to [`MAX_KEY_ID_LEN`] ASCII
@@ -398,38 +370,26 @@ pub fn valid_key_id(akid: &str) -> bool {
     (1..=MAX_KEY_ID_LEN).contains(&akid.len()) && akid.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// The name of the revocation record of `akid`.
 pub fn revocation_key(akid: &str) -> String {
     format!("{REVOKED_KEY_PREFIX}{akid}")
 }
 
-/// The access key id a revocation record is named for; `None` for a
-/// name that is not one.
 pub fn revoked_key_id(name: &str) -> Option<&str> {
     name.strip_prefix(REVOKED_KEY_PREFIX)
         .filter(|akid| valid_key_id(akid))
 }
 
-/// Whether `key` names a recovery record.
 pub fn is_record_key(key: &str) -> bool {
     key.starts_with(RECORD_PREFIX)
 }
 
-/// Whether `key` is one that no delete may remove: a recovery record
-/// (which includes [`TENANT_KEY_PREFIX`]) or a rollback stamp.
 pub fn is_protected_key(key: &str) -> bool {
     is_record_key(key) || crate::stamp::is_stamp_key(key)
 }
 
-/// What a store answers to a delete of a recovery record or of a
-/// rollback stamp.
 pub const ERR_RECORD_DELETE: BridgeError =
     BridgeError::Invalid("recovery records are never deleted");
 
-/// Deletes a ciphertext blob for release, garbage collection and evict.
-/// It refuses every recovery record before the store is asked, whatever
-/// the catalogue row that asked for the delete says; the store refuses
-/// them too ([`BlobStore::delete`]).
 pub async fn delete_blob<B: BlobStore>(store: &B, key: &str) -> Result<()> {
     if is_protected_key(key) {
         return Err(ERR_RECORD_DELETE);
@@ -437,84 +397,71 @@ pub async fn delete_blob<B: BlobStore>(store: &B, key: &str) -> Result<()> {
     store.delete(key).await
 }
 
-/// Proof that the recovery record of one generation is stored in
-/// `SAFETY`. [`write_generation`] is the only place that makes one; the
-/// catalogue publishes a generation only against it, and turns it into
-/// an [`Unpublished`] when it refused.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Recorded {
     generation: GenerationId,
-    /// The name the record was stored under.
     key: String,
+    quota_fence: Option<QuotaReplayFence>,
 }
 
+/// The replay run before an object record was written. An empty mark
+/// means the catalogue has never run a replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaReplayFence(pub(crate) Option<UnixMs>);
+
 impl Recorded {
-    /// The generation whose record is stored.
     pub fn generation(&self) -> &GenerationId {
         &self.generation
     }
 
-    /// Blob key of the record: the name it was stored under, whatever
-    /// the layout of new records is by now.
     pub fn key(&self) -> String {
         self.key.clone()
     }
 
-    /// The catalogue refused the publication and wrote nothing under
-    /// the id. Only the SQL catalogue can say so: nothing outside
-    /// `crate::sql` can make the `GuardRefused` this takes.
     pub(crate) fn refused(self, _: crate::sql::GuardRefused) -> Unpublished {
         Unpublished {
             generation: self.generation,
             key: self.key,
+            quota_fence: self.quota_fence,
         }
     }
 
-    /// A proof without a record, for catalogue tests that publish rows
-    /// directly. Never compiled into the Worker.
     #[cfg(feature = "testkit")]
     pub fn for_test(generation: &GenerationId) -> Recorded {
         Recorded {
             generation: generation.clone(),
             key: generation_key(generation),
+            quota_fence: None,
         }
     }
 }
 
-/// Proof that a stored record belongs to a generation the catalogue
-/// refused to publish. Made only from a [`Recorded`] by a catalogue
-/// whose publication batch wrote nothing; it is what
-/// [`discard_generation`] takes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unpublished {
     generation: GenerationId,
-    /// The name the record was stored under.
     key: String,
+    quota_fence: Option<QuotaReplayFence>,
 }
 
 impl Unpublished {
-    /// The generation that was not published.
+    pub(crate) fn quota_fence(&self) -> Option<QuotaReplayFence> {
+        self.quota_fence
+    }
+
     pub fn generation(&self) -> &GenerationId {
         &self.generation
     }
 
-    /// Blob key of the record: the name it was stored under, whatever
-    /// the layout of new records is by now.
     pub fn key(&self) -> String {
         self.key.clone()
     }
 }
 
-/// Mint time of a generation or tombstone id (`g_` + 13 hex digits of
-/// milliseconds + random hex).
 fn minted_ms(id: &GenerationId) -> Option<i64> {
     let hex = id.as_str().strip_prefix("g_")?.get(..13)?;
     i64::from_str_radix(hex, 16).ok()
 }
 
-/// An id that sorts after `newest`, the newest id already on the key
-/// (its live generation or its floor): at least one millisecond later,
-/// also when this isolate's clock is behind the one that minted it.
 pub fn id_after(now: UnixMs, newest: Option<&GenerationId>, rand: [u8; 8]) -> GenerationId {
     let floor = newest
         .and_then(minted_ms)
@@ -522,25 +469,15 @@ pub fn id_after(now: UnixMs, newest: Option<&GenerationId>, rand: [u8; 8]) -> Ge
     GenerationId::mint(UnixMs(now.0.max(floor)), rand)
 }
 
-/// The id of the tombstone for a delete that saw `newest` as the newest
-/// id of the key ([`Catalog::newest_id`], at or above the live
-/// generation). It always sorts after it.
 pub fn tombstone_id(now: UnixMs, newest: &GenerationId, rand: [u8; 8]) -> GenerationId {
     id_after(now, Some(newest), rand)
 }
 
-/// Removes the record of a generation whose publication batch was
-/// refused: nothing was published under the id, so nothing may replay
-/// it. The one delete of a record there is (see the module doc).
 pub async fn discard_generation<B: BlobStore>(safety: &B, refused: &Unpublished) -> Result<()> {
     safety.delete_record(refused).await
 }
 
-// ---------------------------------------------------------------------------
-// Records
-// ---------------------------------------------------------------------------
-
-mod b64 {
+pub(crate) mod b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -555,7 +492,7 @@ mod b64 {
     }
 }
 
-mod opt_b64 {
+pub(crate) mod opt_b64 {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -578,7 +515,6 @@ mod opt_b64 {
     }
 }
 
-/// `buckets` row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketRecord {
     pub id: String,
@@ -591,7 +527,6 @@ pub struct BucketRecord {
     pub created_at: i64,
 }
 
-/// `generations` row of a live generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationRecord {
     pub id: String,
@@ -604,9 +539,6 @@ pub struct GenerationRecord {
     pub created_at: i64,
 }
 
-/// One extent of a generation, with its place in that generation. The
-/// extent may also belong to other generations; each manifest describes
-/// it in full.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtentRecord {
     pub id: String,
@@ -628,50 +560,33 @@ pub struct ExtentRecord {
     pub created_at: i64,
 }
 
-/// `m/<generation_id>`: everything the catalogue holds about one
-/// published generation, except its article plans.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationManifest {
     pub v: u32,
     pub bucket: BucketRecord,
     pub generation: GenerationRecord,
-    /// In `seq` order.
     pub extents: Vec<ExtentRecord>,
 }
 
-/// One segment as the head of a segmented generation record names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentEntry {
-    /// `seq` of its first extent.
     pub seq: u32,
-    /// How many extents it holds.
     pub count: u32,
-    /// Where its first extent begins in the object.
     pub plain_offset: u64,
-    /// The plaintext bytes of its extents together.
     pub plain_size: u64,
-    /// SHA-256 of the segment as it is stored: sealed.
     #[serde(with = "b64")]
     pub sha256: Vec<u8>,
 }
 
-/// `m/<generation_id>` of a segmented record (format 2): what
-/// [`GenerationManifest`] holds, with the extents in [`Segment`]s of
-/// their own that this names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationHead {
     pub v: u32,
     pub bucket: BucketRecord,
     pub generation: GenerationRecord,
-    /// The id of the set of segments, minted with the record.
     pub set: String,
-    /// In `seq` order: segment `i` is stored at
-    /// [`Layout::segment_key`]`(set, i)`.
     pub segments: Vec<SegmentEntry>,
 }
 
-/// `m/seg/<set id>/<index>`: one run of the extents of a segmented
-/// generation record, as format 1 lists them.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub v: u32,
@@ -680,15 +595,12 @@ pub struct Segment {
     pub extents: Vec<ExtentRecord>,
 }
 
-/// A generation record as it is stored: in one document or segmented.
 #[derive(Clone, PartialEq, Eq)]
 pub enum StoredGeneration {
     Single(GenerationManifest),
     Segmented(GenerationHead),
 }
 
-/// `m/del/<tombstone_id>`: the key had no object once every generation
-/// older than the tombstone was applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
     pub v: u32,
@@ -696,6 +608,27 @@ pub struct Tombstone {
     pub bucket_id: String,
     pub key: String,
     pub deleted_at: i64,
+}
+
+/// What is under the name of a tombstone while its delete is not decided:
+/// the delete of one generation stores it before its batch. It deletes
+/// nothing. One compare-and-swap ends it, as a [`Tombstone`] or `void`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldTombstone {
+    pub v: u32,
+    pub id: String,
+    pub bucket_id: String,
+    pub key: String,
+    pub deleted_at: i64,
+    pub generation: String,
+    pub void: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TombstoneRecord {
+    Applies(Tombstone),
+    Held(HeldTombstone),
+    Void,
 }
 
 /// `m/rk/<access_key_id>`: the key was revoked. A catalogue export made
@@ -708,7 +641,6 @@ pub struct KeyRevocation {
     pub revoked_at: i64,
 }
 
-/// One planned article.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleRecord {
     pub idx: u32,
@@ -729,13 +661,11 @@ pub struct ArticleRecord {
     pub yenc_name: Option<String>,
 }
 
-/// `m/art/<extent_id>`: where the extent's ciphertext is on Usenet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleManifest {
     pub v: u32,
     pub extent_id: String,
     pub plan_rev: u32,
-    /// In `idx` order.
     pub articles: Vec<ArticleRecord>,
     /// The same plan in its seeded packed form ([`crate::plan`]), when
     /// the catalogue holds it that way: a replay gives the catalogue the
@@ -757,28 +687,10 @@ fn digest<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
 }
 
 impl GenerationManifest {
-    /// `extents` are the generation's extents in order; each row's `seq`
-    /// and `plain_offset` are its place in **this** generation.
     pub fn new(bucket: &Bucket, generation: &GenerationRow, extents: &[ExtentRow]) -> Result<Self> {
         let extents = extents
             .iter()
-            .map(|e| {
-                Ok(ExtentRecord {
-                    id: e.id.as_str().to_owned(),
-                    seq: e.seq.ok_or(ERR_RECORD)?,
-                    plain_offset: e.plain_offset.ok_or(ERR_RECORD)?,
-                    plain_size: e.plain_size,
-                    cipher_size: e.cipher_size,
-                    media_header: e.media_header.clone(),
-                    key_mode: e.key_mode,
-                    // An extent without its key cannot be read back.
-                    wrapped_file_key: e.wrapped_file_key.clone().ok_or(ERR_RECORD)?,
-                    plain_md5: e.plain_md5.to_vec(),
-                    plain_sha256: e.plain_sha256.to_vec(),
-                    cipher_sha256: e.cipher_sha256.to_vec(),
-                    created_at: e.created_at.0,
-                })
-            })
+            .map(ExtentRecord::from_row)
             .collect::<Result<Vec<_>>>()?;
         if generation.bucket_id != bucket.id
             || usize::try_from(generation.extent_count).ok() != Some(extents.len())
@@ -787,25 +699,8 @@ impl GenerationManifest {
         }
         Ok(GenerationManifest {
             v: RECORD_VERSION,
-            bucket: BucketRecord {
-                id: bucket.id.as_str().to_owned(),
-                name: bucket.name.clone(),
-                owner: bucket.owner.clone(),
-                bdk_wrapped: bucket.bdk_wrapped.clone(),
-                kek_version: bucket.kek_version,
-                disposable: bucket.disposable,
-                created_at: bucket.created_at.0,
-            },
-            generation: GenerationRecord {
-                id: generation.id.as_str().to_owned(),
-                key: generation.key.clone(),
-                size: generation.size,
-                etag: generation.etag.clone(),
-                checksum_json: generation.checksum_json.clone(),
-                content_json: generation.content_json.clone(),
-                user_meta_json: generation.user_meta_json.clone(),
-                created_at: generation.created_at.0,
-            },
+            bucket: BucketRecord::from_row(bucket),
+            generation: GenerationRecord::from_row(generation),
             extents,
         })
     }
@@ -814,14 +709,11 @@ impl GenerationManifest {
         self.bucket.row()
     }
 
-    /// The generation as it was published: live.
     pub fn generation(&self) -> Result<GenerationRow> {
         let count = u32::try_from(self.extents.len()).map_err(|_| ERR_RECORD)?;
         Ok(self.generation.row(&self.bucket, count))
     }
 
-    /// Extent `index` as a committed row of this generation whose safety
-    /// copy is held and that has no article plan yet.
     pub fn extent(&self, index: usize) -> Result<ExtentRow> {
         self.extents
             .get(index)
@@ -830,7 +722,73 @@ impl GenerationManifest {
     }
 }
 
+/// The JSON of a [`GenerationManifest`], written straight from the rows:
+/// one [`ExtentRecord`] is made at a time, so a record of 10,000 extents
+/// is not held a second time next to them.
+#[derive(Serialize)]
+struct GenerationDocument<'a> {
+    v: u32,
+    bucket: BucketRecord,
+    generation: GenerationRecord,
+    #[serde(serialize_with = "extent_records")]
+    extents: &'a [ExtentRow],
+}
+
+fn extent_records<S: Serializer>(
+    rows: &&[ExtentRow],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(rows.len()))?;
+    for row in *rows {
+        let record = ExtentRecord::from_row(row).map_err(serde::ser::Error::custom)?;
+        seq.serialize_element(&record)?;
+    }
+    seq.end()
+}
+
+impl<'a> GenerationDocument<'a> {
+    /// Refuses what [`GenerationManifest::new`] refuses.
+    fn new(bucket: &Bucket, generation: &GenerationRow, extents: &'a [ExtentRow]) -> Result<Self> {
+        if generation.bucket_id != bucket.id
+            || usize::try_from(generation.extent_count).ok() != Some(extents.len())
+            || !extents.iter().all(ExtentRecord::has_row)
+        {
+            return Err(ERR_RECORD);
+        }
+        Ok(Self {
+            v: RECORD_VERSION,
+            bucket: BucketRecord::from_row(bucket),
+            generation: GenerationRecord::from_row(generation),
+            extents,
+        })
+    }
+
+    /// The length of the JSON, or a little more. Text of a client is
+    /// counted twice, for the escapes.
+    fn room(&self) -> usize {
+        let g = &self.generation;
+        let text = [&g.key, &g.etag, &g.content_json, &g.user_meta_json]
+            .into_iter()
+            .chain(&g.checksum_json)
+            .map(String::len)
+            .sum::<usize>();
+        HEAD_JSON_BYTES + 2 * text + self.extents.len() * EXTENT_JSON_BYTES
+    }
+}
+
 impl BucketRecord {
+    fn from_row(bucket: &Bucket) -> Self {
+        Self {
+            id: bucket.id.as_str().to_owned(),
+            name: bucket.name.clone(),
+            owner: bucket.owner.clone(),
+            bdk_wrapped: bucket.bdk_wrapped.clone(),
+            kek_version: bucket.kek_version,
+            disposable: bucket.disposable,
+            created_at: bucket.created_at.0,
+        }
+    }
+
     fn row(&self) -> Bucket {
         Bucket {
             id: BucketId::new(self.id.clone()),
@@ -845,7 +803,19 @@ impl BucketRecord {
 }
 
 impl GenerationRecord {
-    /// The generation of `count` extents as it was published: live.
+    fn from_row(generation: &GenerationRow) -> Self {
+        Self {
+            id: generation.id.as_str().to_owned(),
+            key: generation.key.clone(),
+            size: generation.size,
+            etag: generation.etag.clone(),
+            checksum_json: generation.checksum_json.clone(),
+            content_json: generation.content_json.clone(),
+            user_meta_json: generation.user_meta_json.clone(),
+            created_at: generation.created_at.0,
+        }
+    }
+
     fn row(&self, bucket: &BucketRecord, count: u32) -> GenerationRow {
         GenerationRow {
             id: GenerationId::new(self.id.clone()),
@@ -865,15 +835,34 @@ impl GenerationRecord {
 }
 
 impl ExtentRecord {
-    /// Whether its digests have the lengths [`Self::row`] takes.
+    fn from_row(e: &ExtentRow) -> Result<Self> {
+        Ok(Self {
+            id: e.id.as_str().to_owned(),
+            seq: e.seq.ok_or(ERR_RECORD)?,
+            plain_offset: e.plain_offset.ok_or(ERR_RECORD)?,
+            plain_size: e.plain_size,
+            cipher_size: e.cipher_size,
+            media_header: e.media_header.clone(),
+            key_mode: e.key_mode,
+            wrapped_file_key: e.wrapped_file_key.clone().ok_or(ERR_RECORD)?,
+            plain_md5: e.plain_md5.to_vec(),
+            plain_sha256: e.plain_sha256.to_vec(),
+            cipher_sha256: e.cipher_sha256.to_vec(),
+            created_at: e.created_at.0,
+        })
+    }
+
+    /// Whether [`ExtentRecord::from_row`] can make a record of `e`.
+    fn has_row(e: &ExtentRow) -> bool {
+        e.seq.is_some() && e.plain_offset.is_some() && e.wrapped_file_key.is_some()
+    }
+
     fn has_digests(&self) -> bool {
         digest::<16>(&self.plain_md5).is_ok()
             && digest::<32>(&self.plain_sha256).is_ok()
             && digest::<32>(&self.cipher_sha256).is_ok()
     }
 
-    /// The extent as a committed row of `generation` whose safety copy
-    /// is held and that has no article plan yet.
     fn row(&self, bucket: &BucketRecord, generation: &GenerationRecord) -> Result<ExtentRow> {
         Ok(ExtentRow {
             id: ExtentId::new(self.id.clone()),
@@ -902,11 +891,6 @@ impl ExtentRecord {
 }
 
 impl GenerationHead {
-    /// The head stored at `name`, from its plaintext. `Err` unless it
-    /// is a head of [`SEGMENTED_VERSION`], is the record its name
-    /// promises, and names segments that tile the object: the first at
-    /// `seq` 0 and offset 0, each one where the one before ends, none
-    /// empty, and all of them together the size of the generation.
     pub fn parse(name: &str, plain: &[u8]) -> Result<GenerationHead> {
         if record_version(plain) != Some(SEGMENTED_VERSION) {
             return Err(ERR_VERSION);
@@ -941,18 +925,14 @@ impl GenerationHead {
         self.bucket.row()
     }
 
-    /// How many extents the segments hold together.
     pub fn extent_count(&self) -> u32 {
-        // `parse` added them up without overflow.
         self.segments.iter().map(|s| s.count).sum()
     }
 
-    /// The generation as it was published: live.
     pub fn generation(&self) -> GenerationRow {
         self.generation.row(&self.bucket, self.extent_count())
     }
 
-    /// The index of the segment that holds the extent with `seq`.
     pub fn segment_of(&self, seq: u32) -> Option<usize> {
         let after = self.segments.partition_point(|s| s.seq <= seq);
         let index = after.checked_sub(1)?;
@@ -960,17 +940,10 @@ impl GenerationHead {
         (seq - entry.seq < entry.count).then_some(index)
     }
 
-    /// The name of segment `index` beside a head stored in `layout`.
     pub fn segment_key(&self, layout: &Layout, index: usize) -> String {
         layout.segment_key(&self.set, u32::try_from(index).unwrap_or(u32::MAX))
     }
 
-    /// Opens `sealed`, the bytes stored at the name of segment `index`,
-    /// and returns its extents. `Err` unless it is the segment this
-    /// head names there: the bytes have the digest in the head, open
-    /// under the name, say the set and the index, and hold the count of
-    /// extents the head says, from its `seq` and offset on without a
-    /// gap, of its size together.
     pub fn open_segment<K: Kek>(
         &self,
         kek: &K,
@@ -996,12 +969,9 @@ impl GenerationHead {
         }
         let (mut seq, mut offset) = (entry.seq, entry.plain_offset);
         for e in &segment.extents {
-            // Also what makes a row of every extent: a segment that
-            // opens is one the whole of which can be replayed.
             if e.seq != seq || e.plain_offset != offset || !e.has_digests() {
                 return Err(ERR_SEGMENT_OTHER);
             }
-            // The head was checked: its counts and sizes do not overflow.
             seq = seq.wrapping_add(1);
             offset = offset.checked_add(e.plain_size).ok_or(ERR_SEGMENT_OTHER)?;
         }
@@ -1011,15 +981,11 @@ impl GenerationHead {
         Ok(segment.extents)
     }
 
-    /// `extent`, one of a segment of this head, as a committed row of
-    /// the generation whose safety copy is held and that has no article
-    /// plan yet.
     pub fn extent(&self, extent: &ExtentRecord) -> Result<ExtentRow> {
         extent.row(&self.bucket, &self.generation)
     }
 }
 
-/// The format version a record's plaintext states.
 pub fn record_version(plain: &[u8]) -> Option<u32> {
     #[derive(Deserialize)]
     struct Versioned {
@@ -1029,10 +995,6 @@ pub fn record_version(plain: &[u8]) -> Option<u32> {
 }
 
 impl ArticleManifest {
-    /// The record of a plan with its packed form, when it has a seeded
-    /// one. The other packed form holds what `articles` holds, and is
-    /// made from it again. The parity addendum of a packed plan goes
-    /// with either form: it holds beside both.
     pub fn of(extent: &ExtentRow, plan: &StoredPlan) -> Self {
         let packed = plan.packed.as_ref();
         ArticleManifest {
@@ -1048,8 +1010,6 @@ impl ArticleManifest {
         ArticleManifest {
             v: RECORD_VERSION,
             extent_id: extent.id.as_str().to_owned(),
-            // A stored plan has revision 1 or more; `extent` may have
-            // been read before the plan was stored.
             plan_rev: extent.plan_rev.max(1),
             packed: None,
             parity: None,
@@ -1069,7 +1029,6 @@ impl ArticleManifest {
         }
     }
 
-    /// The plan as `articles` rows in `state`.
     pub fn rows(&self, state: ArticleState) -> Result<Vec<ArticleRow>> {
         self.articles
             .iter()
@@ -1100,13 +1059,7 @@ impl ArticleManifest {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
-
-/// Seals `record` under the active KEK and stores it at `name`. `bucket`
-/// and `subject` are only the blob's descriptive metadata.
-async fn write<B: BlobStore, K: Kek, R: Serialize>(
+pub(crate) async fn write<B: BlobStore, K: Kek, R: Serialize>(
     safety: &B,
     kek: &K,
     name: &str,
@@ -1114,8 +1067,30 @@ async fn write<B: BlobStore, K: Kek, R: Serialize>(
     subject: &str,
     record: &R,
 ) -> Result<()> {
-    let plain = serde_json::to_vec(record).map_err(|_| ERR_RECORD)?;
-    let sealed = seal_manifest(kek, name, &plain, &mut SystemRng)?;
+    let sealed = seal_record(kek, name, record, 0)?;
+    put_sealed(safety, name, bucket, subject, sealed).await
+}
+
+/// `record` as it is stored at `name`: its JSON, sealed in the one buffer
+/// it was written to. `room` is the length of the JSON to expect.
+fn seal_record<K: Kek, R: Serialize>(
+    kek: &K,
+    name: &str,
+    record: &R,
+    room: usize,
+) -> Result<Vec<u8>> {
+    seal_manifest_from(kek, name, room, &mut SystemRng, |out| {
+        serde_json::to_writer(out, record).map_err(|_| ERR_RECORD)
+    })
+}
+
+async fn put_sealed<B: BlobStore>(
+    safety: &B,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    sealed: Vec<u8>,
+) -> Result<()> {
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let meta = BlobMeta {
         bucket,
@@ -1125,9 +1100,47 @@ async fn write<B: BlobStore, K: Kek, R: Serialize>(
     safety.put(name, sealed, &meta).await
 }
 
+#[cfg(feature = "tenancy-catalogue")]
+pub(crate) async fn write_new<B: BlobStore, K: Kek, R: Serialize>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    record: &R,
+) -> Result<bool> {
+    let stored = store_record(safety, kek, name, bucket, subject, record, None).await?;
+    Ok(stored.is_some())
+}
+
+/// Stores `record` only if `name` still has what the caller saw there: the
+/// blob with the tag `seen`, or none. `None`: it has something else.
+async fn store_record<B: BlobStore, K: Kek, R: Serialize>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+    bucket: &BucketId,
+    subject: &str,
+    record: &R,
+    seen: Option<&str>,
+) -> Result<Option<[u8; 32]>> {
+    let sealed = seal_record(kek, name, record, 0)?;
+    let sha: [u8; 32] = Sha256::digest(&sealed).into();
+    let meta = BlobMeta {
+        bucket,
+        extent: &ExtentId::new(subject),
+        cipher_sha256: &sha,
+    };
+    let stored = match seen {
+        None => safety.put_new(name, sealed, &meta).await?,
+        Some(tag) => safety.put_over(name, sealed, &meta, tag).await?,
+    };
+    Ok(stored.then_some(sha))
+}
+
 /// `None` = no record at `name`. A record that does not open or parse is
 /// an error, never an empty result.
-async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
+pub(crate) async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
     safety: &B,
     kek: &K,
     name: &str,
@@ -1145,9 +1158,6 @@ async fn read<B: BlobStore, K: Kek, R: for<'de> Deserialize<'de>>(
     }
 }
 
-/// Writes the generation record (`m/<generation_id>` in the flat
-/// layout), after it raised the floor of the key to the id, and returns
-/// the proof of it, without which the catalogue publishes nothing.
 pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     catalog: &C,
     safety: &B,
@@ -1157,24 +1167,196 @@ pub async fn write_generation<C: Catalog, B: BlobStore, K: Kek>(
     generation: &GenerationRow,
     extents: &[ExtentRow],
 ) -> Result<Recorded> {
-    let record = GenerationManifest::new(bucket, generation, extents)?;
+    write_generation_laps(
+        catalog,
+        safety,
+        kek,
+        layout,
+        bucket,
+        generation,
+        extents,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// [`write_generation`], calling `lap` with `"floor"` once the floor is
+/// raised and with `"record"` once the record is stored: the order and
+/// the effects are the same, `lap` only lets a caller time the two steps.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_generation_laps<C: Catalog, B: BlobStore, K: Kek>(
+    catalog: &C,
+    safety: &B,
+    kek: &K,
+    layout: &Layout,
+    bucket: &Bucket,
+    generation: &GenerationRow,
+    extents: &[ExtentRow],
+    lap: &mut dyn FnMut(&'static str),
+) -> Result<Recorded> {
+    let record = GenerationDocument::new(bucket, generation, extents)?;
     catalog
         .raise_floor(&bucket.id, &generation.key, &generation.id, true)
         .await?;
+    lap("floor");
+    let quota_fence = catalog.capture_quota_replay_fence().await?;
     let name = layout.generation_key(&generation.id);
-    write(
-        safety,
-        kek,
-        &name,
-        &bucket.id,
-        generation.id.as_str(),
-        &record,
-    )
-    .await?;
+    let sealed = seal_record(kek, &name, &record, record.room())?;
+    drop(record);
+    put_sealed(safety, &name, &bucket.id, generation.id.as_str(), sealed).await?;
+    lap("record");
     Ok(Recorded {
         generation: generation.id.clone(),
         key: name,
+        quota_fence,
     })
+}
+
+/// Builds a format-2 record from ordered windows of extent rows. Only the
+/// current segment and the head entries are kept. A failed writer leaves
+/// its segments unreachable since a fresh attempt uses a new set name.
+pub(crate) struct SegmentWriter<'a, B, K> {
+    safety: &'a B,
+    kek: &'a K,
+    layout: &'a Layout,
+    bucket: &'a Bucket,
+    set: String,
+    open: Vec<ExtentRecord>,
+    segments: Vec<SegmentEntry>,
+    count: u32,
+    offset: u64,
+}
+
+impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
+    pub(crate) fn new(
+        safety: &'a B,
+        kek: &'a K,
+        layout: &'a Layout,
+        bucket: &'a Bucket,
+        now: UnixMs,
+    ) -> Result<Self> {
+        if layout.is_flat() {
+            return Err(BridgeError::Invalid(
+                "segmented recovery records require tenant layout",
+            ));
+        }
+        let mut random = [0; 8];
+        SystemRng.fill_bytes(&mut random)?;
+        let id = GenerationId::mint(now, random);
+        let set = format!("s_{}", &id.as_str()[2..]);
+        Ok(Self {
+            safety,
+            kek,
+            layout,
+            bucket,
+            set,
+            open: Vec::new(),
+            segments: Vec::new(),
+            count: 0,
+            offset: 0,
+        })
+    }
+
+    pub(crate) async fn push(&mut self, extent: &ExtentRow) -> Result<()> {
+        let record = ExtentRecord::from_row(extent)?;
+        if self.segments.len() == MAX_SEGMENTS
+            || record.seq != self.count
+            || record.plain_offset != self.offset
+            || extent.bucket_id != self.bucket.id
+        {
+            return Err(ERR_RECORD);
+        }
+        self.count += 1;
+        self.offset = self
+            .offset
+            .checked_add(record.plain_size)
+            .ok_or(ERR_RECORD)?;
+        self.open.push(record);
+        if self.open.len() == SEGMENT_EXTENTS {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        let Some(first) = self.open.first() else {
+            return Ok(());
+        };
+        let mut entry = SegmentEntry {
+            seq: first.seq,
+            count: self.open.len() as u32,
+            plain_offset: first.plain_offset,
+            plain_size: self.offset - first.plain_offset,
+            sha256: Vec::new(),
+        };
+        let index = self.segments.len() as u32;
+        let key = self.layout.segment_key(&self.set, index);
+        let segment = Segment {
+            v: SEGMENTED_VERSION,
+            set: self.set.clone(),
+            index,
+            extents: std::mem::take(&mut self.open),
+        };
+        let sha = store_record(
+            self.safety,
+            self.kek,
+            &key,
+            &self.bucket.id,
+            &self.set,
+            &segment,
+            None,
+        )
+        .await?
+        .ok_or_else(|| BridgeError::Blob("recovery segment name already exists".into()))?;
+        entry.sha256 = sha.to_vec();
+        self.segments.push(entry);
+        Ok(())
+    }
+
+    /// Publishes the recovery head only after every segment exists. The
+    /// caller still needs to commit the generation with the upload fence.
+    pub(crate) async fn finish<C: Catalog>(
+        mut self,
+        catalog: &C,
+        generation: &GenerationRow,
+    ) -> Result<Recorded> {
+        if self.bucket.id != generation.bucket_id
+            || self.count != generation.extent_count
+            || self.offset != generation.size
+            || self.count == 0
+        {
+            return Err(ERR_RECORD);
+        }
+        self.flush().await?;
+        let head = GenerationHead {
+            v: SEGMENTED_VERSION,
+            bucket: BucketRecord::from_row(self.bucket),
+            generation: GenerationRecord::from_row(generation),
+            set: self.set,
+            segments: self.segments,
+        };
+        catalog
+            .raise_floor(&self.bucket.id, &generation.key, &generation.id, true)
+            .await?;
+        let quota_fence = catalog.capture_quota_replay_fence().await?;
+        let key = self.layout.generation_key(&generation.id);
+        store_record(
+            self.safety,
+            self.kek,
+            &key,
+            &self.bucket.id,
+            generation.id.as_str(),
+            &head,
+            None,
+        )
+        .await?
+        .ok_or_else(|| BridgeError::Blob("recovery head name already exists".into()))?;
+        Ok(Recorded {
+            generation: generation.id.clone(),
+            key,
+            quota_fence,
+        })
+    }
 }
 
 /// Writes the tombstone (`m/del/<id>` in the flat layout), after it
@@ -1208,20 +1390,87 @@ pub async fn write_tombstone<C: Catalog, B: BlobStore, K: Kek>(
         &record,
     )
     .await?;
-    // On record: it covers every generation record of the key that was
-    // stored under a lower id and never published.
     catalog.settle_floor(bucket, key, id).await
 }
 
-/// A tombstone to store: the key, the id and the time of the delete.
+/// Stores `held` under the name of its tombstone. Its catalogue batch
+/// runs only after this returned `Ok`.
+pub async fn hold_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    layout: &Layout,
+    delete: &GenerationDelete,
+    id: &GenerationId,
+    now: UnixMs,
+) -> Result<()> {
+    let name = layout.tombstone_key(id);
+    let record = HeldTombstone {
+        v: HELD_VERSION,
+        id: id.as_str().to_owned(),
+        bucket_id: delete.bucket.as_str().to_owned(),
+        key: delete.key.clone(),
+        deleted_at: now.0,
+        generation: delete.generation.as_str().to_owned(),
+        void: false,
+    };
+    let bucket = &delete.bucket;
+    match store_record(safety, kek, &name, bucket, id.as_str(), &record, None).await? {
+        Some(_) => Ok(()),
+        None => Err(ERR_RECORD),
+    }
+}
+
+/// Ends a held tombstone: as one that `applies`, or void. Of all who try,
+/// the store lets one through and the others get its answer, so a late
+/// request cannot revive what a replay made void. `false`: it is void, or
+/// there is none. After an error it is not known: ask again.
+pub async fn decide_tombstone<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    id: &GenerationId,
+    applies: bool,
+) -> Result<bool> {
+    for layout in Layout::all() {
+        let name = layout.tombstone_key(id);
+        let Some(seen) = safety.tag(&name).await? else {
+            continue;
+        };
+        let held = match read_tombstone_record(safety, kek, &name).await? {
+            Some(TombstoneRecord::Held(held)) => held,
+            Some(TombstoneRecord::Applies(_)) => return Ok(true),
+            Some(TombstoneRecord::Void) | None => return Ok(false),
+        };
+        let bucket = &BucketId::new(held.bucket_id.clone());
+        let (id, seen) = (id.as_str(), Some(seen.as_str()));
+        let stored = if applies {
+            let record = Tombstone {
+                v: RECORD_VERSION,
+                id: held.id,
+                bucket_id: held.bucket_id,
+                key: held.key,
+                deleted_at: held.deleted_at,
+            };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        } else {
+            let record = HeldTombstone { void: true, ..held };
+            store_record(safety, kek, &name, bucket, id, &record, seen).await?
+        };
+        if stored.is_some() {
+            return Ok(applies);
+        }
+        // Somebody else ended it, and that is for good.
+        let ended = read_tombstone_record(safety, kek, &name).await?;
+        return Ok(matches!(ended, Some(TombstoneRecord::Applies(_))));
+    }
+    Ok(false)
+}
+
 pub struct NewTombstone<'a> {
     pub key: &'a str,
     pub id: GenerationId,
     pub now: UnixMs,
 }
 
-/// How many tombstone records of one [`write_tombstones`] call are on
-/// their way to the store at the same time.
 const RECORD_WRITES: usize = 6;
 
 /// [`write_tombstone`] for several keys of one bucket, each key once,
@@ -1300,8 +1549,6 @@ pub async fn write_key_revocation<B: BlobStore, K: Kek>(
         access_key_id: akid.to_owned(),
         revoked_at: now.0,
     };
-    // No bucket: the descriptive metadata says "-", as for the other
-    // blobs that belong to none.
     write(
         safety,
         kek,
@@ -1323,7 +1570,6 @@ pub async fn revocation_recorded<B: BlobStore>(safety: &B, akid: &str) -> Result
     Ok(safety.head(&revocation_key(akid)).await?.is_some())
 }
 
-/// Reads the revocation record of `akid`; `None` when there is none.
 pub async fn read_key_revocation<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1332,18 +1578,15 @@ pub async fn read_key_revocation<B: BlobStore, K: Kek>(
     read(safety, kek, &revocation_key(akid)).await
 }
 
-/// Writes the article plan record (`m/art/<extent_id>` in the flat
-/// layout) from the plan the catalogue holds. An
-/// extent's plan never changes, so a second write stores the same plan
-/// again; it also replaces a record that no longer opens. The caller
-/// posts only after this returned `Ok`.
+/// [`write_stored_plan`] for a plan that is not packed.
 pub async fn write_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     layout: &Layout,
     extent: &ExtentRow,
     plan: &[ArticleRow],
-) -> Result<()> {
+    seen: Option<&str>,
+) -> Result<bool> {
     write_stored_plan(
         safety,
         kek,
@@ -1354,40 +1597,34 @@ pub async fn write_article_plan<B: BlobStore, K: Kek>(
             packed: None,
             parity: None,
         },
+        seen,
     )
     .await
 }
 
-/// [`write_article_plan`] for a plan as the catalogue holds it: the
-/// record also carries its seeded packed form and its parity addendum.
+/// Writes the article plan record (`m/art/<extent_id>` in the flat layout)
+/// over the one with the tag `seen` ([`BlobStore::tag`]), or where none is.
+/// `false`: something else is there by now, and it stays. There is no write
+/// without this condition: a late one would undo that of a later plan.
 pub async fn write_stored_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     layout: &Layout,
     extent: &ExtentRow,
     plan: &StoredPlan,
-) -> Result<()> {
+    seen: Option<&str>,
+) -> Result<bool> {
     let name = layout.article_key(&extent.id);
     let record = ArticleManifest::of(extent, plan);
-    write(
-        safety,
-        kek,
-        &name,
-        &extent.bucket_id,
-        extent.id.as_str(),
-        &record,
-    )
-    .await
+    let (bucket, subject) = (&extent.bucket_id, extent.id.as_str());
+    let stored = store_record(safety, kek, &name, bucket, subject, &record, seen).await?;
+    Ok(stored.is_some())
 }
 
-/// Whether `name` is the name of a record of `kind` with the id `id`,
-/// in either layout.
 fn names(name: &str, kind: RecordKind, id: &str) -> bool {
     record_name(name).is_some_and(|n| n.kind == kind && n.id == id)
 }
 
-/// Whether a generation record of `id` is stored, under the name of any
-/// layout.
 pub async fn generation_recorded<B: BlobStore>(safety: &B, id: &GenerationId) -> Result<bool> {
     for layout in Layout::all() {
         if safety.head(&layout.generation_key(id)).await?.is_some() {
@@ -1397,9 +1634,6 @@ pub async fn generation_recorded<B: BlobStore>(safety: &B, id: &GenerationId) ->
     Ok(false)
 }
 
-/// Reads the format-1 record stored at `name` (a key from a listing, of
-/// either layout). A segmented record is an error here, as a version
-/// that is not known: [`read_stored_generation`] reads both.
 pub async fn read_generation<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1407,17 +1641,11 @@ pub async fn read_generation<B: BlobStore, K: Kek>(
 ) -> Result<Option<GenerationManifest>> {
     let record: Option<GenerationManifest> = read(safety, kek, name).await?;
     match &record {
-        // The record must be the one its name promises.
         Some(m) if !names(name, RecordKind::Generation, &m.generation.id) => Err(ERR_RECORD),
         _ => Ok(record),
     }
 }
 
-/// Reads the generation record stored at `name` (a key from a listing,
-/// of either layout), in whichever format it has: the whole of a
-/// format-1 record, the head of a segmented one. `None` = no record at
-/// `name`. Any other version is an error, as is a record that does not
-/// open, does not parse or is not the one its name promises.
 pub async fn read_stored_generation<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1443,12 +1671,6 @@ pub async fn read_stored_generation<B: BlobStore, K: Kek>(
     }
 }
 
-/// Reads segment `index` of `head`, a head stored in `layout`, and
-/// returns its extents ([`GenerationHead::open_segment`]).
-///
-/// `Err(BridgeError::Blob)` = the store could not be asked. Every other
-/// error says the record is unreadable: the segment is not stored, or
-/// is not the one the head names.
 pub async fn read_segment<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1463,8 +1685,6 @@ pub async fn read_segment<B: BlobStore, K: Kek>(
     head.open_segment(kek, layout, index, &sealed)
 }
 
-/// Reads the tombstone stored at `name` (a key from a listing, of
-/// either layout).
 pub async fn read_tombstone<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
@@ -1477,35 +1697,65 @@ pub async fn read_tombstone<B: BlobStore, K: Kek>(
     }
 }
 
-/// The article plan record of one extent, as [`read_article_plan`]
-/// found it.
+impl TombstoneRecord {
+    pub fn parse(name: &str, plain: &[u8]) -> Result<TombstoneRecord> {
+        let record = match record_version(plain) {
+            Some(RECORD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Applies),
+            Some(HELD_VERSION) => serde_json::from_slice(plain).map(TombstoneRecord::Held),
+            Some(_) => return Err(ERR_VERSION),
+            None => return Err(ERR_RECORD),
+        };
+        let record = record.map_err(|_| ERR_RECORD)?;
+        let id = match &record {
+            TombstoneRecord::Applies(t) => &t.id,
+            TombstoneRecord::Held(t) => {
+                if GenerationId::parse(&t.generation).is_none() {
+                    return Err(ERR_RECORD);
+                }
+                &t.id
+            }
+            TombstoneRecord::Void => return Err(ERR_RECORD),
+        };
+        if !names(name, RecordKind::Tombstone, id) {
+            return Err(ERR_RECORD);
+        }
+        Ok(match record {
+            TombstoneRecord::Held(t) if t.void => TombstoneRecord::Void,
+            other => other,
+        })
+    }
+}
+
+pub async fn read_tombstone_record<B: BlobStore, K: Kek>(
+    safety: &B,
+    kek: &K,
+    name: &str,
+) -> Result<Option<TombstoneRecord>> {
+    let Some(sealed) = safety.get(name, None).await? else {
+        return Ok(None);
+    };
+    let plain = open_manifest(kek, name, &sealed)?;
+    TombstoneRecord::parse(name, &plain).map(Some)
+}
+
 #[derive(Debug, Default)]
 pub struct PlanRead {
-    /// The record; `None` = there is none that opens.
     pub record: Option<ArticleManifest>,
-    /// The name `record` was read from.
     pub name: Option<String>,
-    /// The names of the records of the extent that are stored and did
-    /// not open or parse.
     pub unreadable: Vec<String>,
 }
 
-/// Reads the article plan record of `extent`, whichever layout it was
-/// written in: the name of `first` is looked at first, then those of
-/// the other layouts, until a record opens. An extent has one plan, so
-/// two records of it hold the same one.
-///
-/// `Err` = the store could not be asked. A record that does not open
-/// is named in the answer and is no error.
+/// The flat plan record, or the tenant one where that is missing or does
+/// not open. They differ when a call that stores a plan again ended between
+/// the two. It stores the flat one first, so that one is right. Revisions
+/// do not tell: an undo puts back the plan with the lower one.
 pub async fn read_article_plan<B: BlobStore, K: Kek>(
     safety: &B,
     kek: &K,
     extent: &ExtentId,
-    first: &Layout,
 ) -> Result<PlanRead> {
     let mut found = PlanRead::default();
-    let others = Layout::all().into_iter().filter(|l| l != first);
-    for layout in std::iter::once(first.clone()).chain(others) {
+    for layout in Layout::all() {
         let name = layout.article_key(extent);
         match read::<B, K, ArticleManifest>(safety, kek, &name).await {
             Ok(Some(a)) if a.extent_id == extent.as_str() => {
@@ -1520,4 +1770,113 @@ pub async fn read_article_plan<B: BlobStore, K: Kek>(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::heap;
+    use crate::sql::SqlCatalog;
+    use crate::testkit::{MemBlobStore, TestKek, TestSql};
+
+    const CREATED: UnixMs = UnixMs(1_700_000_000_000);
+
+    fn extent(seq: u32) -> ExtentRow {
+        ExtentRow {
+            id: ExtentId::new(format!("x_0000018bcfe56800{seq:016x}")),
+            bucket_id: BucketId::new("b_0123456789abcdef"),
+            generation_id: None,
+            state: ExtentState::Staged,
+            seq: Some(seq),
+            plain_offset: Some(u64::from(seq) * 16_777_216),
+            plain_size: 16_777_216,
+            cipher_size: 16_781_312,
+            media_header: vec![seq as u8; 56],
+            key_mode: 1,
+            wrapped_file_key: Some(vec![seq as u8; 73]),
+            plain_md5: [seq as u8; 16],
+            plain_sha256: [seq as u8; 32],
+            cipher_sha256: [seq as u8; 32],
+            safety_state: SafetyState::Held,
+            article_count: None,
+            plan_rev: 0,
+            last_verified_at: None,
+            release_evidence: None,
+            released_at: None,
+            created_at: CREATED,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_record_is_written_from_its_rows_in_one_buffer() {
+        let mut extents: Vec<ExtentRow> = (0..10_000).map(extent).collect();
+        let bucket = Bucket {
+            id: BucketId::new("b_0123456789abcdef"),
+            name: "vault".into(),
+            owner: "o_1".into(),
+            bdk_wrapped: vec![0x42; 73],
+            kek_version: 1,
+            disposable: false,
+            created_at: CREATED,
+        };
+        let generation = GenerationRow {
+            id: GenerationId::new("g_0000018bcfe5680000000000000000ff"),
+            bucket_id: bucket.id.clone(),
+            key: "dir/a \"large\" file.bin".into(),
+            state: GenerationState::Live,
+            size: 10_000 * 16_777_216,
+            etag: "\"0123456789abcdef0123456789abcdef-10000\"".into(),
+            checksum_json: Some("{\"algorithm\":\"SHA256\"}".into()),
+            content_json: "{\"type\":\"application/octet-stream\"}".into(),
+            user_meta_json: format!("{{\"note\":\"{}\"}}", "\\n".repeat(1_000)),
+            extent_count: 10_000,
+            created_at: CREATED,
+            retired_at: None,
+        };
+        let catalog = SqlCatalog::new(TestSql::with_schema().unwrap());
+        catalog.create_bucket(&bucket).await.unwrap();
+        let (safety, kek, layout) = (MemBlobStore::new(), TestKek::new(), Layout::flat());
+
+        let before = heap::mark();
+        write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await
+        .unwrap();
+        let grew = (heap::peak() - before) as usize;
+
+        let name = layout.generation_key(&generation.id);
+        let sealed = safety.stored(&name).unwrap().bytes;
+        let manifest = GenerationManifest::new(&bucket, &generation, &extents).unwrap();
+        assert!(
+            *open_manifest(&kek, &name, &sealed).unwrap() == serde_json::to_vec(&manifest).unwrap(),
+            "the record is not the JSON of its manifest"
+        );
+        assert!(
+            grew < sealed.len() * 5 / 4,
+            "a record of {} bytes took {grew} bytes of heap",
+            sealed.len()
+        );
+
+        safety.lose(&name);
+        extents[9_999].wrapped_file_key = None;
+        let refused = write_generation(
+            &catalog,
+            &safety,
+            &kek,
+            &layout,
+            &bucket,
+            &generation,
+            &extents,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(safety.keys().is_empty());
+    }
 }

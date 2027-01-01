@@ -39,12 +39,11 @@ def custom(name, payload):
     return section(0, leb(len(raw)) + raw + payload)
 
 
-# A minimal valid module: one type, one function, its code.
 TYPE = section(1, b"\x01\x60\x00\x00")
 FUNC = section(3, b"\x01\x00")
 CODE = section(10, b"\x01\x02\x00\x0b")
 NAME = custom("name", b"\x01\x05\x01\x00\x02hi")
-PRODUCERS = custom("producers", b"\x00" * 200)  # multi-byte size LEB
+PRODUCERS = custom("producers", b"\x00" * 200)
 TARGET = custom("target_features", b"\x01+\x0bbulk-memory")
 
 
@@ -56,7 +55,6 @@ class StripTest(unittest.TestCase):
         self.assertEqual(dropped, [("name", len(NAME))])
 
     def test_refuses_name_before_code(self):
-        # Dropping it would shift every code offset against the symbols copy.
         with self.assertRaises(sw.WasmError):
             sw.strip(HEADER + TYPE + FUNC + NAME + CODE)
 
@@ -67,7 +65,7 @@ class StripTest(unittest.TestCase):
 
     def test_empty_custom_section_and_padded_sizes(self):
         empty = custom("", b"")
-        padded = b"\x0a\x84\x80\x00" + CODE[2:]  # size 4 as a 3-byte LEB
+        padded = b"\x0a\x84\x80\x00" + CODE[2:]
         mod = HEADER + TYPE + FUNC + padded + empty
         self.assertEqual(sw.strip(mod + NAME)[0], mod)
 
@@ -85,14 +83,14 @@ class StripTest(unittest.TestCase):
 
     def test_rejects_malformed(self):
         for bad in (
-            b"\x00asx\x01\x00\x00\x00",           # wrong magic
-            b"\x00asm\x02\x00\x00\x00",           # wrong version
-            HEADER + b"\x0a\x05\x00",             # section past the end
-            HEADER + b"\x00\x03\x09ab",           # name past the section
-            HEADER + b"\x0a\x80\x80\x80\x80\x80", # LEB too long
-            HEADER + b"\x0a\x80",                 # truncated LEB
-            HEADER + b"\x0a\xff\xff\xff\xff\x7f", # LEB over u32
-            HEADER + b"\x00\x02\x01\xff",         # name not UTF-8
+            b"\x00asx\x01\x00\x00\x00",
+            b"\x00asm\x02\x00\x00\x00",
+            HEADER + b"\x0a\x05\x00",
+            HEADER + b"\x00\x03\x09ab",
+            HEADER + b"\x0a\x80\x80\x80\x80\x80",
+            HEADER + b"\x0a\x80",
+            HEADER + b"\x0a\xff\xff\xff\xff\x7f",
+            HEADER + b"\x00\x02\x01\xff",
         ):
             with self.subTest(bad=bad), self.assertRaises(sw.WasmError):
                 sw.strip(bad)
@@ -141,7 +139,7 @@ class CliTest(unittest.TestCase):
         def run(*args):
             return subprocess.run([sys.executable, "-I", script, *args], capture_output=True).returncode
 
-        self.write(HEADER + b"\x0a\x05\x00")  # malformed
+        self.write(HEADER + b"\x0a\x05\x00")
         self.assertEqual(run("strip", self.wasm), 1)
         self.assertEqual(run("check", self.wasm), 1)
         self.assertEqual(run("check", self.wasm + ".missing"), 1)

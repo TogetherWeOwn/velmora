@@ -2,8 +2,8 @@
 
 ## `yenc_go_vectors.bin`
 
-Credited provenance (not re-runnable in-repo): exported from the v1 Go worker
-(`TogetherWeOwn/nntune`, `worker/internal/yenc`) by encoding then decoding each
+Credited provenance (not re-runnable in-repo): exported from an earlier v1 Go worker
+(its `worker/internal/yenc` package) by encoding then decoding each
 case with the v1 code. The consuming test corroborates this source
 (`tests/yenc_vectors.rs:1-10`). Single-part records carry `raw` input hex +
 CRC32 + decoded length + the full article bytes; multipart records carry

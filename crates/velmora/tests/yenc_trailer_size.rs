@@ -1,21 +1,3 @@
-//! Acceptance tests: a *present* but malformed `=yend size=` declaration must
-//! be rejected, while an *absent* trailer size stays optional.
-//!
-//! Contract under test (for the Builder):
-//! - Decoder entry point: `velmora::yenc::decode_to` (single-part and
-//!   multi-part paths).
-//! - Present-but-invalid trailer sizes — empty, non-numeric, trailing-junk,
-//!   negative, or out-of-range/overflowing decimals — fail with the existing
-//!   malformed-article taxonomy: `velmora::Error::Malformed`. They must
-//!   not be silently treated as an omitted (optional) size.
-//! - A present valid trailer size must equal the decoded payload length.
-//! - An absent trailer size (and the existing optional CRC behaviour) is
-//!   preserved: such articles still decode to the original bytes.
-//!
-//! Each article below is produced by the crate's own encoder and then mutated
-//! only in the `=yend size=` token, so every other check (header size,
-//! `=ypart` range, CRC, destination bounds) passes on its own merits.
-
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Error;
 
@@ -26,8 +8,6 @@ fn single(payload: &[u8]) -> Vec<u8> {
 }
 
 fn multipart(payload: &[u8]) -> Vec<u8> {
-    // Part 1 of 2 covering the first `payload.len()` bytes of a file twice
-    // that size, so the =ypart range is consistent with the payload.
     let len = payload.len() as u64;
     let mut article = Vec::new();
     let params = SegmentParams {
@@ -42,8 +22,6 @@ fn multipart(payload: &[u8]) -> Vec<u8> {
     article
 }
 
-/// Replace only the `=yend size=` value. `None` removes the whole
-/// `size=<value> ` token, leaving the rest of the trailer untouched.
 fn with_trailer_size(article: &[u8], size: Option<&str>) -> Vec<u8> {
     let needle = b"=yend size=";
     let start = article
@@ -63,7 +41,6 @@ fn with_trailer_size(article: &[u8], size: Option<&str>) -> Vec<u8> {
             out.extend_from_slice(&article[end..]);
         }
         None => {
-            // Drop `size=<value>` and the single separator that follows it.
             out.extend_from_slice(&article[..start - "size=".len()]);
             let rest = if article.get(end) == Some(&b' ') {
                 &article[end + 1..]
@@ -93,8 +70,6 @@ fn assert_malformed(article: &[u8], payload_len: usize, label: &str) {
     }
 }
 
-/// As [`assert_malformed`] for every [`INVALID_SIZES`] value, but reports all
-/// values that slip through in one run instead of stopping at the first.
 fn assert_all_invalid_sizes_malformed(good: &[u8], payload_len: usize, prefix: &str) {
     let mut slipped = Vec::new();
     for (label, value) in INVALID_SIZES {
@@ -113,9 +88,6 @@ fn assert_all_invalid_sizes_malformed(good: &[u8], payload_len: usize, prefix: &
     );
 }
 
-/// Trailer `size=` values that are present but not a valid in-range,
-/// non-negative decimal. Every one must be rejected as malformed — none may
-/// fall back to the "no trailer size declared" path.
 const INVALID_SIZES: &[(&str, &str)] = &[
     ("empty", ""),
     ("non-numeric", "bogus"),
@@ -145,9 +117,6 @@ fn single_part_absent_trailer_size_stays_optional() {
 
 #[test]
 fn single_part_absent_trailer_size_and_crc_stay_optional() {
-    // Preserves the existing optional-metadata contract wholesale: a bare
-    // `=yend` trailer still decodes.
-    // Build via the encoder, then strip everything after `=yend`.
     let mut encoded = single(b"hello");
     let yend = encoded
         .windows(5)
@@ -203,8 +172,6 @@ fn multipart_malformed_trailer_sizes_are_rejected() {
 fn multipart_wrong_but_numeric_trailer_sizes_are_rejected() {
     let payload = b"hello";
     let good = multipart(payload);
-    // 10 is the whole-file size: the trailer declares the *part* size, so
-    // even the file size is a wrong trailer size here.
     for value in ["0", "4", "6", "10"] {
         let article = with_trailer_size(&good, Some(value));
         assert_malformed(
@@ -218,7 +185,6 @@ fn multipart_wrong_but_numeric_trailer_sizes_are_rejected() {
 #[test]
 fn malformed_trailer_size_is_rejected_for_empty_payload_too() {
     let good = single(b"");
-    // Valid control: size=0 on an empty payload decodes.
     assert_decodes_to(&good, b"", "empty valid control");
     assert_all_invalid_sizes_malformed(&good, 0, "empty payload");
 }

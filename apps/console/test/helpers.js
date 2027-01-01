@@ -1,5 +1,3 @@
-// Test helpers: an Access-like signer and a fake velmora upstream.
-
 export const TEAM = "example-team.cloudflareaccess.com";
 export const AUD = "a".repeat(64);
 export const EMAIL = "owner@example.com";
@@ -49,7 +47,6 @@ export async function makeIssuer(kid = "k1") {
   };
 }
 
-/** A recording fake of velmora behind the service binding. */
 export function fakeUpstream(handler) {
   const calls = [];
   return {

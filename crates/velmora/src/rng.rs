@@ -11,8 +11,6 @@ use std::io;
 
 use crate::error::{Error, Result};
 
-/// A fill-with-random-bytes source. Generic over the source so obfuscation
-/// stays deterministic under test without a test-only production path.
 pub trait FillRandom {
     /// Appends exactly `dest.len()` random bytes to `dest`.
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()>;
@@ -26,7 +24,6 @@ pub struct SystemRng;
 impl FillRandom for SystemRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<()> {
         getrandom::getrandom(dest).map_err(|_| {
-            // `io::Error::other` is stable since 1.74; MSRV is 1.75.
             Error::Io(io::Error::other(
                 "CSPRNG failure: no random bytes available",
             ))
@@ -87,8 +84,6 @@ pub fn fill_alphabet<R: FillRandom>(rng: &mut R, dest: &mut [u8], alphabet: &[u8
 mod tests {
     use super::*;
 
-    /// Deterministic byte source for unit tests: a xorshift64* stream.
-    /// Test-only; production randomness always comes from [`SystemRng`].
     struct Deterministic(u64);
 
     impl FillRandom for Deterministic {
@@ -107,7 +102,6 @@ mod tests {
     #[test]
     fn uniform_below_covers_full_range_without_bias_shape() {
         let mut rng = Deterministic(0x12345678);
-        // Bound 1 always yields 0; small bounds hit every value quickly.
         assert_eq!(uniform_below(&mut rng, 1).unwrap(), 0);
         let mut seen = [false; 6];
         for _ in 0..600 {

@@ -25,6 +25,7 @@ fn observe_exit(process: &mut Process) {
 fn assert_eventually_reaped(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: asks only about our direct child without reaping or signalling.
         let result = unsafe {
@@ -79,8 +80,6 @@ fn denied_signals_return_promptly_and_deferred_reaper_owns_finite_child() {
 fn accepted_signals_without_exit_also_defer_without_waiting() {
     let mut process = spawn("exec sleep 1");
     let pid = process.child().id();
-    // A successful syscall does not guarantee prompt exit (e.g. kernel sleep).
-    // Replace the syscall rather than trying to create uninterruptible tasks.
     process.signal_spy = Some(Box::new(|_| Ok(())));
     let start = Instant::now();
     assert_eq!(
@@ -115,8 +114,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
     let slots = (0..MAX_OWNED_CHILDREN - 1)
         .map(|_| CleanupSlot::reserve_from(counter).unwrap())
         .collect::<Vec<_>>();
-    // The descendant holds stdout open, announcing startup and finite exit.
-    // Stdin holds the deferred leader alive until after cleanup returns.
     let script = if deferred {
         "(printf ready; sleep 2; printf done) & read -r release; exit 0"
     } else {
@@ -167,7 +164,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
     }
     drop(release);
     assert_eventually_reaped(pid);
-    // Synchronize with removal, not just the worker's successful wait syscall.
     let worker = reaper().unwrap();
     let pending = worker.lock().unwrap();
     assert!(!pending.iter().any(|owned| owned.child.id() == pid));
@@ -199,7 +195,6 @@ fn denied_group_cleanup_retains_admission(counter: &'static AtomicUsize, deferre
         }
     }
     assert_eq!(done, b"done");
-    // Even finite exit cannot safely be inferred from a stale numeric PGID.
     assert!(CleanupSlot::reserve_from(counter).is_err());
     drop(slots);
     assert_eq!(counter.load(Ordering::Relaxed), 1);
@@ -285,20 +280,18 @@ fn signals_only_while_leader_is_reserved_never_after_reap() {
     let targets = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&targets);
     process.signal_spy = Some(Box::new(move |target| {
+        // SAFETY: zeroed siginfo_t is valid for waitid to initialize.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: WNOWAIT observes our zombie, never consumes its reservation.
-        assert_eq!(
-            unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            },
-            0,
-            "signal attempted after reap"
-        );
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "signal attempted after reap");
         // SAFETY: successful waitid initialized info.
         assert_eq!(unsafe { info.si_pid() }, pid as libc::pid_t);
         captured.borrow_mut().push(target);

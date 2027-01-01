@@ -1,31 +1,3 @@
-//! Acceptance tests: a reply line must have a valid boundary after its
-//! three ASCII response-code digits.
-//!
-//! Contract for the implementation:
-//!
-//! - After the three digits, only end-of-line (code-only reply) or a
-//!   space separator followed by reply text is well-formed. A fourth
-//!   digit (`2000`, `2810`, ...) or an attached non-separator suffix
-//!   (`201x`, `281x`, ...) is malformed and must be rejected instead of
-//!   being silently truncated to the first three digits.
-//! - Rejection applies on every success path that parses a reply:
-//!   greeting, `MODE READER`, `AUTHINFO USER`/`PASS`, and ordinary
-//!   commands. A rejected frame never continues the corresponding
-//!   success path and no further command is issued for it (in
-//!   particular, `AUTHINFO PASS` is never sent after a malformed
-//!   `381x`, and a malformed `281x` is never authentication success).
-//! - Well-formed code-only and space-separated replies keep working,
-//!   and numeric classification (`430`, `480`, `502`, ...) is unchanged
-//!   for well-formed replies. A malformed-boundary frame must not fall
-//!   into the classification of its first three digits.
-//! - The new validation diagnostic is a bounded, generic
-//!   [`Error::Malformed`] reason: it must not echo the untrusted reply
-//!   line (or any part of its text) in `Display` or `Debug`, and must
-//!   never carry credential material.
-//!
-//! All tests run over scripted in-memory transports: no sockets, no
-//! real credentials (the synthetic password below is a fixture).
-
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -38,12 +10,8 @@ use velmora::transport::Transport;
 const GREETING: &str = "200 news.example.com ready\r\n";
 const MODE_READER_OK: &str = "200 reader mode on\r\n";
 const SYNTHETIC_PASSWORD: &str = "synthetic-fixture-password";
-/// Marker planted inside malformed reply lines; a bounded generic
-/// diagnostic must never echo it back.
 const CANARY: &str = "untrusted-reply-canary-7f3a";
 
-/// Scripted transport with a shared write log, so command sequencing
-/// can be asserted even when `connect` fails and consumes the client.
 struct Script {
     to_client: VecDeque<u8>,
     write_log: Arc<Mutex<Vec<String>>>,
@@ -112,9 +80,6 @@ fn writes(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     log.lock().expect("write log").clone()
 }
 
-/// Every malformed-boundary rejection must surface as a bounded generic
-/// `Malformed` that echoes neither the untrusted reply text nor any
-/// credential material, in either rendered form.
 fn assert_bounded_malformed(err: &Error) {
     assert!(
         matches!(err, Error::Malformed(_)),
@@ -146,7 +111,6 @@ fn assert_bounded_malformed(err: &Error) {
     }
 }
 
-/// Connects expecting failure, then pins the exact commands issued.
 async fn connect_err(readable: &str, config: &NntpConfig, expected_writes: &[String]) -> Error {
     let (script, log) = Script::new(readable);
     let Err(err) = NntpClient::connect(script, config).await else {
@@ -160,8 +124,6 @@ async fn connect_err(readable: &str, config: &NntpConfig, expected_writes: &[Str
     err
 }
 
-/// Well-formed handshake answering `281` to `AUTHINFO USER` directly,
-/// followed by `extra` scripted replies for ordinary commands.
 async fn connected_client(extra: &str) -> (NntpClient<Script>, Arc<Mutex<Vec<String>>>) {
     let readable = format!("{GREETING}{MODE_READER_OK}281 authentication accepted\r\n{extra}");
     let (script, log) = Script::new(&readable);
@@ -170,11 +132,6 @@ async fn connected_client(extra: &str) -> (NntpClient<Script>, Arc<Mutex<Vec<Str
         .expect("well-formed handshake must connect");
     (client, log)
 }
-
-// ---------------------------------------------------------------------
-// Greeting: a malformed boundary must not be read as 200/201 success
-// (or as any other greeting classification), and nothing is written.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn greeting_with_fourth_digit_is_rejected() {
@@ -211,7 +168,6 @@ async fn greeting_200_with_attached_suffix_is_rejected() {
 
 #[tokio::test]
 async fn greeting_with_fourth_digit_is_not_no_permission() {
-    // `5020` must not collapse into the well-formed `502` classification.
     let err = connect_err(
         &format!("5020 {CANARY}\r\n"),
         &config_without_credentials(),
@@ -220,11 +176,6 @@ async fn greeting_with_fourth_digit_is_not_no_permission() {
     .await;
     assert_bounded_malformed(&err);
 }
-
-// ---------------------------------------------------------------------
-// MODE READER: the tolerated-reply contract covers only well-formed
-// replies; a malformed boundary fails setup before AUTHINFO.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn mode_reader_reply_with_fourth_digit_is_rejected_before_authinfo() {
@@ -238,11 +189,6 @@ async fn mode_reader_reply_with_fourth_digit_is_rejected_before_authinfo() {
     .await;
     assert_bounded_malformed(&err);
 }
-
-// ---------------------------------------------------------------------
-// AUTHINFO: a malformed `381` must not elicit the password, and a
-// malformed `281` is never authentication success.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn authinfo_user_381_with_attached_suffix_is_rejected_without_sending_password() {
@@ -316,12 +262,6 @@ async fn authinfo_pass_281_with_fourth_digit_is_not_auth_success() {
     assert_bounded_malformed(&err);
 }
 
-// ---------------------------------------------------------------------
-// Ordinary commands: a malformed boundary must not continue the
-// success path, nor fall into the classification of its first three
-// digits.
-// ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn stat_223_with_fourth_digit_is_rejected() {
     let (mut client, _log) = connected_client(&format!("2230 42 <a@x> {CANARY}\r\n")).await;
@@ -371,11 +311,6 @@ async fn raw_command_reply_with_attached_suffix_is_rejected() {
         .expect_err("111x must not be parsed as reply 111");
     assert_bounded_malformed(&err);
 }
-
-// ---------------------------------------------------------------------
-// Positive controls: code-only and space-separated forms, plus the
-// existing numeric classification, are preserved exactly.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn code_only_greeting_and_mode_reader_connect() {

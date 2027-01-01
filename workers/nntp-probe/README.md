@@ -92,11 +92,12 @@ object from stdin; generate the JSON inside the process that reads the
 credential store, so values never reach argv, a file or the terminal.
 
 ```sh
-# from this directory; CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN in the environment
-npx wrangler@4 deploy
-printf '%s' "$VALUE" | npx wrangler@4 secret put NNTP_HOST   # repeat per secret
+# from this directory; CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN in the environment.
+# This Worker has no lockfile, so pin the version the s3-bridge lockfile uses.
+npx --yes wrangler@4.161.0 deploy
+printf '%s' "$VALUE" | npx --yes wrangler@4.161.0 secret put NNTP_HOST   # repeat per secret
 curl -H @auth-header-file -X POST "https://<worker>.workers.dev/probe/post"
-npx wrangler@4 delete velmora-nntp-probe                      # when done
+npx --yes wrangler@4.161.0 delete velmora-nntp-probe                      # when done
 ```
 
 Keep the bearer header in a mode-0600 file (`curl -H @file`) so the token
@@ -107,8 +108,16 @@ once, and stop a ramp at the first refusal.
 
 ## Build
 
+From `workers/nntp-probe`, use the `worker-build` on PATH if
+`worker-build --version` reports `0.8.7`. Otherwise install it locally and
+put it on PATH for this shell:
+
 ```sh
-cargo install worker-build   # once
+cargo install --locked worker-build --version 0.8.7 --root "$PWD/.wb"
+export PATH="$PWD/.wb/bin:$PATH"
+```
+
+```sh
 worker-build --release       # run by `wrangler deploy` via [build]
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
 cargo test   # native unit tests for the redaction and parsing helpers

@@ -1,4 +1,3 @@
-//! Agreed RepairLimits API: finite fake workloads, never a real par2 provider.
 #![cfg(target_os = "linux")]
 
 #[path = "review_support/repair.rs"]
@@ -44,8 +43,6 @@ fn default_limits_are_finite_and_nonzero() {
 
 #[test]
 fn bounded_success_is_not_rejected_by_custom_limits() {
-    // No count is reported at `-q` verbosity: success without a healthy line
-    // is -1 (repaired or unknown), even when a count-like line is present.
     let f = Fixture::new("printf 'Repair complete.\\n'");
     let result = repair_with_limits(&f.binary, &f.scratch, &[f.input()], &limits()).unwrap();
     assert!(result.success);
@@ -56,8 +53,6 @@ fn bounded_success_is_not_rejected_by_custom_limits() {
 }
 
 fn check_output_budget(stderr: bool) {
-    // 128 KiB total, finite even if every limit is broken. A single long line
-    // catches an implementation that retains '20 lines' without a byte cap.
     let redirect = if stderr { " >&2" } else { "" };
     let script = format!(
         "i=0; while [ \"$i\" -lt 8192 ]; do printf '0123456789abcdef'{redirect}; i=$((i+1)); done\nprintf '\\nRepair complete.\\n'"
@@ -89,11 +84,31 @@ fn stderr_capture_is_byte_bounded_even_without_newlines() {
 
 #[test]
 fn combined_stdout_and_stderr_share_one_output_budget() {
-    let f = Fixture::new("i=0; while [ \"$i\" -lt 48 ]; do printf '0123456789abcdef'; printf 'fedcba9876543210' >&2; i=$((i+1)); done");
-    let limits = limits();
-    match repair_with_limits(&f.binary, &f.scratch, &[f.input()], &limits) {
-        Ok(result) => assert!(result.tail.len() <= limits.max_output_bytes),
-        Err(err) => assert!(err.to_string().len() <= limits.max_output_bytes + 512),
+    let burst = r#"i=0; while [ "$i" -lt 48 ]; do printf '0123456789abcdef'; printf 'fedcba9876543210' >&2; i=$((i+1)); done"#;
+    let mixed = r"printf '\377ab'; printf '\377ab' >&2";
+    for (script, max_output_bytes, expected_tail) in [
+        (burst, 1024, None),
+        (mixed, 6, Some("b\u{fffd}ab")),
+        (mixed, 5, None),
+    ] {
+        let f = Fixture::new(script);
+        let limits = RepairLimits {
+            max_output_bytes,
+            ..limits()
+        };
+        let result = repair_with_limits(&f.binary, &f.scratch, &[f.input()], &limits);
+        if let Some(tail) = expected_tail {
+            let report = result.unwrap();
+            assert!(report.success);
+            assert_eq!(report.tail, tail);
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().len() <= max_output_bytes + 512);
+            assert!(
+                matches!(&err, velmora::error::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "{err}"
+            );
+        }
     }
 }
 
@@ -133,8 +148,6 @@ fn invalid_output_over_combined_raw_limit_is_rejected() {
     assert!(result.is_err(), "stdout and stderr must share the raw cap");
 }
 
-// Fixtures save their identities while alive, before repair cleanup. These
-// observations never signal PIDs, even on assertion failure; fixtures are finite.
 struct ObservedProcess {
     pid: u32,
     start: String,
@@ -168,7 +181,6 @@ impl ObservedProcess {
 
 #[test]
 fn timeout_returns_promptly_reaps_child_and_stops_descendants() {
-    // Three-second fallback means this fixture cannot hang even without limits.
     let f = Fixture::new("cat /proc/$$/stat > parent.stat\nsleep 3 &\nchild=$!\ncat /proc/$child/stat > child.stat\nwait \"$child\"\nprintf 'late write' > escaped-timeout\nprintf 'Repair complete.\\n'");
     let limits = RepairLimits {
         timeout: Duration::from_millis(500),
@@ -267,7 +279,6 @@ fn generated_file_is_capped_and_not_reported_successful() {
 
 #[test]
 fn multiple_generated_files_cannot_bypass_aggregate_workspace_budget() {
-    // Each 1 KiB file is under the 4 KiB ceiling; together they exceed it.
     let f = Fixture::new("i=0; while [ \"$i\" -lt 16 ]; do dd if=/dev/zero of=\"part-$i\" bs=1024 count=1 2>/dev/null; i=$((i+1)); done\nprintf 'Repair complete.\\n'");
     let limits = RepairLimits {
         max_workspace_bytes: 4096,
@@ -279,7 +290,6 @@ fn multiple_generated_files_cannot_bypass_aggregate_workspace_budget() {
 
 #[test]
 fn subprocess_inherits_hard_cpu_memory_and_file_limits() {
-    // Inspect kernel-enforced limits without allocating memory or burning CPU.
     let f = Fixture::new(
         "cat /proc/$$/limits > inherited-limits.txt\nprintf 'Repair is not required.\\n'",
     );

@@ -1,8 +1,3 @@
-//! Requests that must not read every extent row of an object: a delete
-//! and a conditional write need the generation alone, a part copied by
-//! range needs the extents of its range, and a whole-object copy of a
-//! source above the single-record limit is refused before it reads any.
-
 mod service_support;
 
 use service_support::*;
@@ -12,17 +7,13 @@ use velmora_bridge::*;
 const BUCKET: &str = "bkt-large-readers";
 const MIB: usize = 1024 * 1024;
 
-/// Text of every statement that joins extent rows to a generation: the
-/// whole-object read and the read of a range.
-const EXTENT_ROWS: &str = "generation_extents ge JOIN extents e";
-/// Text only the whole-object read has.
+const EXTENT_ROWS: &str = "JOIN extents e ON e.id = ge.extent_id";
 const EVERY_EXTENT: &str = "WHERE ge.generation_id = ?1 ORDER BY ge.seq";
 
 fn source(key: &str) -> String {
     format!("/{BUCKET}/{}", uri_encode(key, true))
 }
 
-/// Makes single statements that contain `text` fail from now on.
 fn refuse(rig: &Rig, text: &'static str) {
     *rig.bridge.catalog.sql.fail_matching.borrow_mut() = Some((text, 0));
 }
@@ -81,17 +72,10 @@ async fn multipart(rig: &Rig, signer: &Signer, key: &str, parts: &[&[u8]]) {
     .expect(200);
 }
 
-/// Appends empty extents to a live generation until it has `to` of
-/// them, the way a publication would have left them: one row and one
-/// reference each, and the count on the generation. (The schema still
-/// has the trigger that writes the reference for a worker older than
-/// the table; the second statement is for when it is gone.)
 fn grow(rig: &Rig, generation: &GenerationRow, to: u32) {
-    rig.bridge.catalog.sql.with_conn(|c| {
-        let id = generation.id.as_str();
-        let (from, size) = (generation.extent_count, generation.size as i64);
-        c.execute(
-            "WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?3) \
+    let db = &rig.bridge.catalog.sql.inner;
+    let fill = db.fixture(
+        "WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?3) \
              INSERT INTO extents(id, bucket_id, generation_id, state, seq, plain_offset, \
                plain_size, cipher_size, media_header, key_mode, wrapped_file_key, plain_md5, \
                plain_sha256, cipher_sha256, safety_state, created_at) \
@@ -99,30 +83,46 @@ fn grow(rig: &Rig, generation: &GenerationRow, to: u32) {
                0, e.cipher_size, e.media_header, e.key_mode, e.wrapped_file_key, e.plain_md5, \
                e.plain_sha256, e.cipher_sha256, e.safety_state, e.created_at \
              FROM n, extents e WHERE e.generation_id = ?1 AND e.seq = 0",
-            rusqlite::params![id, from, to, size],
-        )
+        "WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?3) \
+             INSERT INTO extents(id, bucket_id, generation_id, state, seq, plain_offset, \
+               plain_size, cipher_size, media_header, key_mode, wrapped_file_key, plain_md5, \
+               plain_sha256, cipher_sha256, safety_state, created_at) \
+             SELECT 'x_' || lpad(to_hex(n.i), 26, '0'), e.bucket_id, e.generation_id, e.state, n.i, ?4, \
+               0, e.cipher_size, e.media_header, e.key_mode, e.wrapped_file_key, e.plain_md5, \
+               e.plain_sha256, e.cipher_sha256, e.safety_state, e.created_at \
+             FROM n, extents e WHERE e.generation_id = ?1 AND e.seq = 0",
+    );
+    let id = SqlValue::Text(generation.id.as_str().into());
+    let start = SqlValue::Int(i64::from(generation.extent_count));
+    let stop = SqlValue::Int(i64::from(to));
+    db.fixture_query_now(
+        fill,
+        &[
+            id.clone(),
+            start.clone(),
+            stop.clone(),
+            SqlValue::Int(generation.size as i64),
+        ],
+    )
+    .unwrap();
+    let reference = db.fixture(
+        "INSERT OR IGNORE INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
+         SELECT ?1, seq, id, plain_offset FROM extents WHERE generation_id = ?1 AND seq >= ?2",
+        "INSERT INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
+         SELECT ?1, seq, id, plain_offset FROM extents WHERE generation_id = ?1 AND seq >= ?2 ON CONFLICT DO NOTHING",
+    );
+    db.fixture_query_now(reference, &[id.clone(), start])
         .unwrap();
-        c.execute(
-            "INSERT OR IGNORE INTO generation_extents(generation_id, seq, extent_id, plain_offset) \
-             SELECT ?1, seq, id, plain_offset FROM extents \
-             WHERE generation_id = ?1 AND seq >= ?2",
-            rusqlite::params![id, from],
-        )
-        .unwrap();
-        c.execute(
-            "UPDATE generations SET extent_count = ?2 WHERE id = ?1",
-            rusqlite::params![id, to],
-        )
-        .unwrap();
-    });
+    db.fixture_query_now(
+        "UPDATE generations SET extent_count = ?2 WHERE id = ?1",
+        &[id, stop],
+    )
+    .unwrap();
 }
 
-/// DeleteObject and the conditions of a write are decided on the
-/// generation row. With every read of extent rows failing they still
-/// answer, and answer the same.
 #[tokio::test(flavor = "current_thread")]
 async fn delete_and_write_conditions_load_no_extent_row() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let (a, b) = (pattern(1, 5 * MIB), pattern(2, 70_000));
     multipart(&rig, &signer, "big", &[&a, &b]).await;
@@ -131,7 +131,6 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     assert_eq!(extents.len(), 2);
 
     refuse(&rig, EXTENT_ROWS);
-    // The tripwire is live: a GET needs the rows and fails.
     call(&rig, &signer, Method::Get, "big", &[])
         .await
         .expect(500);
@@ -176,7 +175,6 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     call(&rig, &signer, Method::Delete, "never", &[])
         .await
         .expect(204);
-    // Gone, so the condition now holds.
     put(vec![("if-none-match", "*".into())]).await.expect(200);
 
     allow(&rig);
@@ -189,12 +187,9 @@ async fn delete_and_write_conditions_load_no_extent_row() {
     );
 }
 
-/// A source of exactly the single-record limit is copied as before; one
-/// extent more and the copy is refused with an error that names the way
-/// out, before any extent row is read and with nothing stored.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(3, 50_000);
     rig.put(&signer, BUCKET, "src", &body).await.expect(200);
@@ -225,7 +220,6 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
         "{}",
         refused.message()
     );
-    // Onto itself with new metadata is the same read of the source.
     call(
         &rig,
         &signer,
@@ -244,7 +238,6 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
     assert_eq!(rig.bridge.safety.keys().len(), records);
     assert!(rig.live(&bucket, "above").await.is_none());
 
-    // A condition on the source that fails is still answered as one.
     call(
         &rig,
         &signer,
@@ -259,13 +252,9 @@ async fn copy_of_a_source_above_the_single_record_limit_is_refused() {
     .expect_error(412, "PreconditionFailed");
 }
 
-/// The source of a copy is read twice, its generation and then its
-/// rows, and the key can be overwritten in between. The conditions on
-/// the source are then judged on what was loaded, not on what was seen
-/// first.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_judges_its_conditions_on_the_source_it_loaded() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "src", &pattern(4, 9_000))
         .await
@@ -290,7 +279,6 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     };
     copy("before").await.expect(200);
 
-    // Between the two reads the key gets the generation of `other`.
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         "FROM objects o JOIN generations g",
         1,
@@ -304,7 +292,6 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     let (now, _) = rig.live(&bucket, "src").await.unwrap();
     assert_eq!(now.id, other.id);
 
-    // And when it is deleted in between, there is no source.
     *rig.bridge.catalog.sql.before_matching.borrow_mut() = Some((
         "FROM objects o JOIN generations g",
         1,
@@ -317,11 +304,9 @@ async fn copy_judges_its_conditions_on_the_source_it_loaded() {
     assert!(rig.bridge.catalog.sql.before_matching.borrow().is_none());
 }
 
-/// UploadPartCopy reads the extents of its range and no others, so it
-/// is the way to copy a source too large for CopyObject.
 #[tokio::test(flavor = "current_thread")]
 async fn part_copy_reads_the_extents_of_its_range_from_a_source_of_any_size() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let (a, b) = (pattern(4, 5 * MIB), pattern(5, 70_000));
     multipart(&rig, &signer, "big", &[&a, &b]).await;
@@ -364,19 +349,25 @@ async fn part_copy_reads_the_extents_of_its_range_from_a_source_of_any_size() {
     }
     allow(&rig);
 
-    let parts: Vec<(i64, Vec<u8>)> = rig.bridge.catalog.sql.with_conn(|c| {
-        let mut stmt = c
-            .prepare(
-                "SELECT e.plain_size, e.plain_md5 FROM upload_parts p \
-                   JOIN extents e ON e.id = p.extent_id \
-                 WHERE p.upload_id = ?1 ORDER BY p.part_number",
-            )
-            .unwrap();
-        let rows = stmt
-            .query_map([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap();
-        rows.map(|r| r.unwrap()).collect()
-    });
+    let parts = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query_now(
+            "SELECT e.plain_size, e.plain_md5 FROM upload_parts p \
+          JOIN extents e ON e.id = p.extent_id WHERE p.upload_id = ?1 ORDER BY p.part_number",
+            &[SqlValue::Text(id.as_str().into())],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let [SqlValue::Int(size), SqlValue::Blob(md5)] = row.as_slice() else {
+                panic!("unexpected fixture part")
+            };
+            (*size, md5.clone())
+        })
+        .collect::<Vec<_>>();
     let expected = [&whole[start..end], &whole[100..200]];
     assert_eq!(parts.len(), 2);
     for ((size, md5), bytes) in parts.iter().zip(expected) {

@@ -1,11 +1,3 @@
-//! TLS to the server on a connection a SOCKS5 proxy opened
-//! (`velmora::transports::proxy_tls`), over real TCP: the synthetic
-//! proxy, a TLS server behind it, and the NNTP server behind that.
-//!
-//! The Workers connector runs these same steps over the runtime's
-//! socket. Here the client trusts the fixture CA and reads a fixed
-//! clock; production trusts the public roots.
-
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -27,9 +19,7 @@ use velmora_test_nntp::{ProxyMode, TestNntpServer, TestSocks5Proxy};
 const CA: &[u8] = include_bytes!("../../velmora/tests/fixtures/peer_tls/ca.der");
 const CERT: &[u8] = include_bytes!("../../velmora/tests/fixtures/peer_tls/server.der");
 const KEY: &[u8] = include_bytes!("../../velmora/tests/fixtures/peer_tls/server-key.der");
-/// The name in the fixture certificate.
 const NAME: &str = "nntp.fixture.invalid";
-/// Inside the fixture certificate's validity.
 const NOW: u64 = 1_800_000_000;
 
 #[derive(Debug)]
@@ -45,7 +35,6 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A client that trusts the fixture CA (or nothing).
 fn connector(trusted: bool) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     if trusted {
@@ -60,19 +49,13 @@ fn connector(trusted: bool) -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-/// What the TLS server saw.
 #[derive(Default)]
 struct Seen {
-    /// TLS handshakes that completed.
     handshakes: usize,
-    /// The names the clients asked for (SNI).
     names: Vec<String>,
-    /// Bytes clients sent under TLS.
     bytes: usize,
 }
 
-/// A TLS server with the fixture certificate in front of `server`: what
-/// a provider's NNTPS port is.
 async fn tls_front(server: &TestNntpServer) -> (SocketAddr, Arc<Mutex<Seen>>) {
     let config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -135,7 +118,6 @@ async fn tls_front(server: &TestNntpServer) -> (SocketAddr, Arc<Mutex<Seen>>) {
     (addr, seen)
 }
 
-/// The TLS stream as the engine's transport.
 struct Tls(TlsStream<TcpStream>);
 
 impl Transport for Tls {
@@ -150,7 +132,6 @@ impl Transport for Tls {
     }
 }
 
-/// A correct proxy, and the login for it (made at run time).
 async fn proxy() -> (TestSocks5Proxy, Socks5Proxy) {
     let id = std::process::id();
     let (username, password) = (format!("user-{id}"), format!("word-{id}"));
@@ -176,7 +157,6 @@ fn nntp_config(host: &str) -> NntpConfig {
     }
 }
 
-/// Never ends: a connect with no limit of its own.
 fn no_limit() -> std::future::Pending<()> {
     std::future::pending()
 }
@@ -192,9 +172,6 @@ async fn connect(
     proxy_tls::connect(tcp, connector, cfg, login, progress, no_limit()).await
 }
 
-/// Through the proxy and under TLS the engine logs in and reads an
-/// article. The proxy was asked for the server by name, the TLS server
-/// was asked for the same name, and its certificate carries it.
 #[tokio::test]
 async fn an_nntp_session_runs_under_tls_through_the_proxy() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -224,11 +201,6 @@ async fn an_nntp_session_runs_under_tls_through_the_proxy() {
     assert!(seen.bytes > 0);
 }
 
-/// The proxy connects to a server whose certificate is for another name
-/// than the one asked for (a proxy that sends the connection elsewhere,
-/// or a host that is not the provider's). The connect fails as the
-/// host's failure, with the fixed text, and nothing was sent under TLS:
-/// no greeting was read and no login written.
 #[tokio::test]
 async fn a_certificate_for_another_name_fails_closed() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -246,14 +218,11 @@ async fn a_certificate_for_another_name_fails_closed() {
     assert!(is_target_failure(&e) && !is_proxy_failure(&e));
     assert!(progress.logged_in());
     assert_eq!(proxy.targets(), [(other.to_string(), 563)]);
-    // Give the server time to count a handshake, had one completed.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let seen = seen.lock().unwrap();
     assert_eq!((seen.handshakes, seen.bytes), (0, 0));
 }
 
-/// The right name on a chain the client does not trust fails the same
-/// way.
 #[tokio::test]
 async fn an_untrusted_chain_fails_closed() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -272,10 +241,6 @@ async fn an_untrusted_chain_fails_closed() {
     assert_eq!((seen.handshakes, seen.bytes), (0, 0));
 }
 
-/// The connector the Worker uses, with the public roots and the real
-/// clock, does not accept the fixture CA: the same server that passes
-/// with a connector that trusts it fails closed, and nothing was sent
-/// under TLS. A connector that checked less would pass here.
 #[tokio::test]
 async fn the_public_connector_trusts_only_the_public_roots() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -285,7 +250,6 @@ async fn the_public_connector_trusts_only_the_public_roots() {
     let cfg = nntp_config(NAME);
     let progress = Progress::new();
 
-    // The server is one a client can talk to.
     drop(
         connect(&proxy, &login, &connector(true), &cfg, &Progress::new())
             .await
@@ -306,8 +270,6 @@ async fn the_public_connector_trusts_only_the_public_roots() {
     assert_eq!((seen.handshakes, seen.bytes), (1, 0));
 }
 
-/// A server that does not speak TLS (the plaintext NNTP port) is not
-/// talked to in plaintext: the connect fails, and no login was sent.
 #[tokio::test]
 async fn a_server_without_tls_is_not_talked_to() {
     let server = TestNntpServer::spawn_for_test().await;
@@ -318,8 +280,6 @@ async fn a_server_without_tls_is_not_talked_to() {
     let e = connect(&proxy, &login, &connector(true), &cfg, &Progress::new())
         .await
         .expect_err("plaintext must not pass for TLS");
-    // The greeting came with the proxy's reply (refused there) or after
-    // it (refused by TLS).
     let text = e.to_string();
     assert!(
         text == socks5::ERR_TLS || text == socks5::ERR_TRAILING,
@@ -327,8 +287,6 @@ async fn a_server_without_tls_is_not_talked_to() {
     );
 }
 
-/// A configuration without TLS, or with an address for a host, is
-/// refused before a byte goes to the proxy.
 #[tokio::test]
 async fn no_tls_or_no_name_sends_nothing() {
     let (proxy, login) = proxy().await;
@@ -353,11 +311,8 @@ async fn no_tls_or_no_name_sends_nothing() {
     assert!(proxy.targets().is_empty());
 }
 
-/// The limit ends a connect that hangs, and says whose wait it was: the
-/// host's when the proxy had accepted the login, the proxy's before.
 #[tokio::test]
 async fn the_limit_ends_a_connect_that_hangs() {
-    // Accepts and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let silent_addr = silent.local_addr().unwrap();
     let held = tokio::spawn(async move {
@@ -369,7 +324,6 @@ async fn the_limit_ends_a_connect_that_hangs() {
     let cfg = nntp_config(NAME);
     let limit = || tokio::time::sleep(Duration::from_millis(200));
 
-    // A host that accepts the connection and does not answer TLS.
     let (proxy, login) = proxy().await;
     proxy.resolve(NAME, silent_addr);
     let progress = Progress::new();
@@ -380,7 +334,6 @@ async fn the_limit_ends_a_connect_that_hangs() {
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     assert!(is_target_failure(&e) && progress.logged_in());
 
-    // A proxy that accepts the connection and does not answer.
     let progress = Progress::new();
     let tcp = TcpStream::connect(silent_addr).await.unwrap();
     let e = proxy_tls::connect(tcp, &connector(true), &cfg, &login, &progress, limit())
@@ -392,8 +345,6 @@ async fn the_limit_ends_a_connect_that_hangs() {
     held.abort();
 }
 
-/// A proxy that refuses the login is the proxy's failure, and no TLS
-/// was tried with anyone.
 #[tokio::test]
 async fn a_refused_login_is_the_proxys_failure() {
     let server = TestNntpServer::spawn_for_test().await;

@@ -6,9 +6,6 @@
 //! in-call cancellation/deadlines, and durable remote-request reconciliation.
 //! A transport timeout after issuing a mutation MUST be `Failure::Uncertain`.
 //! Constructors perform no I/O. Only explicitly enabled configurations operate.
-//!
-//! This slice ships the explicit configuration and transport-owned types only;
-//! the `SafeTransport` port and adapter arrive with their first operations.
 
 use super::*;
 

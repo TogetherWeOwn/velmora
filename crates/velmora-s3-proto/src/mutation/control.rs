@@ -1,35 +1,67 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/src/s3/mutation/control.rs. License: MIT.
-// Copied verbatim except: line 4 `use crate::s3::{...}` -> `use crate::{...}`; this header;
-// `parse_complete` names the part checksum element from `ChecksumAlgorithm::name`;
-// `parse_delete` answers `MalformedXML` (as S3 does) for a list that is empty or
-// longer than the maximum; `DeleteOutcome` and `delete_result` are added.
 
 use quick_xml::{events::Event, Reader};
 
 use super::{MultipartChecksum, PartEvidence};
-use crate::{decimal, upload::digest_value, ErrorCode, Policy, Result};
+use crate::{decimal, upload::digest_value, ChecksumAlgorithm, ErrorCode, Policy, Result};
 
 #[derive(Clone, Debug)]
 pub struct DeleteRequest {
     pub keys: Vec<String>,
+    /// The `VersionId` of each entry, parallel to `keys`.
+    pub version_ids: Vec<Option<String>>,
+    /// The `ETag` of each entry as sent, parallel to `keys`. The caller
+    /// must hold the delete of the key to it or refuse the request.
+    pub etags: Vec<Option<String>>,
+    /// The `Generation` of each entry as sent, parallel to `keys`, held as
+    /// `etags` is: the one object, not another with the same bytes.
+    pub generations: Vec<Option<String>>,
+    /// The `WhileCopied` of each entry, parallel to `keys`: only beside a
+    /// `Generation`, and the delete is held to it as well.
+    pub copies: Vec<Option<CopiedTo>>,
     pub quiet: bool,
 }
 
-struct Node {
-    name: String,
+/// The object a completed multipart upload left at one key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiedTo {
+    pub bucket: String,
+    pub key: String,
+    pub upload_id: String,
+}
+
+/// `Bucket`, `Key`, `UploadId`: each once, in that order, none empty.
+fn copied_to(node: &Node) -> Result<CopiedTo> {
+    node.container()?;
+    let [bucket, key, upload_id] = node.children.as_slice() else {
+        return Err(ErrorCode::InvalidRequest);
+    };
+    let field = |node: &Node, name: &str| match node.leaf()? {
+        text if node.name == name && !text.is_empty() => Ok(text.to_owned()),
+        _ => Err(ErrorCode::InvalidRequest),
+    };
+    Ok(CopiedTo {
+        bucket: field(bucket, "Bucket")?,
+        key: field(key, "Key")?,
+        upload_id: field(upload_id, "UploadId")?,
+    })
+}
+
+pub(super) struct Node {
+    pub name: String,
     text: String,
-    children: Vec<Node>,
+    pub children: Vec<Node>,
 }
 
 impl Node {
-    fn leaf(&self) -> Result<&str> {
+    pub(super) fn leaf(&self) -> Result<&str> {
         if !self.children.is_empty() {
             return Err(ErrorCode::MalformedXML);
         }
         Ok(&self.text)
     }
-    fn container(&self) -> Result<()> {
+    pub(super) fn container(&self) -> Result<()> {
         if !xml_space(&self.text) {
             return Err(ErrorCode::MalformedXML);
         }
@@ -52,19 +84,40 @@ pub(super) fn xml_char(c: char) -> bool {
 /// `max_nodes` caps the elements the document may open: a document of
 /// tiny elements would otherwise build a tree many times its own size
 /// before any count of its entries is taken.
-fn tree(bytes: &[u8], policy: &Policy, max_nodes: usize) -> Result<Node> {
-    if bytes.len() > policy.limits.control_xml_bytes {
+pub(super) fn tree(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, MAX_DEPTH, false)
+}
+
+const MAX_DEPTH: usize = 3;
+
+pub(super) fn tree_expanding_empty(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<Node> {
+    read_tree(bytes, max_bytes, max_nodes, MAX_DEPTH, true)
+}
+
+fn read_tree(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    expand_empty: bool,
+) -> Result<Node> {
+    if bytes.len() > max_bytes {
         return Err(ErrorCode::InvalidRequest);
     }
     let mut nodes = 0usize;
     let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = expand_empty;
     let mut stack: Vec<Node> = Vec::new();
     let mut root = None;
     let mut declared = false;
     loop {
         match reader.read_event().map_err(|_| ErrorCode::MalformedXML)? {
             Event::Start(e) => {
-                if stack.len() >= 3 || (stack.is_empty() && root.is_some()) {
+                if stack.len() >= max_depth || (stack.is_empty() && root.is_some()) {
                     return Err(ErrorCode::MalformedXML);
                 }
                 nodes += 1;
@@ -184,14 +237,25 @@ fn tree(bytes: &[u8], policy: &Policy, max_nodes: usize) -> Result<Node> {
 }
 
 pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<DeleteRequest> {
-    // The root, one `Quiet`, and an `Object` with its `Key` per entry.
-    let root = tree(bytes, policy, 2 * maximum.min(1000) + 2)?;
+    // The longest entry has seven elements: itself, `Key`, `Generation`,
+    // `WhileCopied` and its three. Those three are at depth four.
+    let root = read_tree(
+        bytes,
+        policy.limits.control_xml_bytes,
+        7 * maximum.min(1000) + 2,
+        4,
+        false,
+    )?;
     if root.name != "Delete" {
         return Err(ErrorCode::MalformedXML);
     }
     root.container()?;
     let mut quiet = None;
     let mut keys = Vec::new();
+    let mut version_ids = Vec::new();
+    let mut etags = Vec::new();
+    let mut generations = Vec::new();
+    let mut copies = Vec::new();
     for node in root.children {
         match node.name.as_str() {
             "Quiet" if quiet.is_none() => {
@@ -203,26 +267,48 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
             }
             "Object" => {
                 node.container()?;
-                // A condition on the key (delete it only if it is this
-                // object) is not evaluated: it is refused, never dropped.
                 if node
                     .children
                     .iter()
-                    .any(|c| matches!(c.name.as_str(), "ETag" | "LastModifiedTime" | "Size"))
+                    .any(|c| matches!(c.name.as_str(), "LastModifiedTime" | "Size"))
                 {
                     return Err(ErrorCode::NotImplemented);
                 }
-                if node.children.len() != 1 || node.children[0].name != "Key" {
+                let mut key = None;
+                let mut version_id = None;
+                let mut etag = None;
+                let mut generation = None;
+                let mut copy = None;
+                for field in &node.children {
+                    match field.name.as_str() {
+                        "Key" if key.is_none() => key = Some(field.leaf()?),
+                        "VersionId" if version_id.is_none() => version_id = Some(field.leaf()?),
+                        "ETag" if etag.is_none() => etag = Some(field.leaf()?),
+                        "Generation" if generation.is_none() => generation = Some(field.leaf()?),
+                        "WhileCopied" if copy.is_none() => copy = Some(copied_to(field)?),
+                        _ => return Err(ErrorCode::InvalidRequest),
+                    }
+                }
+                let key = key
+                    .filter(|k| !k.is_empty())
+                    .ok_or(ErrorCode::InvalidRequest)?;
+                if version_id == Some("") || generation == Some("") {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                if copy.is_some() && generation.is_none() {
                     return Err(ErrorCode::InvalidRequest);
                 }
-                let key = node.children[0].leaf()?;
-                if key.is_empty() {
-                    return Err(ErrorCode::InvalidRequest);
+                if generation.is_some() && (etag.is_some() || version_id.is_some()) {
+                    return Err(ErrorCode::NotImplemented);
                 }
                 if keys.len() >= maximum.min(1000) {
                     return Err(ErrorCode::MalformedXML);
                 }
                 keys.push(key.to_owned());
+                version_ids.push(version_id.map(str::to_owned));
+                etags.push(etag.map(str::to_owned));
+                generations.push(generation.map(str::to_owned));
+                copies.push(copy);
             }
             _ => return Err(ErrorCode::InvalidRequest),
         }
@@ -232,26 +318,39 @@ pub fn parse_delete(bytes: &[u8], policy: &Policy, maximum: usize) -> Result<Del
     }
     Ok(DeleteRequest {
         keys,
+        version_ids,
+        etags,
+        generations,
+        copies,
         quiet: quiet.unwrap_or(false),
     })
 }
 
-/// What became of one key of a DeleteObjects request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     Deleted,
-    /// An S3 error code and its message, for this key only.
+    Removed {
+        version_id: Option<String>,
+        delete_marker: bool,
+        delete_marker_version_id: Option<String>,
+    },
     Failed {
         code: &'static str,
         message: &'static str,
     },
 }
 
-/// The `DeleteResult` document, one entry per key in request order. Quiet
-/// mode lists only the keys that failed. Every key came out of the
-/// request XML, so XML can carry it back.
 pub fn delete_result(
     keys: &[String],
+    outcomes: &[DeleteOutcome],
+    quiet: bool,
+) -> Result<crate::Response> {
+    delete_result_versions(keys, &[], outcomes, quiet)
+}
+
+pub fn delete_result_versions(
+    keys: &[String],
+    version_ids: &[Option<String>],
     outcomes: &[DeleteOutcome],
     quiet: bool,
 ) -> Result<crate::Response> {
@@ -259,21 +358,50 @@ pub fn delete_result(
         return Err(ErrorCode::InternalError);
     }
     let mut out = format!("<DeleteResult xmlns=\"{}\">", crate::listing::NS);
-    for (key, outcome) in keys.iter().zip(outcomes) {
+    let versions = version_ids
+        .iter()
+        .map(Option::as_deref)
+        .chain(std::iter::repeat(None));
+    for ((key, outcome), version) in keys.iter().zip(outcomes).zip(versions) {
         match outcome {
-            DeleteOutcome::Deleted if quiet => {}
+            DeleteOutcome::Deleted | DeleteOutcome::Removed { .. } if quiet => {}
             DeleteOutcome::Deleted => {
                 out.push_str(&format!(
                     "<Deleted><Key>{}</Key></Deleted>",
                     crate::xml(key)
                 ));
             }
-            DeleteOutcome::Failed { code, message } => out.push_str(&format!(
-                "<Error><Key>{}</Key><Code>{}</Code><Message>{}</Message></Error>",
-                crate::xml(key),
-                crate::xml(code),
-                crate::xml(message)
-            )),
+            DeleteOutcome::Removed {
+                version_id,
+                delete_marker,
+                delete_marker_version_id,
+            } => {
+                out.push_str(&format!("<Deleted><Key>{}</Key>", crate::xml(key)));
+                if let Some(v) = version_id {
+                    out.push_str(&format!("<VersionId>{}</VersionId>", crate::xml(v)));
+                }
+                if *delete_marker {
+                    out.push_str("<DeleteMarker>true</DeleteMarker>");
+                }
+                if let Some(m) = delete_marker_version_id {
+                    out.push_str(&format!(
+                        "<DeleteMarkerVersionId>{}</DeleteMarkerVersionId>",
+                        crate::xml(m)
+                    ));
+                }
+                out.push_str("</Deleted>");
+            }
+            DeleteOutcome::Failed { code, message } => {
+                out.push_str(&format!("<Error><Key>{}</Key>", crate::xml(key)));
+                if let Some(v) = version {
+                    out.push_str(&format!("<VersionId>{}</VersionId>", crate::xml(v)));
+                }
+                out.push_str(&format!(
+                    "<Code>{}</Code><Message>{}</Message></Error>",
+                    crate::xml(code),
+                    crate::xml(message)
+                ));
+            }
         }
     }
     out.push_str("</DeleteResult>");
@@ -288,15 +416,18 @@ pub fn parse_complete(
     maximum: u16,
     checksum: MultipartChecksum,
 ) -> Result<Vec<PartEvidence>> {
-    let root = tree(bytes, policy, usize::MAX)?;
+    let root = tree(bytes, policy.limits.control_xml_bytes, usize::MAX)?;
     if root.name != "CompleteMultipartUpload" {
         return Err(ErrorCode::MalformedXML);
     }
     root.container()?;
     let mut parts = Vec::new();
     for node in root.children {
-        if node.name != "Part" || parts.len() >= usize::from(maximum.min(10_000)) {
+        if node.name != "Part" {
             return Err(ErrorCode::InvalidPart);
+        }
+        if parts.len() >= usize::from(maximum.min(10_000)) {
+            return Err(ErrorCode::InvalidArgument);
         }
         node.container()?;
         let mut number = None;
@@ -307,28 +438,41 @@ pub fn parse_complete(
             match field.name.as_str() {
                 "PartNumber" if number.is_none() => {
                     let n = decimal(text)?;
-                    if n == 0 || n > u64::from(maximum) {
+                    if n > u64::from(maximum) {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                    if n == 0 {
                         return Err(ErrorCode::InvalidPart);
                     }
-                    number = Some(n as u16);
+                    number = Some(u16::try_from(n).map_err(|_| ErrorCode::InvalidArgument)?);
                 }
                 "ETag" if etag.is_none() => etag = Some(text.to_owned()),
                 name if value.is_none() => {
-                    let algorithm = match checksum {
-                        MultipartChecksum::None => return Err(ErrorCode::InvalidRequest),
-                        MultipartChecksum::CompositeSha256 => super::ChecksumAlgorithm::Sha256,
-                        MultipartChecksum::Full(algorithm) => algorithm,
+                    let algorithm = name
+                        .strip_prefix("Checksum")
+                        .and_then(ChecksumAlgorithm::from_name)
+                        .ok_or(ErrorCode::InvalidRequest)?;
+                    let expected = match checksum {
+                        MultipartChecksum::None => false,
+                        MultipartChecksum::CompositeSha256 => {
+                            algorithm == ChecksumAlgorithm::Sha256
+                        }
+                        MultipartChecksum::Optional => true,
+                        MultipartChecksum::Full(full) => algorithm == full,
                     };
-                    let size = algorithm.size();
-                    if name.strip_prefix("Checksum") != Some(algorithm.name()) {
+                    if !expected {
                         return Err(ErrorCode::InvalidRequest);
                     }
-                    value = Some(digest_value(text, size)?);
+                    value = Some((algorithm, digest_value(text, algorithm.size())?));
                 }
                 _ => return Err(ErrorCode::InvalidRequest),
             }
         }
-        if (checksum != MultipartChecksum::None) != value.is_some() {
+        if matches!(
+            checksum,
+            MultipartChecksum::Full(_) | MultipartChecksum::CompositeSha256
+        ) && value.is_none()
+        {
             return Err(ErrorCode::InvalidPart);
         }
         parts.push(PartEvidence {
@@ -349,7 +493,7 @@ pub fn parse_complete(
 /// Client-side classification: an HTTP 200 with an embedded Error is failure,
 /// not a completed upload. This reference server never emits an early 200.
 pub fn completion_result(status: u16, bytes: &[u8], policy: &Policy) -> Result<String> {
-    let root = tree(bytes, policy, usize::MAX)?;
+    let root = tree(bytes, policy.limits.control_xml_bytes, usize::MAX)?;
     root.container()?;
     if root.name == "Error" {
         let code = root

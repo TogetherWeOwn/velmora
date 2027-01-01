@@ -1,15 +1,7 @@
-//! yEnc throughput benches. Report as ms/MB for the bench gate (baseline:
-//! the TS/V8 implementation at 1.2 ms/MB on Workers).
-//!
-//! Native runs: `cargo bench -p velmora`.
-//! Workers runs: deploy `workers/bench` (sibling card) which calls the same
-//! `decode_to`/`encode_body` over 1 MiB and reports `Date.now()` deltas.
-
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::hint::black_box;
 use velmora::yenc::{decode_to, encode_body, encode_segment, SegmentParams};
 
-/// Deterministic PRNG (xorshift64*) so benches are stable across runs.
 fn pseudorandom(len: usize) -> Vec<u8> {
     let mut x = 0x1234_5678_9abc_def1u64;
     let mut out = Vec::with_capacity(len);
@@ -26,7 +18,6 @@ fn pseudorandom(len: usize) -> Vec<u8> {
 
 fn bench_decode_clean(c: &mut Criterion) {
     let raw = pseudorandom(1 << 20);
-    // Scrub escapable outputs so the SIMD fast path stays fully engaged.
     let raw: Vec<u8> = raw
         .into_iter()
         .map(|b| {
@@ -53,8 +44,7 @@ fn bench_decode_clean(c: &mut Criterion) {
 }
 
 fn bench_decode_escapes(c: &mut Criterion) {
-    // Escape-heavy input: every byte forces an `=` escape.
-    let raw = vec![0xd6u8; 1 << 20]; // 0xd6 + 42 = 0x00 -> escaped
+    let raw = vec![0xd6u8; 1 << 20];
     let mut article = Vec::new();
     encode_segment(&mut article, &SegmentParams::single("bench.bin"), &raw).unwrap();
     let mut dst = vec![0u8; raw.len() + 64];

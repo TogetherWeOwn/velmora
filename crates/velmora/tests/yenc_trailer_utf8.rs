@@ -1,17 +1,3 @@
-//! Regression tests: a non-UTF-8 byte anywhere in the `=yend` trailer line
-//! must not silently disable trailer validation.
-//!
-//! `header_value` converts the whole line with `from_utf8` and yields `None`
-//! on failure, so a stray `0xFF` previously made the trailer look like it
-//! declared no `size=` and no CRC at all: a wrong size or a wrong CRC next
-//! to the stray byte decoded successfully. The trailer is a pure ASCII
-//! `key=value` control line (no filename or free text), so a non-UTF-8
-//! trailer is rejected as [`Error::Malformed`] before the size and CRC
-//! lookups run.
-//!
-//! Each article is produced by the crate's own encoder and mutated only in
-//! the `=yend` line, so every other check passes on its own merits.
-
 use velmora::yenc::{decode_to, encode_segment, SegmentParams};
 use velmora::Error;
 
@@ -43,8 +29,6 @@ fn find(article: &[u8], needle: &[u8]) -> usize {
         .expect("needle present in encoded article")
 }
 
-/// Append ` 0xFF` to the `=yend` trailer line, leaving every declared
-/// value (correct size, correct CRC) untouched.
 fn with_stray_trailer_byte(article: &[u8]) -> Vec<u8> {
     let trailer_start = find(article, b"=yend");
     let eol = trailer_start
@@ -58,8 +42,6 @@ fn with_stray_trailer_byte(article: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Replace the value of the first `key` occurrence after `=yend` with raw
-/// bytes (delimited by the next space or end of the trailer line).
 fn with_trailer_value(article: &[u8], key: &[u8], value: &[u8]) -> Vec<u8> {
     let trailer_start = find(article, b"=yend");
     let value_start = trailer_start + find(&article[trailer_start..], key) + key.len();
@@ -111,8 +93,6 @@ fn single_part_wrong_size_with_stray_trailer_byte_is_rejected() {
 #[test]
 fn single_part_wrong_crc_with_stray_trailer_byte_is_rejected() {
     let payload = b"hello";
-    // Control: the same wrong CRC without the stray byte is a CRC mismatch,
-    // so the mutated article genuinely exercises the CRC check.
     let wrong_crc = with_trailer_value(&single(payload), b"crc32=", b"deadbeef");
     let mut dst = vec![0u8; payload.len() + 64];
     match decode_to("trailer-utf8", &wrong_crc, &mut dst) {

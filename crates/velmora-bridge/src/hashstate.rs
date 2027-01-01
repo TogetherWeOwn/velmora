@@ -24,13 +24,10 @@ use md_5::Md5;
 use sha2::digest::common::hazmat::{SerializableState, SerializedState};
 use sha2::{Digest, Sha256};
 
-/// First bytes of a decoded token: the layout that follows.
 const VERSION: &[u8; 2] = b"h1";
 
-/// The longest token text [`Running::from_token`] looks at.
 pub const MAX_TOKEN_LEN: usize = 512;
 
-/// SHA-256 and MD5 over the same bytes, and how many there were.
 #[derive(Clone, Default)]
 pub struct Running {
     bytes: u64,
@@ -45,12 +42,10 @@ impl Running {
         self.md5.update(data);
     }
 
-    /// Bytes hashed so far.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// The digests of the bytes so far; the hashes go on after it.
     pub fn digests(&self) -> ([u8; 32], [u8; 16]) {
         (
             self.sha256.clone().finalize().into(),
@@ -58,7 +53,6 @@ impl Running {
         )
     }
 
-    /// The state as text for a query string.
     pub fn token(&self) -> String {
         let sha256 = self.sha256.serialize();
         let md5 = self.md5.serialize();
@@ -70,8 +64,6 @@ impl Running {
         URL_SAFE_NO_PAD.encode(raw)
     }
 
-    /// The state a token of [`Self::token`] carries. `None`: not such a
-    /// token.
     pub fn from_token(token: &str) -> Option<Running> {
         if token.len() > MAX_TOKEN_LEN {
             return None;
@@ -105,7 +97,6 @@ mod tests {
     #[test]
     fn a_stream_hashed_in_pieces_across_tokens_has_the_digests_of_the_whole() {
         let data: Vec<u8> = (0..200_003u32).map(|i| (i * 31 % 251) as u8).collect();
-        // Cuts inside a block, on a block edge, and an empty piece.
         for cuts in [
             vec![1usize],
             vec![64, 64, 128],

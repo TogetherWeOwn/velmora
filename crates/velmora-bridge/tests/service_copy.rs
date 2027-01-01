@@ -1,7 +1,3 @@
-//! CopyObject over the SQL catalogue and in-memory blob stores: the copy
-//! is a new generation over the source's extents, and those extents stay
-//! in service for as long as any live generation references them.
-
 mod service_support;
 
 use std::cell::RefCell;
@@ -40,7 +36,6 @@ async fn delete<N: NntpConnector + 'static>(rig: &Rig<N>, signer: &Signer, key: 
         .await
 }
 
-/// Runs every garbage-collection row that is due a week from now.
 async fn collect_garbage<N: NntpConnector + 'static>(rig: &Rig<N>) {
     rig.bridge.clock.advance_secs(7 * DAY_SECS);
     assert_eq!(
@@ -50,30 +45,42 @@ async fn collect_garbage<N: NntpConnector + 'static>(rig: &Rig<N>) {
 }
 
 fn open_gc<N: NntpConnector + 'static>(rig: &Rig<N>, extent: &ExtentId) -> i64 {
-    rig.bridge.catalog.sql.with_conn(|c| {
-        c.query_row(
+    let rows = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query_now(
             "SELECT COUNT(*) FROM gc WHERE extent_id = ?1",
-            [extent.as_str()],
-            |r| r.get(0),
+            &[SqlValue::Text(extent.as_str().into())],
         )
-        .unwrap()
-    })
+        .unwrap();
+    let [SqlValue::Int(count)] = rows[0].as_slice() else {
+        panic!("expected GC row count")
+    };
+    *count
 }
 
 fn generation_state<N: NntpConnector + 'static>(rig: &Rig<N>, id: &GenerationId) -> String {
-    rig.bridge.catalog.sql.with_conn(|c| {
-        c.query_row(
+    let rows = rig
+        .bridge
+        .catalog
+        .sql
+        .inner
+        .fixture_query_now(
             "SELECT state FROM generations WHERE id = ?1",
-            [id.as_str()],
-            |r| r.get(0),
+            &[SqlValue::Text(id.as_str().into())],
         )
-        .unwrap()
-    })
+        .unwrap();
+    let [SqlValue::Text(state)] = rows[0].as_slice() else {
+        panic!("expected generation state")
+    };
+    state.clone()
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn copy_is_a_new_generation_over_the_same_extent() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(5, 300_000);
     let put = rig
@@ -112,8 +119,6 @@ async fn copy_is_a_new_generation_over_the_same_extent() {
     );
     assert_eq!(done.values("LastModified").len(), 1);
 
-    // Nothing was sealed or queued for posting. The one blob written is
-    // the copy's recovery record, checked below.
     let stored: Vec<String> = rig
         .bridge
         .safety
@@ -132,8 +137,6 @@ async fn copy_is_a_new_generation_over_the_same_extent() {
     assert_eq!(to_extents, from_extents);
     assert_eq!((to.size, &to.etag), (from.size, &from.etag));
     assert_eq!(to.created_at, rig.now());
-    // The record describes the shared extent in full, key included, so a
-    // replay does not need the source's record to rebuild the copy.
     let name = recovery::generation_key(&to.id);
     assert_eq!(stored, vec![name.clone()]);
     let record = recovery::read_generation(&rig.bridge.safety, &rig.bridge.kek, &name)
@@ -154,12 +157,10 @@ async fn copy_is_a_new_generation_over_the_same_extent() {
     assert_eq!(read.header("etag"), Some(etag.as_str()));
     assert_eq!(read.header("content-type"), Some("application/x-test"));
     assert_eq!(read.header("x-amz-meta-origin"), Some("unit test"));
-    // The source is untouched.
     let read = get(&rig, &signer, "src dir/ü.bin").await;
     read.expect(200);
     assert_eq!(read.body, body);
 
-    // The source may be named without the leading slash.
     let bare = format!("{BUCKET}/dst/copy.bin");
     copy(&rig, &signer, &bare, "dst/again.bin", &[])
         .await
@@ -169,7 +170,7 @@ async fn copy_is_a_new_generation_over_the_same_extent() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn metadata_directive_copies_or_replaces() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let body = pattern(6, 10_000);
     rig.call(
@@ -183,7 +184,6 @@ async fn metadata_directive_copies_or_replaces() {
     .await
     .expect(200);
 
-    // COPY ignores the metadata the request carries.
     copy(
         &rig,
         &signer,
@@ -236,11 +236,10 @@ async fn metadata_directive_copies_or_replaces() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn source_conditions_that_do_not_hold_are_412() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let put = rig.put(&signer, BUCKET, "a", &pattern(7, 1000)).await;
     let etag = put.header("etag").unwrap().to_owned();
-    // The object was written in 2027.
     let before = "Sat, 01 Jan 2000 00:00:00 GMT";
     let after = "Tue, 01 Jan 2030 00:00:00 GMT";
 
@@ -275,7 +274,7 @@ async fn source_conditions_that_do_not_hold_are_412() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn read_only_grant_on_the_destination_is_refused() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "a", &pattern(8, 1000))
         .await
@@ -295,7 +294,7 @@ async fn read_only_grant_on_the_destination_is_refused() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn copy_onto_itself_needs_replace() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(9, 70_000);
     rig.call(
@@ -340,7 +339,6 @@ async fn copy_onto_itself_needs_replace() {
     assert_ne!(new.id, old.id);
     assert_eq!(new_extents, extents);
     assert_eq!(generation_state(&rig, &old.id), "superseded");
-    // The replaced generation took nothing out of service with it.
     assert_eq!(open_gc(&rig, &extents[0].id), 0);
     assert_eq!(rig.count("outbox WHERE stage = 'cancelled'"), 0);
 
@@ -353,14 +351,13 @@ async fn copy_onto_itself_needs_replace() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn requests_the_copy_cannot_honour_store_nothing() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.bucket("bkt-other", true).await;
     rig.put(&signer, BUCKET, "a", &pattern(1, 1000))
         .await
         .expect(200);
 
-    // Another bucket, whether or not it exists or is granted.
     for other in ["/bkt-other/a", "/bkt-missing/a"] {
         let r = copy(&rig, &signer, other, "b", &[]).await;
         r.expect_error(501, "NotImplemented");
@@ -368,7 +365,18 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
     }
     copy(&rig, &signer, &format!("/{BUCKET}/a?versionId=3"), "b", &[])
         .await
-        .expect_error(501, "NotImplemented");
+        .expect_error(400, "InvalidArgument");
+    rig.bridge.catalog.sql.no_versioning.set(true);
+    copy(
+        &rig,
+        &signer,
+        &format!("/{BUCKET}/a?versionId=null"),
+        "b",
+        &[],
+    )
+    .await
+    .expect_error(501, "NotImplemented");
+    rig.bridge.catalog.sql.no_versioning.set(false);
     copy(&rig, &signer, &format!("/{BUCKET}/a?x=1"), "b", &[])
         .await
         .expect_error(400, "InvalidArgument");
@@ -378,7 +386,6 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
     copy(&rig, &signer, &source("missing"), "b", &[])
         .await
         .expect_error(404, "NoSuchKey");
-    // A copy has no body and no range.
     rig.call(
         &signer,
         Method::Put,
@@ -389,7 +396,6 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
     )
     .await
     .expect_error(400, "InvalidRequest");
-    // Nor one that comes without a declared length (chunked transfer).
     let mut chunked = signer.sign(
         rig.now(),
         Method::Put,
@@ -409,7 +415,6 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
     )
     .await
     .expect_error(400, "InvalidRequest");
-    // A source condition that cannot be read is not skipped.
     for name in [
         "x-amz-copy-source-if-modified-since",
         "x-amz-copy-source-if-unmodified-since",
@@ -418,8 +423,6 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
             .await
             .expect_error(400, "InvalidArgument");
     }
-    // A condition on the destination that no write evaluates is refused
-    // like on any write, and one that does not hold stops the copy.
     copy(
         &rig,
         &signer,
@@ -440,7 +443,7 @@ async fn requests_the_copy_cannot_honour_store_nothing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(2, 400_000);
     rig.put(&signer, BUCKET, "src", &body).await.expect(200);
@@ -453,7 +456,6 @@ async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
         .await
         .expect(200);
 
-    // Delete the source: the copies keep the extent in service.
     assert_eq!(delete(&rig, &signer, "src").await.status, 204);
     assert_eq!(open_gc(&rig, &extent), 0);
     assert_eq!(rig.count("outbox WHERE stage = 'cancelled'"), 0);
@@ -466,7 +468,6 @@ async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
     }
     assert_eq!(get(&rig, &signer, "src").await.status, 404);
 
-    // Overwrite one copy: the other still references the extent.
     let other = pattern(3, 5_000);
     rig.put(&signer, BUCKET, "kept-1", &other).await.expect(200);
     assert_eq!(open_gc(&rig, &extent), 0);
@@ -479,7 +480,6 @@ async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
     let (_, last) = rig.live(&bucket, "kept-2").await.unwrap();
     assert!(last[0].wrapped_file_key.is_some());
 
-    // The last reference goes: now, and only now, the extent is collected.
     assert_eq!(delete(&rig, &signer, "kept-2").await.status, 204);
     assert_eq!(open_gc(&rig, &extent), 3);
     assert_eq!(rig.count("outbox WHERE stage = 'cancelled'"), 1);
@@ -493,11 +493,9 @@ async fn extent_stays_until_the_last_generation_that_references_it_is_gone() {
     );
 }
 
-/// A garbage-collection row for an extent a copy still references is
-/// refused when it runs, however it came to be queued.
 #[tokio::test(flavor = "current_thread")]
 async fn collector_refuses_an_extent_a_copy_references() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(4, 50_000);
     rig.put(&signer, BUCKET, "src", &body).await.expect(200);
@@ -509,22 +507,32 @@ async fn collector_refuses_an_extent_a_copy_references() {
             .expect(200);
     }
     assert_eq!(delete(&rig, &signer, "src").await.status, 204);
+    rig.bridge
+        .catalog
+        .gc_enqueue_scrub_safety(&extent, rig.now())
+        .await
+        .unwrap();
+    assert_eq!(rig.count("gc"), 0, "a live copy prevents enqueueing");
 
-    rig.bridge.catalog.sql.with_conn(|c| {
-        for action in ["delete_cache", "delete_safety", "shred_key"] {
-            c.execute(
+    for action in ["delete_cache", "delete_safety", "shred_key"] {
+        rig.bridge
+            .catalog
+            .sql
+            .inner
+            .fixture_exec(
                 "INSERT INTO gc(extent_id, action, due_at) VALUES (?1, ?2, 0)",
-                [extent.as_str(), action],
+                &[
+                    SqlValue::Text(extent.as_str().into()),
+                    SqlValue::Text(action.into()),
+                ],
             )
+            .await
             .unwrap();
-        }
-    });
+    }
     collect_garbage(&rig).await;
 
     assert!(rig.bridge.safety.contains(&extent.safety_key()));
     assert_eq!(rig.count("gc WHERE done_at IS NULL"), 3);
-    // The refused rows stay queued. They do not stand in the way of
-    // retiring one of the copies.
     assert_eq!(delete(&rig, &signer, "other").await.status, 204);
     collect_garbage(&rig).await;
     assert!(rig.bridge.safety.contains(&extent.safety_key()));
@@ -533,13 +541,41 @@ async fn collector_refuses_an_extent_a_copy_references() {
     assert_eq!(read.body, body);
 }
 
-/// Without `SERVER_SIDE_COPY` no copy is created: a Worker that is rolled
-/// back to must be able to read every object that exists.
+#[tokio::test(flavor = "current_thread")]
+async fn refused_scrub_write_does_not_queue_gc_for_a_non_disposable_bucket() {
+    let rig = rig();
+    let (_, signer) = rig.standard(BUCKET).await;
+    let bucket = rig.bucket("retained", false).await;
+    rig.grant(AKID, &bucket, Perm::Rw).await;
+    rig.put(&signer, "retained", "a", &pattern(1, 1000))
+        .await
+        .expect(200);
+    let (_, extents) = rig.live(&bucket, "a").await.unwrap();
+    rig.call(
+        &signer,
+        Method::Delete,
+        &path("retained", "a"),
+        &[],
+        &[],
+        b"",
+    )
+    .await
+    .expect(204);
+    let before = rig.count("gc");
+    assert!(before > 0, "ordinary retirement has queued GC rows");
+    rig.bridge
+        .catalog
+        .gc_enqueue_scrub_safety(&extents[0].id, rig.now())
+        .await
+        .unwrap();
+    assert_eq!(rig.count("gc"), before, "no new GC row for this bucket");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn copy_is_refused_while_it_is_switched_off() {
     let mut cfg = config(Vec::new());
     cfg.server_side_copy = false;
-    let rig = rig_with(NoNntp, cfg);
+    let rig = rig_with_selected(NoNntp, cfg);
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "a", &pattern(1, 1000))
         .await
@@ -552,11 +588,10 @@ async fn copy_is_refused_while_it_is_switched_off() {
     assert_eq!(rig.count("generation_extents"), 1);
 }
 
-/// A copy keeps the checksum stored with its source and computes none.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_cannot_compute_another_checksum() {
     use base64::Engine as _;
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     let body = pattern(1, 1000);
     let sum = base64::engine::general_purpose::STANDARD.encode(sha256(&body));
@@ -573,11 +608,9 @@ async fn copy_cannot_compute_another_checksum() {
     .expect(200);
 
     let sha = [("x-amz-checksum-algorithm", "SHA256")];
-    // The source has that checksum: it is the copy's as well.
     let r = copy(&rig, &signer, &source("summed"), "b", &sha).await;
     r.expect(200);
     assert_eq!(r.values("ChecksumSHA256"), std::slice::from_ref(&sum));
-    // The source has none, or another one.
     copy(&rig, &signer, &source("bare"), "c", &sha)
         .await
         .expect_error(501, "NotImplemented");
@@ -590,7 +623,6 @@ async fn copy_cannot_compute_another_checksum() {
     )
     .await
     .expect_error(501, "NotImplemented");
-    // A checksum value has no bytes to be checked against.
     copy(
         &rig,
         &signer,
@@ -604,7 +636,6 @@ async fn copy_cannot_compute_another_checksum() {
     assert_eq!(rig.count("generations"), 3);
 }
 
-/// Finishes a one-part multipart upload of `body` onto `key`.
 async fn multipart_onto(rig: &Rig, signer: &Signer, key: &str, body: &[u8]) {
     let object = path(BUCKET, key);
     let created = rig
@@ -640,11 +671,9 @@ async fn multipart_onto(rig: &Rig, signer: &Signer, key: &str, body: &[u8]) {
     .expect(200);
 }
 
-/// A multipart Complete retires the generation it replaces like any
-/// other write: an extent the other side of a copy references stays.
 #[tokio::test(flavor = "current_thread")]
 async fn multipart_complete_over_either_side_of_a_copy_keeps_the_extent() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     let body = pattern(6, 300_000);
     rig.put(&signer, BUCKET, "src", &body).await.expect(200);
@@ -656,7 +685,6 @@ async fn multipart_complete_over_either_side_of_a_copy_keeps_the_extent() {
             .expect(200);
     }
 
-    // Over the source, then over one copy: the other copy still reads.
     let first = pattern(7, 20_000);
     multipart_onto(&rig, &signer, "src", &first).await;
     let second = pattern(8, 30_000);
@@ -671,7 +699,6 @@ async fn multipart_complete_over_either_side_of_a_copy_keeps_the_extent() {
     read.expect(200);
     assert_eq!(read.body, body);
 
-    // Over the last reference: the extent leaves service.
     multipart_onto(&rig, &signer, "b", &pattern(9, 10_000)).await;
     assert_eq!(open_gc(&rig, &extent), 3);
     collect_garbage(&rig).await;
@@ -680,10 +707,9 @@ async fn multipart_complete_over_either_side_of_a_copy_keeps_the_extent() {
     assert_eq!(get(&rig, &signer, "a").await.body, second);
 }
 
-/// A copy whose recovery record cannot be written publishes nothing.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_without_its_recovery_record_commits_nothing() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "src", b"payload")
         .await
@@ -713,31 +739,24 @@ async fn copy_without_its_recovery_record_commits_nothing() {
     assert_eq!(get(&rig, &signer, "dst").await.expect(200).body, b"payload");
 }
 
-/// The record of a copy that lost its guard, and what a test does to the
-/// source while that record is written.
 fn lose_the_guard(rig: &Rig, then: impl FnOnce(&TestBridge<NoNntp>, &str) + 'static) {
     let bridge = rig.bridge.clone();
     let hook = move |key: &str| {
         assert!(key.starts_with("m/"), "{key}");
-        // The source changes between the read and the batch.
-        bridge.catalog.sql.with_conn(|c| {
-            c.execute(
-                "UPDATE generations SET etag = '\"changed\"' WHERE key = 'src'",
-                [],
-            )
-            .unwrap()
-        });
+        bridge
+            .catalog
+            .sql
+            .inner
+            .fixture_script(r#"UPDATE generations SET etag = '"changed"' WHERE key = 'src'"#)
+            .unwrap();
         then(&bridge, key);
     };
     rig.bridge.safety.before_put.replace(Some(Box::new(hook)));
 }
 
-/// A copy that lost its guard has written a recovery record for a
-/// generation that was never published. When the record cannot be
-/// removed, the request ends with an error instead of trying again.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_that_cannot_remove_a_lost_record_fails() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "src", b"payload")
         .await
@@ -754,7 +773,6 @@ async fn copy_that_cannot_remove_a_lost_record_fails() {
     assert!(rig.live(&bucket, "dst").await.is_none());
     assert_eq!(rig.count("generations"), generations);
 
-    // The store answers again: the copy is made.
     *rig.bridge.safety.fail_delete.borrow_mut() = None;
     copy(&rig, &signer, &source("src"), "dst", &[])
         .await
@@ -762,12 +780,9 @@ async fn copy_that_cannot_remove_a_lost_record_fails() {
     assert_eq!(get(&rig, &signer, "dst").await.expect(200).body, b"payload");
 }
 
-/// The attempt after a lost guard takes an id after the lost one, also
-/// when the clock went back in between. A record of the lost attempt
-/// that survived would be replayed before the copy, never over it.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_retry_sorts_after_the_attempt_that_lost() {
-    let rig = rig();
+    let rig = rig_selected();
     let (bucket, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "src", b"payload")
         .await
@@ -790,17 +805,14 @@ async fn copy_retry_sorts_after_the_attempt_that_lost() {
     let made = recovery::generation_key(&made.id);
     let lost = lost.borrow().clone();
     assert!(!lost.is_empty() && made > lost, "{made} {lost}");
-    // The lost record is gone; the copy's is there.
     let keys = rig.bridge.safety.keys();
     assert_eq!(keys.len(), records + 1);
     assert!(keys.contains(&made) && !keys.contains(&lost));
 }
 
-/// A delete of the lost record that fails is tried again: a store that
-/// answers on the third try does not fail the copy.
 #[tokio::test(flavor = "current_thread")]
 async fn copy_retries_the_delete_of_a_lost_record() {
-    let rig = rig();
+    let rig = rig_selected();
     let (_, signer) = rig.standard(BUCKET).await;
     rig.put(&signer, BUCKET, "src", b"payload")
         .await

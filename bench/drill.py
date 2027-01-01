@@ -83,7 +83,6 @@ def sign(method, host, path, query, payload_sha, extra=None):
 
 
 class Client:
-    """One keep-alive connection per thread."""
 
     def __init__(self, base, bucket):
         u = urllib.parse.urlsplit(base)
@@ -106,9 +105,6 @@ class Client:
         return c
 
     def call(self, method, key, query=(), body=b"", extra=None, stream=None):
-        """One S3 call. A 5xx, a 429 or a broken connection is tried again
-        (4 tries in all, pauses of 1, 2 and 4 s), as SDK clients do; every
-        retry is counted in `self.retries` and the statuses in `self.errors`."""
         path = "/" + self.bucket + ("/" + urllib.parse.quote(key, safe="/-_.~") if key else "")
         sha = hashlib.sha256(body).hexdigest()
         for attempt in range(4):
@@ -146,7 +142,6 @@ class Client:
 
 
 def admin(base, method, path):
-    """One admin call; a broken connection or a 5xx is tried again (4 tries, 2/4/8 s apart)."""
     line = open(os.environ["VELMORA_ADMIN_HEADER_FILE"]).read().strip()
     name, value = line.split(": ", 1)
     u = urllib.parse.urlsplit(base)
@@ -181,10 +176,6 @@ def emit(**kv):
 def cmd_mpu(a, cl):
     nparts = -(-a.size // a.part)
     whole = hashlib.sha256()
-    # The object goes to a temporary file first, one part at a time, so a
-    # large upload holds at most `concurrency` parts in memory. It is
-    # written before the upload is created: a full disk leaves no upload
-    # open. Each part is read back (page cache) before its timer starts.
     spool = tempfile.TemporaryFile()
     for i in range(nparts):
         p = os.urandom(min(a.part, a.size - i * a.part))
@@ -194,14 +185,13 @@ def cmd_mpu(a, cl):
     fd = spool.fileno()
 
     def part(i):
-        # Read straight into one buffer of the part's size: no copies.
         want, off = min(a.part, a.size - i * a.part), i * a.part
         buf = bytearray(want)
         view, got = memoryview(buf), 0
         while got < want:
             if hasattr(os, "preadv"):
                 n = os.preadv(fd, [view[got:]], off + got)
-            else:  # macOS before 11: one extra copy of a chunk
+            else:
                 chunk = os.pread(fd, want - got, off + got)
                 n = len(chunk)
                 view[got:got + n] = chunk
@@ -233,14 +223,14 @@ def cmd_mpu(a, cl):
                 failed.append(f"UploadPart {i + 1}: {s} {d[:300]!r}")
                 return
             etags[i], lat[i] = etag, time.monotonic() - t
-        except Exception as e:  # noqa: BLE001 - reported below, the upload is aborted
+        except Exception as e:
             failed.append(f"UploadPart {i + 1}: {type(e).__name__}: {str(e)[:300]}")
 
     def abort(why):
         try:
             s, _, d, _, _, _ = cl.call("DELETE", a.key, [("uploadId", upload)])
             done = "upload aborted" if s in (200, 204) else f"abort refused: {s} {d[:200]!r}; upload {upload} may still be open"
-        except Exception as e:  # noqa: BLE001 - the reason is printed
+        except Exception as e:
             done = f"abort failed: {type(e).__name__}; upload {upload} may still be open"
         sys.exit(f"{why} ({done})")
 
@@ -272,7 +262,6 @@ def cmd_many(a, cl):
     failed = []
 
     def put(i):
-        # As in cmd_mpu: a failure is text, so no traceback keeps a body.
         if failed:
             return
         try:
@@ -285,7 +274,7 @@ def cmd_many(a, cl):
                 return
             with lock:
                 lat.append(time.monotonic() - t)
-        except Exception as e:  # noqa: BLE001 - reported below
+        except Exception as e:
             failed.append(f"PutObject {i}: {type(e).__name__}: {str(e)[:300]}")
 
     t0 = time.monotonic()

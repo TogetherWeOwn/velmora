@@ -1,23 +1,4 @@
-//! Behavioral contract for subject-derived NZB metadata, through the public parser.
-//!
-//! Select the first complete, nonempty double-quoted filename span, never a
-//! first-to-last-quote join. That span alone supplies role/container hints via
-//! its case-insensitive terminal extension; unrelated prose cannot override it.
-//! An unsupported terminal suffix stays unknown/other, even when an earlier
-//! suffix is recognized. PAR2 around an audio name is par2/par2, not audio.
-//!
-//! With no complete nonempty quoted span, filename stays None (the existing
-//! unquoted-fixture contract); ordinary unquoted filename tokens still supply
-//! hints. Empty pairs and dangling quotes without a filename token fall back
-//! to None/unknown/other without panicking. A dangling quote after a complete
-//! filename cannot invalidate or extend that filename. No new formats implied.
-//!
-//! Controls retain raw subjects, Message-IDs, segment accounting, limits and
-//! the existing length-prefixed segment fingerprint. All fixtures are local.
-//! Builder must preserve this acceptance file and add production parser docs
-//! alongside the implementation; these tests intentionally precede that work.
-
-use velmora::nzb::{parse, Document, Limits, Parser};
+use velmora::nzb::{parse, Document, EncodedBytes, Limits, Parser};
 
 fn document(subject: &str) -> String {
     let escaped = subject
@@ -307,7 +288,7 @@ fn subject_metadata_does_not_change_ids_accounting_or_fingerprint() {
         assert_eq!(file.posted_at_unix, 1_700_000_000);
         assert_eq!(doc.posted_at_unix, 1_700_000_000);
         assert!(!doc.has_password);
-        assert_eq!(doc.encoded_bytes, 600);
+        assert_eq!(doc.encoded_bytes, EncodedBytes::from_declared(600));
         assert_eq!(file.segments.len(), 3);
         for (segment, (ordinal, number, id, bytes)) in file.segments.iter().zip([
             (0, 1, "seg2@example.com", 100),
@@ -317,9 +298,8 @@ fn subject_metadata_does_not_change_ids_accounting_or_fingerprint() {
             assert_eq!(segment.ordinal, ordinal);
             assert_eq!(segment.number, number);
             assert_eq!(segment.message_id, id);
-            assert_eq!(segment.encoded_bytes, bytes);
+            assert_eq!(segment.encoded_bytes, EncodedBytes::from_declared(bytes));
         }
-        // Existing Go-reference vector in tests/nzb.rs; independent of subject.
         let hex: String = doc
             .segment_digest
             .iter()
@@ -341,7 +321,7 @@ fn metadata_candidates_do_not_bypass_resource_limits() {
             ..Limits::default()
         },
         Limits {
-            encoded_bytes: 599,
+            encoded_bytes: EncodedBytes::from_declared(599),
             ..Limits::default()
         },
         Limits {

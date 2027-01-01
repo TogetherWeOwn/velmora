@@ -8,7 +8,6 @@ license = "MIT"
 repository = "https://github.com/TogetherWeOwn/velmora"
 publish = false
 
-# `cdylib`: the wasm that `run.mjs` times. `rlib`: the native smoke test.
 [lib]
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
@@ -16,3 +15,6 @@ path = "src/lib.rs"
 [dependencies]
 velmora = { version = "0.1.0", path = "../velmora", default-features = false }
 velmora-bridge = { version = "0.1.0", path = "../velmora-bridge" }
+
+[lints]
+workspace = true

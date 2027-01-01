@@ -1,5 +1,3 @@
-//! Bounded repair in a Linux Container, using a deployment-pinned par2 binary.
-
 use crate::error::Result;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +19,6 @@ pub struct RepairLimits {
     pub max_workspace_bytes: u64,
     /// Kernel address-space limit for the subprocess.
     pub max_memory_bytes: u64,
-    /// Kernel CPU time limit (seconds).
     pub cpu_seconds: u64,
 }
 
@@ -37,10 +34,8 @@ impl Default for RepairLimits {
     }
 }
 
-/// Outcome of one `par2 repair` run.
 #[derive(Debug, Clone)]
 pub struct RepairReport {
-    /// Whether the binary reported success (exit status 0).
     pub success: bool,
     /// Process exit code (`None` when killed by a signal). Matches
     /// par2cmdline-turbo: 0 is success; 1/2/4 mean the inputs are permanently
@@ -62,7 +57,6 @@ pub struct RepairReport {
     /// verbosity) or when the run failed/unknown. Never use this for
     /// retry/dead-letter decisions; use `exit_code`.
     pub repaired_blocks: i64,
-    /// Target PAR2 paths supplied by the caller.
     pub targets: Vec<PathBuf>,
     /// Last 20 lines of stdout/stderr, in capture order, trimmed to a UTF-8
     /// suffix no larger than `max_output_bytes`.

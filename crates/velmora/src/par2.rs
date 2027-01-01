@@ -1,25 +1,3 @@
-//! PAR2 recovery-set parsing and verification, ported from the v1 Go worker
-//! (`worker/internal/ingest/par2`: `recoveryset.go`, `crc32combine.go`).
-//!
-//! [`RecoverySet::parse`] verifies every packet checksum and cross-checks the
-//! set identity (the set ID must be the MD5 of the Main packet body), the
-//! Main-packet membership list, per-file ID derivation, and duplicate packets
-//! — the same checks v1 performs before trusting any metadata.
-//!
-//! Two verification paths, mirroring v1:
-//!
-//! - [`RecoverySet::verify`]: recomputes per-block CRC32s over candidate bytes
-//!   (each slice zero-padded to the block size, per the PAR2 spec) plus the
-//!   whole-file MD5. Runs anywhere, including wasm.
-//! - [`RecoverySet::precheck`]: recombines independently computed per-segment
-//!   CRC32s via [`crc32_combine`] (zlib's `crc32_combine`, ported from v1's
-//!   `Combine`) and compares against the recovery set — proves a file intact
-//!   without re-hashing, so the repair binary never runs for healthy files.
-//!
-//! Actual repair (Reed-Solomon over recovery slices) stays native-only:
-//! [`repair`] shells out to `par2cmdline-turbo` inside a scratch directory,
-//! which is a Container batch job, never a Worker.
-//!
 //! # Parser contract
 //!
 //! Callers distinguish "repair it" from "dead-letter it" by error variant:
@@ -57,33 +35,54 @@ const PACKET_MAGIC: [u8; 8] = *b"PAR2\0PKT";
 const MAIN_HEADER_SIZE: usize = 12;
 const IFSC_ENTRY_SIZE: usize = 20;
 
-/// Largest accepted Main-packet slice size (256 MiB). The PAR2 spec sets no
-/// bound, but `verify`/`precheck` hash up to one slice of zeroes for the
-/// last-block padding, so an unbounded slice size turns a ~200-byte packet
-/// into unbounded CPU work (and, before chunked hashing, unbounded memory).
-/// 256 MiB slices imply multi-terabyte files at par2cmdline's block-count
-/// limits — far outside anything on Usenet, let alone music posts. A set
-/// beyond this must go straight to the repair binary (the reconstruction
-/// authority), never through in-Worker verification.
-pub const MAX_BLOCK_SIZE: u64 = 256 << 20;
+/// Validated PAR2 slice size: non-zero, 4-byte aligned, at most
+/// [`MAX_BLOCK_SIZE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockSize(u32);
 
-/// Largest number of distinct source files a builder retains per set. Every
-/// file-identity map (`files`, `members`, `filenames`, and both per-file
-/// digest maps) holds at most this many entries; the Main membership list is
-/// refused past it, and any FileDesc/IFSC packet that would open a further
-/// file fails closed as malformed. (The gate is on the shared `files` map,
-/// not on each per-path digest map, so disjoint FileDesc and IFSC identities
-/// cannot double the bound mid-stream.) Real sets describe a handful of
-/// files (Usenet posts: one to a few dozen), so 4096 is two orders of
-/// magnitude of headroom. This bounds file identities, not retained bytes:
-/// individual FileDesc names and IFSC checksum lists are not byte-capped.
+impl BlockSize {
+    pub const MAX: Self = Self(256 << 20);
+
+    pub fn new(bytes: u64) -> Result<Self> {
+        if bytes == 0 || !bytes.is_multiple_of(4) {
+            return Err(malformed(format!(
+                "Main packet slice size {bytes} is not a non-zero multiple of 4"
+            )));
+        }
+        if bytes > u64::from(Self::MAX.0) {
+            return Err(malformed(format!(
+                "Main packet slice size {bytes} exceeds the supported bound of {}",
+                Self::MAX.0
+            )));
+        }
+        let raw = u32::try_from(bytes).expect("validated PAR2 block size fits in u32");
+        Ok(Self(raw))
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+
+    pub fn as_u64(self) -> u64 {
+        u64::from(self.0)
+    }
+
+    pub fn as_usize(self) -> usize {
+        usize::try_from(self.0).expect("PAR2 block size fits in usize")
+    }
+}
+
+impl std::fmt::Display for BlockSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Largest accepted Main-packet slice size (256 MiB).
+pub const MAX_BLOCK_SIZE: BlockSize = BlockSize::MAX;
+
 pub const MAX_PAR2_FILES: usize = 4_096;
 
-/// Largest number of distinct recovery-slice exponents a builder retains.
-/// Slice counts scale with post size (thousands of slices for multi-gigabyte
-/// posts at megabyte blocks), so this bound sits an order of magnitude above
-/// that while still capping the map near a megabyte (20 bytes per entry).
-/// Further unique RecvSlic packets fail closed as malformed.
 pub const MAX_PAR2_RECOVERY_SLICES: usize = 65_536;
 
 /// Streaming zero-run hasher chunk: zero padding is hashed in pieces of this
@@ -110,20 +109,15 @@ fn recv_slic_type() -> [u8; 16] {
     packet_type(b"RecvSlic")
 }
 
-/// One source file described by the recovery set.
 #[derive(Debug, Clone)]
 pub struct RecoveryFile {
-    /// PAR2 File ID: MD5(16k-hash ‖ length ‖ name).
     pub file_id: [u8; 16],
-    /// MD5 of the whole file.
     pub whole_md5: [u8; 16],
-    /// MD5 of the first 16 KiB.
     pub first16k_md5: [u8; 16],
     /// Lossy display name (PAR2 metadata, never a storage key).
     pub filename: String,
     /// Original filename bytes, excluding NUL padding; authoritative identity.
     pub filename_bytes: Vec<u8>,
-    /// Declared file length in bytes.
     pub length: u64,
     /// Per-block CRC32s from the IFSC packet (each covers a full
     /// block-size slice, zero-padded past end-of-file).
@@ -131,44 +125,29 @@ pub struct RecoveryFile {
     /// True when the Main packet lists this file among its recoverable
     /// (first-N) IDs. Only protected files may vouch for bytes.
     pub protected: bool,
-    /// True when a FileDesc packet supplied name/length/hashes.
     pub has_file_desc: bool,
 }
 
-/// A verified PAR2 recovery set: the metadata subset repair and
-/// deobfuscation need.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RecoverySet {
-    /// MD5 of the Main packet body; every packet must carry it.
     pub set_id: [u8; 16],
-    /// Main-packet slice size. Never assumed — always read from the set.
-    pub block_size: u64,
-    /// Number of recovery-slice packets seen.
+    pub block_size: BlockSize,
     pub recovery_blocks: usize,
-    /// Files by File ID.
     pub files: HashMap<[u8; 16], RecoveryFile>,
 }
 
-/// Incremental counterpart of [`RecoverySet::parse`]: packet streams
-/// (whole `.par2` objects, or chunks split at packet boundaries) are fed
-/// one at a time with [`add_stream`](Self::add_stream) and validated as
-/// one set by [`finish`](Self::finish). This lets a memory-bounded caller
-/// restore a large set from storage object by object instead of holding
-/// every staged byte at once; only the parsed metadata (plus per-packet
-/// digests for duplicate validation) is retained, and every retained map
-/// fails closed past [`MAX_PAR2_FILES`] / [`MAX_PAR2_RECOVERY_SLICES`]
-/// unique entries (see the module-level parser contract).
 #[derive(Debug, Clone, Default)]
 pub struct RecoverySetBuilder {
-    set: RecoverySet,
+    set_id: [u8; 16],
+    block_size: Option<BlockSize>,
+    recovery_blocks: usize,
+    files: HashMap<[u8; 16], RecoveryFile>,
     members: HashMap<[u8; 16], ()>,
     protected: HashMap<[u8; 16], ()>,
     filenames: HashMap<Vec<u8>, [u8; 16]>,
     recovery_packets: HashMap<u32, [u8; 16]>,
     set_id_seen: bool,
-    main_seen: bool,
     main_digest: [u8; 16],
-    // (file_id -> (packet md5, kind)) for duplicate validation.
     filedesc_digests: HashMap<[u8; 16], [u8; 16]>,
     ifsc_digests: HashMap<[u8; 16], [u8; 16]>,
 }
@@ -189,9 +168,8 @@ impl RecoverySetBuilder {
         Self::default()
     }
 
-    /// The set id seen so far, once any packet has been accepted.
     pub fn set_id(&self) -> Option<[u8; 16]> {
-        self.set_id_seen.then_some(self.set.set_id)
+        self.set_id_seen.then_some(self.set_id)
     }
 
     /// Feed one packet stream. `data` must begin and end on packet
@@ -201,13 +179,15 @@ impl RecoverySetBuilder {
     /// the caller decides whether the offending stream dooms the set.
     pub fn add_stream(&mut self, data: &[u8]) -> Result<()> {
         let Self {
-            set,
+            set_id: stored_set_id,
+            block_size,
+            recovery_blocks,
+            files,
             members,
             protected,
             filenames,
             recovery_packets,
             set_id_seen,
-            main_seen,
             main_digest,
             filedesc_digests,
             ifsc_digests,
@@ -227,7 +207,7 @@ impl RecoverySetBuilder {
             // hostile length like (1 << 32) + 68 to a plausible 68 on wasm32
             // and admit a forged packet. The checks below refuse anything
             // that cannot fit `remaining` on any target.
-            let declared = u64::from_le_bytes(remaining[8..16].try_into().unwrap());
+            let declared = read_u64_le(&remaining[8..16], "truncated packet length")?;
             if declared < PACKET_HEADER_SIZE as u64
                 || declared % 4 != 0
                 || declared > remaining.len() as u64
@@ -240,17 +220,17 @@ impl RecoverySetBuilder {
                 malformed(format!("packet length overflows usize at offset {offset}"))
             })?;
             let packet = &remaining[..length];
-            let declared_md5: [u8; 16] = packet[16..32].try_into().unwrap();
+            let declared_md5: [u8; 16] = read_array(&packet[16..32], "truncated packet checksum")?;
             if md5::compute(&packet[32..]).0 != declared_md5 {
                 return Err(malformed(format!(
                     "packet checksum mismatch at offset {offset}"
                 )));
             }
-            let set_id: [u8; 16] = packet[32..48].try_into().unwrap();
+            let set_id: [u8; 16] = read_array(&packet[32..48], "truncated packet set ID")?;
             if !*set_id_seen {
-                set.set_id = set_id;
+                *stored_set_id = set_id;
                 *set_id_seen = true;
-            } else if set.set_id != set_id {
+            } else if *stored_set_id != set_id {
                 return Err(malformed(format!("mixed recovery set at offset {offset}")));
             }
 
@@ -258,24 +238,16 @@ impl RecoverySetBuilder {
             kind.copy_from_slice(&packet[48..64]);
             let body = &packet[64..];
             if kind == main_type() {
-                parse_main_body(
-                    body,
-                    members,
-                    protected,
-                    main_seen,
-                    main_digest,
-                    set,
-                    set_id,
-                )?;
+                parse_main_body(body, members, protected, block_size, main_digest, set_id)?;
             } else if kind == filedesc_type() {
-                parse_filedesc_body(body, set, filenames, filedesc_digests)?;
+                parse_filedesc_body(body, files, filenames, filedesc_digests)?;
             } else if kind == ifsc_type() {
-                parse_ifsc_body(body, set, ifsc_digests)?;
+                parse_ifsc_body(body, files, ifsc_digests)?;
             } else if kind == recv_slic_type() {
                 if body.len() < 4 {
                     return Err(malformed("recovery slice body too short"));
                 }
-                let exponent = u32::from_le_bytes(body[..4].try_into().unwrap());
+                let exponent = read_u32_le(&body[..4], "recovery slice body too short")?;
                 let digest = md5::compute(body).0;
                 match recovery_packets.get(&exponent) {
                     Some(prev) if *prev != digest => {
@@ -289,12 +261,10 @@ impl RecoverySetBuilder {
                             )));
                         }
                         recovery_packets.insert(exponent, digest);
-                        set.recovery_blocks += 1;
+                        *recovery_blocks += 1;
                     }
                 }
             }
-            // Unknown packet types are ignored (forward compatibility), but
-            // their checksum and set-ID checks above still applied.
             offset += length;
         }
         Ok(())
@@ -304,10 +274,10 @@ impl RecoverySetBuilder {
     /// packet must have been seen, and it is the only authority on
     /// membership (checked last because packet order is not fixed).
     pub fn finish(mut self) -> Result<RecoverySet> {
-        if !self.main_seen || self.set.block_size == 0 {
+        let Some(block_size) = self.block_size else {
             return Err(malformed("no Main packet found"));
-        }
-        for (id, file) in self.set.files.iter_mut() {
+        };
+        for (id, file) in self.files.iter_mut() {
             if !self.members.contains_key(id) {
                 return Err(malformed(format!(
                     "file ID {} is not listed in the Main packet",
@@ -317,7 +287,12 @@ impl RecoverySetBuilder {
             file.protected = self.protected.contains_key(id);
         }
         let _ = self.main_digest;
-        Ok(self.set)
+        Ok(RecoverySet {
+            set_id: self.set_id,
+            block_size,
+            recovery_blocks: self.recovery_blocks,
+            files: self.files,
+        })
     }
 }
 
@@ -346,7 +321,6 @@ impl RecoverySet {
         }
     }
 
-    /// Resolves the original NUL-trimmed filename without lossy conversion.
     pub fn file_by_name_bytes(&self, name: &[u8]) -> Option<&RecoveryFile> {
         self.files
             .values()
@@ -362,7 +336,6 @@ impl RecoverySet {
             .filter(|f| f.protected && f.has_file_desc)
     }
 
-    /// Byte-precise counterpart of [`Self::protected_file_by_name`].
     pub fn protected_file_by_name_bytes(&self, name: &[u8]) -> Option<&RecoveryFile> {
         self.file_by_name_bytes(name).filter(|f| f.protected)
     }
@@ -382,8 +355,6 @@ impl RecoverySet {
         self.verify_file(file, data)
     }
 
-    /// Like [`Self::verify`], selecting by the original filename bytes rather
-    /// than a potentially ambiguous display name.
     pub fn verify_bytes(&self, name: &[u8], data: &[u8]) -> Result<()> {
         let file = self.protected_file_by_name_bytes(name).ok_or_else(|| {
             Error::Malformed(format!("par2 verify: no protected entry for {name:?}"))
@@ -393,26 +364,12 @@ impl RecoverySet {
 
     fn verify_file(&self, file: &RecoveryFile, data: &[u8]) -> Result<()> {
         let name = &file.filename;
-        // Metadata validity first: an invalid set dead-letters even when the
-        // candidate bytes are also damaged, so `verify` agrees with
-        // `precheck` (which orders the same way) on every invalid set.
-        if self.block_size == 0 {
-            // `parse` never produces this (Main requires a non-zero slice
-            // size), but a hand-built set could — and `div_ceil` below would
-            // divide by zero.
-            return Err(Error::Malformed(
-                "par2 verify: recovery set block size must be positive".into(),
-            ));
-        }
         if file.block_crc32s.is_empty() {
             return Err(Error::Malformed(
                 "par2 verify: recovery set carries no block checksums for this file".into(),
             ));
         }
-        // A crafted IFSC may carry more (or fewer) checksums than the file's
-        // length admits. Without this check the loop below indexes past the
-        // data and panics — a remote panic from a ~200-byte packet.
-        let bs = self.block_size;
+        let bs = self.block_size.as_u64();
         let blocks = file.length.div_ceil(bs);
         if file.block_crc32s.len() as u64 != blocks {
             return Err(Error::Malformed(format!(
@@ -438,20 +395,15 @@ impl RecoverySet {
                 detail: "whole-file MD5 mismatch".into(),
             });
         }
+        let bs_usize = self.block_size.as_usize();
         for (i, &want) in file.block_crc32s.iter().enumerate() {
-            // u64 arithmetic throughout: `block_size` is parse-capped, and
-            // `start`/`end` never exceed `data.len()` (which equals
-            // `file.length`, checked above), so the `as usize` casts below
-            // cannot truncate on any target.
-            let start = i as u64 * bs;
-            let end = (start + bs).min(data.len() as u64);
+            let start = i.saturating_mul(bs_usize);
+            let end = start.saturating_add(bs_usize).min(data.len());
             let mut hash = crc32fast::Hasher::new();
-            hash.update(&data[start as usize..end as usize]);
-            if end - start < bs {
-                // Last slice is checksummed zero-padded to the full size,
-                // hashed in fixed chunks so verification never allocates a
-                // slice-sized zero buffer from an untrusted size.
-                update_zero_run(&mut hash, bs - (end - start));
+            hash.update(&data[start..end]);
+            let chunk_len = end - start;
+            if chunk_len < bs_usize {
+                update_zero_run(&mut hash, (bs_usize - chunk_len) as u64);
             }
             if hash.finalize() != want {
                 return Err(Error::Par2Unhealthy {
@@ -481,7 +433,6 @@ impl RecoverySet {
         self.precheck_file(file, segments)
     }
 
-    /// Like [`Self::precheck`], selecting by the original filename bytes.
     pub fn precheck_bytes(&self, name: &[u8], segments: &[(u32, u64)]) -> Result<bool> {
         let file = self.protected_file_by_name_bytes(name).ok_or_else(|| {
             Error::Malformed(format!("par2 precheck: no protected entry for {name:?}"))
@@ -490,19 +441,13 @@ impl RecoverySet {
     }
 
     fn precheck_file(&self, file: &RecoveryFile, segments: &[(u32, u64)]) -> Result<bool> {
-        if self.block_size == 0 {
-            return Err(Error::Malformed(
-                "par2 precheck: block size must be positive".into(),
-            ));
-        }
         if file.block_crc32s.is_empty() {
             return Err(Error::Malformed(
                 "par2 precheck: recovery set carries no block checksums for this file".into(),
             ));
         }
-        // Same count check as `verify`: a crafted IFSC must not change the
-        // padding arithmetic below (which assumes exactly ceil(len/bs) blocks).
-        if file.block_crc32s.len() as u64 != file.length.div_ceil(self.block_size) {
+        let bs = self.block_size.as_u64();
+        if file.block_crc32s.len() as u64 != file.length.div_ceil(bs) {
             return Err(Error::Malformed(format!(
                 "par2 precheck: recovery set carries {} block checksums for a {}-byte file",
                 file.block_crc32s.len(),
@@ -532,13 +477,10 @@ impl RecoverySet {
             expected_crc = if i == 0 {
                 block_crc
             } else {
-                crc32_combine(expected_crc, block_crc, self.block_size)
+                crc32_combine(expected_crc, block_crc, bs)
             };
         }
-        // Block checksums cover each block zero-padded to the full size, so
-        // pad our combined CRC the same way instead of trying to "un-pad"
-        // the recovery set's value (which would require an invertible combine).
-        let padded = file.block_crc32s.len() as u64 * self.block_size;
+        let padded = file.block_crc32s.len() as u64 * bs;
         if padded > actual_len {
             let pad = padded - actual_len;
             actual_crc = crc32_combine(actual_crc, zero_run_crc32(pad), pad);
@@ -559,9 +501,8 @@ fn parse_main_body(
     body: &[u8],
     members: &mut HashMap<[u8; 16], ()>,
     protected: &mut HashMap<[u8; 16], ()>,
-    main_seen: &mut bool,
+    stored_block_size: &mut Option<BlockSize>,
     main_digest: &mut [u8; 16],
-    set: &mut RecoverySet,
     set_id: [u8; 16],
 ) -> Result<()> {
     if body.len() < MAIN_HEADER_SIZE {
@@ -573,7 +514,7 @@ fn parse_main_body(
         ));
     }
     let listed = (body.len() - MAIN_HEADER_SIZE) / 16;
-    let recoverable = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let recoverable = read_u32_le(&body[8..12], "Main packet body too short")?;
     if recoverable == 0 || recoverable as usize > listed {
         return Err(malformed(format!(
             "Main packet declares {recoverable} recovery files but lists {listed} file IDs"
@@ -584,17 +525,7 @@ fn parse_main_body(
             "Main packet lists {listed} file IDs, more than the bound of {MAX_PAR2_FILES}"
         )));
     }
-    let block_size = u64::from_le_bytes(body[0..8].try_into().unwrap());
-    if block_size == 0 || block_size % 4 != 0 {
-        return Err(malformed(format!(
-            "Main packet slice size {block_size} is not a non-zero multiple of 4"
-        )));
-    }
-    if block_size > MAX_BLOCK_SIZE {
-        return Err(malformed(format!(
-            "Main packet slice size {block_size} exceeds the supported bound of {MAX_BLOCK_SIZE}"
-        )));
-    }
+    let block_size = BlockSize::new(read_u64_le(&body[0..8], "Main packet body too short")?)?;
     // PAR2 derives the set ID from the Main packet: setid == MD5(body). A set
     // whose declared ID does not derive from its own Main packet is forged or
     // corrupt however many individual packet checksums agree.
@@ -604,7 +535,7 @@ fn parse_main_body(
             "recovery set ID is not the MD5 of the Main packet body",
         ));
     }
-    if *main_seen {
+    if stored_block_size.is_some() {
         return Ok(());
     }
     for (index, chunk) in body[MAIN_HEADER_SIZE..]
@@ -626,15 +557,14 @@ fn parse_main_body(
             protected.insert(id, ());
         }
     }
-    set.block_size = block_size;
+    *stored_block_size = Some(block_size);
     *main_digest = digest;
-    *main_seen = true;
     Ok(())
 }
 
 fn parse_filedesc_body(
     body: &[u8],
-    set: &mut RecoverySet,
+    files: &mut HashMap<[u8; 16], RecoveryFile>,
     filenames: &mut HashMap<Vec<u8>, [u8; 16]>,
     digests: &mut HashMap<[u8; 16], [u8; 16]>,
 ) -> Result<()> {
@@ -647,16 +577,10 @@ fn parse_filedesc_body(
     whole_md5.copy_from_slice(&body[16..32]);
     let mut first16k = [0u8; 16];
     first16k.copy_from_slice(&body[32..48]);
-    let length = u64::from_le_bytes(body[48..56].try_into().unwrap());
+    let length = read_u64_le(&body[48..56], "FileDesc packet body too short")?;
     let name = &body[56..];
     let end = name.iter().rposition(|&b| b != 0).map_or(0, |n| n + 1);
     let name = &name[..end];
-    // A name that is empty after NUL trimming (empty or all-NUL) identifies
-    // nothing: every such packet would collapse onto one nameless entry, and
-    // the File ID derivation below would authenticate only hashes+length.
-    // A leading NUL is likewise nameless to C-string consumers while the
-    // parser would retain a distinct non-empty identity: reject it here,
-    // before the File ID derivation below could authenticate it.
     if name.is_empty() {
         return Err(malformed("FileDesc filename is empty after NUL trimming"));
     }
@@ -689,15 +613,13 @@ fn parse_filedesc_body(
         }
         return Ok(());
     }
-    // Union gate on the shared `files` map: per-path digest counts would let
-    // disjoint FileDesc and IFSC identities double the bound mid-stream.
-    if !set.files.contains_key(&file_id) && set.files.len() >= MAX_PAR2_FILES {
+    if !files.contains_key(&file_id) && files.len() >= MAX_PAR2_FILES {
         return Err(malformed(format!(
             "recovery set carries more than {MAX_PAR2_FILES} unique files"
         )));
     }
     digests.insert(file_id, digest);
-    let file = set.files.entry(file_id).or_insert(RecoveryFile {
+    let file = files.entry(file_id).or_insert(RecoveryFile {
         file_id,
         whole_md5: [0; 16],
         first16k_md5: [0; 16],
@@ -720,7 +642,7 @@ fn parse_filedesc_body(
 
 fn parse_ifsc_body(
     body: &[u8],
-    set: &mut RecoverySet,
+    files: &mut HashMap<[u8; 16], RecoveryFile>,
     digests: &mut HashMap<[u8; 16], [u8; 16]>,
 ) -> Result<()> {
     if body.len() < 16 {
@@ -741,8 +663,7 @@ fn parse_ifsc_body(
         }
         return Ok(());
     }
-    // Same union gate as the FileDesc path (see above).
-    if !set.files.contains_key(&file_id) && set.files.len() >= MAX_PAR2_FILES {
+    if !files.contains_key(&file_id) && files.len() >= MAX_PAR2_FILES {
         return Err(malformed(format!(
             "recovery set carries more than {MAX_PAR2_FILES} unique files"
         )));
@@ -752,9 +673,9 @@ fn parse_ifsc_body(
         .as_chunks::<IFSC_ENTRY_SIZE>()
         .0
         .iter()
-        .map(|e| u32::from_le_bytes(e[16..20].try_into().unwrap()))
+        .map(|e| u32::from_le_bytes([e[16], e[17], e[18], e[19]]))
         .collect();
-    let file = set.files.entry(file_id).or_insert(RecoveryFile {
+    let file = files.entry(file_id).or_insert(RecoveryFile {
         file_id,
         whole_md5: [0; 16],
         first16k_md5: [0; 16],
@@ -769,11 +690,19 @@ fn parse_ifsc_body(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// CRC32 combine (zlib's crc32_combine via GF(2) matrices, ported from v1)
-// ---------------------------------------------------------------------------
-
 const GF2_DIMENSION: usize = 32;
+
+fn read_array<const N: usize>(slice: &[u8], what: &str) -> Result<[u8; N]> {
+    slice.try_into().map_err(|_| malformed(what))
+}
+
+fn read_u32_le(slice: &[u8], what: &str) -> Result<u32> {
+    Ok(u32::from_le_bytes(read_array(slice, what)?))
+}
+
+fn read_u64_le(slice: &[u8], what: &str) -> Result<u64> {
+    Ok(u64::from_le_bytes(read_array(slice, what)?))
+}
 
 /// CRC-32 (IEEE) of the concatenation of two byte sequences, given the CRC-32
 /// of each and the byte length of the second. Lets a whole-file CRC32 be
@@ -786,7 +715,6 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     let mut even = [0u32; GF2_DIMENSION];
     let mut odd = [0u32; GF2_DIMENSION];
 
-    // Operator for one zero bit.
     odd[0] = 0xedb88320;
     let mut row = 1u32;
     for slot in odd.iter_mut().skip(1) {
@@ -794,15 +722,12 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
         row <<= 1;
     }
 
-    // Operator for two zero bits, then four.
     gf2_matrix_square(&mut even, &odd);
     gf2_matrix_square(&mut odd, &even);
 
     let mut crc = crc1;
     let mut len = len2;
     loop {
-        // Turns "odd" (4 zero bits) into a one-zero-byte operator on the
-        // first iteration, doubling the byte count every iteration after.
         gf2_matrix_square(&mut even, &odd);
         if len & 1 != 0 {
             crc = gf2_matrix_times(&even, crc);
@@ -847,15 +772,13 @@ fn gf2_matrix_square(square: &mut [u32; GF2_DIMENSION], mat: &[u32; GF2_DIMENSIO
 fn update_zero_run(hash: &mut crc32fast::Hasher, mut n: u64) {
     let zeros = [0u8; ZERO_CHUNK_SIZE];
     while n > 0 {
-        let take = n.min(ZERO_CHUNK_SIZE as u64) as usize;
+        let take = usize::try_from(n.min(ZERO_CHUNK_SIZE as u64))
+            .expect("clamped zero run fits in ZERO_CHUNK_SIZE");
         hash.update(&zeros[..take]);
         n -= take as u64;
     }
 }
 
-/// CRC-32 of a run of `n` zero bytes (used to pad the last block; `n` is
-/// bounded by the block size, hashed in chunks, so this stays a small
-/// one-off computation even at the [`MAX_BLOCK_SIZE`] cap).
 fn zero_run_crc32(n: u64) -> u32 {
     if n == 0 {
         return 0;
@@ -865,27 +788,12 @@ fn zero_run_crc32(n: u64) -> u32 {
     hash.finalize()
 }
 
-// ---------------------------------------------------------------------------
-// Creator side
-// ---------------------------------------------------------------------------
-
-/// PAR2 set creator: GF(2^16) Reed-Solomon over the ciphertext, one set per
-/// file at 10% redundancy, generated before posting. Runs anywhere (pure
-/// compute, wasm-safe); production repair stays on the native repair path.
 pub mod creator;
-/// GF(2^16) field arithmetic and the creator's multiply-accumulate kernels
-/// (wasm simd128 + scalar fallback).
 pub mod gf16;
-
-// ---------------------------------------------------------------------------
-// Native-only repair
-// ---------------------------------------------------------------------------
 
 /// Repair via an external `par2` binary (`par2cmdline-turbo`). This spawns a
 /// subprocess and needs a writable scratch directory: it is a Container batch
 /// job, never a Worker. On wasm32 the function exists but always reports
 /// [`Error::UnsupportedOnWasm`].
 pub mod repair;
-/// Scratch-object layout shared by ingest, the repair Worker and the
-/// repair Container (prefix derivation, file-name and key validation).
 pub mod scratch;

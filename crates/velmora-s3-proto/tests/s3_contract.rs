@@ -1,21 +1,270 @@
 // Provenance: copied from TogetherWeOwn/qerith at commit fc09396c,
 // original path crates/qerith-core/tests/s3_contract.rs. License: MIT.
-// Copied verbatim except: line 1 `use qerith_core::s3::*;` -> `use velmora_s3_proto::*;`, which rustfmt then sorts after `use serde_json::Value;`; this header.
-// Changed for S3 STANDARD semantics: the cold-archive (restore/unavailable) cases are
-// removed, `plan_read` lost its `available` argument, and storage-class assertions
-// expect STANDARD. The streaming-payload refusal case now uses the SigV4a value,
-// since the SigV4 `STREAMING-*` values are qualified; the unknown-algorithm upload case
-// uses `XXHASH64`, since `CRC64NVME` is qualified.
 
 use serde_json::Value;
+use velmora_s3_proto::sign::{object_path, presign, presign_get, SigningKey};
 use velmora_s3_proto::*;
 
+const HOST: &str = "s3.us-east-1.amazonaws.com";
 const NOW: i64 = 1369353600;
 const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ABC_SHA_B64: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+const AWS_EXAMPLE_SECRET: &[u8] = b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+#[test]
+fn presigned_get_matches_aws_and_botocore() {
+    let published: Value =
+        serde_json::from_str(include_str!("fixtures/published-crypto.json")).unwrap();
+    let key = SigningKey {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret: AWS_EXAMPLE_SECRET,
+        region: "us-east-1",
+    };
+    let signed = presign_get(
+        &key,
+        "examplebucket.s3.amazonaws.com",
+        false,
+        NOW,
+        86_400,
+        "/test.txt",
+    )
+    .unwrap();
+    assert_eq!(
+        signed.rsplit_once('=').unwrap().1,
+        published["aws_s3_presigned_get"]["signature"]
+            .as_str()
+            .unwrap()
+    );
+
+    // Botocore 1.34.46 generate_presigned_url, with a path-style endpoint
+    // and its clock fixed at the same time as the AWS example.
+    let key = SigningKey {
+        access_key: "AKIDEXAMPLE",
+        secret: b"fixture-secret",
+        ..key
+    };
+    let path = object_path("bucket", "a/space +雪.txt").unwrap();
+    assert_eq!(
+        presign_get(&key, "s3.example.test", false, NOW, 900, &path).unwrap(),
+        concat!(
+            "/bucket/a/space%20%2B%E9%9B%AA.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            "&X-Amz-Credential=AKIDEXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request",
+            "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host",
+            "&X-Amz-Signature=9b22e6e8060533e12317c5306e457c024491734c0261341a372da1851a4d7b74"
+        )
+    );
+}
+
+#[test]
+fn presign_round_trips_object_paths_and_checks_expiry() {
+    let policy = policy();
+    let fields = Headers::new(&[("host", HOST)], &policy).unwrap();
+    let authority = Auth {
+        active: true,
+        allowed: true,
+    };
+    let key = SigningKey {
+        access_key: "AKIDEXAMPLE",
+        secret: AWS_EXAMPLE_SECRET,
+        region: "us-east-1",
+    };
+    let longest_key = "雪".repeat(341) + "a";
+    for object in [
+        "a b+%?#&=\\雪~",
+        "x/../y",
+        "./a",
+        "a//b",
+        "/a",
+        "a/",
+        "/",
+        &longest_key,
+    ] {
+        let path = object_path("bucket", object).unwrap();
+        if object
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            assert!(path[8..].contains("%2F"));
+            assert!(!path[8..].contains('/'));
+        }
+        let raw = presign_get(&key, HOST, false, NOW, 60, &path).unwrap();
+        let target = Target::parse(&raw, &policy).unwrap();
+        assert_eq!(target.bucket, "bucket");
+        assert_eq!(target.key.as_deref(), Some(object));
+        assert!(verify("GET", &target, &fields, true, NOW + 59, &policy, &authority).is_ok());
+        assert_eq!(
+            verify("GET", &target, &fields, true, NOW + 60, &policy, &authority).unwrap_err(),
+            ErrorCode::AccessDenied
+        );
+        let edited = raw.replacen("X-Amz-Expires=60", "X-Amz-Expires=59", 1);
+        let edited = Target::parse(&edited, &policy).unwrap();
+        assert_eq!(
+            verify("GET", &edited, &fields, true, NOW, &policy, &authority).unwrap_err(),
+            ErrorCode::SignatureDoesNotMatch
+        );
+    }
+}
+
+#[test]
+fn presigned_writes_sign_sorted_escaped_subresources_and_leave_headers_to_the_holder() {
+    let policy = policy();
+    let authority = authority();
+    let key = SigningKey {
+        access_key: "AKIDEXAMPLE",
+        secret: AWS_EXAMPLE_SECRET,
+        region: "us-east-1",
+    };
+    let sign = |method, path, sub: &[(&str, &str)]| {
+        presign(&key, HOST, false, NOW, 60, method, path, sub).unwrap()
+    };
+    assert_eq!(
+        sign("GET", "/bucket/k", &[]),
+        presign_get(&key, HOST, false, NOW, 60, "/bucket/k").unwrap()
+    );
+    let id = "a+b/c=";
+    let host_only = Headers::new(&[("host", HOST)], &policy).unwrap();
+    for (method, path, sub, unsigned, query) in [
+        (
+            "PUT",
+            "/bucket/k",
+            &[][..],
+            &[("if-none-match", "*")][..],
+            None,
+        ),
+        (
+            "PUT",
+            "/bucket/k",
+            &[("uploadId", id), ("partNumber", "2")][..],
+            &[("content-type", "text/plain")][..],
+            Some("partNumber=2&uploadId=a%2Bb%2Fc%3D&X-Amz-Signature="),
+        ),
+        (
+            "POST",
+            "/bucket/k",
+            &[("uploads", "")][..],
+            &[][..],
+            Some("&uploads&X-Amz-Signature="),
+        ),
+        (
+            "DELETE",
+            "/bucket/k",
+            &[("uploadId", id)][..],
+            &[][..],
+            None,
+        ),
+        (
+            "POST",
+            "/bucket",
+            &[("delete", "")][..],
+            &[("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==")][..],
+            Some("&delete&X-Amz-Signature="),
+        ),
+    ] {
+        let raw = sign(method, path, sub);
+        assert!(query.is_none_or(|q| raw.contains(q)), "{raw}");
+        let target = Target::parse(&raw, &policy).unwrap();
+        let mut sent = vec![("host", HOST)];
+        sent.extend(unsigned);
+        let fields = Headers::new(&sent, &policy).unwrap();
+        assert!(verify(method, &target, &fields, true, NOW, &policy, &authority).is_ok());
+        // The method is signed.
+        let other = if method == "GET" { "PUT" } else { "GET" };
+        assert_eq!(
+            verify(other, &target, &host_only, true, NOW, &policy, &authority).unwrap_err(),
+            ErrorCode::SignatureDoesNotMatch
+        );
+    }
+    let part = sign("PUT", "/bucket/k", &[("partNumber", "2")]);
+    let edited = Target::parse(&part.replace("partNumber=2", "partNumber=3"), &policy).unwrap();
+    assert_eq!(
+        verify("PUT", &edited, &host_only, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::SignatureDoesNotMatch
+    );
+    // A header that changes what is written has to be signed.
+    let target = Target::parse(&sign("PUT", "/bucket/k", &[]), &policy).unwrap();
+    let copy = Headers::new(
+        &[("host", HOST), ("x-amz-copy-source", "/bucket/o")],
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(
+        verify("PUT", &target, &copy, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::AccessDenied
+    );
+    let md5 = Headers::new(&[("host", HOST), ("content-md5", "x")], &policy).unwrap();
+    let get = Target::parse(&sign("GET", "/bucket/k", &[]), &policy).unwrap();
+    assert_eq!(
+        verify("GET", &get, &md5, true, NOW, &policy, &authority).unwrap_err(),
+        ErrorCode::AccessDenied
+    );
+    for (method, sub) in [
+        ("HEAD", &[][..]),
+        ("PUT", &[("X-Amz-Date", "x")][..]),
+        ("PUT", &[("", "x")][..]),
+        ("PUT", &[("a", "1"), ("a", "2")][..]),
+    ] {
+        assert!(presign(&key, HOST, false, NOW, 60, method, "/bucket/k", sub).is_err());
+    }
+}
+
+#[test]
+fn presign_rejects_paths_and_hosts_that_clients_rewrite() {
+    for object in ["", ".", "..", "\n"] {
+        assert_eq!(
+            object_path("bucket", object),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+    assert!(object_path("bad/bucket", "key").is_err());
+    let key = SigningKey {
+        access_key: "AKIDEXAMPLE",
+        secret: b"fixture-secret",
+        region: "us-east-1",
+    };
+    for path in [
+        "/bucket/%2E",
+        "/bucket/../key",
+        "/bucket//key",
+        "/bucket/a?b",
+        "/bucket/%fg",
+    ] {
+        assert!(presign_get(&key, HOST, false, NOW, 1, path).is_err());
+    }
+    for host in [
+        "127.0.0.1",
+        "127.0.0.1:8787",
+        "host.test:443",
+        "-host.test",
+        "host.test/",
+    ] {
+        assert!(presign_get(&key, host, false, NOW, 1, "/bucket/key").is_err());
+    }
+    for host in [
+        "127.0.0.1:80",
+        "127.0.0.1:08787",
+        "127.0.0.1:65536",
+        "127.1",
+    ] {
+        assert!(presign_get(&key, host, true, NOW, 1, "/bucket/key").is_err());
+    }
+    assert!(presign_get(&key, "127.0.0.1:8787", true, NOW, 1, "/bucket/key").is_ok());
+    for ttl in [0, 604_801] {
+        assert!(presign_get(&key, HOST, false, NOW, ttl, "/bucket/key").is_err());
+    }
+    let bad_region = SigningKey {
+        region: "bad/region",
+        ..key
+    };
+    let bad_id = SigningKey {
+        access_key: "bad/id",
+        ..key
+    };
+    for key in [bad_region, bad_id] {
+        assert!(presign_get(&key, HOST, false, NOW, 1, "/bucket/key").is_err());
+    }
+}
 
 fn limits() -> Limits {
-    // Synthetic fixture values ONLY, not selected production/admission limits.
     Limits {
         target_bytes: 8192,
         control_xml_bytes: 4096,
@@ -28,12 +277,7 @@ fn limits() -> Limits {
     }
 }
 fn policy() -> Policy {
-    Policy::new(
-        "s3.us-east-1.amazonaws.com".into(),
-        "us-east-1".into(),
-        limits(),
-    )
-    .unwrap()
+    Policy::new(HOST.into(), "us-east-1".into(), limits()).unwrap()
 }
 fn fixture(name: &str) -> Value {
     let all: Vec<Value> = serde_json::from_str(include_str!("fixtures/s3-static.json")).unwrap();
@@ -68,7 +312,7 @@ struct Auth {
 impl Authority for Auth {
     fn credential(&self, key: &str) -> Option<Credential<'_>> {
         (self.active && key == "AKIDEXAMPLE").then_some(Credential {
-            secret: b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            secret: AWS_EXAMPLE_SECRET,
             principal: "fixture-tenant",
         })
     }
@@ -94,6 +338,94 @@ fn verified(name: &str) -> VerifiedRequest {
         &authority(),
     )
     .unwrap()
+}
+
+#[test]
+fn only_presigned_reads_accept_an_unsigned_range_or_if_range() {
+    for (fixture_name, extra, allowed) in [
+        ("presign-get", &[("Range", "bytes=1000-1999")][..], true),
+        ("presign-head", &[("Range", "bytes=1000-1999")], true),
+        ("presign-get", &[("If-Range", "\"etag\"")], true),
+        ("presign-head", &[("If-Range", "\"etag\"")], true),
+        (
+            "presign-get",
+            &[("Range", "bytes=0-9"), ("If-Range", "\"etag\"")],
+            true,
+        ),
+        (
+            "presign-get",
+            &[
+                ("Range", "bytes=0-9"),
+                ("If-Range", "Fri, 01 Jan 2100 00:00:00 GMT"),
+            ],
+            true,
+        ),
+        ("presign-put", &[("Range", "bytes=1000-1999")], false),
+        ("presign-put", &[("If-Range", "\"etag\"")], false),
+        ("header-empty", &[("Range", "bytes=1000-1999")], false),
+        ("header-empty", &[("If-Range", "\"etag\"")], false),
+        ("presign-get", &[("If-Match", "\"etag\"")], false),
+        ("presign-get", &[("If-None-Match", "\"etag\"")], false),
+        (
+            "presign-get",
+            &[("If-Modified-Since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+            false,
+        ),
+        (
+            "presign-head",
+            &[("If-Unmodified-Since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+            false,
+        ),
+        ("presign-get", &[("x-amz-checksum-mode", "ENABLED")], false),
+        ("presign-get", &[("x-amz-meta-a", "1")], false),
+        (
+            "presign-get",
+            &[("Range", "bytes=0-9"), ("If-Match", "\"etag\"")],
+            false,
+        ),
+    ] {
+        let v = fixture(fixture_name);
+        let mut fields = fields(&v);
+        for (name, value) in extra {
+            set(&mut fields, name, value);
+        }
+        let result = verify(
+            v["method"].as_str().unwrap(),
+            &Target::parse(v["target"].as_str().unwrap(), &policy()).unwrap(),
+            &headers(&fields),
+            true,
+            NOW,
+            &policy(),
+            &authority(),
+        );
+        if allowed {
+            assert!(result.is_ok(), "{fixture_name} {extra:?}: {result:?}");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                ErrorCode::AccessDenied,
+                "{fixture_name} {extra:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn if_range_matches_only_the_exact_strong_etag() {
+    let m = metadata(None);
+    assert!(m.matches_if_range("\"opaque,not-md5\""));
+    for other in [
+        "W/\"opaque,not-md5\"",
+        "\"other\"",
+        "opaque,not-md5",
+        " \"opaque,not-md5\"",
+        "\"other\", \"opaque,not-md5\"",
+        "*",
+        "",
+        "Fri, 24 May 2013 00:00:00 GMT",
+    ] {
+        assert!(!m.matches_if_range(other), "{other}");
+    }
 }
 
 #[test]
@@ -142,7 +474,6 @@ fn static_botocore_canonical_and_signature_goldens() {
                     AuthMode::Header
                 }
             );
-            // Mutating any signed method/path/header cannot authenticate.
             assert!(verify("DELETE", &target, &h, true, NOW, &policy(), &authority()).is_err());
             let changed =
                 Target::parse(&format!("{}x", v["target"].as_str().unwrap()), &policy()).unwrap();
@@ -426,8 +757,6 @@ fn unknown_integrity_encryption_tokens_and_policy_fields_fail_closed() {
         )
         .is_err());
     }
-    // aws-chunked SigV4 payloads are qualified (see tests/aws_chunked.rs);
-    // the SigV4a streaming payload is not.
     let mut f = fields(&v);
     set(
         &mut f,
@@ -449,9 +778,6 @@ fn unknown_integrity_encryption_tokens_and_policy_fields_fail_closed() {
     );
     assert_eq!(storage_class(None), Ok("STANDARD"));
     assert_eq!(storage_class(Some("STANDARD")), Ok("STANDARD"));
-    // Classes whose reads are synchronous at S3 are accepted and stored
-    // (and reported) as STANDARD; a class that would need a restore before
-    // a read, or an unknown one, is refused by name.
     for class in [
         "STANDARD_IA",
         "ONEZONE_IA",
@@ -860,6 +1186,39 @@ fn condition_precedence_and_range_validation_precede_cold_state() {
 }
 
 #[test]
+fn a_condition_takes_etags_without_quotes() {
+    let m = ObjectMetadata::new("g".into(), 3, "\"abc-2\"".into(), NOW, vec![], None).unwrap();
+    let read = |if_match: &str| {
+        let c = Conditions {
+            if_match: Some(if_match.into()),
+            ..Default::default()
+        };
+        plan_read(&m, false, &c, None, false).map(|plan| plan.status)
+    };
+    for held in [
+        "abc-2",
+        " abc-2 ",
+        "other, abc-2",
+        "abc-2 , other",
+        "\"other\", abc-2",
+    ] {
+        assert_eq!(read(held), Ok(200), "{held}");
+    }
+    for refused in ["other", "abc", "W/abc-2"] {
+        assert_eq!(
+            read(refused),
+            Err(ErrorCode::PreconditionFailed),
+            "{refused}"
+        );
+    }
+    for bad in [
+        "", ",", "abc-2,", ", abc-2", "\"abc-2", "abc-2\"", "a b", "W/",
+    ] {
+        assert_eq!(read(bad), Err(ErrorCode::InvalidRequest), "{bad}");
+    }
+}
+
+#[test]
 fn range_goldens_and_head_are_bodyless() {
     let m = metadata(None);
     for (value, start, end) in [
@@ -923,7 +1282,14 @@ fn opaque_etag_and_checksum_type_are_preserved_not_reinterpreted() {
     assert_eq!(composite.parts().len(), 2);
     assert!(StoredChecksum::full(ChecksumAlgorithm::Sha256, composite.value().into()).is_err());
     assert!(StoredChecksum::composite_sha256(vec![]).is_err());
-    for checksum in [full, composite] {
+    let stored = StoredChecksum::composite_sha256_from_value(composite.value().into()).unwrap();
+    assert_eq!(stored.value(), composite.value());
+    for bad in ["0", "02", "10001", "2-1", ""] {
+        assert!(
+            StoredChecksum::composite_sha256_from_value(format!("{ABC_SHA_B64}-{bad}")).is_err()
+        );
+    }
+    for checksum in [full, composite, stored] {
         let kind = checksum.checksum_type();
         let value = checksum.value().to_owned();
         let m = metadata(Some(checksum));
@@ -1121,7 +1487,6 @@ fn signed_or_expanded_http_date_years_are_ignored() {
                 "{value}"
             );
         }
-        // -0002-01-01T00:00:00Z (proleptic Gregorian).
         let before = -62_230_291_200;
         let m =
             ObjectMetadata::new("g".into(), 10, "\"opaque\"".into(), before, vec![], None).unwrap();

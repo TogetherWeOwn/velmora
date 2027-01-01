@@ -1,26 +1,3 @@
-//! Acceptance tests: NNTP credentials must stay out of configuration
-//! formatting and malformed-auth diagnostics.
-//!
-//! Contract for the implementation:
-//!
-//! - `NntpConfig`'s `Debug` (ordinary and pretty) never renders the
-//!   configured username or password verbatim — populated, empty-string
-//!   or absent — while useful nonsecret settings (host, …) and `Clone`
-//!   semantics stay intact.
-//! - A malformed reply to `AUTHINFO USER` or `AUTHINFO PASS` (short,
-//!   non-numeric or non-UTF-8 line) fails the connect without retaining
-//!   any reflected reply text — and never the configured credentials —
-//!   in the returned error's `Display` or `Debug` rendering. The error
-//!   stays `Error::Malformed` for well-formed UTF-8 input, exactly as
-//!   for other commands: this is a secrecy fix, not a reclassification.
-//! - Successful USER-only and USER/PASS exchanges, existing numeric
-//!   auth/no-permission classification and redaction, timeout
-//!   behaviour, and non-auth command semantics are unchanged.
-//!
-//! All tests run over scripted in-memory transports with synthetic
-//! sentinel credentials: no sockets, no real credentials, no log
-//! infrastructure.
-
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -31,21 +8,12 @@ use velmora::nntp::{NntpClient, NntpConfig};
 use velmora::transport::Transport;
 
 const HOST: &str = "news.fixture.invalid";
-/// Synthetic credential sentinels. Distinctive enough that they cannot
-/// appear in a rendering by accident.
 const USER_SENTINEL: &str = "synthetic-nntp-user-9c41";
 const PASS_SENTINEL: &str = "synthetic-nntp-password-9c41";
-/// Marker the scripted server "reflects" inside its malformed or
-/// numeric reply text. None of it may survive into an error rendering.
 const REFLECTED: &str = "reflected-auth-marker-9c41";
 
 const GREETING_AND_MODE: &str = "200 fixture ready\r\n500 MODE READER unsupported\r\n";
 const PASS_REQUIRED: &str = "381 password required\r\n";
-
-// ---------------------------------------------------------------------
-// Scripted transport: byte script in, shared write log out, optional
-// read failure once a byte cap has been served (for the timeout pin).
-// ---------------------------------------------------------------------
 
 struct Script {
     to_client: VecDeque<u8>,
@@ -70,7 +38,6 @@ impl Script {
         )
     }
 
-    /// Serve `cap` bytes normally, then fail reads with `kind`.
     fn fail_read_after(mut self, cap: usize, kind: io::ErrorKind) -> Self {
         self.read_cap = Some(cap);
         self.read_failure = Some(kind);
@@ -145,7 +112,6 @@ fn expected_writes(through_pass: bool, extra: &[&str]) -> Vec<String> {
     want
 }
 
-/// Every rendering of `err` must be free of each forbidden fragment.
 fn assert_error_renderings_hide(err: &Error, forbidden: &[&str]) {
     for rendered in [err.to_string(), format!("{err:?}"), format!("{err:#?}")] {
         for needle in forbidden {
@@ -159,8 +125,6 @@ fn assert_error_renderings_hide(err: &Error, forbidden: &[&str]) {
 
 const CREDENTIALS_AND_REFLECTED: &[&str] = &[USER_SENTINEL, PASS_SENTINEL, REFLECTED];
 
-/// Script that reaches the AUTHINFO stage under test, then answers it
-/// with `stage_reply` (the malformed bytes).
 fn auth_stage_script(stage_reply: &[u8], at_pass: bool) -> Vec<u8> {
     let mut readable = GREETING_AND_MODE.as_bytes().to_vec();
     if at_pass {
@@ -200,11 +164,6 @@ fn non_utf8_reflected_reply() -> Vec<u8> {
     reply
 }
 
-// ---------------------------------------------------------------------
-// NntpConfig Debug: credentials never render; nonsecret settings and
-// Clone behaviour stay intact.
-// ---------------------------------------------------------------------
-
 fn assert_config_debug_hides(config: &NntpConfig, forbidden: &[&str]) {
     for rendered in [format!("{config:?}"), format!("{config:#?}")] {
         for needle in forbidden {
@@ -227,8 +186,6 @@ fn config_debug_hides_populated_credentials() {
 
 #[test]
 fn config_debug_hides_password_when_username_is_empty() {
-    // An empty-string username must not be rendered verbatim either
-    // (`Some("")`): credential fields are not formatted at all.
     assert_config_debug_hides(
         &config_with(Some(""), Some(PASS_SENTINEL)),
         &[PASS_SENTINEL, "Some(\"\")"],
@@ -262,14 +219,8 @@ fn config_clone_preserves_credentials_and_settings() {
     assert_eq!(cloned.password.as_deref(), Some(PASS_SENTINEL));
     assert_eq!(cloned.timeout, config.timeout);
     assert_eq!(cloned.max_pipelined, config.max_pipelined);
-    // The clone is just as safe to format as the original.
     assert_config_debug_hides(&cloned, &[USER_SENTINEL, PASS_SENTINEL]);
 }
-
-// ---------------------------------------------------------------------
-// Malformed replies to AUTHINFO USER: connect fails, AUTHINFO PASS is
-// never issued, and no reflected text or credential survives.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn malformed_user_reply_nonnumeric_fails_without_reflected_text() {
@@ -293,15 +244,8 @@ async fn malformed_user_reply_short_fails_without_reflected_text() {
 
 #[tokio::test]
 async fn malformed_user_reply_non_utf8_fails_without_reflected_text() {
-    // Variant intentionally unpinned: depending on where UTF-8
-    // validation lives this may surface as Malformed or Io — either is
-    // fine as long as nothing reflected is retained.
     assert_malformed_auth_reply_fails_secretly(&non_utf8_reflected_reply(), false, &[]).await;
 }
-
-// ---------------------------------------------------------------------
-// Malformed replies to AUTHINFO PASS.
-// ---------------------------------------------------------------------
 
 #[tokio::test]
 async fn malformed_pass_reply_nonnumeric_fails_without_reflected_text() {
@@ -333,14 +277,8 @@ async fn malformed_pass_reply_empty_line_fails_without_credentials() {
     assert_malformed_auth_reply_fails_secretly(b"\r\n", true, &[]).await;
 }
 
-// ---------------------------------------------------------------------
-// Positive compatibility controls: everything that works today keeps
-// working, with today's classification.
-// ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn auth_user_only_exchange_still_succeeds() {
-    // 281 straight to AUTHINFO USER: no password round-trip.
     let readable = format!("{GREETING_AND_MODE}281 authentication accepted\r\n");
     let (script, log) = Script::new(readable.as_bytes());
     NntpClient::connect(script, &credentialed_config())
@@ -393,8 +331,6 @@ async fn numeric_502_at_pass_stays_no_permission_and_redacted() {
 
 #[tokio::test]
 async fn auth_pass_read_timeout_still_surfaces_without_credentials() {
-    // Greeting, MODE READER reply and 381 read normally; the read for
-    // the AUTHINFO PASS reply times out at the transport.
     let readable = format!("{GREETING_AND_MODE}{PASS_REQUIRED}");
     let (script, log) = Script::new(readable.as_bytes());
     let script = script.fail_read_after(readable.len(), io::ErrorKind::TimedOut);
@@ -411,7 +347,6 @@ async fn auth_pass_read_timeout_still_surfaces_without_credentials() {
 
 #[tokio::test]
 async fn non_auth_stat_semantics_are_unchanged() {
-    // Successful STAT after auth.
     let readable = format!("{GREETING_AND_MODE}281 ok\r\n223 42 <a@x> article exists\r\n");
     let (script, log) = Script::new(readable.as_bytes());
     let mut client = NntpClient::connect(script, &credentialed_config())
@@ -420,7 +355,6 @@ async fn non_auth_stat_semantics_are_unchanged() {
     assert_eq!(client.stat("a@x").await.expect("STAT 223"), 42);
     assert_eq!(writes(&log), expected_writes(false, &["STAT <a@x>\r\n"]));
 
-    // 430 on STAT stays ArticleNotFound.
     let readable = format!("{GREETING_AND_MODE}281 ok\r\n430 no such article\r\n");
     let (script, log) = Script::new(readable.as_bytes());
     let mut client = NntpClient::connect(script, &credentialed_config())

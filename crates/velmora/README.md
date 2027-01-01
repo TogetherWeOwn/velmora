@@ -1,6 +1,6 @@
 # velmora
 
-Shared Usenet data-plane engine (extracted from NNTune v2). Compiles for
+Shared Usenet data-plane engine (extracted from an earlier TogetherWeOwn codebase). Compiles for
 `wasm32-unknown-unknown` (Cloudflare Workers via `workers-rs`) **and**
 native targets (services, Container batch jobs).
 
@@ -31,7 +31,7 @@ Mozilla roots `src/transports/tokio_tls.rs:57-58`, gating `src/transports/mod.rs
 ## Media encryption: `velmora.media.v1`
 
 Chosen by the media-format decision (Applied Cryptography Reviewer, approved
-by the Security Engineer, 2026-11-07). Every object NNTune or the Cloudflare Drive writes to
+by the Security Engineer, 2026-11-07). Every object a consuming product writes to
 Usenet uses this format and nothing else. velmora has no rclone-crypt or
 AES-CBC code; reading third-party encrypted releases would need its own
 decision and a separate read-only `velmora::compat` module.
@@ -59,7 +59,7 @@ key, mode, ctx or version fails with one generic error and no AEAD call.
 
 | Mode | `K` | `N` | Used by |
 |---|---|---|---|
-| `Random` (1) | fresh CSPRNG per file (`FileKey::generate`) | fresh CSPRNG | NNTune (only mode its profile allows); Drive private files without dedupe |
+| `Random` (1) | fresh CSPRNG per file (`FileKey::generate`) | fresh CSPRNG | the media profile (only mode it allows); Drive private files without dedupe |
 | `VaultConvergent` (2) | `HMAC-SHA256(vault_dedupe_key, "velmora.media.v1/vault-K" ‖ 0 ‖ ctx ‖ 0 ‖ BE64(P) ‖ SHA-256(content))` (`ConvergentKey::vault`) | derived from `(K, mode, ctx)` | Drive private files (default) |
 | `PublicConvergent` (3) | `HKDF(OPRF output, "velmora.media.v1/public-K")` over `public_oprf_input` (`ConvergentKey::public`) | derived | Drive public share links only |
 
@@ -209,24 +209,7 @@ neither a sandbox nor a hard disk quota.
 ```sh
 cargo test -p velmora                    # incl. Go-vector interop and age CCTV vectors
 cargo clippy -p velmora --all-targets    # clean, `-D warnings` in CI
-cargo bench -p velmora                   # yEnc ms/MB for the bench gate
+cargo bench -p velmora                   # yEnc ms/MB
 cargo check -p velmora --target wasm32-unknown-unknown --no-default-features [--features worker-transport]
 RUSTFLAGS="-C target-feature=+simd128" cargo check -p velmora --target wasm32-unknown-unknown --no-default-features
 ```
-
-## Bench gate (this PR)
-
-Native x86_64 (`cargo bench`, 1 MiB buffers):
-
-| Case | Time | ms/MB |
-|---|---|---|
-| decode, clean (SIMD path) | 0.37 ms | **0.37** |
-| decode, escape-heavy (scalar lanes) | 1.19 ms | **1.19** |
-| encode | 2.54 ms | 2.54 |
-
-Baseline: TS/V8 implementation at 1.2 ms/MB **on Workers**. Native Rust
-decode beats it (0.37–1.19 ms/MB), but these are different machines and
-runtimes — wasm-on-Workers was NOT measured here. The `workers/bench`
-sibling card should run the same 1 MiB buffers through the deployed
-simd128 build and report `Date.now()` deltas before this gate is called
-fully closed.

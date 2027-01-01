@@ -46,43 +46,26 @@ use crate::ports::{
 use crate::post::Stop;
 use crate::types::{BridgeError, ProviderConfig, ProviderFault, Result, UnixMs};
 
-/// How often the cron run looks for providers to probe.
 pub const PROBE_EVERY_MS: i64 = 15 * 60_000;
 
-/// How long a provider has had no strike before it is probed. Shorter
-/// than [`PROBE_EVERY_MS`], so a provider whose last strike was just
-/// before one tick is probed at the next.
 pub const PROBE_QUIET_MS: i64 = 10 * 60_000;
 const _: () = assert!(PROBE_QUIET_MS < PROBE_EVERY_MS);
 
-/// The quiet time after a refused login: as long as the longest
-/// cooldown such a strike starts.
 pub const LOGIN_REFUSED_QUIET_MS: i64 = crate::sql::LOGIN_REFUSED_COOLDOWN_MAX_MS;
 
 /// The article a reader is asked about: an id no server has (the
 /// `invalid` top-level domain), so the answer is a `430`.
 pub const PROBE_MESSAGE_ID: &str = "velmora-health-probe@probe.invalid";
 
-/// Whether the cron run scheduled at `scheduled` looks for providers to
-/// probe: the run in the first minute of every [`PROBE_EVERY_MS`]. A
-/// cron that fires every few minutes hits it once per interval; one that
-/// fires less often probes at the multiples it hits.
 pub fn probe_tick(scheduled: UnixMs) -> bool {
     scheduled.0.rem_euclid(PROBE_EVERY_MS) < 60_000
 }
 
-/// How a probe of one provider went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probed {
-    /// The session went well: the strikes are cleared.
     Recovered,
-    /// The session failed: one more strike, and why.
     Failed(ProviderFault),
-    /// No slot, or the provider stated a connection limit: nothing was
-    /// learnt and nothing is recorded.
     NoSlot,
-    /// The session ended without an answer that says anything about the
-    /// provider (its slot was lost, or a reply that is not its fault).
     Inconclusive,
 }
 
@@ -106,10 +89,6 @@ where
     K: Kek,
     T: Clock,
 {
-    /// Probes every provider that is due ([`crate::probe`]), all at
-    /// once, and says how each probe went. Nothing in maintenance
-    /// `restore` or while a replay is not finished, as the dispatcher
-    /// sends nothing then either.
     pub async fn probe_providers(&self) -> Result<Vec<(String, Probed)>> {
         if self.cfg.maintenance == Maintenance::Restore || self.catalog.restore_pending().await? {
             return Ok(Vec::new());
@@ -167,10 +146,6 @@ where
     }
 }
 
-/// Connects (greeting and login), renews the slot as a read does after
-/// a connect, and asks a reader about [`PROBE_MESSAGE_ID`]. The session
-/// keeps how it went; a provider that only posts is in order once its
-/// login is.
 async fn ask<C: Catalog, N: NntpConnector, T: Clock>(
     session: &mut ProviderSession<'_, C, N, T>,
 ) -> core::result::Result<(), Stop> {
@@ -204,7 +179,6 @@ mod tests {
         assert!(!probe_tick(base.plus_ms(5 * 60_000)));
         assert!(!probe_tick(base.plus_ms(10 * 60_000)));
         assert!(probe_tick(base.plus_ms(PROBE_EVERY_MS)));
-        // A cron every five minutes hits one tick in three.
         let hits = (0..12)
             .filter(|i| probe_tick(base.plus_ms(i * 5 * 60_000)))
             .count();

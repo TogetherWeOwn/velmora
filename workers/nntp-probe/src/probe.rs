@@ -1,5 +1,3 @@
-//! Worker routes (wasm32 only). See the crate docs for the route list.
-
 use crate::discovery;
 
 use std::cell::Cell;
@@ -23,11 +21,8 @@ use worker::{
     event, Context, Date, Delay, Env, Method, Request, Response, Result, SecureTransport, Socket,
 };
 
-/// Upper bound for one probe payload. The probe exists to find the
-/// provider's article-size behaviour, not to stress isolate memory.
 const MAX_PROBE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Per-operation socket timeout. Generous: a multi-MB POST is one write.
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[event(fetch)]
@@ -36,8 +31,6 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         return json_response(&json!({"error": "unauthorized"}), 401);
     }
     let path = req.path();
-    // Where this invocation ran: a number measured from one data centre
-    // says nothing about another.
     let colo = req.cf().map(|cf| cf.colo());
     let mut resp = match req.method() {
         Method::Post if path == "/probe/post" => probe_post(&req, &env).await,
@@ -55,13 +48,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     Ok(resp)
 }
 
-/// Response header with the Cloudflare data centre (`request.cf.colo`)
-/// the invocation ran in.
 const COLO_HEADER: &str = "x-probe-colo";
-
-// ---------------------------------------------------------------------------
-// Auth, config, helpers
-// ---------------------------------------------------------------------------
 
 fn authorized(req: &Request, env: &Env) -> bool {
     let Ok(expected) = env.secret("PROBE_TOKEN") else {
@@ -95,15 +82,11 @@ fn secret(env: &Env, name: &str) -> std::result::Result<String, Value> {
     Ok(value)
 }
 
-/// Error response for a failed config lookup: 400 for a bad request
-/// parameter, 500 for a deployment problem.
 fn config_error(e: Value) -> Result<Response> {
     let status = if e["class"] == "request" { 400 } else { 500 };
     json_response(&json!({"ok": false, "error": e}), status)
 }
 
-/// Secret-name prefix for the account selected by `?p=<n>`: `NNTP_P<n>_`
-/// for `n` in 1..=9, or the legacy `NNTP_` when `p` is absent.
 fn account_prefix(req: &Request) -> std::result::Result<String, Value> {
     match query_param(req, "p") {
         None => Ok("NNTP_".into()),
@@ -114,7 +97,6 @@ fn account_prefix(req: &Request) -> std::result::Result<String, Value> {
     }
 }
 
-/// Highest account index accepted in `?p=`.
 const MAX_ACCOUNTS: u8 = 9;
 
 fn nntp_config(req: &Request, env: &Env) -> std::result::Result<NntpConfig, Value> {
@@ -152,7 +134,6 @@ fn nntp_config(req: &Request, env: &Env) -> std::result::Result<NntpConfig, Valu
     })
 }
 
-/// Largest article body `/probe/body` and `/probe/post` will buffer.
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
 /// Every configured host, user and password across all accounts, with the
@@ -167,8 +148,6 @@ fn all_configured_values(env: &Env) -> Vec<(String, String)> {
         for (field, label) in [
             ("PASS", "<password>".to_string()),
             ("USER", "<user>".to_string()),
-            // The account index is kept so a Path element equal to an
-            // account's own host is attributable without naming the host.
             ("HOST", format!("<configured-host:{account}>")),
         ] {
             if let Ok(v) = env.secret(&format!("{prefix}{field}")) {
@@ -252,23 +231,20 @@ fn json_response(body: &Value, status: u16) -> Result<Response> {
 }
 
 fn query_param(req: &Request, name: &str) -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe query parsing has no SigV4 request target"
+    )]
     let url = req.url().ok()?;
     url.query_pairs()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.into_owned())
 }
 
-// ---------------------------------------------------------------------------
-// Session setup: connect (TLS) -> greeting + MODE READER -> AUTHINFO
-// ---------------------------------------------------------------------------
-
 struct Session {
     client: NntpClient<WorkerTransport>,
 }
 
-/// Opens one socket and runs the engine handshake, recording each step.
-/// The auth guard fires right before `AUTHINFO USER`, which splits the
-/// greeting/MODE READER time from the AUTHINFO time.
 async fn open_session(
     cfg: &NntpConfig,
     steps: &mut Vec<Value>,
@@ -338,11 +314,6 @@ async fn open_session(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Payload
-// ---------------------------------------------------------------------------
-
-/// Largest plaintext whose `velmora.media.v1` ciphertext fits in `size`.
 fn plaintext_for_ciphertext(size: u64) -> u64 {
     let mut p = size.saturating_sub(48) * 65_536 / 65_552;
     while p > 0 && ciphertext_size(p).is_none_or(|c| c > size) {
@@ -355,18 +326,18 @@ fn make_payload(kind: &str, size: Option<u64>) -> velmora::Result<Vec<u8>> {
     let mut rng = SystemRng;
     match kind {
         "random" => {
-            let len = size.unwrap_or(velmora::article::ARTICLE_ZERO_PAYLOAD_BYTES) as usize;
+            let len = usize::try_from(size.unwrap_or(velmora::article::ARTICLE_ZERO_PAYLOAD_BYTES))
+                .map_err(|_| velmora::Error::Malformed("probe size overflows usize".into()))?;
             let mut buf = vec![0u8; len];
             rng.fill_bytes(&mut buf)?;
             Ok(buf)
         }
         _ => {
-            // "media": real media.v1 ciphertext (random key, random plaintext): article 0
-            // of a file, i.e. the 48-byte header plus 11 chunks by default.
-            let plain_len = match size {
+            let plain_len = usize::try_from(match size {
                 Some(s) => plaintext_for_ciphertext(s),
                 None => ARTICLE_PLAINTEXT_BYTES,
-            } as usize;
+            })
+            .map_err(|_| velmora::Error::Malformed("probe size overflows usize".into()))?;
             let mut plain = vec![0u8; plain_len];
             rng.fill_bytes(&mut plain)?;
             let key = FileKey::generate(&mut rng)?;
@@ -375,10 +346,6 @@ fn make_payload(kind: &str, size: Option<u64>) -> velmora::Result<Vec<u8>> {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// POST /probe/post
-// ---------------------------------------------------------------------------
 
 async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
     let cfg = match nntp_config(req, env) {
@@ -422,8 +389,6 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
     let mut steps = Vec::new();
     let t_build = now_ms();
 
-    // Build the article before dialing so CPU work is not charged to the
-    // socket's idle time.
     let payload = match make_payload(&kind, size) {
         Ok(p) => p,
         Err(e) => {
@@ -434,7 +399,7 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
         }
     };
     let payload_sha = sha256_hex(&payload);
-    let now_secs = (now_ms() / 1000) as i64;
+    let now_secs = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
     let ob = match obfuscate_article(&mut SystemRng, now_secs, &groups) {
         Ok(ob) => ob,
         Err(e) => {
@@ -483,7 +448,6 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
     };
     let client = &mut session.client;
 
-    // POST
     let t = now_ms();
     let post = client.post_article(&ob.message_id, &article).await;
     let post_ms = now_ms() - t;
@@ -501,7 +465,6 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
         }
     }
 
-    // STAT (immediately after POST, same connection)
     let t = now_ms();
     let stat = client.stat(&ob.message_id).await;
     steps.push(match &stat {
@@ -526,7 +489,6 @@ async fn probe_post(req: &Request, env: &Env) -> Result<Response> {
         );
     }
 
-    // BODY + decode + compare
     let (body_step, readback) = read_body(client, &ob.message_id, &cfg).await;
     steps.push(body_step);
     let sha_match = readback
@@ -617,10 +579,6 @@ async fn read_body(
     }
 }
 
-// ---------------------------------------------------------------------------
-// GET /probe/body?mid=
-// ---------------------------------------------------------------------------
-
 async fn probe_body(req: &Request, env: &Env) -> Result<Response> {
     let cfg = match nntp_config(req, env) {
         Ok(cfg) => cfg,
@@ -630,7 +588,6 @@ async fn probe_body(req: &Request, env: &Env) -> Result<Response> {
     else {
         return json_response(&json!({"ok": false, "error": "valid mid required"}), 400);
     };
-    // The engine adds the angle brackets itself.
     let mid = mid[1..mid.len() - 1].to_string();
     let mut steps = Vec::new();
     let mut session = match open_session(&cfg, &mut steps).await {
@@ -660,24 +617,12 @@ async fn probe_body(req: &Request, env: &Env) -> Result<Response> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Discovery session: a minimal line-level NNTP client over the raw socket.
-// The engine's handshake hides the greeting code and folds AUTHINFO codes
-// into one error class; discovery needs the exact codes, so these routes
-// speak the few commands they need directly.
-// ---------------------------------------------------------------------------
-
-/// Per-operation timeout for discovery sessions (no large transfers).
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Longest reply line accepted.
 const MAX_LINE: usize = 4096;
 
-/// Most lines accepted in one dot-block (HEAD, CAPABILITIES).
 const MAX_BLOCK_LINES: usize = 512;
 
-/// Deadline for a whole dot-block, so a server dribbling one line at a
-/// time cannot hold a session for `MAX_BLOCK_LINES` x the line timeout.
 const BLOCK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Concurrent sessions per `/probe/ramp` call. The Workers runtime documents
@@ -685,12 +630,10 @@ const BLOCK_DEADLINE: Duration = Duration::from_secs(30);
 /// does with more.
 const MAX_RAMP: u32 = 60;
 
-/// Longest hold in `/probe/ramp`, in seconds.
 const MAX_HOLD_SECS: u64 = 30;
 
 struct Mini {
     io: BufReader<Socket>,
-    /// Remote address the runtime reports for the open socket, if any.
     peer: Option<String>,
 }
 
@@ -721,7 +664,6 @@ fn io_error(step: &str, e: &std::io::Error) -> Value {
     json!({"step": step, "class": "io", "kind": format!("{:?}", e.kind())})
 }
 
-/// Reply code of a status line, or `None` if it is not `ddd...`.
 fn reply_code(line: &[u8]) -> Option<u16> {
     if line.len() >= 3 && line[..3].iter().all(u8::is_ascii_digit) {
         std::str::from_utf8(&line[..3]).ok()?.parse().ok()
@@ -731,7 +673,6 @@ fn reply_code(line: &[u8]) -> Option<u16> {
 }
 
 impl Mini {
-    /// Connects with implicit TLS and reads the greeting line.
     async fn open(cfg: &NntpConfig) -> std::result::Result<(Self, Vec<u8>), Value> {
         let socket = Socket::builder()
             .secure_transport(SecureTransport::On)
@@ -765,7 +706,6 @@ impl Mini {
         }
     }
 
-    /// One CRLF line without the terminator, capped at [`MAX_LINE`].
     async fn line(&mut self) -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         let n = with_timeout(async {
@@ -788,7 +728,6 @@ impl Mini {
         Ok(buf)
     }
 
-    /// Sends one command and returns the reply code and the raw reply line.
     async fn command(&mut self, cmd: &str) -> std::io::Result<(Option<u16>, Vec<u8>)> {
         with_timeout(async {
             self.io.write_all(cmd.as_bytes()).await?;
@@ -800,7 +739,6 @@ impl Mini {
         Ok((reply_code(&line), line))
     }
 
-    /// Reads a dot-terminated block, dot-unstuffed.
     async fn dot_block(&mut self) -> std::io::Result<Vec<Vec<u8>>> {
         with_timeout_for(BLOCK_DEADLINE, self.dot_block_inner()).await
     }
@@ -825,8 +763,6 @@ impl Mini {
         }
     }
 
-    /// `AUTHINFO USER` / `PASS`; returns both codes (`pass` is `None` when the
-    /// server answered USER with anything but 381).
     async fn auth(
         &mut self,
         cfg: &NntpConfig,
@@ -834,8 +770,6 @@ impl Mini {
         self.auth_with_reply(cfg).await.map(|(u, p, _)| (u, p))
     }
 
-    /// As [`Mini::auth`], plus the last reply line: when the login is
-    /// refused, its text says why (too many connections, bad login, ...).
     async fn auth_with_reply(
         &mut self,
         cfg: &NntpConfig,
@@ -856,8 +790,6 @@ impl Mini {
         Ok((u, p, line))
     }
 
-    /// Best-effort QUIT, then always shut down and close the socket, even
-    /// when the QUIT write fails.
     async fn quit(mut self) {
         let _ = with_timeout(async {
             self.io.write_all(b"QUIT\r\n").await?;
@@ -884,10 +816,6 @@ fn bad_request(msg: &str) -> Result<Response> {
     json_response(&json!({"ok": false, "error": msg}), 400)
 }
 
-// ---------------------------------------------------------------------------
-// GET /probe/caps
-// ---------------------------------------------------------------------------
-
 /// Address records of `host` as Cloudflare's public resolver answers them
 /// from this data centre (DNS over HTTPS, JSON form). The provider's own
 /// address is public; it shows which server farm a geolocated name picks.
@@ -896,7 +824,6 @@ async fn resolve(host: &str) -> Value {
     let mut out = serde_json::Map::new();
     for kind in ["A", "AAAA"] {
         let url = format!("https://cloudflare-dns.com/dns-query?name={host}&type={kind}");
-        // One limit over the request and the reading of its answer.
         let answer = with_timeout(async {
             let lookup = async {
                 let headers = worker::Headers::new();
@@ -933,7 +860,6 @@ async fn probe_caps(req: &Request, env: &Env) -> Result<Response> {
         Err(e) => return config_error(e),
     };
     let values = all_configured_values(env);
-    // Before the session opens: a slow lookup must not idle the socket.
     let resolved = resolve(&cfg.host).await;
     let t0 = now_ms();
     let (mut mini, greeting) = match Mini::open(&cfg).await {
@@ -1006,15 +932,15 @@ async fn capabilities(
     }))
 }
 
-// ---------------------------------------------------------------------------
-// GET /probe/head?mid=...
-// ---------------------------------------------------------------------------
-
 async fn probe_head(req: &Request, env: &Env) -> Result<Response> {
     let cfg = match nntp_config(req, env) {
         Ok(cfg) => cfg,
         Err(e) => return config_error(e),
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe query parsing has no SigV4 request target"
+    )]
     let mids: Vec<String> = req
         .url()
         .map(|u| {
@@ -1104,10 +1030,6 @@ async fn probe_head(req: &Request, env: &Env) -> Result<Response> {
     }
     json_response(&out, 200)
 }
-
-// ---------------------------------------------------------------------------
-// GET /probe/ramp?n=&hold=
-// ---------------------------------------------------------------------------
 
 async fn ramp_session(
     cfg: &NntpConfig,
@@ -1216,30 +1138,17 @@ async fn probe_ramp(req: &Request, env: &Env) -> Result<Response> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// POST /probe/postrun?n=&secs=&size=&max_mb=&arts=
-// ---------------------------------------------------------------------------
-
 /// Most sockets one posting run opens. Above the runtime's six open
 /// connections on purpose: the run shows what the runtime does with more.
 const MAX_RUN_SOCKETS: u32 = 30;
-/// Longest posting run.
 const MAX_RUN_SECS: u64 = 60;
-/// Most payload one run may post, whatever the caller asks for.
 const MAX_RUN_MB: u64 = 400;
-/// Most article payload the sockets of one run hold at the same moment
-/// (each holds one article while it posts it): well inside the memory
-/// of an isolate.
 const MAX_RUN_INFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// What the sockets of one run share.
 struct RunShared {
-    /// Wall-clock end of the run.
     deadline_ms: u64,
-    /// Payload bytes the run may still start to post.
     budget: Cell<u64>,
     size: u64,
-    /// Articles per socket before it idles to the deadline (0 = no cap).
     arts: u32,
     groups: Vec<String>,
 }
@@ -1247,7 +1156,8 @@ struct RunShared {
 fn build_random_article(shared: &RunShared) -> velmora::Result<(String, Vec<u8>)> {
     let payload = make_payload("random", Some(shared.size))?;
     let groups: Vec<&str> = shared.groups.iter().map(String::as_str).collect();
-    let ob = obfuscate_article(&mut SystemRng, (now_ms() / 1000) as i64, &groups)?;
+    let now_secs = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
+    let ob = obfuscate_article(&mut SystemRng, now_secs, &groups)?;
     let mut body = Vec::with_capacity(payload.len() + payload.len() / 32 + 256);
     encode_segment(
         &mut body,
@@ -1258,10 +1168,6 @@ fn build_random_article(shared: &RunShared) -> velmora::Result<(String, Vec<u8>)
     Ok((ob.message_id, article))
 }
 
-/// One socket of a posting run: connect, then POST fresh random articles
-/// back to back until the deadline, the byte budget or the first error.
-/// With an article cap the socket then idles to the deadline and posts
-/// one last article, which shows it was still usable.
 async fn run_socket(cfg: &NntpConfig, idx: u32, shared: Rc<RunShared>) -> Value {
     let mut steps = Vec::new();
     let t0 = now_ms();
@@ -1278,7 +1184,7 @@ async fn run_socket(cfg: &NntpConfig, idx: u32, shared: Rc<RunShared>) -> Value 
     let mut last_reply = None;
     let mut lingered = false;
     loop {
-        if shared.arts > 0 && post_ms.len() as u32 >= shared.arts {
+        if shared.arts > 0 && u32::try_from(post_ms.len()).unwrap_or(u32::MAX) >= shared.arts {
             if lingered {
                 break;
             }
@@ -1357,7 +1263,9 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
         Some(v) => v.parse::<u64>().ok(),
     };
     let n = match num("n", 1) {
-        Some(n) if (1..=u64::from(MAX_RUN_SOCKETS)).contains(&n) => n as u32,
+        Some(n) if (1..=u64::from(MAX_RUN_SOCKETS)).contains(&n) => {
+            u32::try_from(n).expect("validated socket count fits in u32")
+        }
         _ => return bad_request("n must be 1-30"),
     };
     let secs = match num("secs", 10) {
@@ -1373,7 +1281,7 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
         _ => return bad_request("max_mb must be 1-400"),
     };
     let arts = match num("arts", 0) {
-        Some(a) if a <= 1000 => a as u32,
+        Some(a) if a <= 1000 => u32::try_from(a).expect("validated article count fits in u32"),
         _ => return bad_request("arts must be 0-1000"),
     };
     if u64::from(n) * size > MAX_RUN_INFLIGHT_BYTES {
@@ -1434,10 +1342,6 @@ async fn probe_postrun(req: &Request, env: &Env) -> Result<Response> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// GET|PUT /raw/<anything>
-// ---------------------------------------------------------------------------
-
 /// Header values echoed verbatim; every other header is reported by name
 /// only, so client addresses and the bearer token never come back.
 fn echo_value(name: &str) -> bool {
@@ -1448,6 +1352,10 @@ fn echo_value(name: &str) -> bool {
 
 async fn raw(req: Request) -> Result<Response> {
     let inner_url = req.inner().url();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "/raw echoes parsed url() beside raw inner().url()"
+    )]
     let parsed = req.url();
     let headers: Vec<Value> = req
         .headers()
@@ -1461,7 +1369,6 @@ async fn raw(req: Request) -> Result<Response> {
         })
         .collect();
     let body_len = if req.method() == Method::Put {
-        // Report the declared length; buffering the body is not needed.
         req.headers()
             .get("content-length")
             .ok()

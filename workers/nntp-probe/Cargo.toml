@@ -6,9 +6,16 @@ description = "Throwaway Worker proving Cloudflare Workers can reach NNTP provid
 license = "MIT"
 publish = false
 
-# Deliberately its own workspace: this probe is not a member of the root
-# workspace, so it never affects the engine's lockfile or CI matrix.
 [workspace]
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib"]

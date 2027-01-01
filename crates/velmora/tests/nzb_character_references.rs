@@ -1,26 +1,3 @@
-//! Acceptance tests: XML character/entity references inside `<segment>`
-//! text must be resolved before Message-ID normalisation, never silently
-//! dropped.
-//!
-//! Contract under test:
-//! - predefined references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and
-//!   decimal/hex character references (`&#64;`, `&#x40;`) resolve to their
-//!   character before the existing Message-ID normalisation runs;
-//! - unknown named references and invalid Unicode character references are
-//!   explicit errors, not empty text;
-//! - DTDs, external entities and processing instructions stay rejected and
-//!   nothing enables external/network entity resolution;
-//! - escaped and literal forms of the same ID normalise identically and
-//!   produce the same segment digest (so an escaped duplicate of a literal
-//!   segment is a duplicate);
-//! - surrounding-whitespace/bracket normalisation and the embedded
-//!   whitespace/control rejection keep applying to the *resolved* text;
-//! - CDATA content is literal and is not reference-expanded;
-//! - document and segment-text bounds apply to the expanded output.
-//!
-//! Assertions are behavioural only (parsed IDs, digests, `Err`); error
-//! message wording is the implementer's choice.
-
 use velmora::nzb::{normalize_message_id, parse, Limits, Parser, MAX_SEGMENT_TEXT_BYTES};
 
 fn doc_with_segment(segment_inner: &str) -> String {
@@ -31,7 +8,6 @@ fn doc_with_segment(segment_inner: &str) -> String {
     )
 }
 
-/// Parses a one-segment document and returns the segment's Message-ID.
 fn message_id(segment_inner: &str) -> velmora::Result<String> {
     parse(doc_with_segment(segment_inner).as_bytes())
         .map(|doc| doc.files[0].segments[0].message_id.clone())
@@ -39,13 +15,11 @@ fn message_id(segment_inner: &str) -> velmora::Result<String> {
 
 #[test]
 fn valid_literal_segment_is_unchanged() {
-    // Positive control: bare literal text passes through exactly.
     assert_eq!(message_id("a@b").unwrap(), "a@b");
     assert_eq!(
         message_id("seg-1@example.com").unwrap(),
         "seg-1@example.com"
     );
-    // Padding is refused, never trimmed into acceptance.
     assert!(message_id("  a@b  ").is_err());
 }
 
@@ -69,7 +43,6 @@ fn consecutive_references_resolve_in_order() {
 #[test]
 fn predefined_ampersand_reference_resolves() {
     assert_eq!(message_id("a&amp;b@c").unwrap(), "a&b@c");
-    // The character reference for '&' is the same character as &amp;.
     assert_eq!(message_id("a&#38;b@c").unwrap(), "a&b@c");
 }
 
@@ -88,7 +61,6 @@ fn non_ascii_character_reference_resolves() {
 #[test]
 fn unknown_named_reference_is_rejected() {
     assert!(message_id("a&nosuchentity;b@c").is_err());
-    // An entity-shaped name with no DTD to define it is likewise unknown.
     assert!(message_id("a&xxe;b@c").is_err());
 }
 
@@ -107,8 +79,6 @@ fn malformed_character_reference_is_rejected() {
 
 #[test]
 fn reference_to_embedded_whitespace_or_control_is_rejected() {
-    // Resolution happens before normalisation, so a referenced space, tab,
-    // newline or DEL is embedded whitespace/control just like the literal.
     for inner in ["a&#32;b@c", "a&#9;b@c", "a&#10;b@c", "a&#x7f;b@c"] {
         assert!(message_id(inner).is_err(), "expected Err for {inner}");
     }
@@ -116,8 +86,6 @@ fn reference_to_embedded_whitespace_or_control_is_rejected() {
 
 #[test]
 fn unicode_whitespace_and_controls_are_rejected_before_document_digest() {
-    // U+0080 is a C1 control but not whitespace, independently exercising
-    // control rejection alongside NBSP, NEL and LINE SEPARATOR.
     for ch in ['\u{a0}', '\u{85}', '\u{2028}', '\u{80}'] {
         for id in [format!("{ch}a@b"), format!("a{ch}@b"), format!("a@b{ch}")] {
             assert!(normalize_message_id(&id).is_err(), "accepted {id:?}");
@@ -127,8 +95,6 @@ fn unicode_whitespace_and_controls_are_rejected_before_document_digest() {
                 id.replace(ch, &format!("&#x{:X};", u32::from(ch))),
                 format!("<![CDATA[{id}]]>"),
             ] {
-                // No Document (and thus no accepted segments or digest) may
-                // escape the public parser for any spelling of the bad ID.
                 assert!(
                     parse(doc_with_segment(&inner).as_bytes()).is_err(),
                     "accepted segment {inner:?}"
@@ -171,8 +137,6 @@ fn reference_to_embedded_bracket_is_rejected() {
 
 #[test]
 fn escaped_brackets_and_surrounding_whitespace_are_rejected() {
-    // Resolution happens before the strict bare check, so referenced
-    // brackets and padding are refused just like the literals.
     assert!(message_id("&#60;a@b&#62;").is_err());
     assert!(message_id("&lt;a@b&gt;").is_err());
     assert!(message_id("&#32;a@b&#32;").is_err());
@@ -208,8 +172,6 @@ fn escaped_duplicate_of_literal_segment_is_rejected_as_duplicate() {
 
 #[test]
 fn cdata_content_is_not_reference_expanded() {
-    // CDATA is literal character data: the reference spelling itself is
-    // the ID, exactly as a literal "a&#64;b" ID would be spelled.
     assert_eq!(message_id("<![CDATA[a&#64;b]]>").unwrap(), "a&#64;b");
     assert_eq!(message_id("<![CDATA[a&amp;b]]>").unwrap(), "a&amp;b");
 }
@@ -230,8 +192,6 @@ fn processing_instruction_inside_segment_remains_rejected() {
 
 #[test]
 fn segment_text_bound_applies_to_expanded_references() {
-    // A short literal prefix keeps this a would-be-valid ID if references
-    // were dropped, so only the expanded-text bound can reject it.
     let inner = format!("a@b{}", "&#97;".repeat(MAX_SEGMENT_TEXT_BYTES));
     assert!(parse(doc_with_segment(&inner).as_bytes()).is_err());
 }

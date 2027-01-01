@@ -1,5 +1,3 @@
-//! File IDs authenticate raw FileDesc filename bytes, not display strings.
-
 use velmora::par2::RecoverySet;
 
 const BLOCK_SIZE: u64 = 16;
@@ -97,10 +95,19 @@ fn replacement_text_file_id_is_not_a_valid_raw_filename_id() {
         id_name: lossy.as_bytes(),
         data: b"sample audio",
     };
+    let result = RecoverySet::parse(&recovery_set(std::slice::from_ref(&file)));
     assert!(
-        RecoverySet::parse(&recovery_set(&[file])).is_err(),
-        "forged lossy-name ID accepted"
+        matches!(result, Err(velmora::error::Error::Malformed(_))),
+        "forged lossy-name ID must be malformed metadata, got {result:?}"
     );
+
+    let valid = File {
+        id_name: LATIN1_NAME,
+        ..file
+    };
+    let set = RecoverySet::parse(&recovery_set(&[valid]))
+        .expect("same raw filename with a raw-byte ID must parse");
+    set.verify_bytes(LATIN1_NAME, b"sample audio").unwrap();
 }
 
 #[test]
@@ -121,7 +128,6 @@ fn distinct_raw_names_with_identical_lossy_display_never_select_one_arbitrarily(
     };
     let ids = [file_id(&a), file_id(&b)];
     assert_ne!(ids[0], ids[1]);
-    // A collision rejection is only meaningful if each name is valid alone.
     RecoverySet::parse(&recovery_set(&[File {
         raw_name: first,
         id_name: first,

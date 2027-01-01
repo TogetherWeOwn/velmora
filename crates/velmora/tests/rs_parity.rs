@@ -1,11 +1,3 @@
-//! Repair-parity codec (`velmora::rs`): fixed vectors, every loss pattern at
-//! the configured geometries, refusals, and randomized round trips.
-//!
-//! The fixed vectors come from an independent model
-//! (`testdata/rs-parity/vectors.py`, standard-library Python, no code shared
-//! with the engine). They pin the bytes: a change to the field, the
-//! generator matrix, the word order or the padding rule fails here.
-
 use sha2::{Digest, Sha256};
 use velmora::article::{ARTICLE_PAYLOAD_BYTES, ARTICLE_ZERO_PAYLOAD_BYTES};
 use velmora::media::ciphertext_size;
@@ -14,8 +6,6 @@ use velmora::rs::{
 };
 
 const MIB: u64 = 1024 * 1024;
-
-// ---- helpers ----------------------------------------------------------
 
 struct SplitMix(u64);
 
@@ -33,8 +23,6 @@ impl SplitMix {
     }
 }
 
-/// splitmix64 from `seed`, each output as 8 little-endian bytes, cut to
-/// `len` (the same stream as `vectors.py`).
 fn stream(seed: u64, len: usize) -> Vec<u8> {
     let mut rng = SplitMix(seed);
     let mut out = Vec::with_capacity(len + 8);
@@ -45,9 +33,6 @@ fn stream(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Article payload lengths of an extent with `plain` plaintext bytes: the
-/// engine's fixed cuts (article 0 carries the header, the last article the
-/// remainder).
 fn article_lens(plain: u64) -> Vec<usize> {
     let cipher = ciphertext_size(plain).expect("fits");
     let mut lens = Vec::new();
@@ -86,7 +71,6 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Every subset of `0..n` with exactly `size` members, in order.
 fn subsets(n: usize, size: usize) -> Vec<Vec<usize>> {
     fn walk(
         start: usize,
@@ -110,7 +94,6 @@ fn subsets(n: usize, size: usize) -> Vec<Vec<usize>> {
     out
 }
 
-/// One stripe: data shards, the parity rows and their shards.
 struct Stripe {
     data: Vec<Vec<u8>>,
     rows: Vec<u16>,
@@ -127,9 +110,6 @@ impl Stripe {
         self.data.len()
     }
 
-    /// The reconstruct call for a loss pattern over the `k + m` shards
-    /// (indexes `k..` are parity shards): lost data is marked lost, lost
-    /// parity is withheld.
     fn attempt(&self, lost: &[usize]) -> Result<Vec<Vec<u8>>, RsError> {
         let shards: Vec<DataShard<'_>> = self
             .data
@@ -154,8 +134,6 @@ impl Stripe {
         reconstruct(&shards, &parity)
     }
 
-    /// Loses `lost`, rebuilds the data, re-encodes the lost parity rows from
-    /// the rebuilt stripe, and requires every byte to be the original.
     fn assert_recovers(&self, lost: &[usize]) {
         let rebuilt = self
             .attempt(lost)
@@ -186,12 +164,8 @@ impl Stripe {
     }
 }
 
-/// The configured geometries: (plain bytes of the extent, parity count).
 const GEOMETRIES: [(u64, usize); 4] = [(5, 1), (8 * MIB, 2), (16 * MIB, 3), (16 * MIB, 4)];
 
-/// A stripe with the geometry's shard count but small shards, keeping the
-/// shape of the real cuts: a longer first shard, equal middle shards, and a
-/// short, odd last shard.
 fn small_stripe(seed: u64, k: usize, m: usize) -> Stripe {
     let lens: Vec<usize> = (0..k)
         .map(|i| {
@@ -208,8 +182,6 @@ fn small_stripe(seed: u64, k: usize, m: usize) -> Stripe {
         .collect();
     Stripe::new(stripe(seed, &lens), (0..m as u16).collect())
 }
-
-// ---- fixed vectors ----------------------------------------------------
 
 #[test]
 fn tiny_vectors_match_the_independent_model() {
@@ -232,7 +204,6 @@ fn tiny_vectors_match_the_independent_model() {
         let got: Vec<String> = parity.iter().map(|p| hex(p)).collect();
         assert_eq!(got, want, "data {data:?} rows {rows:?}");
 
-        // And back: each stored parity shard alone rebuilds each data shard.
         for (row, bytes) in rows.iter().zip(want) {
             let bytes = unhex(bytes);
             for lost in 0..data.len() {
@@ -261,16 +232,13 @@ fn tiny_vectors_match_the_independent_model() {
     }
 }
 
-/// (stream seed, plain bytes, parity row, SHA-256 of the parity shard).
 const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
-    // one article of 69 B, (1,1), shard 70 B
     (
         1,
         5,
         0,
         "8b3044f69b0aad50bdc70be12538d25491dff27ff13f6f0086de0a057b9e5c99",
     ),
-    // two articles, the last 17 B, (2,2)
     (
         2,
         720_897,
@@ -283,7 +251,6 @@ const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
         1,
         "37f112e83ccde6c91fa8d9c66261904775fc3f09c80476d46be06b7b2d401e2c",
     ),
-    // 8 articles, the last 196,689 B, (8,2)
     (
         3,
         5_242_897,
@@ -296,7 +263,6 @@ const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
         1,
         "8341fb5d0fd9ad707842b0ff3c37e3dfd75687f58e91c2317f1f4dca41c40535",
     ),
-    // 8 MiB: 12 articles, the last 458,864 B, (12,2)
     (
         4,
         8_388_608,
@@ -309,8 +275,6 @@ const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
         1,
         "9f74612171a71f95210cb87a24627beb6236ac3ab0456b3c1587892fb30003ec",
     ),
-    // 16 MiB: 24 articles, the last 196,656 B: rows 0 to 2 are (24,3),
-    // rows 0 to 3 are (24,4)
     (
         5,
         16_777_216,
@@ -335,7 +299,6 @@ const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
         3,
         "1900987439b7c20ce00d4db5fa31740b234ebaa1ff440b9798f3dcfc27315abd",
     ),
-    // 8 MiB again, rows a later top-up would use
     (
         4,
         8_388_608,
@@ -348,7 +311,6 @@ const PARITY_DIGESTS: [(u64, u64, u16, &str); 14] = [
         0x7FFF,
         "de32c5972fc623f560a4b445c72a9c0fba406f38305614b9789714dedfc7f027",
     ),
-    // 8 MiB, row 1 asked for alone: the same shard as above
     (
         4,
         8_388_608,
@@ -385,12 +347,6 @@ fn the_geometries_are_the_ones_the_vectors_name() {
     assert_eq!(shard_len(article_lens(5)), Some(70));
 }
 
-// ---- every loss pattern ----------------------------------------------
-
-/// Every pattern of up to `m` lost shards among the `k + m`, at each
-/// configured shard count, with the shape of the real cuts (unequal
-/// shards, short odd last shard). 3 + 106 + 3,304 + 24,158 patterns at
-/// (1,1), (12,2), (24,3) and (24,4).
 #[test]
 fn every_loss_pattern_up_to_the_parity_count_recovers() {
     let mut patterns = 0usize;
@@ -407,8 +363,6 @@ fn every_loss_pattern_up_to_the_parity_count_recovers() {
     assert_eq!(patterns, 3 + 106 + 3_304 + 24_158);
 }
 
-/// One loss more than the parity count is refused for every pattern: an
-/// error, never bytes.
 #[test]
 fn every_pattern_one_past_the_parity_count_is_refused() {
     let mut patterns = 0usize;
@@ -429,16 +383,9 @@ fn every_pattern_one_past_the_parity_count_is_refused() {
             patterns += 1;
         }
     }
-    // C(2,2) + C(14,3) + C(27,4) + C(28,5)
     assert_eq!(patterns, 1 + 364 + 17_550 + 98_280);
 }
 
-/// The real article sizes. (1,1) and (12,2): every pattern (3 and 106).
-/// (24,3) and (24,4): every single loss, and every pattern that loses as
-/// many shards as there is parity among the first article, its neighbour,
-/// the last full article, the short last article and the parity shards
-/// (the patterns differ from the small-shard run above only in shard
-/// length, which these cover).
 #[test]
 fn full_size_extents_recover() {
     for (at, (plain, m)) in GEOMETRIES.into_iter().enumerate() {
@@ -465,8 +412,6 @@ fn full_size_extents_recover() {
     }
 }
 
-// ---- refusals and limits ---------------------------------------------
-
 fn present(data: &[Vec<u8>]) -> Vec<DataShard<'_>> {
     data.iter().map(|d| DataShard::Present(d)).collect()
 }
@@ -475,9 +420,7 @@ fn present(data: &[Vec<u8>]) -> Vec<DataShard<'_>> {
 fn nothing_lost_rebuilds_nothing() {
     let s = small_stripe(1, 12, 2);
     assert_eq!(s.attempt(&[]), Ok(Vec::new()));
-    // No parity is needed for that.
     assert_eq!(reconstruct(&present(&s.data), &[]), Ok(Vec::new()));
-    // The limit on parity shards per call holds all the same.
     let too_many = vec![
         ParityShard {
             row: 0,
@@ -510,7 +453,6 @@ fn malformed_stripes_are_refused() {
         reconstruct(&shards, &[]),
         Err(RsError::TooManyLosses { lost: 1, parity: 0 })
     );
-    // A parity shard cut short, alone or next to a good one.
     let short = &s.parity[1][..s.parity[1].len() - 2];
     assert_eq!(
         reconstruct(
@@ -553,7 +495,6 @@ fn malformed_stripes_are_refused() {
         reconstruct(&shards, &[ParityShard { row: 0, bytes: &[] }]),
         Err(RsError::ParityLength { row: 0, len: 0 })
     );
-    // Rows: out of range, or the same row twice.
     assert_eq!(
         reconstruct(
             &shards,
@@ -568,8 +509,6 @@ fn malformed_stripes_are_refused() {
         reconstruct(&shards, &[p(0), p(0)]),
         Err(RsError::DuplicateRow { row: 0 })
     );
-    // Lengths: an empty shard, a lost shard said to be longer than the
-    // stripe, a present shard longer than the stripe.
     let mut empty_lost = present(&s.data);
     empty_lost[3] = DataShard::Lost { len: 0 };
     assert_eq!(
@@ -601,7 +540,6 @@ fn malformed_stripes_are_refused() {
             parity: 1_456
         })
     );
-    // A stated length that cannot be rounded up to even.
     let mut huge = present(&s.data);
     huge[3] = DataShard::Lost { len: usize::MAX };
     assert_eq!(
@@ -611,8 +549,6 @@ fn malformed_stripes_are_refused() {
             parity: 1_456
         })
     );
-    // More parity shards than one call takes: refused before any work,
-    // also when as many shards are lost.
     let rows: Vec<u16> = (0..65).collect();
     let too_many: Vec<ParityShard<'_>> = rows
         .iter()
@@ -625,8 +561,6 @@ fn malformed_stripes_are_refused() {
         reconstruct(&shards, &too_many),
         Err(RsError::TooManyParityShards { count: 65 })
     );
-    // The longest shard lost and said to be shorter: the stripe would be
-    // shorter than its parity.
     let mut first_short = present(&s.data);
     first_short[0] = DataShard::Lost { len: 1_000 };
     assert_eq!(
@@ -638,8 +572,6 @@ fn malformed_stripes_are_refused() {
     );
 }
 
-/// A lost shard said to be shorter than it is would be cut: refused,
-/// because the bytes past the stated length are not zero.
 #[test]
 fn a_rebuilt_shard_with_non_zero_padding_is_refused() {
     let s = small_stripe(3, 12, 2);
@@ -656,8 +588,6 @@ fn a_rebuilt_shard_with_non_zero_padding_is_refused() {
         Err(RsError::PaddingNotZero { index: 4 })
     );
 
-    // Damage in a present shard, at a position past the end of the short
-    // lost shard: the rebuilt padding is not zero.
     let mut damaged = s.data.clone();
     damaged[2][1_000] ^= 0x40;
     let mut shards = present(&damaged);
@@ -666,8 +596,6 @@ fn a_rebuilt_shard_with_non_zero_padding_is_refused() {
         reconstruct(&shards, &[p0]),
         Err(RsError::PaddingNotZero { index: 11 })
     );
-    // With two lost, the first inconsistent one is named and nothing is
-    // returned.
     shards[4] = DataShard::Lost { len: 1_408 };
     let p1 = ParityShard {
         row: 1,
@@ -679,11 +607,6 @@ fn a_rebuilt_shard_with_non_zero_padding_is_refused() {
     );
 }
 
-/// The stated limit of an erasure code: with as many parity shards as
-/// losses, a wrong *present* shard (or a wrong parity shard, or a wrong
-/// row number) gives a wrong rebuilt shard, not an error. It never gives
-/// the right one, so the caller's digest check on the rebuilt shard
-/// always catches it.
 #[test]
 fn wrong_inputs_never_rebuild_the_original() {
     let s = small_stripe(4, 12, 2);
@@ -692,7 +615,6 @@ fn wrong_inputs_never_rebuild_the_original() {
     let mut rng = SplitMix(99);
 
     for _ in 0..300 {
-        // One flipped bit in one present data shard.
         let mut damaged = s.data.clone();
         let mut victim = rng.below(s.k() - 1);
         if victim >= lost {
@@ -713,7 +635,6 @@ fn wrong_inputs_never_rebuild_the_original() {
         );
         assert!(!matches!(&out, Ok(r) if &r[0] == original));
 
-        // One flipped bit in the parity shard.
         let mut parity = s.parity[1].clone();
         let at = rng.below(parity.len());
         parity[at] ^= 1 << rng.below(8);
@@ -731,7 +652,6 @@ fn wrong_inputs_never_rebuild_the_original() {
         assert!(!matches!(&out, Ok(r) if &r[0] == original));
     }
 
-    // Parity row 1 handed over as row 0.
     let mut shards = present(&s.data);
     shards[lost] = DataShard::Lost {
         len: original.len(),
@@ -746,11 +666,6 @@ fn wrong_inputs_never_rebuild_the_original() {
     assert!(!matches!(&out, Ok(r) if &r[0] == original));
 }
 
-// ---- randomized round trips -------------------------------------------
-
-/// Random stripes: 1 to 40 data shards of 1 to 300 bytes, 1 to 6 parity
-/// rows drawn from the whole row range, any number of losses up to the
-/// parity count, parity shards handed over in a random order with spares.
 #[test]
 fn random_stripes_round_trip() {
     let mut rng = SplitMix(0x5EED);
@@ -773,10 +688,8 @@ fn random_stripes_round_trip() {
         let parity = encode(&refs(&data), &rows).unwrap();
         let len = shard_len(lens.iter().copied()).unwrap();
         assert!(parity.iter().all(|p| p.len() == len));
-        // Encoding again gives the same bytes.
         assert_eq!(encode(&refs(&data), &rows).unwrap(), parity);
 
-        // Lose up to min(k, m) data shards.
         let t = rng.below(k.min(m) + 1);
         let mut lost: Vec<usize> = Vec::new();
         while lost.len() < t {
@@ -798,7 +711,6 @@ fn random_stripes_round_trip() {
             })
             .collect();
 
-        // Parity in a random order; keep a random count from t to m.
         let mut order: Vec<usize> = (0..m).collect();
         for i in (1..m).rev() {
             order.swap(i, rng.below(i + 1));
@@ -817,7 +729,6 @@ fn random_stripes_round_trip() {
         let want: Vec<Vec<u8>> = lost.iter().map(|&i| data[i].clone()).collect();
         assert_eq!(rebuilt, want, "round {round}: k {k} m {m} lost {lost:?}");
 
-        // One parity shard fewer than losses is refused.
         if t > 0 {
             assert_eq!(
                 reconstruct(&shards, &supplied[..t - 1]),
@@ -830,8 +741,6 @@ fn random_stripes_round_trip() {
     }
 }
 
-/// A row added later (top-up) works with rows from the first encode, and
-/// the stripe then survives one more loss.
 #[test]
 fn a_row_added_later_joins_the_stripe() {
     let lens = article_lens(8 * MIB);
@@ -874,8 +783,6 @@ fn errors_render_without_shard_bytes() {
     let _: &dyn std::error::Error = &RsError::SingularMatrix;
 }
 
-/// The most parity shards one call takes: 64 rows over 70 data shards,
-/// 64 of them lost.
 #[test]
 fn the_largest_call_round_trips() {
     let lens: Vec<usize> = (0..70).map(|i| 40 + i).collect();
