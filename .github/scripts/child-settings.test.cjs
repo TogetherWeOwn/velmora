@@ -49,7 +49,31 @@ ALWAYS_INHERIT_LAUNCHERS = {
     },
 }
 
-NULLABLE = {("none",), ("maybe_none",)}
+
+def positional_env(args, index, variadic_last):
+    if index is None:
+        return None
+    expanded = []
+    for arg in args:
+        if isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.List, ast.Tuple)):
+            expanded.extend(arg.value.elts)
+        else:
+            expanded.append(arg)
+    if variadic_last:
+        return expanded[-1] if len(expanded) >= 2 and not isinstance(expanded[-1], ast.Starred) else None
+    if len(expanded) <= index or any(isinstance(arg, ast.Starred) for arg in expanded[:index + 1]):
+        return None
+    return expanded[index]
+
+
+def nullable(binding):
+    return binding and binding[0] in ("none", "maybe_none")
+
+
+def non_null(binding):
+    if binding == ("none",):
+        return ("other",)
+    return binding[1] if nullable(binding) else binding
 
 
 def is_const_none(node):
@@ -87,14 +111,10 @@ def merge_scopes(left, right):
         a, b = left.get(key), right.get(key)
         if a == b and a is not None:
             merged[key] = a
-        elif a in NULLABLE or b in NULLABLE:
-            merged[key] = ("maybe_none",)
-        elif a is not None and a[0] in ("module", "symbol"):
-            merged[key] = a
-        elif b is not None and b[0] in ("module", "symbol"):
-            merged[key] = b
         else:
-            merged[key] = ("other",)
+            # Keep the identity available when a guard rules out None.
+            identity = next((v for v in (non_null(a), non_null(b)) if v and v[0] in ("module", "symbol")), ("other",))
+            merged[key] = ("maybe_none", identity) if nullable(a) or nullable(b) else identity
     return merged
 
 
@@ -109,7 +129,9 @@ class Analyzer(ast.NodeVisitor):
     def add(self, code, lineno, reason):
         snippet = self.lines[lineno - 1].strip() if 1 <= lineno <= len(self.lines) else ""
         message = f"{self.path}:{lineno}: {reason}: {snippet}" if snippet else f"{self.path}:{lineno}: {reason}"
-        self.findings.append({"path": self.path, "line": lineno, "code": code, "message": message})
+        finding = {"path": self.path, "line": lineno, "code": code, "message": message}
+        if finding not in self.findings:
+            self.findings.append(finding)
 
     def current_scope(self):
         return self.scopes[-1][1]
@@ -127,7 +149,7 @@ class Analyzer(ast.NodeVisitor):
         if isinstance(expr, ast.Name):
             return self.lookup(expr.id)
         if isinstance(expr, ast.Attribute):
-            base = self.resolve(expr.value)
+            base = non_null(self.resolve(expr.value))
             return resolve_member(base[1], expr.attr) if base and base[0] == "module" else None
         if (
             isinstance(expr, ast.Call)
@@ -138,7 +160,7 @@ class Analyzer(ast.NodeVisitor):
             and isinstance(expr.args[1], ast.Constant)
             and isinstance(expr.args[1].value, str)
         ):
-            base = self.resolve(expr.args[0])
+            base = non_null(self.resolve(expr.args[0]))
             return resolve_member(base[1], expr.args[1].value) if base and base[0] == "module" else None
         return None
 
@@ -146,7 +168,7 @@ class Analyzer(ast.NodeVisitor):
         if is_const_none(expr):
             return True
         if isinstance(expr, ast.Name):
-            return expr.id not in non_null_names and self.lookup(expr.id) in NULLABLE
+            return expr.id not in non_null_names and nullable(self.lookup(expr.id))
         if isinstance(expr, ast.IfExp):
             (_, then_non_null), (_, else_non_null) = narrow_none_test(expr.test)
             return self.is_nullable_env(expr.body, non_null_names | then_non_null) or self.is_nullable_env(
@@ -162,11 +184,11 @@ class Analyzer(ast.NodeVisitor):
 
     def binding_for_expr(self, expr):
         resolved = self.resolve(expr)
-        if resolved and resolved[0] in ("module", "symbol"):
+        if resolved and resolved[0] in ("module", "symbol", "maybe_none"):
             return resolved
         if is_const_none(expr):
             return ("none",)
-        return ("maybe_none",) if self.is_nullable_env(expr) else ("other",)
+        return ("maybe_none", ("other",)) if self.is_nullable_env(expr) else ("other",)
 
     def bind_import(self, node, record_wildcard):
         scope = self.current_scope()
@@ -191,14 +213,18 @@ class Analyzer(ast.NodeVisitor):
             else:
                 scope[alias.asname or alias.name] = resolve_member(node.module, alias.name)
 
-    def bind_target(self, target, binding, value_node=None):
+    def assignment_value(self, expr):
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            return [self.assignment_value(item) for item in expr.elts]
+        return self.binding_for_expr(expr)
+
+    def bind_target(self, target, binding):
         if isinstance(target, ast.Name):
-            self.current_scope()[target.id] = binding
+            self.current_scope()[target.id] = ("other",) if isinstance(binding, list) else binding
         elif isinstance(target, (ast.Tuple, ast.List)):
-            matching = isinstance(value_node, (ast.Tuple, ast.List)) and len(value_node.elts) == len(target.elts)
+            matching = isinstance(binding, list) and len(binding) == len(target.elts)
             for idx, elt in enumerate(target.elts):
-                v_elt = value_node.elts[idx] if matching else None
-                self.bind_target(elt, self.binding_for_expr(v_elt) if v_elt is not None else ("other",), v_elt)
+                self.bind_target(elt, binding[idx] if matching else ("other",))
         elif isinstance(target, ast.Starred):
             self.bind_target(target.value, ("other",))
         else:
@@ -233,11 +259,11 @@ class Analyzer(ast.NodeVisitor):
     def narrow_scope(self, base, none_names, non_null_names):
         scoped = dict(base)
         for name in none_names:
-            if self.lookup(name) in (None, ("other",), *NULLABLE):
+            if self.lookup(name) in (None, ("other",)) or nullable(self.lookup(name)):
                 scoped[name] = ("none",)
         for name in non_null_names:
-            if self.lookup(name) in NULLABLE:
-                scoped[name] = ("other",)
+            if nullable(self.lookup(name)):
+                scoped[name] = non_null(self.lookup(name))
         return scoped
 
     def visit_Module(self, node):
@@ -254,15 +280,15 @@ class Analyzer(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         self.visit(node.value)
-        binding = self.binding_for_expr(node.value)
+        binding = self.assignment_value(node.value)
         for target in node.targets:
-            self.bind_target(target, binding, node.value)
+            self.bind_target(target, binding)
 
     def visit_AnnAssign(self, node):
         self.visit(node.annotation)
         if node.value is not None:
             self.visit(node.value)
-            self.bind_target(node.target, self.binding_for_expr(node.value), node.value)
+            self.bind_target(node.target, self.assignment_value(node.value))
         elif not isinstance(node.target, ast.Name):
             self.visit(node.target)
 
@@ -312,12 +338,18 @@ class Analyzer(ast.NodeVisitor):
         self.visit(header)
         is_class, before_ref = self.scopes[-1]
         before = dict(before_ref)
-        self.scopes[-1] = (is_class, dict(before))
-        if target is not None:
-            self.bind_target(target, ("other",))
-        for stmt in body:
-            self.visit(stmt)
-        self.scopes[-1] = (is_class, merge_scopes(before, self.scopes[-1][1]))
+        # Revisit the body until another iteration adds no possible bindings.
+        while True:
+            self.scopes[-1] = (is_class, dict(before))
+            if target is not None:
+                self.bind_target(target, ("other",))
+            for stmt in body:
+                self.visit(stmt)
+            after = merge_scopes(before, self.current_scope())
+            if after == before:
+                break
+            before = after
+        self.scopes[-1] = (is_class, after)
         for stmt in orelse:
             self.visit(stmt)
 
@@ -339,6 +371,26 @@ class Analyzer(ast.NodeVisitor):
 
     visit_AsyncWith = visit_With
 
+    def visit_Try(self, node):
+        is_class, scope = self.scopes[-1]
+        exceptional = dict(scope)
+        for stmt in node.body:
+            self.visit(stmt)
+            exceptional = merge_scopes(exceptional, self.current_scope())
+        for stmt in node.orelse:
+            self.visit(stmt)
+        exits = self.current_scope()
+        for handler in node.handlers:
+            self.scopes[-1] = (is_class, dict(exceptional))
+            self.visit(handler)
+            if not terminates(handler.body):
+                exits = merge_scopes(exits, self.current_scope())
+        self.scopes[-1] = (is_class, exits)
+        for stmt in node.finalbody:
+            self.visit(stmt)
+
+    visit_TryStar = visit_Try
+
     def visit_ExceptHandler(self, node):
         if node.type is not None:
             self.visit(node.type)
@@ -351,7 +403,7 @@ class Analyzer(ast.NodeVisitor):
         if default is None:
             return ("other",)
         binding = self.binding_for_expr(default)
-        return ("maybe_none",) if binding in NULLABLE else binding
+        return ("maybe_none", ("other",)) if binding == ("none",) else binding
 
     def _visit_args_and_scope(self, args):
         for expr in [*args.defaults, *(d for d in args.kw_defaults if d is not None)]:
@@ -402,9 +454,11 @@ class Analyzer(ast.NodeVisitor):
         self.scopes.pop()
 
     def _visit_comprehension(self, generators, body_nodes):
+        self.visit(generators[0].iter)
         self.scopes.append((False, {}))
-        for gen in generators:
-            self.visit(gen.iter)
+        for idx, gen in enumerate(generators):
+            if idx:
+                self.visit(gen.iter)
             self.bind_target(gen.target, ("other",))
             for cond in gen.ifs:
                 self.visit(cond)
@@ -435,7 +489,7 @@ class Analyzer(ast.NodeVisitor):
                 self.visit(expr)
             return
 
-        callee = self.resolve(node.func)
+        callee = non_null(self.resolve(node.func))
         if callee and callee[0] == "symbol":
             key = (callee[1], callee[2])
             label = f"{callee[1]}.{callee[2]}"
@@ -449,10 +503,7 @@ class Analyzer(ast.NodeVisitor):
                 pos_idx, variadic_last = ENV_LAUNCHERS[key]
                 env_expr = next((kw.value for kw in node.keywords if kw.arg == "env"), None)
                 if env_expr is None:
-                    if variadic_last and len(node.args) >= 2:
-                        env_expr = node.args[-1]
-                    elif pos_idx is not None and len(node.args) > pos_idx:
-                        env_expr = node.args[pos_idx]
+                    env_expr = positional_env(node.args, pos_idx, variadic_last)
                 if env_expr is None:
                     self.add(
                         "missing-env",
@@ -735,6 +786,26 @@ test("syntax-aware checks catch aliases, nested calls, nullable env expressions,
   for (const [label] of allowed) {
     assert.deepEqual(byPath.get(label), [], label);
   }
+});
+
+test("launcher bindings and environment arguments follow Python evaluation order", () => {
+  const cases = [
+    ["nullable module", "if disabled:\n    subprocess = None\nif subprocess is not None:\n    subprocess.run(cmd)", "missing-env"],
+    ["tuple swap", "launch, other = subprocess.run, print\nlaunch, other = other, launch\nother(cmd)", "missing-env"],
+    ["later iteration", "env = {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env = None", "none-env"],
+    ["third iteration", "env, later = {}, {}\nfor item in items:\n    subprocess.run(cmd, env=env)\n    env, later = later, None", "none-env"],
+    ["normal exit", "try:\n    int('0')\nexcept ValueError:\n    subprocess = object()\nsubprocess.run(cmd)", "missing-env"],
+    ["class iterable", "class C:\n    from subprocess import run\n    out = [x for x in run(cmd)]", "missing-env"],
+    ["unknown expansion", "subprocess.Popen(cmd, *args, -1, None, None, None, None, None, True, False, '.')", "missing-env"],
+    ["empty expansion", "subprocess.Popen(cmd, *(), -1, None, None, None, None, None, True, False, '.')", "missing-env"],
+    ["explicit env", "subprocess.Popen(cmd, *args, env={})"],
+    ["positional env", "subprocess.Popen(cmd, *(), -1, None, None, None, None, None, True, False, '.', {})"],
+    ["loop reset", "for item in items:\n    env = {}\n    subprocess.run(cmd, env=env)\n    env = None"],
+    ["finally reset", "try:\n    env = None\nexcept ValueError:\n    pass\nfinally:\n    env = {}\nsubprocess.run(cmd, env=env)"],
+  ];
+  const entries = cases.map(([path, text]) => ({ path, text: `import subprocess\n${text}\n` }));
+  const actual = checkSources(entries).map(({ path, code }) => [path, code]);
+  assert.deepEqual(actual, cases.filter(([, , code]) => code).map(([path, , code]) => [path, code]));
 });
 
 function listPythonTools() {
