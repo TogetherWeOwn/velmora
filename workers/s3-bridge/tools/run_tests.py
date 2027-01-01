@@ -48,15 +48,15 @@ def units(tests):
     return list(groups.values())
 
 
-def run(number):
+def run(number: int):
     unit = UNITS[number]
     out = io.StringIO()
     result = unittest.TextTestRunner(out, resultclass=Result).run(unittest.TestSuite(unit))
     skipped_fixtures = {test.id() for test, _ in result.skipped}
-    ran = list(result.ran)
-    fixture_skipped = []
+    ran: list[str] = list(result.ran)
+    fixture_skipped: list[str] = []
     for test in unit:
-        if id(test) not in result.seen and (
+        if isinstance(test, unittest.TestCase) and id(test) not in result.seen and (
             f"setUpModule ({test.__class__.__module__})" in skipped_fixtures
             or f"setUpClass ({util.strclass(test.__class__)})" in skipped_fixtures
         ):
@@ -68,7 +68,9 @@ def main(directory):
     global UNITS
     tests = list(cases(unittest.defaultTestLoader.discover(directory, "test_*.py")))
     UNITS = units(tests)
-    ran, fixture_skipped, skipped, failed = [], [], 0, 0
+    ran: list[str] = []
+    fixture_skipped: list[str] = []
+    skipped, failed = 0, 0
     # `fork` hands each process the tests found above.
     with ProcessPoolExecutor(os.cpu_count(), multiprocessing.get_context("fork")) as pool:
         for done in as_completed([pool.submit(run, number) for number in range(len(UNITS))]):
