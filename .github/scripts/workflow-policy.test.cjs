@@ -202,11 +202,16 @@ function unpinnedRust(node) {
       } else if (inVersionLoop) {
         if (first === "while" || first === "for" || first === "until") loopDepth++;
         if (!quoted) {
-          if (
-            words.some((w) => /(?:^|;)version=/.test(w)) ||
-            (words.includes("read") && words.includes("version")) ||
-            (first === "for" && words[1] === "version")
-          ) {
+          const leadingAssign = words.some((w, idx) => {
+            if (!/^version=/.test(w)) return false;
+            return words.slice(0, idx).every((prev) => /^(?:[A-Za-z_]\w*=.*|export|declare|local|typeset|readonly|-[a-zA-Z]+)$/.test(prev));
+          });
+          const readIdx = words.findIndex((w) => w === "read");
+          const isReadCmd =
+            readIdx >= 0 &&
+            words.slice(0, readIdx).every((prev) => /^(?:while|if|until|!|[A-Za-z_]\w*=.*)$/.test(prev)) &&
+            words.slice(readIdx + 1).includes("version");
+          if (leadingAssign || isReadCmd || (first === "for" && words[1] === "version")) {
             versionMutated = true;
           }
         }
@@ -328,6 +333,7 @@ test("Rust: the check accepts the pin, a minimum version and comments", () => {
     block("if ! rustup toolchain install 1.91 --profile minimal >log 2>&1; then exit 1; fi\nrustup override set 1.91"),
     block('jq .rust_version | while read -r version; do\nrustup toolchain install "$version" < /dev/null\ncargo "+$version" check\ndone'),
     block('jq .rust_version | while read -r version; do\necho "$(version=stable)"\ncargo "+$version" check\ndone'),
+    block('jq .rust_version | while read -r version; do\necho "version=minimum"\necho "read" "version"\ncargo "+$version" check\ndone'),
     "jobs:\n  a:\n    steps:\n      - name: Use rustup to install pinned Rust\n        run: true\n",
     step("command -v rustup && date +%s && echo stable"),
   ];
