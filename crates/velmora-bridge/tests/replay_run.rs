@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use tokio::task::{spawn_local, JoinHandle, LocalSet};
 use velmora_bridge::config::Maintenance;
 use velmora_bridge::ingress::ByteBudget;
-use velmora_bridge::recovery::Unpublished;
+use velmora_bridge::recovery::{write_article_plan, Layout, Unpublished};
 use velmora_bridge::sql::SqlCatalog;
 use velmora_bridge::testkit::{FixedClock, TestKek};
 use velmora_bridge::*;
@@ -305,14 +305,24 @@ impl Worker {
 
     /// Goes on with a replay from the call with this body to its end, as
     /// `ops/catalog-replay.sh` does.
-    async fn replay_from(&self, mut body: Value) {
+    async fn replay_from(&self, body: Value) {
+        self.try_replay_from(body).await.unwrap();
+    }
+
+    async fn try_replay_from(&self, mut body: Value) -> std::result::Result<Vec<String>, Resp> {
+        let mut unreadable = Vec::new();
         loop {
             let answer = self.admin(Method::Post, "/restore", &body).await;
-            let next = json_of(answer.expect(200))["next"].clone();
-            if next.is_null() {
-                return;
+            if answer.status != 200 {
+                return Err(answer);
             }
-            body = json!({ "cursor": next });
+            let mut step = json_of(&answer);
+            unreadable
+                .extend(serde_json::from_value::<Vec<String>>(step["unreadable"].take()).unwrap());
+            if step["next"].is_null() {
+                return Ok(unreadable);
+            }
+            body = json!({ "cursor": step["next"] });
         }
     }
 }
@@ -421,6 +431,212 @@ async fn site(before: usize, versioned: bool) -> (Rig, Bucket, Signer, ExtentId)
     // The records of what follows sort after all of these.
     rig.bridge.clock.advance_secs(1);
     (rig, bucket, signer, extent)
+}
+
+fn rotated() -> TestKek {
+    TestKek::with_versions(2, &[(1, [0x11; 32]), (2, [0x22; 32])])
+}
+
+fn restore_with(rig: &Rig, kek: TestKek, read_ahead: bool) -> Worker {
+    let mut worker = deploy(rig, Maintenance::Restore, read_ahead);
+    Rc::get_mut(&mut worker.bridge).unwrap().kek = kek;
+    worker
+}
+
+async fn refused_then_retried(rig: &Rig, signer: &Signer, refused: &Worker, retry: &Worker) {
+    let start = json!({ "since_ms": 0 });
+    let response = refused.try_replay_from(start.clone()).await.unwrap_err();
+    let error = json_of(response.expect(409));
+    assert_eq!(error["error"], "OperationAborted");
+    assert!(
+        error["message"].as_str().unwrap().contains("KEK"),
+        "{error}"
+    );
+    assert_eq!(refused.status().await["replay_unfinished"], true);
+    // The original Worker accepts the signature and has maintenance off.
+    rig.put(signer, BUCKET, "probe", DOC)
+        .await
+        .expect_writes_refused();
+
+    assert!(retry.try_replay_from(start).await.unwrap().is_empty());
+    assert_eq!(retry.status().await["replay_unfinished"], false);
+    rig.put(signer, BUCKET, "probe", DOC).await.expect(200);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_wrong_kek_keeps_writes_closed_across_pages_until_a_new_replay() {
+    local(async {
+        let (rig, _, signer, _) = site(50, false).await;
+        let wrong = restore_with(&rig, TestKek::with_versions(1, &[(1, [0x33; 32])]), false);
+        let retry = deploy(&rig, Maintenance::Restore, false);
+        refused_then_retried(&rig, &signer, &wrong, &retry).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_kek_version_stops_replay_even_after_a_page_opened() {
+    local(async {
+        let (mut rig, _, signer, _) = site(49, false).await;
+        Rc::get_mut(&mut rig.bridge).unwrap().kek = rotated();
+        rig.put(&signer, BUCKET, "new", DOC).await.expect(200);
+
+        let old = deploy(&rig, Maintenance::Restore, false);
+        let retry = restore_with(&rig, rotated(), false);
+        refused_then_retried(&rig, &signer, &old, &retry).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_kek_version_for_a_delete_stops_replay() {
+    local(async {
+        let (mut rig, _, signer, _) = site(0, false).await;
+        Rc::get_mut(&mut rig.bridge).unwrap().kek = rotated();
+        rig.call(&signer, Method::Delete, &path(BUCKET, "doc"), &[], &[], b"")
+            .await
+            .expect(204);
+        let old = deploy(&rig, Maintenance::Restore, true);
+        let retry = restore_with(&rig, rotated(), true);
+        refused_then_retried(&rig, &signer, &old, &retry).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_kek_version_for_an_article_plan_stops_replay() {
+    local(async {
+        let (rig, bucket, signer, _) = site(0, false).await;
+        let (_, extents) = rig.live(&bucket, "doc").await.unwrap();
+        let written = write_article_plan(
+            &rig.bridge.safety,
+            &rotated(),
+            &Layout::flat(),
+            &extents[0],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(written);
+        let old = deploy(&rig, Maintenance::Restore, true);
+        let retry = restore_with(&rig, rotated(), true);
+        refused_then_retried(&rig, &signer, &old, &retry).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_wrong_kek_is_reported_when_tenant_records_come_first() {
+    local(async {
+        let (rig, _, signer, _) = site(0, false).await;
+        let b = &rig.bridge;
+        velmora_bridge::tenancy::create_tenant(
+            &b.catalog,
+            &b.safety,
+            &b.kek,
+            "ws_alpha",
+            None,
+            rig.now(),
+        )
+        .await
+        .unwrap();
+        let wrong = restore_with(&rig, TestKek::with_versions(1, &[(1, [0x33; 32])]), true);
+        let retry = deploy(&rig, Maintenance::Restore, true);
+        refused_then_retried(&rig, &signer, &wrong, &retry).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn damage_is_listed_whether_a_record_opens_before_or_after_it() {
+    for bad_first_page in [false, true] {
+        local(async {
+            let (rig, _, _, _) = site(50, false).await;
+            let worker = deploy(&rig, Maintenance::Restore, false);
+            let names = records(&rig);
+            let (first, last) = names.split_at(50);
+            let torn = if bad_first_page { first } else { last };
+            for name in torn {
+                assert!(rig
+                    .bridge
+                    .safety
+                    .corrupt(name, |bytes| *bytes.last_mut().unwrap() ^= 1));
+            }
+            let listed = worker
+                .try_replay_from(json!({ "since_ms": 0 }))
+                .await
+                .unwrap();
+            assert_eq!(listed, torn);
+            assert_eq!(worker.status().await["replay_unfinished"], false);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_short_damaged_manifest_is_listed_when_the_delete_opens() {
+    local(async {
+        let (rig, _, signer, _) = site(0, false).await;
+        let torn = records(&rig).pop().unwrap();
+        rig.call(&signer, Method::Delete, &path(BUCKET, "doc"), &[], &[], b"")
+            .await
+            .expect(204);
+        assert!(rig
+            .bridge
+            .safety
+            .corrupt(&torn, |bytes| *bytes = b"not a sealed record".to_vec()));
+        let worker = deploy(&rig, Maintenance::Restore, false);
+        let listed = worker
+            .try_replay_from(json!({ "since_ms": 0 }))
+            .await
+            .unwrap();
+        assert_eq!(listed, [torn]);
+        assert_eq!(worker.status().await["replay_unfinished"], false);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_without_records_finishes() {
+    local(async {
+        let rig = rig_selected();
+        let worker = deploy(&rig, Maintenance::Restore, false);
+        worker.replay_from(json!({ "since_ms": 0 })).await;
+        assert_eq!(worker.status().await["replay_unfinished"], false);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_existing_tenant_proves_the_key_when_the_only_generation_is_damaged() {
+    local(async {
+        let (rig, _, signer, _) = site(0, false).await;
+        let torn = records(&rig).pop().unwrap();
+        assert!(rig
+            .bridge
+            .safety
+            .corrupt(&torn, |bytes| *bytes.last_mut().unwrap() ^= 1));
+        let b = &rig.bridge;
+        velmora_bridge::tenancy::create_tenant(
+            &b.catalog,
+            &b.safety,
+            &b.kek,
+            "ws_alpha",
+            None,
+            rig.now(),
+        )
+        .await
+        .unwrap();
+        let worker = deploy(&rig, Maintenance::Restore, false);
+        let listed = worker.try_replay_from(json!({ "since_ms": 0 })).await;
+        let unfinished = worker.status().await["replay_unfinished"].clone();
+        let put = rig.put(&signer, BUCKET, "probe", DOC).await;
+        assert_eq!(listed.unwrap(), [torn]);
+        assert_eq!(unfinished, false);
+        put.expect(200);
+    })
+    .await;
 }
 
 fn forget_floors(rig: &Rig) {

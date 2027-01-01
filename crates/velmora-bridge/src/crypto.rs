@@ -133,7 +133,8 @@ const ERR_UNWRAP: BridgeError = BridgeError::Crypto("key unwrap failed");
 const ERR_WRAP: BridgeError = BridgeError::Crypto("key wrap failed");
 const ERR_RNG: BridgeError = BridgeError::Crypto("random source failed");
 const ERR_BINDING: BridgeError = BridgeError::Crypto("invalid key binding id");
-const ERR_KEK_VERSION: BridgeError = BridgeError::Crypto("kek version unavailable");
+pub(crate) const KEK_VERSION_UNAVAILABLE: &str = "kek version unavailable";
+const ERR_KEK_VERSION: BridgeError = BridgeError::Crypto(KEK_VERSION_UNAVAILABLE);
 const ERR_SECRET_LEN: BridgeError = BridgeError::Crypto("secret length out of range");
 const ERR_SEAL: BridgeError = BridgeError::Crypto("extent seal failed");
 const ERR_EXTENT_RECORD: BridgeError = BridgeError::Crypto("extent record invalid");
@@ -141,7 +142,8 @@ const ERR_EXTENT_BUCKET: BridgeError = BridgeError::Crypto("extent belongs to an
 const ERR_SHREDDED: BridgeError = BridgeError::Crypto("extent key shredded");
 const ERR_SPAN: BridgeError = BridgeError::Crypto("ciphertext span does not cover the range");
 const ERR_AUTH: BridgeError = BridgeError::Crypto("extent authentication failed");
-const ERR_MANIFEST: BridgeError = BridgeError::Crypto("recovery record authentication failed");
+pub(crate) const MANIFEST_AUTH_FAILED: &str = "recovery record authentication failed";
+const ERR_MANIFEST: BridgeError = BridgeError::Crypto(MANIFEST_AUTH_FAILED);
 
 pub struct DataKey(Zeroizing<[u8; KEY_LEN]>);
 
@@ -562,6 +564,10 @@ pub fn open_manifest<K: Kek>(kek: &K, name: &str, sealed: &[u8]) -> Result<Zeroi
     let Some((version, body)) = sealed.split_first_chunk::<MANIFEST_VERSION_LEN>() else {
         return Err(ERR_MANIFEST);
     };
+    // A truncated record cannot tell replay that a KEK version is missing.
+    if body.len() < WRAP_OVERHEAD {
+        return Err(ERR_MANIFEST);
+    }
     let version = u32::from_be_bytes(*version);
     let key = kek_version(kek, version)?;
     let aad = manifest_aad(name, version)?;

@@ -1743,6 +1743,7 @@ pub struct PlanRead {
     pub record: Option<ArticleManifest>,
     pub name: Option<String>,
     pub unreadable: Vec<String>,
+    pub missing_kek_version: bool,
 }
 
 /// The flat plan record, or the tenant one where that is missing or does
@@ -1766,7 +1767,13 @@ pub async fn read_article_plan<B: BlobStore, K: Kek>(
             Ok(Some(_)) => found.unreadable.push(name),
             Ok(None) => {}
             Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-            Err(_) => found.unreadable.push(name),
+            Err(error) => {
+                found.missing_kek_version |= matches!(
+                    error,
+                    BridgeError::Crypto(crate::crypto::KEK_VERSION_UNAVAILABLE)
+                );
+                found.unreadable.push(name);
+            }
         }
     }
     Ok(found)

@@ -162,6 +162,18 @@ pub enum ReplayPhase {
     Held,
 }
 
+/// Whether any recovery record opened across all calls so far. The last
+/// phase checks pinned copies and opens no records of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayRecords {
+    Empty,
+    // Older cursors carry no evidence that the key worked.
+    #[default]
+    AllUnreadable,
+    Opened,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayCursor {
@@ -175,6 +187,8 @@ pub struct ReplayCursor {
     /// it when the replay started. Only that replay is ended by it.
     #[serde(default)]
     pub run_ms: i64,
+    #[serde(default)]
+    pub records: ReplayRecords,
     /// Live held extents whose pinned copy was missing on earlier pages.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub held_unchecked: u64,
@@ -258,6 +272,7 @@ impl ReplayCursor {
             extent: 0,
             name: String::new(),
             run_ms: 0,
+            records: ReplayRecords::Empty,
             held_unchecked: 0,
         }
     }
@@ -344,6 +359,9 @@ pub struct ReplayReport {
     pub unchecked_total: Option<u64>,
     pub twins: Vec<String>,
     pub unreadable: Vec<String>,
+    /// An authenticated record counts even if it changes no catalogue row.
+    #[serde(skip)]
+    pub opened_record: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub disables: u32,
     #[serde(skip_serializing_if = "is_zero")]
@@ -351,6 +369,17 @@ pub struct ReplayReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tenant_conflicts: Vec<String>,
     pub next: Option<ReplayCursor>,
+}
+
+// Damage is reported per record. A failed store read or a missing key
+// version must stop this call before it advances the replay.
+fn record_error(error: BridgeError) -> Result<()> {
+    match error {
+        BridgeError::Blob(_) | BridgeError::Crypto(crate::crypto::KEK_VERSION_UNAVAILABLE) => {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
 }
 
 impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
@@ -421,6 +450,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             use crate::tenancy::{replay_disables_page, replay_tenants_page};
             let objects = |c: &ReplayCursor| ReplayCursor {
                 run_ms: c.run_ms,
+                records: c.records,
                 ..ReplayCursor::objects(UnixMs(c.since_ms))
             };
             let mut cursor = cursor;
@@ -435,6 +465,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 )
                 .await?;
                 report.disables += page.inserted;
+                report.opened_record |= page.opened;
                 left = left.saturating_sub(page.listed);
                 cursor = match page.next {
                     Some(after) => return Ok(Err(ReplayCursor { after, ..cursor })),
@@ -458,6 +489,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 )
                 .await?;
                 report.tenants += page.inserted;
+                report.opened_record |= page.opened;
                 if !page.conflicts.is_empty() {
                     report.tenant_conflicts = page.conflicts;
                     return Ok(Err(cursor));
@@ -585,12 +617,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 let record = match read_stored_generation(store, &self.kek, name).await {
                     Ok(Some(record)) => record,
                     Ok(None) => continue,
-                    Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                    Err(_) => {
+                    Err(error) => {
+                        record_error(error)?;
                         report.unreadable.push(name.clone());
                         continue;
                     }
                 };
+                report.opened_record = true;
                 let segmented = matches!(record, StoredGeneration::Segmented(_));
                 if segmented && named.is_empty() {
                     cursor.extent = 0;
@@ -694,8 +727,10 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                     placements.extend(extents.iter().map(placement));
                 }
                 Ok(_) => {}
-                Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                Err(_) => return Ok(Err(head.segment_key(layout, index))),
+                Err(error) => {
+                    record_error(error)?;
+                    return Ok(Err(head.segment_key(layout, index)));
+                }
             }
         }
         Ok(Ok(placements))
@@ -824,9 +859,9 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         }
                         match read_segment(store, &self.kek, layout, head, index).await {
                             Ok(extents) => held = Some((index, extents)),
-                            Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
-                            Err(_) => {
-                                return Ok(Replayed::Unreadable(head.segment_key(layout, index)))
+                            Err(error) => {
+                                record_error(error)?;
+                                return Ok(Replayed::Unreadable(head.segment_key(layout, index)));
                             }
                         }
                     }
@@ -868,6 +903,9 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                 // The plan may be in the other layout than the record:
                 // an extent is posted after its object is published,
                 // and a copy names the extents of an older object.
+                if read.missing_kek_version {
+                    return Err(BridgeError::Crypto(crate::crypto::KEK_VERSION_UNAVAILABLE));
+                }
                 let mut unopened = read.unreadable;
                 let record = read.record;
                 let mut packed = None;
@@ -1023,12 +1061,13 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         break;
                     }
                     Ok(None) => {}
-                    Err(crate::types::BridgeError::Blob(e)) => {
-                        return Err(crate::types::BridgeError::Blob(e))
+                    Err(error) => {
+                        record_error(error)?;
+                        report.unreadable.push(name.clone());
                     }
-                    Err(_) => report.unreadable.push(name.clone()),
                 }
             }
+            report.opened_record |= opened.is_some();
             let applies = match opened {
                 Some(TombstoneRecord::Applies(t)) => Some((t.bucket_id, t.key, t.id, t.deleted_at)),
                 // Whose catalogue holds the delete is the one that ends it.
@@ -1106,6 +1145,7 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
             if !below {
                 match crate::reassign::read_owner_change(&self.safety, &self.kek, name).await {
                     Ok(Some(change)) => {
+                        report.opened_record = true;
                         if self
                             .catalog
                             .replay_owner_change(cursor.run(), &change)
@@ -1115,14 +1155,14 @@ impl<C: Catalog, B: BlobStore, N: NntpConnector, J: JobSink, K: Kek, T: Clock>
                         }
                     }
                     Ok(None) => {}
-                    Err(BridgeError::Blob(e)) => return Err(BridgeError::Blob(e)),
                     // The call ends here, with it reported: no record
                     // after it is applied in this call. A call that fails
                     // after a later record raised the sequence number
                     // would otherwise be sent again with that number
                     // above this record, which would then be skipped
                     // unread, and not reported.
-                    Err(_) => {
+                    Err(error) => {
+                        record_error(error)?;
                         report.unreadable.push(name.clone());
                         return Ok(Some(finished(cursor, name)));
                     }

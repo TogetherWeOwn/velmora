@@ -1133,7 +1133,7 @@ def replay_step(token, host, body, deadline=None, retries=5, pause=time.sleep):
 REPLAY_PHASES = frozenset({"disables", "tenants", "manifests", "tombstones", "held"})
 # ReplayCursor fields (deny_unknown_fields there) and their JSON types.
 CURSOR_FIELDS = {"since_ms": int, "phase": str, "after": str, "extent": int, "name": str,
-                 "run_ms": int, "held_unchecked": int}
+                 "run_ms": int, "held_unchecked": int, "records": str}
 CURSOR_REQUIRED = frozenset({"since_ms", "phase", "after", "extent", "run_ms"})
 CURSOR_RANGE = {"since_ms": (-(1 << 63), 1 << 63), "run_ms": (-(1 << 63), 1 << 63),
                 "extent": (0, 1 << 32), "held_unchecked": (0, 1 << 63)}
@@ -1151,7 +1151,8 @@ def well_formed_cursor(cursor):
             return False
         if k in CURSOR_RANGE and not CURSOR_RANGE[k][0] <= v < CURSOR_RANGE[k][1]:
             return False
-    return cursor["phase"] in REPLAY_PHASES
+    return (cursor["phase"] in REPLAY_PHASES
+            and cursor.get("records", "empty") in {"empty", "all_unreadable", "opened"})
 
 
 def finding_id(k, item):

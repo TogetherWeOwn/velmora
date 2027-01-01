@@ -511,6 +511,7 @@ pub const MAX_REPLAY_PAGE: u32 = 500;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TenantPage {
     pub listed: u32,
+    pub opened: bool,
     pub inserted: u32,
     pub conflicts: Vec<String>,
     pub next: Option<String>,
@@ -558,6 +559,7 @@ pub async fn replay_disables_page<C: Catalog, B: BlobStore, K: Kek>(
         catalog
             .mgmt_token_disable(&DisableRecorded { record })
             .await?;
+        page.opened = true;
         page.inserted += 1;
     }
     Ok(page)
@@ -589,6 +591,7 @@ pub async fn replay_tenants_page<C: Catalog, B: BlobStore, K: Kek>(
         let record = read_tenant_record(safety, kek, id)
             .await?
             .ok_or(BridgeError::Invalid("tenant record is missing"))?;
+        page.opened = true;
         if let Some(external_ref) = present.get(id) {
             if *external_ref != record.external_ref {
                 page.conflicts.push(id.clone());

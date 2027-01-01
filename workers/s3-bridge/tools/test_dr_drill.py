@@ -1123,6 +1123,9 @@ class ReplayTest(unittest.TestCase):
                         report(next=None, unchecked_total=-1)):
                 self.assertEqual(end(bad), (1, None))
 
+            for records in ("empty", "all_unreadable", "opened"):
+                self.assertTrue(dr_drill.well_formed_cursor(cursor(records=records)))
+            self.assertFalse(dr_drill.well_formed_cursor(cursor(records="unknown")))
             # Multi-page held scan carries held_unchecked across pages.
             page1 = report(held_checked=2, held_missing_total=3, held_missing=["e1", "e2", "e3"],
                            next=cursor(phase="held", held_unchecked=3))

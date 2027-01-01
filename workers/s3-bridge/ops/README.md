@@ -743,6 +743,10 @@ and then exit 1. Check the Worker's logs and restore state first.
           the procedure with maintenance on.
         - Exit 4 on the first of two passes also requires readback after
           the final replay if unchecked extents remain.
+        - On a `409 OperationAborted` naming the KEK, keep maintenance
+          on and traffic stopped. Restore the required key versions as
+          in step 4, discard the cursor and restart the failed replay
+          from the same restore point.
         - Anything else stops the procedure with maintenance on, after
           the first replay as after the last: a `409` with
           `tenant_conflicts`, exit status 3, or any other damage.
@@ -786,8 +790,20 @@ and then exit 1. Check the Worker's logs and restore state first.
    deploy that switches maintenance off too early still answers 503.
 3. If the Worker secret is gone too: `ops/kek-restore.sh <escrow file>`.
 4. `VELMORA_ADMIN_TOKEN_FILE=<file> ops/catalog-replay.sh <base-url> <restore point>`.
-   It prints the counts. Exit status 2 means damage was found: read the
-   lists before going on. This replay settles deletes that were under way
+
+   If the Worker answers `409 OperationAborted` and names the KEK, leave
+   `MAINTENANCE = "restore"` in place. Keep external traffic stopped.
+   The Worker could not open any recovery records, could not authenticate
+   tenant state, or lacks a required KEK version. `replay_unfinished`
+   stays `true` and the catalogue still refuses writes with 503.
+
+   Restore all required KEK versions from the correct escrow file with
+   `ops/kek-restore.sh <escrow file>`. Check `VELMORA_KEK_ACTIVE` on the
+   restore Worker. Discard the old cursor. Start a new replay with the
+   same command and restore point. Keep maintenance on through step 5.
+
+   The script prints the counts. If it exits with status 2, review the
+   damage lists before going on. This replay settles deletes that were under way
    and writes that to the safety bucket. A Worker with
    `SAFETY_READ_ONLY = "on"` refuses it with a 409: that mode is for
    drills, so remove the variable for a restore. For a copy older than 30

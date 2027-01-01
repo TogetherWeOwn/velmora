@@ -82,7 +82,7 @@ damaged: 503 ServiceUnavailable
 ";
 
 const WRONG_KEK: &str = "\
-catalogue: level
+catalogue: rolled back, replay unfinished
 owner: 500 InternalError
 reader: 500 InternalError
 revoked: refused
@@ -97,7 +97,7 @@ damaged: 500 InternalError
 ";
 
 const STOPPED: &str = "\
-catalogue: replay unfinished
+catalogue: rolled back, replay unfinished
 owner: read, writes closed
 reader: read
 revoked: refused
@@ -295,15 +295,14 @@ struct Replayed {
     damaged: Vec<String>,
 }
 
-/// `Err` holds the body to send again.
-async fn replay(rig: &Rig, mut body: Value) -> std::result::Result<Replayed, Value> {
+/// `Err` holds the last request and the refusal.
+async fn replay(rig: &Rig, mut body: Value) -> std::result::Result<Replayed, (Value, Resp)> {
     let mut found = Replayed::default();
     loop {
         let sent = body.to_string();
         let resp = admin(rig, Method::Post, "/restore", sent.as_bytes()).await;
         if resp.status != 200 {
-            resp.expect(500);
-            return Err(body);
+            return Err((body, resp));
         }
         let mut step: Value = serde_json::from_slice(&resp.body).unwrap();
         found.unreadable += step["unreadable"].as_array().unwrap().len();
@@ -352,25 +351,25 @@ async fn checksums_keys_and_failures_are_the_same_after_a_rollback_and_its_repla
         "the cron run sends no job"
     );
 
-    // Such a replay ends, so the status no longer says that one is due. Only
-    // maintenance and the unreadable records it lists still tell.
     bridge(&mut rig).cfg.maintenance = Maintenance::Restore;
     bridge(&mut rig).kek = TestKek::with_versions(1, &[(1, [0x33; 32])]);
-    let found = replay(&rig, from_the_start()).await.unwrap();
-    let nothing_opened = Replayed {
-        unreadable: 9,
-        damaged: vec![],
-    };
-    assert_eq!(found, nothing_opened, "8 writes and a delete");
+    let (_, refused) = replay(&rig, from_the_start()).await.unwrap_err();
+    refused.expect(409);
     assert_eq!(view(&rig).await, WRONG_KEK, "replayed with a wrong KEK");
     bridge(&mut rig).kek = TestKek::new();
-    let restored = CLOSED.replace("rolled back, replay unfinished", "level");
-    assert_eq!(view(&rig).await, restored, "the right KEK is back");
+    bridge(&mut rig).cfg.maintenance = Maintenance::Off;
+    assert_eq!(
+        view(&rig).await,
+        CLOSED,
+        "the right KEK alone cannot reopen writes"
+    );
     assert_eq!(protected(&rig), kept, "replayed with a wrong KEK");
 
+    bridge(&mut rig).cfg.maintenance = Maintenance::Restore;
     let store = &rig.bridge.safety;
     store.fail_gets.replace(Some((format!("m/{added}"), 1)));
-    let stopped = replay(&rig, from_the_start()).await.unwrap_err();
+    let (stopped, failure) = replay(&rig, from_the_start()).await.unwrap_err();
+    failure.expect(500);
     assert_eq!(view(&rig).await, STOPPED, "stopped partway");
     assert_eq!(protected(&rig), kept, "stopped partway");
     let found = replay(&rig, stopped).await.unwrap();
@@ -433,4 +432,46 @@ async fn replay_names_lost_generations_written_on_either_side_of_the_snapshot() 
     let mut found = replay(&rig, from_the_start()).await.unwrap();
     found.damaged.sort();
     assert_eq!(found.damaged, lost);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_cursor_cannot_forget_the_only_unreadable_overwrite() {
+    let mut rig = rig_selected();
+    let (_, owner) = rig.standard(BUCKET).await;
+    write(&rig, &owner, "changed-1").await;
+    snapshot(&rig);
+    write(&rig, &owner, "changed-2").await;
+    let start = json!({"since_ms": rig.now().0, "margin_ms": 0});
+    rollback(&rig);
+    bridge(&mut rig).cfg.maintenance = Maintenance::Restore;
+    bridge(&mut rig).kek = TestKek::with_versions(1, &[(1, [0x33; 32])]);
+    let first = admin(&rig, Method::Post, "/restore", start.to_string().as_bytes()).await;
+    let page: Value = serde_json::from_slice(&first.expect(200).body).unwrap();
+    assert_eq!(page["unreadable"].as_array().unwrap().len(), 1);
+    let next = &page["next"];
+    assert_eq!(next["phase"], "tombstones");
+    // A response saved by the original Worker at this same position.
+    let saved = json!({"cursor": {
+        "after": next["after"], "extent": 0, "phase": "tombstones",
+        "run_ms": next["run_ms"], "since_ms": next["since_ms"],
+    }});
+    bridge(&mut rig).kek = TestKek::new();
+    let result = replay(&rig, saved).await;
+    bridge(&mut rig).cfg.maintenance = Maintenance::Off;
+    let unfinished = status(&rig).await["replay_unfinished"].clone();
+    let put = rig.put(&owner, BUCKET, "probe", b"test").await;
+    let (_, refused) = result.unwrap_err();
+    refused.expect(409);
+    assert!(String::from_utf8_lossy(&refused.body).contains("KEK"));
+    assert_eq!(unfinished, true);
+    put.expect_writes_refused();
+
+    bridge(&mut rig).cfg.maintenance = Maintenance::Restore;
+    replay(&rig, start).await.unwrap();
+    bridge(&mut rig).cfg.maintenance = Maintenance::Off;
+    assert_eq!(
+        served(&request(&rig, &owner, Method::Get, "changed", b"").await),
+        "changed-2"
+    );
+    rig.put(&owner, BUCKET, "probe", b"test").await.expect(200);
 }
