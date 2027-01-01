@@ -1,4 +1,4 @@
-"""Signed local workerd body probes. Reads credentials from the slice's file."""
+"""Signed local workerd body and request record probes. Reads credentials from the slice's file."""
 
 from base64 import b64encode
 import configparser
@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import sys
 import time
@@ -18,11 +19,14 @@ from xml.etree import ElementTree
 import zlib
 
 
-def wait_for(log, marker):
+def wait_for(log, marker, offset=0):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if marker in log.read_text(errors="replace"):
-            return
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            lines = stream.read().decode(errors="replace").rpartition("\n")[0]
+        if marker in lines:
+            return lines
         time.sleep(0.05)
     raise AssertionError(f"workerd did not log {marker!r}")
 
@@ -81,6 +85,66 @@ def main():
             conn.putheader(name, value)
         conn.endheaders()
         return closing(conn)
+
+    vectors = json.loads((Path(__file__).parents[1] / "test/ray-ids.json").read_text())
+    ray = next(v for v in vectors if v["id"] and "-" in v["cfRay"])
+    request_id = ray["id"]
+
+    def check_record(method, op, key, *, query=(), payload=b"", object_size=None):
+        headers = {"cf-ray": ray["cfRay"], "x-e2e-record": "1"}
+        if payload:
+            headers["content-length"] = str(len(payload))
+        offset = log.stat().st_size
+        with send(method, key, headers, query=query) as conn:
+            if payload:
+                conn.send(payload)
+            response = conn.getresponse()
+            body = response.read()
+        assert response.status == 200, f"{op}: got HTTP {response.status}"
+        for header in ("x-amz-request-id", "x-amz-id-2"):
+            assert response.getheader(header) == request_id, f"{op}: {header} must be the bare ray ID"
+
+        # Stop at the end of this fetch, even if Wrangler flushes several records at once.
+        marker = "Record probe: "
+        before, _, after = wait_for(log, marker, offset).partition(marker)
+        colo, length = after.splitlines()[0].split()
+        if object_size is not None:
+            assert length == response.getheader("content-length") == str(object_size), f"{op}: wrong object length"
+        if op == "ListObjectsV2":
+            assert length == "null", "listing must exercise a buffered body without Content-Length"
+
+        # Wrangler prints one field per line and single-quotes string values.
+        records = []
+        for block in re.findall(r"^\{\n([^{}]+)^\}", before, re.MULTILINE):
+            fields = dict(re.findall(r"^ +(\w+): ([^,\n]+),?$", block, re.MULTILINE))
+            if fields.get("msg") == "'req'" and fields.get("requestId") == repr(request_id):
+                records.append(fields)
+        assert len(records) == 1, f"{op}: expected one matching request record, got {len(records)}"
+        record = records[0]
+        assert record.get("errorClass") == "null", f"{op}: unexpected error class"
+        expected = {
+            "cfRay": f"{request_id}-{colo}" if re.fullmatch("[A-Z]{3}", colo) else request_id,
+            "method": method,
+            "op": op,
+            "status": response.status,
+            "bytesIn": len(payload),
+            "bytesOut": len(body),
+            "bucketHash": hashlib.sha256(bucket.encode()).hexdigest()[:16],
+        }
+        for name, value in expected.items():
+            assert record.get(name) == repr(value), f"{op}: expected {name}={value!r}"
+        return body
+
+    listing = check_record("GET", "ListObjectsV2", "", query=[("list-type", "2")])
+    assert ElementTree.fromstring(listing).tag.endswith("ListBucketResult"), "expected a ListObjectsV2 response"
+    key, payload = "w/record", b"record probe"
+    uploaded = check_record("PUT", "PutObject", key, payload=payload)
+    assert uploaded == b"", "unexpected PUT response body"
+    head = check_record("HEAD", "HeadObject", key, object_size=len(payload))
+    assert head == b"", "unexpected HEAD response body"
+    downloaded = check_record("GET", "GetObject", key, object_size=len(payload))
+    assert downloaded == payload, "GET readback mismatch"
+    print("Record probe: verified listing, PUT, HEAD and GET bytes and request IDs")
 
     def probe(name, declared, size, *, signed, extra_headers=None):
         headers = {"x-e2e-byob": "synthetic", "x-e2e-byob-size": str(size), "content-length": "0"}
