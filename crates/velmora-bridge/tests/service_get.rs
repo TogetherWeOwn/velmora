@@ -753,6 +753,19 @@ async fn object_responses_are_sandboxed_and_unsniffed() {
             b"<script>alert(1)</script>".as_slice(),
         ),
         ("image.svg", Some("image/svg+xml"), None, b"<svg/>"),
+        (
+            "script.js",
+            Some("Text/JavaScript; charset=utf-8"),
+            None,
+            b"void 0",
+        ),
+        (
+            "legacy.js",
+            Some("application/x-javascript"),
+            None,
+            b"void 0",
+        ),
+        ("clip.mp4", Some("video/mp4"), None, b"data"),
         ("untyped", None, None, b"data"),
         ("inline", None, Some("inline"), b"data"),
     ] {
@@ -784,7 +797,7 @@ async fn object_responses_are_sandboxed_and_unsniffed() {
             response.expect(status);
             for (name, value) in [
                 ("x-content-type-options", "nosniff"),
-                ("content-security-policy", "sandbox"),
+                ("content-security-policy", "sandbox; default-src 'none'"),
             ] {
                 let values: Vec<_> = response
                     .headers
@@ -794,6 +807,11 @@ async fn object_responses_are_sandboxed_and_unsniffed() {
                     .collect();
                 assert_eq!(values, [value], "{request} {key}: {name}");
             }
+            assert_eq!(
+                response.header("cross-origin-resource-policy"),
+                key.ends_with(".js").then_some("same-origin"),
+                "{request} {key}"
+            );
             if status != 304 {
                 assert_eq!(
                     response.header("content-type"),
@@ -812,6 +830,7 @@ async fn object_responses_are_sandboxed_and_unsniffed() {
     let missing = get(&rig, &signer, "missing", &[]).await;
     missing.expect_error(404, "NoSuchKey");
     assert!(missing.header("content-security-policy").is_none());
+    assert!(missing.header("cross-origin-resource-policy").is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]

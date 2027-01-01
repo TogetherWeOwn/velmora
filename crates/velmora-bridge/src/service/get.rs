@@ -625,13 +625,48 @@ fn forbid_edge_transform(headers: &mut Vec<(String, String)>) {
     }
 }
 
-fn sandbox_object(headers: &mut Vec<(String, String)>) {
-    const SET: [(&str, &str); 2] = [
-        ("x-content-type-options", "nosniff"),
-        ("content-security-policy", "sandbox"),
-    ];
-    headers.retain(|(name, _)| !SET.iter().any(|(set, _)| name.eq_ignore_ascii_case(set)));
-    headers.extend(SET.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+// https://mimesniff.spec.whatwg.org/#javascript-mime-type
+fn javascript_type(value: &str) -> bool {
+    let essence = value.split_once(';').map_or(value, |(mime, _)| mime).trim();
+    [
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    ]
+    .iter()
+    .any(|mime| essence.eq_ignore_ascii_case(mime))
+}
+
+fn sandbox_object(headers: &mut Vec<(String, String)>, javascript: bool) {
+    for (name, value) in [
+        ("x-content-type-options", Some("nosniff")),
+        (
+            "content-security-policy",
+            Some("sandbox; default-src 'none'"),
+        ),
+        (
+            "cross-origin-resource-policy",
+            javascript.then_some("same-origin"),
+        ),
+    ] {
+        headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        if let Some(value) = value {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
 }
 
 fn directives(value: &str) -> Vec<&str> {
@@ -752,12 +787,17 @@ async fn plan<
 
     observed.record_size(generation.size);
     observed.mark_stage(if head { Stage::Other } else { Stage::Plan });
+    // A 304 omits Content-Type but must refresh the same policy as a 200.
+    let content_headers = stored_headers(&generation).ok_or_else(internal)?;
+    let javascript = content_headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("content-type") && javascript_type(value));
     let metadata = ObjectMetadata::new(
         generation.id.as_str().to_owned(),
         generation.size,
         generation.etag.clone(),
         generation.created_at.secs().0,
-        stored_headers(&generation).ok_or_else(internal)?,
+        content_headers,
         stored_checksum(&generation),
     )
     .map_err(|_| internal())?;
@@ -781,7 +821,7 @@ async fn plan<
     .map_err(s3_error)?;
     let mut headers = plan.headers;
     forbid_edge_transform(&mut headers);
-    sandbox_object(&mut headers);
+    sandbox_object(&mut headers, javascript);
     let mut resp = S3Response {
         status: plan.status,
         headers,
@@ -2974,20 +3014,30 @@ mod tests {
             ),
             ("content-disposition".to_string(), "inline".to_string()),
         ];
-        sandbox_object(&mut h);
+        sandbox_object(&mut h, false);
         fn get(h: &[(String, String)], n: &str) -> Vec<String> {
             h.iter()
                 .filter(|(k, _)| k.eq_ignore_ascii_case(n))
                 .map(|(_, v)| v.clone())
                 .collect()
         }
-        assert_eq!(get(&h, "content-security-policy"), ["sandbox"]);
+        assert_eq!(
+            get(&h, "content-security-policy"),
+            ["sandbox; default-src 'none'"]
+        );
         assert_eq!(get(&h, "x-content-type-options"), ["nosniff"]);
         assert_eq!(get(&h, "content-type"), ["text/html"]);
         assert_eq!(get(&h, "content-disposition"), ["inline"]);
-        sandbox_object(&mut h);
-        assert_eq!(get(&h, "content-security-policy"), ["sandbox"]);
+        sandbox_object(&mut h, false);
+        assert_eq!(
+            get(&h, "content-security-policy"),
+            ["sandbox; default-src 'none'"]
+        );
         assert_eq!(h.len(), 4);
+        h.push(("Cross-Origin-Resource-Policy".into(), "cross-origin".into()));
+        sandbox_object(&mut h, true);
+        sandbox_object(&mut h, true);
+        assert_eq!(get(&h, "cross-origin-resource-policy"), ["same-origin"]);
     }
 
     #[test]

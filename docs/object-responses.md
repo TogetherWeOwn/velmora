@@ -3,8 +3,7 @@
 GetObject and HeadObject answers pass through the Cloudflare edge before
 they reach the client. Two settings keep them byte-exact, with the
 `Content-Length` and the strong `ETag` that S3 clients read the size and
-the MD5 from. Two more headers keep a browser from treating an object as
-a page of the service.
+the MD5 from. Browser policy headers isolate documents opened from storage.
 
 ## `Cache-Control: no-transform` (bridge, `service/get.rs`)
 
@@ -32,26 +31,28 @@ the bytes. This is a deliberate deviation from returning the stored value
 verbatim: a client that compares HeadObject's `CacheControl` with what it
 uploaded sees the appended directive.
 
-## `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` (bridge, `service/get.rs`)
+## Browser policy on object reads (bridge, `service/get.rs`)
 
-Every object answer (`200`, `206`, `304`, and HEAD) carries both. An
-object is data, never a page of the host that serves it:
+GET and HEAD responses, including ranges and cache revalidation (`200`,
+`206`, `304`), carry these headers regardless of stored metadata.
 
-- `nosniff`: the browser takes the stored `Content-Type` as it is and does
-  not guess a more powerful one (an upload named `.jpg` that holds HTML
-  stays an image or a download).
-- `sandbox`: an object opened as a document, HTML or SVG for one, runs no
-  script, submits no form and gets an origin of its own, so it reads no
-  cookie and no storage of the serving site's origin.
+- `X-Content-Type-Options: nosniff` asks browsers to respect the declared
+  type and reject mismatched script and stylesheet types. The service
+  leaves an absent type absent. How a browser displays a download or a
+  direct navigation can vary.
+- `Content-Security-Policy: sandbox; default-src 'none'` gives a document
+  an opaque origin, disables scripts and forms, and blocks subresource
+  loads such as external images and stylesheets. A document preview
+  that depends on those resources or scripts may appear incomplete.
+- Only objects with a [JavaScript MIME type](https://mimesniff.spec.whatwg.org/#javascript-mime-type)
+  also carry `Cross-Origin-Resource-Policy: same-origin`. This prevents
+  another origin from embedding the object as a script in `no-cors` mode.
+  It leaves explicit CORS permissions and ordinary media embedding alone.
+  Pages should still restrict their script sources to trusted hosts.
 
-A stored header of either name is replaced (an object cannot store one
-today). `Content-Disposition` is left as stored, so audio and video play
-and downloads work as before. Error answers are unchanged.
-
-Known costs: a document view that needs script (a browser's built-in PDF
-viewer, for one) may not run inside a sandboxed document; downloading the
-object works. An object stored without a `Content-Type` is served without
-one, which a browser shows as text under `nosniff`.
+The bridge sets the policy even when a 304 omits the content type. It
+preserves the stored bytes, content type and disposition. Error responses
+are unchanged.
 
 ## `encodeBody: "manual"` (Worker, `workers/s3-bridge/src/http.rs`)
 
