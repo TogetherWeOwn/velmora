@@ -2,13 +2,13 @@ use std::collections::HashSet;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use velmora_mgmt_types::codes::{Code, ErrorBody, KofraMapping, TenancyMapping};
 use velmora_mgmt_types::examples::{Example, BUCKET, EXAMPLES, KEY, TENANT};
 use velmora_mgmt_types::idem::{fingerprint, TokenClass};
 use velmora_mgmt_types::ids::{self, MAX_SAFE_INTEGER};
 use velmora_mgmt_types::position::{
-    DayPosition, EventPosition, KeyPosition, NamePosition, ObjectPosition,
+    Day, DayPosition, EventPosition, KeyPosition, NamePosition, ObjectPosition,
 };
 use velmora_mgmt_types::query::{self, BucketQuery, KeyQuery, List, UsageDaysQuery};
 use velmora_mgmt_types::wire::*;
@@ -85,6 +85,40 @@ fn check_answer(ex: &Example) {
         }
         "usage_days" => {
             let p = round_trip::<Page<UsageDay>>(json);
+            assert!(!p.items.is_empty(), "usage_days example must return a day");
+            let (_, query) = ex.path.split_once('?').unwrap();
+            let after_day = UsageDaysQuery::parse(query).unwrap().after_day.unwrap();
+            for pair in p.items.windows(2) {
+                assert!(pair[0].day < pair[1].day);
+            }
+            for item in &p.items {
+                assert!(item.day > after_day);
+                assert!(
+                    item.peak_stored_bytes_measured.is_some(),
+                    "usage_days example must declare peak_stored_bytes_measured"
+                );
+                assert!(
+                    item.uploaded_bytes_measured.is_some(),
+                    "usage_days example must declare uploaded_bytes_measured"
+                );
+                if item.peak_stored_bytes_measured == Some(false) {
+                    assert_eq!(
+                        item.peak_stored_bytes, 0,
+                        "unmeasured peak_stored_bytes placeholder must be 0"
+                    );
+                }
+                if item.uploaded_bytes_measured == Some(false) {
+                    assert_eq!(
+                        item.uploaded_bytes, 0,
+                        "unmeasured uploaded_bytes placeholder must be 0"
+                    );
+                }
+            }
+            let expected_next = DayPosition {
+                day: p.items.last().unwrap().day,
+            }
+            .encode();
+            assert_eq!(p.next.as_deref(), Some(expected_next.as_str()));
             DayPosition::parse(p.next.as_deref().unwrap()).unwrap();
         }
         "usage_buckets" => {
@@ -302,22 +336,321 @@ fn an_answer_takes_a_field_it_does_not_know() {
 
 #[test]
 fn a_usage_day_tells_measured_zero_placeholder_and_unknown_apart() {
-    let old = r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#;
-    let unknown = round_trip::<UsageDay>(old);
-    assert_eq!(unknown.peak_stored_bytes_measured, None);
-    assert_eq!(unknown.uploaded_bytes_measured, None);
-    for (peak, uploaded) in [(true, true), (false, false), (true, false), (false, true)] {
-        let mut json: Value = serde_json::from_str(old).unwrap();
-        json["peak_stored_bytes_measured"] = peak.into();
-        json["uploaded_bytes_measured"] = uploaded.into();
-        assert_eq!(
-            round_trip::<UsageDay>(&json.to_string()),
-            UsageDay {
-                peak_stored_bytes_measured: Some(peak),
-                uploaded_bytes_measured: Some(uploaded),
-                ..unknown.clone()
+    let statuses = [
+        (
+            Day::new(2026, 11, 21).unwrap(),
+            "2026-11-21",
+            DayStatus::Final,
+            "final",
+            7_u64,
+            3_u64,
+        ),
+        (
+            Day::new(2026, 12, 1).unwrap(),
+            "2026-12-01",
+            DayStatus::Provisional,
+            "provisional",
+            42_u64,
+            9_u64,
+        ),
+        (
+            Day::new(2026, 11, 28).unwrap(),
+            "2026-11-28",
+            DayStatus::UnderReview,
+            "under_review",
+            0_u64,
+            0_u64,
+        ),
+    ];
+    let flags = [None, Some(false), Some(true)];
+    for (day, day_wire, status, status_wire, downloaded_bytes, requests_approx) in statuses {
+        let mut seen_days: Vec<UsageDay> = Vec::new();
+        let mut seen_wire: Vec<Value> = Vec::new();
+        for peak in flags {
+            for uploaded in flags {
+                let mut raw = Map::new();
+                raw.insert("day".into(), json!(day_wire));
+                raw.insert("status".into(), json!(status_wire));
+                raw.insert("peak_stored_bytes".into(), json!(0));
+                if let Some(measured) = peak {
+                    raw.insert("peak_stored_bytes_measured".into(), json!(measured));
+                }
+                raw.insert("uploaded_bytes".into(), json!(0));
+                if let Some(measured) = uploaded {
+                    raw.insert("uploaded_bytes_measured".into(), json!(measured));
+                }
+                raw.insert("downloaded_bytes".into(), json!(downloaded_bytes));
+                raw.insert("requests_approx".into(), json!(requests_approx));
+                let wire_value = Value::Object(raw);
+                let expected = UsageDay {
+                    day,
+                    status,
+                    peak_stored_bytes: 0,
+                    peak_stored_bytes_measured: peak,
+                    uploaded_bytes: 0,
+                    uploaded_bytes_measured: uploaded,
+                    downloaded_bytes,
+                    requests_approx,
+                };
+                let parsed = round_trip::<UsageDay>(&wire_value.to_string());
+                assert_eq!(parsed, expected);
+
+                let encoded = serde_json::to_value(&expected).unwrap();
+                let obj = encoded.as_object().unwrap();
+                assert_eq!(obj["day"], json!(day_wire));
+                assert_eq!(obj["status"], json!(status_wire));
+                assert_eq!(obj["peak_stored_bytes"], json!(0));
+                assert_eq!(obj["uploaded_bytes"], json!(0));
+                assert_eq!(obj["downloaded_bytes"], json!(downloaded_bytes));
+                assert_eq!(obj["requests_approx"], json!(requests_approx));
+                assert_eq!(
+                    obj.get("peak_stored_bytes_measured"),
+                    peak.map(Value::Bool).as_ref()
+                );
+                assert_eq!(
+                    obj.get("uploaded_bytes_measured"),
+                    uploaded.map(Value::Bool).as_ref()
+                );
+
+                assert!(!seen_days.contains(&parsed));
+                assert!(!seen_wire.contains(&encoded));
+                seen_days.push(parsed);
+                seen_wire.push(encoded);
             }
-        );
+        }
+        assert_eq!(seen_days.len(), 9);
+        assert_eq!(seen_wire.len(), 9);
+    }
+}
+
+#[test]
+fn a_usage_day_page_round_trips_historical_and_current_days_with_mixed_measurements() {
+    let historical_json = json!({
+        "items": [
+            {
+                "day": "2026-11-28",
+                "status": "under_review",
+                "peak_stored_bytes": 52_428_800_u64,
+                "peak_stored_bytes_measured": true,
+                "uploaded_bytes": 0,
+                "uploaded_bytes_measured": false,
+                "downloaded_bytes": 19,
+                "requests_approx": 4
+            },
+            {
+                "day": "2026-11-29",
+                "status": "final",
+                "peak_stored_bytes": 0,
+                "peak_stored_bytes_measured": true,
+                "uploaded_bytes": 0,
+                "downloaded_bytes": 0,
+                "requests_approx": 0
+            },
+            {
+                "day": "2026-11-30",
+                "status": "final",
+                "peak_stored_bytes": 0,
+                "uploaded_bytes": 1_048_576_u64,
+                "uploaded_bytes_measured": true,
+                "downloaded_bytes": 23,
+                "requests_approx": 2
+            }
+        ],
+        "next": "d2026-11-30"
+    });
+    let historical = round_trip::<Page<UsageDay>>(&historical_json.to_string());
+    assert_eq!(
+        historical,
+        Page {
+            items: vec![
+                UsageDay {
+                    day: Day::new(2026, 11, 28).unwrap(),
+                    status: DayStatus::UnderReview,
+                    peak_stored_bytes: 52_428_800,
+                    peak_stored_bytes_measured: Some(true),
+                    uploaded_bytes: 0,
+                    uploaded_bytes_measured: Some(false),
+                    downloaded_bytes: 19,
+                    requests_approx: 4,
+                },
+                UsageDay {
+                    day: Day::new(2026, 11, 29).unwrap(),
+                    status: DayStatus::Final,
+                    peak_stored_bytes: 0,
+                    peak_stored_bytes_measured: Some(true),
+                    uploaded_bytes: 0,
+                    uploaded_bytes_measured: None,
+                    downloaded_bytes: 0,
+                    requests_approx: 0,
+                },
+                UsageDay {
+                    day: Day::new(2026, 11, 30).unwrap(),
+                    status: DayStatus::Final,
+                    peak_stored_bytes: 0,
+                    peak_stored_bytes_measured: None,
+                    uploaded_bytes: 1_048_576,
+                    uploaded_bytes_measured: Some(true),
+                    downloaded_bytes: 23,
+                    requests_approx: 2,
+                },
+            ],
+            next: Some("d2026-11-30".into()),
+        }
+    );
+    assert_eq!(
+        DayPosition::parse(historical.next.as_deref().unwrap()),
+        Ok(DayPosition {
+            day: Day::new(2026, 11, 30).unwrap(),
+        })
+    );
+
+    let current_json = json!({
+        "items": [
+            {
+                "day": "2026-11-30",
+                "status": "final",
+                "peak_stored_bytes": 0,
+                "peak_stored_bytes_measured": false,
+                "uploaded_bytes": 0,
+                "uploaded_bytes_measured": false,
+                "downloaded_bytes": 23,
+                "requests_approx": 2
+            },
+            {
+                "day": "2026-12-01",
+                "status": "provisional",
+                "peak_stored_bytes": 8_192,
+                "peak_stored_bytes_measured": true,
+                "uploaded_bytes": 0,
+                "uploaded_bytes_measured": true,
+                "downloaded_bytes": 512,
+                "requests_approx": 11
+            }
+        ],
+        "next": null
+    });
+    let current = round_trip::<Page<UsageDay>>(&current_json.to_string());
+    assert_eq!(
+        current,
+        Page {
+            items: vec![
+                UsageDay {
+                    day: Day::new(2026, 11, 30).unwrap(),
+                    status: DayStatus::Final,
+                    peak_stored_bytes: 0,
+                    peak_stored_bytes_measured: Some(false),
+                    uploaded_bytes: 0,
+                    uploaded_bytes_measured: Some(false),
+                    downloaded_bytes: 23,
+                    requests_approx: 2,
+                },
+                UsageDay {
+                    day: Day::new(2026, 12, 1).unwrap(),
+                    status: DayStatus::Provisional,
+                    peak_stored_bytes: 8_192,
+                    peak_stored_bytes_measured: Some(true),
+                    uploaded_bytes: 0,
+                    uploaded_bytes_measured: Some(true),
+                    downloaded_bytes: 512,
+                    requests_approx: 11,
+                },
+            ],
+            next: None,
+        }
+    );
+}
+
+#[test]
+fn a_usage_day_preserves_wire_compatibility_for_unknown_null_and_invalid_fields() {
+    let final_with_extra = r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":4096,"peak_stored_bytes_measured":true,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3,"storage_class":"standard"}"#;
+    let parsed_final: UsageDay = serde_json::from_str(final_with_extra).unwrap();
+    assert_eq!(
+        parsed_final,
+        UsageDay {
+            day: Day::new(2026, 11, 21).unwrap(),
+            status: DayStatus::Final,
+            peak_stored_bytes: 4096,
+            peak_stored_bytes_measured: Some(true),
+            uploaded_bytes: 0,
+            uploaded_bytes_measured: None,
+            downloaded_bytes: 7,
+            requests_approx: 3,
+        }
+    );
+
+    let provisional_with_extra = r#"{"day":"2026-12-01","status":"provisional","peak_stored_bytes":0,"uploaded_bytes":0,"uploaded_bytes_measured":false,"downloaded_bytes":11,"requests_approx":5,"meter_version":2}"#;
+    let parsed_provisional: UsageDay = serde_json::from_str(provisional_with_extra).unwrap();
+    assert_eq!(
+        parsed_provisional,
+        UsageDay {
+            day: Day::new(2026, 12, 1).unwrap(),
+            status: DayStatus::Provisional,
+            peak_stored_bytes: 0,
+            peak_stored_bytes_measured: None,
+            uploaded_bytes: 0,
+            uploaded_bytes_measured: Some(false),
+            downloaded_bytes: 11,
+            requests_approx: 5,
+        }
+    );
+
+    for (status_wire, status, day_wire, day) in [
+        (
+            "final",
+            DayStatus::Final,
+            "2026-11-21",
+            Day::new(2026, 11, 21).unwrap(),
+        ),
+        (
+            "provisional",
+            DayStatus::Provisional,
+            "2026-12-01",
+            Day::new(2026, 12, 1).unwrap(),
+        ),
+    ] {
+        for (peak_wire, uploaded_wire, want_peak, want_uploaded) in [
+            (Value::Null, Value::Null, None, None),
+            (Value::Null, Value::Bool(true), None, Some(true)),
+            (Value::Bool(false), Value::Null, Some(false), None),
+        ] {
+            let input = json!({
+                "day": day_wire,
+                "status": status_wire,
+                "peak_stored_bytes": 0,
+                "peak_stored_bytes_measured": peak_wire,
+                "uploaded_bytes": 0,
+                "uploaded_bytes_measured": uploaded_wire,
+                "downloaded_bytes": 7,
+                "requests_approx": 3
+            });
+            let parsed: UsageDay = serde_json::from_value(input).unwrap();
+            assert_eq!(parsed.day, day);
+            assert_eq!(parsed.status, status);
+            assert_eq!(parsed.peak_stored_bytes_measured, want_peak);
+            assert_eq!(parsed.uploaded_bytes_measured, want_uploaded);
+            let encoded = serde_json::to_value(&parsed).unwrap();
+            let obj = encoded.as_object().unwrap();
+            assert_eq!(
+                obj.get("peak_stored_bytes_measured"),
+                want_peak.map(Value::Bool).as_ref()
+            );
+            assert_eq!(
+                obj.get("uploaded_bytes_measured"),
+                want_uploaded.map(Value::Bool).as_ref()
+            );
+        }
+    }
+
+    for bad in [
+        r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":null,"peak_stored_bytes_measured":false,"uploaded_bytes":0,"uploaded_bytes_measured":false,"downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"peak_stored_bytes_measured":false,"uploaded_bytes":null,"uploaded_bytes_measured":false,"downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"peak_stored_bytes_measured":"false","uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"final","peak_stored_bytes":0,"peak_stored_bytes_measured":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"provisional","peak_stored_bytes":0,"uploaded_bytes":0,"uploaded_bytes_measured":"true","downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"provisional","peak_stored_bytes":0,"uploaded_bytes":0,"uploaded_bytes_measured":1,"downloaded_bytes":7,"requests_approx":3}"#,
+        r#"{"day":"2026-11-21","status":"open","peak_stored_bytes":0,"uploaded_bytes":0,"downloaded_bytes":7,"requests_approx":3}"#,
+    ] {
+        assert!(serde_json::from_str::<UsageDay>(bad).is_err(), "{bad}");
     }
 }
 
