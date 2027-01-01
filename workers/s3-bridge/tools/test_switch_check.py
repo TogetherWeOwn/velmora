@@ -40,8 +40,8 @@ class SwitchCheckTest(unittest.TestCase):
         port: dict[str, str | None] = {**dev, **mgmt, "S3_HOSTS": "files.example.org:8443=customer"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            secrets = [{"name": f"MGMT_TOKEN_SHA256_{tier}"} for tier in ("STANDARD", "CONFIRMED")]
-            (root / "secrets").write_text(json.dumps(secrets))
+            binding_names = [{"name": f"MGMT_TOKEN_SHA256_{tier}"} for tier in ("STANDARD", "CONFIRMED")]
+            (root / "bindings.json").write_text(json.dumps(binding_names))
             cases: list[tuple[int, str, str, dict[str, str | None]]] = [
                 (2, "NEW_UNVALIDATED_SWITCH", "on", {}),
                 (2, "MGMT_ENTRY", "off", {**mgmt, "TENANT_QUOTAS": "on"}),
@@ -54,6 +54,8 @@ class SwitchCheckTest(unittest.TestCase):
                 (2, "HOT_CAP_MODE", "bogus", {}),
                 (2, "REQUIRED_BACKBONES", "1", {}),
                 (2, "POST_SOCKETS", "99", {}),
+                (2, "POST_SOCKETS", "4\x1c", {}),
+                (2, "S3_HOSTS", "intranet=legacy", {}),
                 (2, "POST_BATCH_SIZE", "6", {}),
                 (2, "COLD_SOCKETS", "9", {}),
                 (2, "SCRUB_INTERVAL_DAYS", "0", {}),
@@ -81,6 +83,7 @@ class SwitchCheckTest(unittest.TestCase):
                 (2, "RECOVERY_PREFIX", "ab/" * 22, {}),
                 (0, "SCRUB_INTERVAL_DAYS", "01", dev),
                 (0, "S3_HOSTS", str(port["S3_HOSTS"]), dev),
+                (0, "S3_HOSTS", "-local=legacy", dev),
                 (0, "MGMT_OBJECTS_PRESIGN", "true", {**mgmt, "S3_HOSTS": "files.example.org=customer"}),
                 (0, "RECOVERY_PREFIX", "ignored", dev),
                 (0, "RECOVERY_PREFIX", "-dev/", {**dev, "RECOVERY_COPY": "on"}),
@@ -110,7 +113,7 @@ class SwitchCheckTest(unittest.TestCase):
                     result = subprocess.run([
                         sys.executable, "-I", str(BRIDGE / "ops/ops_deploy.py"), "switch-check",
                         "--switch-var", key, f"--target-value={value}", "--desired-vars-json", "desired",
-                        "--serving-version-json", "serving", "--secrets-json", "secrets",
+                        "--serving-version-json", "serving", "--secrets-json", "bindings.json",
                         "--main-sha", "abc12345", "--push-run-created-at", "2026-12-23T00:00:00Z",
                         "--now-iso", "2026-12-24T00:00:00Z",
                     ], cwd=root, capture_output=True, text=True)

@@ -54,8 +54,12 @@ def _parse_s3_hosts(raw: str, primary_host: str, *, allow_ports: bool = False) -
         name, sep, port = host.partition(":")
         if sep and (not allow_ports or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535):
             raise OpsRefusal(f"invalid port in S3_HOSTS: {host!r}")
-        if len(name) > 253 or not HOST_RE.fullmatch(name):
-            raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
+        if allow_ports:
+            if not name or len(name) > 253 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-." for c in name) or ".." in name or name.startswith(".") or name.endswith("."):
+                raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
+        else:
+            if len(name) > 253 or "." not in name or not HOST_RE.fullmatch(name):
+                raise OpsRefusal(f"invalid lowercase hostname in S3_HOSTS: {host!r}")
         if cls not in ("legacy", "customer"):
             raise OpsRefusal(f"invalid host class {cls!r} for {host}")
         if host in seen:

@@ -578,7 +578,7 @@ def validate_worker_vars(
     for name, (lo, hi) in bounds.items():
         if name not in eff:
             continue
-        raw = eff[name] if not is_dev and name in SCRUB_DEPLOY_BOUNDS else eff[name].strip()
+        raw = eff[name] if not is_dev and name in SCRUB_DEPLOY_BOUNDS else eff[name].strip(" \t\r\n")
         if (not raw and name not in REQUIRED_U32) or (name == "SCRUB_FULL_INTERVAL_DAYS" and raw == "off"):
             continue
         ok, _, detail = _parse_bounded_int(raw, name, lo, hi)
