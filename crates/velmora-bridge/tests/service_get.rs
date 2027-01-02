@@ -3690,6 +3690,17 @@ async fn a_request_that_has_sent_nothing_waits_for_room_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_reader() {
+    read_beside_warm_body(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_that_waits_for_a_slot_finishes_while_the_warm_reader_stalls() {
+    read_beside_warm_body(true).await;
+}
+
+async fn read_beside_warm_body(stall: bool) {
+    use futures_util::FutureExt;
+
     let local = tokio::task::LocalSet::new();
     let test = async {
         let charge_polls = Rc::new(tokio::sync::Notify::new());
@@ -3766,10 +3777,14 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         for part in &parts[..2] {
             assert!(body.next().await.unwrap().unwrap() == *part);
         }
-        eventually("the warm body queues behind the cold read", || {
-            budget.waiting() == 2 && budget.in_use() == other.bytes()
-        })
-        .await;
+        if !stall {
+            // Ask for the next piece so the warm body competes even without read-ahead.
+            assert!(body.next().now_or_never().is_none());
+            eventually("the warm body queues behind the cold read", || {
+                budget.waiting() == 2 && budget.in_use() == other.bytes()
+            })
+            .await;
+        }
         charge_polls.notify_waiters();
         eventually("the cold read waits for a slot", || backoffs.get() == 1).await;
         for permit in held {
@@ -3777,7 +3792,28 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         }
 
         charge_polls.notify_waiters();
+        if stall {
+            eventually("the warm charge poll is over", || budget.waiting() == 0).await;
+            end_backoff.notify_one();
+            eventually("the cold read finishes first", || read.is_finished()).await;
+            assert!(read.await.unwrap() == lone);
+            for part in &parts[2..4] {
+                assert!(body.next().await.unwrap().unwrap() == *part);
+            }
+            eventually("warm read-ahead resumes", || {
+                budget.in_use() == other.bytes() + 100_000
+            })
+            .await;
+            for part in &parts[4..] {
+                assert!(body.next().await.unwrap().unwrap() == *part);
+            }
+            assert!(body.next().await.is_none());
+            assert_eq!(budget.in_use(), other.bytes());
+            assert_eq!(budget.waiting(), 0);
+            return;
+        }
         assert!(body.next().await.unwrap().unwrap() == parts[2]);
+        assert!(body.next().now_or_never().is_none());
         eventually("the fourth warm piece holds room", || {
             budget.in_use() == other.bytes() + 100_000
         })
@@ -3789,6 +3825,7 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
         .await;
         assert_eq!(budget.in_use(), other.bytes() + 100_000);
         assert!(body.next().await.unwrap().unwrap() == parts[3]);
+        assert!(body.next().now_or_never().is_none());
         eventually("the next warm piece yields to the cold read", || {
             budget.waiting() == 2 && budget.in_use() == other.bytes()
         })
@@ -3811,6 +3848,302 @@ async fn a_read_that_waits_for_a_slot_gets_its_room_beside_a_body_ahead_of_its_r
     tokio::time::timeout(std::time::Duration::from_secs(10), local.run_until(test))
         .await
         .expect("the concurrent warm and cold reads finish within ten seconds");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_read_waiting_only_for_a_slot_finishes_while_the_warm_reader_stalls() {
+    slot_backoff_beside_warm_body(WarmReader::Stalled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_a_slot_backoff_lets_the_warm_body_read_ahead() {
+    slot_backoff_beside_warm_body(WarmReader::CancelCold).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_warm_read_ahead_yields_when_a_slot_waiter_can_fit_again() {
+    slot_backoff_beside_warm_body(WarmReader::Queued).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_warm_piece_can_be_requested_during_slot_backoff() {
+    slot_backoff_beside_warm_body(WarmReader::Requested).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_warm_read_ahead_runs_when_its_working_buffer_fits_exactly() {
+    slot_backoff_beside_warm_body(WarmReader::ExactFit).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_warm_storage_yields_when_only_the_plaintext_fits_during_slot_backoff() {
+    slot_backoff_beside_warm_body(WarmReader::SlowStore).await;
+    slot_backoff_beside_warm_body(WarmReader::QueuedSlowStore).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warm_piece_prefetched_beside_a_cold_fill_yields_to_a_slot_waiter() {
+    slot_backoff_beside_warm_body(WarmReader::Prefetch).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warm_fallback_after_a_failed_fill_yields_to_a_slot_waiter() {
+    slot_backoff_beside_warm_body(WarmReader::Recover).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmReader {
+    Stalled,
+    CancelCold,
+    Queued,
+    Requested,
+    ExactFit,
+    SlowStore,
+    QueuedSlowStore,
+    Prefetch,
+    Recover,
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_yields_to_a_slot_waiter() {
+    run_slot_backoff(WarmReader::Queued, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_serves_reader_demand_during_slot_backoff() {
+    run_slot_backoff(WarmReader::Requested, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_hit_runs_ahead_when_the_warm_buffer_fits_exactly() {
+    run_slot_backoff(WarmReader::ExactFit, QueuedPiece::Filled).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_cache_miss_defers_the_provider_read_until_demand() {
+    run_slot_backoff(WarmReader::Queued, QueuedPiece::Missing).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedPiece {
+    Warm,
+    Filled,
+    Missing,
+}
+
+async fn slot_backoff_beside_warm_body(reader: WarmReader) {
+    run_slot_backoff(reader, QueuedPiece::Warm).await;
+}
+
+async fn run_slot_backoff(reader: WarmReader, piece: QueuedPiece) {
+    use futures_util::future::{select, Either};
+    use futures_util::FutureExt;
+    use tokio::sync::oneshot;
+
+    let test = async {
+        let (started, backoff) = oneshot::channel();
+        let (resume, pause) = oneshot::channel();
+        let (mut first_piece, timer) = oneshot::channel::<()>();
+        let (poll, wait) = oneshot::channel();
+        let first_poll = Cell::new(Some(wait));
+        let slot = Cell::new(Some((started, pause)));
+        let first_timer = Cell::new(Some(timer));
+        let real = real_sleeper();
+        let sleeper: Sleeper = Rc::new(move |ms| {
+            if ms == CHARGE_POLL_MS {
+                if let Some(wait) = first_poll.take() {
+                    return Box::pin(async move { wait.await.unwrap() });
+                }
+            }
+            if cold_get_backoff(ms) {
+                return match slot.take() {
+                    Some((started, pause)) => Box::pin(async move {
+                        started.send(()).unwrap();
+                        pause.await.unwrap();
+                    }),
+                    None => Box::pin(async {}),
+                };
+            }
+            if ms == PIECE_WAIT_MS {
+                if let Some(timer) = first_timer.take() {
+                    return Box::pin(async move { timer.await.unwrap() });
+                }
+            }
+            real(ms)
+        });
+        let cold = cold_rig_on(4, Some(sleeper), Some(local_spawner())).await;
+        let rig = &cold.rig;
+        let parts: Vec<_> = (0..5).map(|n| pattern(160 + n, 100_000)).collect();
+        let slices: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+        let extents = commit_parts(rig, &cold.signer, &cold.bucket, "multi", &slices).await;
+        let second = &extents[1];
+        if piece != QueuedPiece::Warm {
+            cold.post(second.generation_id.as_ref().unwrap(), second)
+                .await;
+            count_copies(rig, second, false, false).await;
+        }
+        if matches!(reader, WarmReader::Prefetch | WarmReader::Recover) {
+            let i = usize::from(reader == WarmReader::Recover);
+            let fetch = &extents[i];
+            cold.post(fetch.generation_id.as_ref().unwrap(), fetch)
+                .await;
+            count_copies(rig, fetch, false, false).await;
+            if reader == WarmReader::Recover {
+                *rig.bridge.cache.hold_put_prefix.borrow_mut() = Some(fetch.id.cache_key());
+            }
+        }
+        // Allow both working sets through the usual prefetch size check.
+        let size = if reader == WarmReader::Prefetch {
+            300_000
+        } else {
+            200_000
+        };
+        let lone = pattern(159, size);
+        let extent = cold.put_and_post("cold.bin", &lone).await;
+        evict(rig, &extent).await;
+        let held = hold_all_slots(rig).await;
+        let budget = &rig.bridge.budget;
+        let need =
+            velmora_bridge::fetch::cold_step_bytes(extent.cipher_size, rig.bridge.cfg.cold_sockets);
+        let spare = match reader {
+            WarmReader::ExactFit => {
+                100_000
+                    + velmora_bridge::crypto::cipher_span(100_000, 0, 100_000)
+                        .unwrap()
+                        .len
+            }
+            WarmReader::SlowStore | WarmReader::QueuedSlowStore | WarmReader::Recover => 100_000,
+            _ => 50_000,
+        };
+        let room = need + spare;
+        let other = budget.try_charge(budget.capacity() - room).unwrap();
+        let waits = budget.pressure().request_waits;
+        let read = Box::pin(get(rig, &cold.signer, "cold.bin", &[]));
+        let Either::Right((Ok(()), read)) = select(read, backoff).await else {
+            panic!("the cold read did not wait for a slot");
+        };
+        assert_eq!(budget.pressure().request_waits, waits);
+        assert_eq!(budget.waiting(), 0);
+        assert_eq!(budget.in_use(), other.bytes());
+        assert!(budget.try_charge_in_turn(100_000).is_some());
+        let charge = budget.charge_in_turn(100_000).now_or_never();
+        drop(charge.unwrap().unwrap());
+
+        let mut held = held;
+        if matches!(reader, WarmReader::Prefetch | WarmReader::Recover) {
+            for permit in held.drain(..) {
+                rig.bridge.catalog.release_permit(&permit).await.unwrap();
+            }
+        }
+        let cache_gets = || rig.bridge.cache.gets_under(&second.id.cache_key());
+        let before = cache_gets();
+        let connects = rig.bridge.nntp.connects();
+        let mut body = open_cold_stream(&cold, None).await;
+        assert!(body.next().await.unwrap().unwrap() == parts[0]);
+        if reader == WarmReader::Recover {
+            let cache = &rig.bridge.cache;
+            eventually("the speculative fill starts", || cache.held.get()).await;
+            rig.bridge.safety.get_delay_ms.set(5_000);
+            cache.fail_next_get.set(true);
+            *cache.hold_put_prefix.borrow_mut() = None;
+            eventually("the readback fails and the provider closes", || {
+                !cache.fail_next_get.get() && rig.bridge.nntp.live() == 0
+            })
+            .await;
+        }
+        if matches!(reader, WarmReader::SlowStore | WarmReader::QueuedSlowStore) {
+            // A speculative GET that starts now would still hold its
+            // ciphertext buffer when the cold read retries.
+            rig.bridge.safety.get_delay_ms.set(5_000);
+        }
+        let queued = matches!(
+            reader,
+            WarmReader::Queued
+                | WarmReader::Requested
+                | WarmReader::ExactFit
+                | WarmReader::QueuedSlowStore
+        );
+        if queued {
+            // Before the relay runs again, leave too little for either read.
+            let pressure = budget.try_charge(room - 150_000).unwrap();
+            eventually("warm read-ahead queues", || budget.waiting() == 1).await;
+            if reader == WarmReader::Requested {
+                assert!(body.next().now_or_never().is_none());
+            }
+            if piece == QueuedPiece::Filled {
+                warm_cache(rig, &cold.bucket, second).await;
+                count_copies(rig, second, true, false).await;
+            }
+            drop(pressure);
+        }
+        // The relay drops the send timer when it takes up the next piece.
+        first_piece.closed().await;
+        for permit in held {
+            rig.bridge.catalog.release_permit(&permit).await.unwrap();
+        }
+        if queued {
+            poll.send(()).unwrap();
+            eventually("warm charge leaves the queue", || budget.waiting() == 0).await;
+        }
+        let mut next = 1;
+        if reader == WarmReader::Requested {
+            // Demand must be served even while the cold retry is paused.
+            assert!(body.next().await.unwrap().unwrap() == parts[1]);
+            next += 1;
+        }
+        if reader == WarmReader::ExactFit {
+            eventually("the warm piece fits beside the cold read", || {
+                budget.in_use() == other.bytes() + 100_000
+            })
+            .await;
+        }
+        rig.bridge.safety.get_delay_ms.set(0);
+        let ahead = budget.in_use() - other.bytes();
+        let gets_at_retry = cache_gets() - before;
+        if piece != QueuedPiece::Warm {
+            assert_eq!(rig.bridge.nntp.connects(), connects);
+        }
+        if reader == WarmReader::CancelCold {
+            assert_eq!(ahead, 0);
+            drop(read);
+        } else {
+            // The cold read could eventually get a 200 by waiting for the
+            // warm piece to expire. It must already fit when the slots free up.
+            assert!(ahead <= spare, "warm relay held {ahead} bytes at retry");
+            resume.send(()).unwrap();
+            let resp = read.await;
+            assert_eq!(resp.status, 200, "warm relay held {ahead} bytes at retry");
+            assert!(resp.body == lone);
+        }
+        if piece != QueuedPiece::Warm {
+            assert_eq!(
+                gets_at_retry,
+                if reader == WarmReader::Queued { 0 } else { 1 }
+            );
+        }
+        // After yielding to the cold read, the relay serves one piece on
+        // demand and sees the next request before it runs ahead again.
+        for part in &parts[next..next + 2] {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
+        eventually("warm read-ahead resumes after slot backoff", || {
+            budget.in_use() == other.bytes() + 100_000
+        })
+        .await;
+        for part in &parts[next + 2..] {
+            assert!(body.next().await.unwrap().unwrap() == *part);
+        }
+        assert!(body.next().await.is_none());
+        if piece == QueuedPiece::Filled {
+            assert_eq!(cache_gets() - before, 1);
+        }
+        assert_eq!(budget.in_use(), other.bytes());
+        assert_eq!(budget.waiting(), 0);
+    };
+    tokio::task::LocalSet::new()
+        .run_until(tokio::time::timeout(HOLD_TIMEOUT, test))
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

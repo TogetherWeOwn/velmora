@@ -1239,6 +1239,24 @@ async fn body<
 
 type Item = core::result::Result<(Vec<u8>, Charge), ReadFail>;
 
+#[derive(Clone, Copy)]
+enum Demand<'a> {
+    Direct,
+    Reader(&'a Out<(Item, u64)>),
+    // The reader can still be asking for the preceding piece.
+    Prefetch,
+}
+
+impl Demand<'_> {
+    fn speculative(self) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Reader(out) => !out.is_wanted(),
+            Self::Prefetch => true,
+        }
+    }
+}
+
 enum Prepared<'a> {
     Warm((Vec<u8>, Charge)),
     Cold((Vec<u8>, Charge)),
@@ -1438,11 +1456,16 @@ async fn relay<C, B, N, J, K, T>(
     let timer = bridge.budget.sleeper();
     let can_run_ahead = out.ahead() && timer.is_some();
     let mut eager = can_run_ahead;
+    let demand = Demand::Reader(&out);
     let mut prefetched: Option<Prefetched<'_>> = None;
     for (at, piece) in todo.iter().enumerate() {
         let mut first_eligible_at = None;
         let mut read_from_usenet = false;
         loop {
+            // A speculative piece can outlive a waiter's slot backoff.
+            if prefetched.is_none() && !out.is_wanted() && cold.room.would_delay_waiter(piece.len) {
+                eager = false;
+            }
             if out.ahead() && !eager && !out.is_wanted() {
                 // Nothing is held while the reader is busy: neither a
                 // piece nor a provider slot.
@@ -1456,7 +1479,7 @@ async fn relay<C, B, N, J, K, T>(
                 prefetched.prepared
             } else {
                 let first = *first_eligible_at.get_or_insert_with(|| bridge.clock.now());
-                cold.prepare(&bucket, piece, first).await
+                cold.prepare(&bucket, piece, first, demand).await
             };
             if at == 0 {
                 // Set before the piece is sent: the headers wait for it.
@@ -1498,11 +1521,11 @@ async fn relay<C, B, N, J, K, T>(
                                 }
                                 PairResult::Failed(error, next) => {
                                     following = next;
-                                    (cold.after_fill(&bucket, piece, error).await, true)
+                                    (cold.after_fill(&bucket, piece, error, demand).await, true)
                                 }
                             }
                         }
-                        _ => (cold.settle(&bucket, piece, fill).await, true),
+                        _ => (cold.settle(&bucket, piece, fill, demand).await, true),
                     }
                 }
                 Err(error) => (Err(error), false),
@@ -1625,12 +1648,23 @@ where
             started.set(true);
             let first_eligible_at = bridge.clock.now();
             cold.mid = true;
-            let prepared = cold.prepare(bucket, next.piece, first_eligible_at).await;
+            let prepared = cold
+                .prepare(bucket, next.piece, first_eligible_at, Demand::Prefetch)
+                .await;
             let prepared = match prepared {
-                Ok(Prepared::Fill(fill)) if next.last => cold
-                    .settle(bucket, next.piece, fill)
-                    .await
-                    .map(Prepared::Cold),
+                // Do not wait for demand here: the current piece may still
+                // need this task to recover from a failed fill.
+                Err(ReadFail::Busy(Stage::Budget)) => return None,
+                Ok(Prepared::Fill(fill)) if next.last => match cold.wait(fill).await {
+                    Ok(held) => Ok(Prepared::Cold(held)),
+                    // Recover on the relay, where demand is for this piece.
+                    Err(fail) => {
+                        cold.hang_up().await;
+                        Ok(Prepared::Fill(
+                            futures_util::future::ready(Err(fail)).boxed_local(),
+                        ))
+                    }
+                },
                 other => other,
             };
             if matches!(prepared, Ok(Prepared::Cold(_)) | Err(_)) {
@@ -1865,9 +1899,12 @@ where
 {
     let mut cold = Cold::new(bridge);
     cold.fill_always = fill_always;
-    let item = match cold.prepare(bucket, piece, first_eligible_at).await {
+    let item = match cold
+        .prepare(bucket, piece, first_eligible_at, Demand::Direct)
+        .await
+    {
         Ok(Prepared::Warm(held) | Prepared::Cold(held)) => Ok(held),
-        Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill).await,
+        Ok(Prepared::Fill(fill)) => cold.settle(bucket, piece, fill, Demand::Direct).await,
         Err(error) => Err(error),
     };
     cold.hang_up().await;
@@ -2047,6 +2084,7 @@ where
         piece: &Piece,
         span: ByteSpan,
         stores: &[bool],
+        demand: Demand<'_>,
     ) -> Item {
         if stores.is_empty() {
             return Err(ReadFail::Unavailable(Fault::named("ExtentMissing")));
@@ -2055,10 +2093,28 @@ where
         let spent = Rc::clone(&self.spent);
         let all = span.len + piece.len;
         let room = Rc::clone(&self.room);
-        let work = match room.try_charge_in_turn(all) {
+        let mut work = match room.try_charge_in_turn(all) {
             Some(work) => work,
+            None if matches!(demand, Demand::Prefetch) => {
+                return Err(ReadFail::Busy(Stage::Budget))
+            }
             None => self.charge(all).await?,
         };
+        // Check at admission, including after a queue wait. The request
+        // already holds the whole working buffer, and even a temporary
+        // charge can outlast the cold retry if storage is slow.
+        if room.would_delay_waiter(0) {
+            match demand {
+                Demand::Prefetch => return Err(ReadFail::Busy(Stage::Budget)),
+                Demand::Reader(out) if !out.is_wanted() => {
+                    drop(work);
+                    self.hang_up().await;
+                    out.wanted().await;
+                    work = self.charge(all).await?;
+                }
+                _ => {}
+            }
+        }
         let found = from_r2(bridge, bucket, piece, span, stores, &spent);
         let (plain, from_cache) = self.wait(found).await.map_err(ReadFail::Unavailable)?;
         let held = retain(&room, work, plain).ok_or(ReadFail::Internal(Stage::Budget, None))?;
@@ -2078,7 +2134,7 @@ where
     /// request budget would admit the second beside the first.
     fn can_prefetch(&self, piece: &Piece) -> bool {
         let needed = cold_step_bytes(piece.extent.cipher_size, self.bridge.cfg.cold_sockets);
-        self.room.try_charge_in_turn(needed).is_some()
+        !self.room.would_delay_waiter(needed) && self.room.try_charge(needed).is_some()
     }
 
     async fn prepare<'p>(
@@ -2086,6 +2142,7 @@ where
         bucket: &'p Bucket,
         piece: &'p Piece,
         first_eligible_at: UnixMs,
+        demand: Demand<'_>,
     ) -> core::result::Result<Prepared<'p>, ReadFail>
     where
         'b: 'p,
@@ -2097,7 +2154,7 @@ where
         let frozen = bridge.catalog.is_frozen();
         let can_fill = !self.no_cold_fill && !frozen;
         let (first, skipped) = self.plan(piece);
-        let warm_failure = match self.warm(bucket, piece, span, &first).await {
+        let warm_failure = match self.warm(bucket, piece, span, &first, demand).await {
             Err(ReadFail::Unavailable(fault)) => fault,
             found => {
                 self.hang_up().await;
@@ -2125,7 +2182,30 @@ where
                 Fault::named("ColdFillReadbackUnconfirmed"),
             ))
         } else {
-            Box::pin(self.prepare_cold(bucket, piece, span, first_eligible_at)).await
+            let result = self
+                .prepare_cold(bucket, piece, span, first_eligible_at, demand)
+                .await;
+            if matches!(result, Err(ReadFail::Busy(Stage::Budget))) {
+                // A speculative cold charge yielded before any provider attempt.
+                // A cache fill during the wait might fit with just the warm buffer.
+                if self.can_recheck_cache(extent) {
+                    match self.warm(bucket, piece, span, &[true], demand).await {
+                        Err(ReadFail::Unavailable(_)) => {}
+                        hit => {
+                            self.tier = Some(ServeTier::Cold);
+                            return hit.map(Prepared::Warm);
+                        }
+                    }
+                }
+                let Demand::Reader(out) = demand else {
+                    return result;
+                };
+                out.wanted().await;
+                self.prepare_cold(bucket, piece, span, first_eligible_at, Demand::Direct)
+                    .await
+            } else {
+                result
+            }
         };
         let Err(cold_fail) = cold else {
             return cold;
@@ -2138,10 +2218,13 @@ where
             return Err(cold_fail);
         }
         self.hang_up().await;
-        match self.warm(bucket, piece, span, &skipped).await {
+        match self.warm(bucket, piece, span, &skipped, demand).await {
             Ok(held) => {
                 self.tier = Some(ServeTier::Cold);
                 Ok(Prepared::Warm(held))
+            }
+            Err(busy @ ReadFail::Busy(Stage::Budget)) if matches!(demand, Demand::Prefetch) => {
+                Err(busy)
             }
             Err(ReadFail::Unavailable(fault))
                 if matches!(cold_fail, ReadFail::Unavailable(_))
@@ -2179,6 +2262,13 @@ where
         (first, skipped)
     }
 
+    fn can_recheck_cache(&self, extent: &ExtentRow) -> bool {
+        !matches!(
+            self.wrote(extent),
+            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
+        )
+    }
+
     fn wrote(&self, extent: &ExtentRow) -> FillWrite {
         self.writes
             .borrow()
@@ -2191,9 +2281,10 @@ where
         bucket: &Bucket,
         piece: &Piece,
         fill: LocalBoxFuture<'_, Item>,
+        demand: Demand<'_>,
     ) -> Item {
         match self.wait(fill).await {
-            Err(fail) => self.after_fill(bucket, piece, fail).await,
+            Err(fail) => self.after_fill(bucket, piece, fail, demand).await,
             done => done,
         }
     }
@@ -2208,7 +2299,13 @@ where
         }
     }
 
-    async fn after_fill(&mut self, bucket: &Bucket, piece: &Piece, fail: ReadFail) -> Item {
+    async fn after_fill(
+        &mut self,
+        bucket: &Bucket,
+        piece: &Piece,
+        fail: ReadFail,
+        demand: Demand<'_>,
+    ) -> Item {
         let Some(span) = cipher_span(piece.extent.plain_size, piece.off, piece.len) else {
             return Err(fail);
         };
@@ -2218,7 +2315,7 @@ where
             return Err(fail);
         }
         self.hang_up().await;
-        match self.warm(bucket, piece, span, &stores).await {
+        match self.warm(bucket, piece, span, &stores, demand).await {
             Ok(held) => Ok(held),
             Err(_) => Err(fail),
         }
@@ -2295,12 +2392,31 @@ where
         Ok(Prepared::Cold(held))
     }
 
-    async fn prepare_cold<'p>(
+    // Construct and box the large provider future here. Otherwise the
+    // unoptimized prepare frame needs space for it at both call sites,
+    // including the retry after yielding to a slot waiter.
+    fn prepare_cold<'s, 'p>(
+        &'s mut self,
+        bucket: &'p Bucket,
+        piece: &'p Piece,
+        span: ByteSpan,
+        first_eligible_at: UnixMs,
+        demand: Demand<'s>,
+    ) -> LocalBoxFuture<'s, core::result::Result<Prepared<'p>, ReadFail>>
+    where
+        'b: 'p,
+        'p: 's,
+    {
+        Box::pin(self.prepare_cold_inner(bucket, piece, span, first_eligible_at, demand))
+    }
+
+    async fn prepare_cold_inner<'p>(
         &mut self,
         bucket: &'p Bucket,
         piece: &'p Piece,
         span: ByteSpan,
         first_eligible_at: UnixMs,
+        demand: Demand<'_>,
     ) -> core::result::Result<Prepared<'p>, ReadFail>
     where
         'b: 'p,
@@ -2378,10 +2494,11 @@ where
                     return Err(busy());
                 }
                 let pause = sleep(delay);
+                let all = need.saturating_add(rebuild);
                 if wait_stage == Stage::Budget {
-                    let all = need.saturating_add(rebuild);
                     reserved = room.charge_in_turn_until(all, pause).await.ok();
                 } else {
+                    let _waiting = (wait_stage == Stage::SlotWait).then(|| room.slot_backoff(all));
                     pause.await;
                 }
                 if bridge.clock.now() >= deadline {
@@ -2398,10 +2515,13 @@ where
                                 .await
                                 .map_err(|_| ReadFail::ColdBusy(Stage::Budget))?;
 
-                        let cached = if matches!(
-                            self.wrote(extent),
-                            FillWrite::Sent(FillStore::Cache) | FillWrite::Unread(FillStore::Cache)
-                        ) {
+                        if demand.speculative() && room.would_delay_waiter(0) {
+                            // Return both the working charge and the local turn
+                            // before checking the cache or waiting for demand.
+                            self.read_turn = None;
+                            return Err(ReadFail::Busy(Stage::Budget));
+                        }
+                        let cached = if !self.can_recheck_cache(extent) {
                             None
                         } else {
                             Spent::time(
