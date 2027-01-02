@@ -193,10 +193,18 @@ fn hot_sample(rows: &HotRows, observed_at: UnixMs) -> Option<Sample> {
     })
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounded whole units saturate at i64 limits"
+)]
+fn rounded_units(value: f64) -> i64 {
+    value.round() as i64
+}
+
 fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i64)> {
     let decimal = |value: Option<f64>| {
         value.filter(|v| v.is_finite()).map_or(HOT_NONE, |v| {
-            ((v * HOT_SCALE).round() as i64).clamp(HOT_NONE + 1, -HOT_NONE)
+            rounded_units(v * HOT_SCALE).clamp(HOT_NONE + 1, -HOT_NONE)
         })
     };
     let millis = |at: Option<UnixMs>| at.map_or(-1, |at| at.0);
@@ -204,17 +212,23 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
         ("hot_ctl_at", now.0),
         (
             "hot_ctl_reason",
-            HOT_REASONS
-                .iter()
-                .position(|&r| r == decision.reason)
-                .unwrap_or(HOT_REASONS.len()) as i64,
+            i64::try_from(
+                HOT_REASONS
+                    .iter()
+                    .position(|&r| r == decision.reason)
+                    .unwrap_or(HOT_REASONS.len()),
+            )
+            .expect("reason table index"),
         ),
         (
             "hot_ctl_step",
-            HOT_STEPS
-                .iter()
-                .position(|&s| s == decision.step)
-                .unwrap_or(0) as i64,
+            i64::try_from(
+                HOT_STEPS
+                    .iter()
+                    .position(|&s| s == decision.step)
+                    .unwrap_or(0),
+            )
+            .expect("step table index"),
         ),
         ("hot_ctl_tau", decimal(decision.tau_h)),
         ("hot_ctl_rho", decimal(decision.rho_gib_h)),
@@ -238,11 +252,14 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
                         .into_iter()
                         .chain(sample.counters.miss),
                 )
-                .map(|(k, v)| (k, v as i64)),
+                .map(|(k, v)| (k, i64::try_from(v).unwrap_or(i64::MAX))),
         );
         // Never lower, and absent reads as 0: no row until the first doubt.
         if sample.counters.unsure != 0 {
-            rows.push((HOT_SNAPSHOT_UNSURE, sample.counters.unsure as i64));
+            rows.push((
+                HOT_SNAPSHOT_UNSURE,
+                i64::try_from(sample.counters.unsure).unwrap_or(i64::MAX),
+            ));
         }
         rows.push(("hot_ctl_has_rates", i64::from(sample.rates.is_some())));
         if let Some(rates) = sample.rates {
@@ -250,7 +267,7 @@ fn hot_encode(decision: &hotctl::Decision, now: UnixMs) -> Vec<(&'static str, i6
                 HOT_RATE_KEYS
                     .into_iter()
                     .zip([rates.hit].into_iter().chain(rates.miss))
-                    .map(|(k, v)| (k, (v.round() as i64).clamp(0, -HOT_NONE))),
+                    .map(|(k, v)| (k, rounded_units(v).clamp(0, -HOT_NONE))),
             );
         }
     }
@@ -371,7 +388,9 @@ pub const SLOT_POLL_MS: u32 = 2_000;
 pub const SLOT_WAIT_CALLS: i64 = 500;
 
 pub fn slot_poll_ms(providers: usize) -> u32 {
-    let asks = (SLOT_WAIT_CALLS / (1 + 3 * providers as i64)).max(1);
+    let asks = (SLOT_WAIT_CALLS
+        / (1 + 3 * i64::try_from(providers.min(500)).expect("at most 500 calls")))
+    .max(1);
     let ms = (SLOT_WAIT_MS + asks - 1) / asks;
     u32::try_from(ms).unwrap_or(u32::MAX).max(SLOT_POLL_MS)
 }
@@ -1291,10 +1310,13 @@ where
         }
         let mut entries = hot_encode(&decision, now);
         entries.extend([
-            ("hot_ctl_cap_before", report.cap_before as i64),
-            ("hot_ctl_target_before", report.target_before as i64),
+            ("hot_ctl_cap_before", i64::try_from(report.cap_before).ok()?),
+            (
+                "hot_ctl_target_before",
+                i64::try_from(report.target_before).ok()?,
+            ),
         ]);
-        let target = decision.target as i64;
+        let target = i64::try_from(decision.target).ok()?;
         let applied = if self.cfg.hot_ctl.mode == HotCtlMode::Adaptive {
             target
         } else {

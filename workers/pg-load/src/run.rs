@@ -38,10 +38,21 @@ pub trait Runtime {
     async fn sleep(&self, duration: Duration);
 }
 
+// Rust saturates float-to-integer conversions. Keep whole milliseconds
+// after clamping negative clock deltas to zero.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "intentional floor of nonnegative milliseconds"
+)]
+fn whole_ms(ms: f64) -> u64 {
+    ms.max(0.0) as u64
+}
+
 async fn until(r: &impl Runtime, target: f64) {
     let remaining = target - r.monotonic_ms();
     if remaining > 0.0 {
-        r.sleep(Duration::from_millis(remaining.ceil() as u64))
+        r.sleep(Duration::from_millis(whole_ms(remaining.ceil())))
             .await;
     }
 }
@@ -212,7 +223,8 @@ async fn reads<C: DrillConnect, R: Runtime>(
             let scheduled = at(next);
             let op = (next % 3) as usize;
             let choices = &statements[op];
-            let selected = &choices[(next as usize / 3) % choices.len()];
+            let selected = &choices[usize::try_from((next / 3) % choices.len() as u64)
+                .expect("index below choices.len()")];
             samples[op].scheduled += 1;
             next += 1;
             active.push(async move {
@@ -373,7 +385,8 @@ async fn writes<C: PgConnect, R: Runtime>(w: Writes<'_, C, R>) -> WritesResult {
                         UnixMs(w.rt.wall_ms()),
                         || {
                             minutes[n] =
-                                Some(((w.rt.monotonic_ms() - w.start).max(0.0) as usize) / 60_000);
+                                usize::try_from(whole_ms(w.rt.monotonic_ms() - w.start) / 60_000)
+                                    .ok();
                             n += 1;
                         },
                     )
@@ -494,7 +507,7 @@ async fn sample_advisory<F: std::future::Future<Output = Result<Vec<f64>, String
     let mut samples = Vec::new();
     let mut next_tick = 0;
     while next_tick < duration / SAMPLE_MS {
-        let elapsed = (runtime.monotonic_ms() - start).max(0.0) as u64;
+        let elapsed = whole_ms(runtime.monotonic_ms() - start);
         let tick = (elapsed / SAMPLE_MS).max(next_tick);
         if tick >= duration / SAMPLE_MS {
             break;
@@ -528,7 +541,7 @@ async fn sample_advisory<F: std::future::Future<Output = Result<Vec<f64>, String
                 break;
             }
         }
-        next_tick = (dispatched_ms as u64 / SAMPLE_MS) + 1;
+        next_tick = (whole_ms(dispatched_ms) / SAMPLE_MS) + 1;
     }
     (samples, waits, error)
 }

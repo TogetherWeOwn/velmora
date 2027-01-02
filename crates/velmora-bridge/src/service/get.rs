@@ -2460,7 +2460,7 @@ where
                 let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
                     return Err(busy());
                 };
-                let delay = cold_poll_ms((now.0 as u64) ^ waiter ^ u64::from(left))
+                let delay = cold_poll_ms((now.0.cast_unsigned()) ^ waiter ^ u64::from(left))
                     .min(remaining)
                     .min(left);
                 // The timer belongs to the waiting request. Waking a
@@ -2485,7 +2485,7 @@ where
                 let sleep = bridge.budget.sleeper().ok_or_else(busy)?;
                 let now = bridge.clock.now();
                 let deadline = *retry_deadline.get_or_insert_with(|| now.plus_ms(1_750));
-                let seed = (now.0 as u64) ^ waiter.rotate_left(32) ^ u64::from(attempt);
+                let seed = (now.0.cast_unsigned()) ^ waiter.rotate_left(32) ^ u64::from(attempt);
                 let delay = cold_poll_ms(seed) * if attempt == 1 { 4 } else { 12 };
                 let Ok(remaining @ 1..) = u32::try_from(deadline.0 - now.0) else {
                     return Err(busy());

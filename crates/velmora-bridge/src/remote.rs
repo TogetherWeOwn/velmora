@@ -443,7 +443,9 @@ impl<H: HttpSend> S3Remote<H> {
                 Ok(r) => return Err(self.refused(op, &r)),
             };
             if attempt < tries {
-                let jitter = now.rem_euclid(1 + (pause / 2) as i64) as u64;
+                let jitter = now
+                    .rem_euclid(1 + i64::try_from(pause / 2).expect("half of u64 fits i64"))
+                    .unsigned_abs();
                 self.http.pause(pause + jitter).await;
                 pause *= 4;
             } else if let Some(r) = exhausted {

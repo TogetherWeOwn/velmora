@@ -970,7 +970,9 @@ impl BlobStore for MemBlobStore {
                     return Err(BridgeError::Blob("range past end".into()));
                 }
                 Ok(Some(
-                    blob.bytes[s.start as usize..s.end() as usize].to_vec(),
+                    blob.bytes[usize::try_from(s.start).expect("checked against blob length")
+                        ..usize::try_from(s.end()).expect("checked against blob length")]
+                        .to_vec(),
                 ))
             }
         }

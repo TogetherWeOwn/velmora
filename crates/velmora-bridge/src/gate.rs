@@ -1225,7 +1225,7 @@ fn first_shard(holder: &str, shards: u32) -> u32 {
     let hash = holder.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     });
-    (hash % u64::from(shards.max(1))) as u32
+    u32::try_from(hash % u64::from(shards.max(1))).expect("remainder below shard count")
 }
 
 pub const HINT_MS: i64 = 30_000;

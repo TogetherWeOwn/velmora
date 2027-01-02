@@ -180,7 +180,7 @@ pub(super) const PINNED_READ: &str = pinned_sql!("MAX", "-1");
 pub(super) const PINNED_READ_PG: &str = pinned_sql!("GREATEST", "-1::bigint");
 
 fn int(v: u64) -> SqlValue {
-    SqlValue::Int(v.min(MAX_OFFSET) as i64)
+    SqlValue::Int(i64::try_from(v.min(MAX_OFFSET)).expect("offset capped below 2^53"))
 }
 
 fn present(cols: &[SqlValue], at: usize) -> bool {

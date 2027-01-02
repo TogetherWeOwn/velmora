@@ -185,6 +185,41 @@ SWITCH_VAR_DEFAULTS: dict[str, str] = {
 }
 
 
+# A default alone does not establish that a switch has a validation rule.
+REQUIRED_U32 = {"REQUIRED_BACKBONES", "SAFETY_MIN_AGE_SECS", "VERIFY_DELAY_SECS"}
+SCRUB_DEPLOY_BOUNDS = {
+    "SCRUB_INTERVAL_DAYS": (1, 3650),
+    "SCRUB_FULL_INTERVAL_DAYS": (1, 3650),
+    "SCRUB_AGE_SAMPLE_PER_WEEK": (0, 1000),
+    "SCRUB_REPAIRS_PER_RUN": (0, 10_000),
+    "SCRUB_REPLAN_RECOVERY": (0, 8),
+}
+OPTIONAL_BOUNDS = {
+    **SCRUB_DEPLOY_BOUNDS,
+    "POST_SOCKETS": (1, 8),
+    "POST_BATCH_SIZE": (1, 5),
+    "COLD_SOCKETS": (1, 8),
+    "SCRUB_SOCKETS": (1, 8),
+    "SCRUB_EXTENTS_PER_RUN": (8, 10_000),
+    "SCRUB_RUN_SECS": (30, 290),
+    "VERIFY_ESCALATE_SECS": (60, 30 * 86400),
+    "PROPAGATION_GRACE_SECS": (0, 2**32 - 1),
+    "METRICS_SAMPLE": (1, 10_000),
+    "HOT_CAP_BYTES": (0, 2**63 - 1),
+}
+SUPPORTED_SWITCHES = REQUIRED_U32 | OPTIONAL_BOUNDS.keys() | {
+    "ENVIRONMENT", "MAINTENANCE", "SAFETY_READ_ONLY", "EVICTION", "COLD_FILL",
+    "GC_MODE", "INTENT_SWEEP", "GC_ORPHANS", "DEFER_PART_STAMPS", "PACKED_PLANS",
+    "PARITY", "REPLAY_READ_AHEAD", "RELEASE_AT_VERIFY", "SCRUB", "SCRUB_REPLAN",
+    "VERIFY_OVERLAP", "BUCKET_CORS", "BUCKET_VERSIONING", "RECOVERY_COPY",
+    "RECOVERY_COPY_PARALLEL_FRESH", "MAX_OBJECT_EXTENTS", "RECORD_LAYOUT",
+    "SERVER_SIDE_COPY", "DEV_TRUST_HTTP", "VERIFY_MODE", "CATALOG_BACKEND",
+    "D1_ROLLBACK_RETIRED", "MGMT_ENTRY", "MGMT_OBJECTS_PRESIGN", "TENANT_QUOTAS",
+    "PERMITS", "PERMIT_GATES", "PERMIT_SHARDS", "CATALOGUE_ID", "HOT_CAP_MODE",
+    "RECOVERY_PREFIX", "TENANT_STORAGE_LIMIT_BYTES", "SCRUB_CONFIRM_SECS", "S3_HOSTS",
+}
+
+
 def effective_var(vars_map: dict[str, str], name: str) -> str | None:
     raw = vars_map.get(name)
     if raw is not None and raw != "":
@@ -298,6 +333,8 @@ def check_admin_status(
 
 
 def _parse_bounded_int(raw: str, name: str, lo: int, hi: int | None = None) -> tuple[bool, int | None, str]:
+    if not re.fullmatch(r"\+?[0-9]+", raw):
+        return False, None, f"{name}={raw!r} (must be an unsigned integer)"
     try:
         val = int(raw)
     except ValueError:
@@ -324,16 +361,41 @@ def validate_worker_vars(
         val = effective_var(eff, name)
         return val.strip() if isinstance(val, str) else ""
 
-    def _explicit_trimmed(name: str) -> str | None:
-        raw = eff.get(name)
-        return raw.strip() if isinstance(raw, str) else None
+    for name in SUPPORTED_SWITCHES.intersection(eff):
+        if not isinstance(eff[name], str):
+            raise OpsRefusal(f"{name} must be a string")
 
-    env_raw = _explicit_trimmed("ENVIRONMENT")
+    env_raw = eff.get("ENVIRONMENT")
     if env_raw is not None:
         checks.append(CheckResult("environment_valid", env_raw in ("dev", "prod"), f"ENVIRONMENT={env_raw!r} (must be 'dev' or 'prod')"))
     is_dev = env_raw == "dev"
 
-    maint_raw = _explicit_trimmed("MAINTENANCE")
+    # These workflow inputs are checked before the Worker trims them.
+    if not is_dev:
+        for name in (
+            "RECOVERY_COPY", "RECOVERY_COPY_PARALLEL_FRESH", "VERIFY_MODE",
+            "RECORD_LAYOUT", "RELEASE_AT_VERIFY", "SCRUB", "EVICTION",
+            "SCRUB_REPLAN", "D1_ROLLBACK_RETIRED", "MGMT_ENTRY", "MGMT_OBJECTS_PRESIGN",
+        ):
+            if name in eff and eff[name] != eff[name].strip():
+                raise OpsRefusal(f"{name} contains surrounding whitespace")
+        if eff.get("D1_ROLLBACK_RETIRED") == "0":
+            raise OpsRefusal("production D1_ROLLBACK_RETIRED must be unset or 1")
+
+    hot_mode = _trimmed("HOT_CAP_MODE")
+    checks.append(CheckResult("hot_cap_mode_valid", hot_mode in ("", "fixed", "shadow", "adaptive"), f"HOT_CAP_MODE={hot_mode!r}"))
+
+    copying = _trimmed("RECOVERY_COPY") == "on"
+    prefix = eff.get("RECOVERY_PREFIX", "")
+    if copying or (prefix and not is_dev):
+        if is_dev:
+            valid_prefix = re.fullmatch(r"(?:[a-z0-9_-]+/)+", prefix.strip()) is not None
+        else:
+            segment = r"[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?"
+            valid_prefix = len(prefix) <= 64 and re.fullmatch(rf"(?:{segment}/)+", prefix) is not None
+        checks.append(CheckResult("recovery_prefix_valid", valid_prefix, f"RECOVERY_PREFIX={prefix!r}"))
+
+    maint_raw = eff.get("MAINTENANCE")
     if maint_raw is not None:
         checks.append(CheckResult("maintenance_valid", maint_raw in ("off", "restore"), f"MAINTENANCE={maint_raw!r} (must be 'off' or 'restore')"))
     maint_eff = maint_raw if maint_raw is not None else ""
@@ -349,7 +411,7 @@ def validate_worker_vars(
     cold_fill_raw = _trimmed("COLD_FILL")
     checks.append(CheckResult("cold_fill_valid", cold_fill_raw in ("", "reread", "always"), f"COLD_FILL={cold_fill_raw!r} (must be '', 'reread', or 'always')"))
 
-    gc_raw = _explicit_trimmed("GC_MODE")
+    gc_raw = eff.get("GC_MODE")
     if gc_raw is not None:
         checks.append(CheckResult("gc_mode_valid", gc_raw in ("off", "disposable", "full"), f"GC_MODE={gc_raw!r} (must be 'off', 'disposable', or 'full')"))
     gc_eff = gc_raw if gc_raw is not None else ""
@@ -389,6 +451,8 @@ def validate_worker_vars(
 
     raw_extents = _trimmed("MAX_OBJECT_EXTENTS") or "10000"
     try:
+        if not re.fullmatch(r"\+?[0-9]+", raw_extents):
+            raise ValueError
         max_extents = int(raw_extents)
     except ValueError as exc:
         raise OpsRefusal(f"invalid MAX_OBJECT_EXTENTS {raw_extents!r}: must be an integer") from exc
@@ -412,11 +476,11 @@ def validate_worker_vars(
     if parity_raw == "on":
         checks.append(CheckResult("parity_requires_packed_plans", packed_raw == "on", f"PARITY={parity_raw!r} PACKED_PLANS={packed_raw!r}"))
 
-    ssc_raw = _explicit_trimmed("SERVER_SIDE_COPY")
+    ssc_raw = eff.get("SERVER_SIDE_COPY")
     if ssc_raw is not None:
         checks.append(CheckResult("server_side_copy_valid", ssc_raw in ("off", "on"), f"SERVER_SIDE_COPY={ssc_raw!r} (must be 'off' or 'on')"))
 
-    dth_raw = _trimmed("DEV_TRUST_HTTP")
+    dth_raw = eff.get("DEV_TRUST_HTTP", "")
     checks.append(CheckResult("dev_trust_http_valid", dth_raw in ("", "0", "1"), f"DEV_TRUST_HTTP={dth_raw!r} (must be '', '0', or '1')"))
     if dth_raw == "1":
         checks.append(CheckResult("dev_trust_http_dev_only", is_dev, f"DEV_TRUST_HTTP='1' ENVIRONMENT={env_raw!r}"))
@@ -424,7 +488,7 @@ def validate_worker_vars(
     vm_raw = _trimmed("VERIFY_MODE")
     checks.append(CheckResult("verify_mode_valid", vm_raw in ("", "body", "light"), f"VERIFY_MODE={vm_raw!r} (must be '', 'body', or 'light')"))
 
-    cat_raw = _explicit_trimmed("CATALOG_BACKEND")
+    cat_raw = eff.get("CATALOG_BACKEND")
     if cat_raw is not None:
         checks.append(CheckResult("catalog_backend_valid", cat_raw in ("d1", "d1-frozen", "pg", "pg-frozen"), f"CATALOG_BACKEND={cat_raw!r}"))
 
@@ -463,22 +527,34 @@ def validate_worker_vars(
 
     presign_raw = _trimmed("MGMT_OBJECTS_PRESIGN")
     checks.append(CheckResult("mgmt_objects_presign_valid", presign_raw in ("", "false", "true"), f"MGMT_OBJECTS_PRESIGN={presign_raw!r} (must be '', 'false', or 'true')"))
+    from typing import cast
+    s3_hosts: list[tuple[str, str]] = []
+    if parse_s3_hosts is not None and eff.get("S3_HOSTS"):
+        s3_hosts = cast(list[tuple[str, str]], parse_s3_hosts(eff["S3_HOSTS"], eff.get("S3_HOST", "s3.example.test"), allow_ports=is_dev))
     if presign_raw == "true":
-        first_customer = None
-        if parse_s3_hosts is not None:
-            s3_hosts = parse_s3_hosts(effective_var(eff, "S3_HOSTS") or "", effective_var(eff, "S3_HOST") or "s3.example.test")
-            first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
-        has_custom_customer = first_customer is not None and first_customer != "workers.dev" and not first_customer.endswith(".workers.dev")
+        first_customer = next((h for h, cls in s3_hosts if cls == "customer"), None)
+        has_custom_customer = first_customer is not None and ":" not in first_customer and first_customer != "workers.dev" and not first_customer.endswith(".workers.dev")
         checks.append(CheckResult("presign_requires_mgmt_and_customer_domain", mgmt_raw == "on" and has_custom_customer, f"MGMT_ENTRY={mgmt_raw!r} first_customer={first_customer!r}"))
 
-    tq_raw = _trimmed("TENANT_QUOTAS")
+    tq_raw = _trimmed("TENANT_QUOTAS") if is_dev else eff.get("TENANT_QUOTAS", "")
     tq_ok = tq_raw in ("", "off", "on")
     if not tq_ok:
-        m_tq = TENANT_QUOTA_CUTOFF_RE.match(tq_raw)
-        if m_tq:
+        m_tq = TENANT_QUOTA_CUTOFF_RE.fullmatch(tq_raw)
+        if m_tq and len(m_tq.group(1)) <= 16:
             cutoff = int(m_tq.group(1))
             tq_ok = 1_000_000_000_000 <= cutoff <= SAFE_INT_MAX
     checks.append(CheckResult("tenant_quotas_valid", tq_ok, f"TENANT_QUOTAS={tq_raw!r}"))
+
+    quotas = tq_ok and tq_raw not in ("", "off")
+    if quotas:
+        backend_ok = cat_raw in ("pg", "pg-frozen") if is_dev else cat_raw == "pg" and mgmt_raw == "on"
+        checks.append(CheckResult("tenant_quotas_backend", backend_ok, f"CATALOG_BACKEND={cat_raw!r} MGMT_ENTRY={mgmt_raw!r}"))
+    if quotas or "TENANT_STORAGE_LIMIT_BYTES" in eff:
+        limit = eff.get("TENANT_STORAGE_LIMIT_BYTES", "")
+        ok, _, detail = _parse_bounded_int(limit, "TENANT_STORAGE_LIMIT_BYTES", 1, SAFE_INT_MAX)
+        if quotas and not is_dev:
+            ok = ok and bool(re.fullmatch(r"[0-9]{1,16}", limit))
+        checks.append(CheckResult("tenant_storage_limit_valid", ok, detail))
 
     permits_raw = _trimmed("PERMITS")
     checks.append(CheckResult("permits_valid", permits_raw in ("", "d1", "do"), f"PERMITS={permits_raw!r} (must be '', 'd1', or 'do')"))
@@ -489,19 +565,26 @@ def validate_worker_vars(
         ok_ps, _, det_ps = _parse_bounded_int(pshards_raw, "PERMIT_SHARDS", 1, 64)
         checks.append(CheckResult("permit_shards_valid", ok_ps, det_ps))
 
-    cid_raw = _explicit_trimmed("CATALOGUE_ID")
+    cid_raw = _trimmed("CATALOGUE_ID")
     if cid_raw:
         checks.append(CheckResult("catalogue_id_valid", bool(CATALOGUE_ID_RE.match(cid_raw)), f"CATALOGUE_ID={cid_raw!r}"))
 
-    for name, lo, hi in (
-        ("SCRUB_REPAIRS_PER_RUN", 0, 10_000),
-        ("SCRUB_REPLAN_RECOVERY", 0, 8),
-        ("SAFETY_MIN_AGE_SECS", 0, None),
-    ):
-        raw_num = _explicit_trimmed(name)
-        if raw_num:
-            ok_n, _, det_n = _parse_bounded_int(raw_num, name, lo, hi)
-            checks.append(CheckResult(f"{name.lower()}_valid", ok_n, det_n))
+    bounds: dict[str, tuple[int, int]] = {
+        **OPTIONAL_BOUNDS,
+        **{k: (0, 2**32 - 1) for k in REQUIRED_U32},
+        "REQUIRED_BACKBONES": (1 if is_dev else 2, 2**32 - 1),
+        "SCRUB_CONFIRM_SECS": (1 if is_dev else 3600, 30 * 86400),
+    }
+    for name, (lo, hi) in bounds.items():
+        if name not in eff:
+            continue
+        raw = eff[name] if not is_dev and name in SCRUB_DEPLOY_BOUNDS else eff[name].strip(" \t\r\n")
+        if (not raw and name not in REQUIRED_U32) or (name == "SCRUB_FULL_INTERVAL_DAYS" and raw == "off"):
+            continue
+        ok, _, detail = _parse_bounded_int(raw, name, lo, hi)
+        if not is_dev and name in SCRUB_DEPLOY_BOUNDS:
+            ok = ok and bool(re.fullmatch(r"0|[1-9][0-9]{0,4}", raw))
+        checks.append(CheckResult(f"{name.lower()}_valid", ok, detail))
 
     return checks
 

@@ -87,7 +87,7 @@ fn decode(row: &[SqlValue]) -> Result<(&str, CorsConfiguration)> {
         return Err(corrupt());
     }
     let configuration = CorsConfiguration::parse(doc.as_bytes()).map_err(|_| corrupt())?;
-    if configuration.rule_count() as i64 != *rules {
+    if usize::try_from(*rules).ok() != Some(configuration.rule_count()) {
         return Err(corrupt());
     }
     Ok((doc, configuration))
@@ -146,7 +146,7 @@ pub(super) async fn set<S: Sql>(
                 id,
                 text(doc),
                 text(&digest(doc)),
-                SqlValue::Int(rules as i64),
+                SqlValue::Int(i64::try_from(rules).map_err(|_| corrupt())?),
                 ms(now),
             ],
         ),

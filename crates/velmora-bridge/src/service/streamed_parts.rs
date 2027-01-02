@@ -126,7 +126,10 @@ impl<I: PlainInput> SliceStream<I> {
         if chunks == 1 {
             return self.next_piece().await;
         }
-        let mut batch = Vec::with_capacity((chunks * CIPHER_CHUNK_SIZE + HEADER_SIZE) as usize);
+        let mut batch = Vec::with_capacity(
+            usize::try_from(chunks * CIPHER_CHUNK_SIZE + HEADER_SIZE)
+                .map_err(|_| SliceError::Internal)?,
+        );
         for _ in 0..chunks {
             batch.extend_from_slice(&self.next_piece().await?);
         }

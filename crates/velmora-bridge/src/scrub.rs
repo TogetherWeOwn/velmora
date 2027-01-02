@@ -126,6 +126,7 @@ use crate::verify::{release_backbones, MISSING_BACKOFF_SECS, REVERIFY_SECS};
 
 pub const SCRUB_PAGE: u32 = 8;
 
+#[expect(clippy::cast_possible_truncation, reason = "ASK_MANY is 32")]
 const STAT_CONFIRM_COMMANDS_PER_RUN: u32 = 2 * crate::ports::ASK_MANY as u32;
 
 /// The breaker trips when at least this many extents of a run lack
@@ -709,7 +710,7 @@ where
         let mut cut = None;
         let mut order: Vec<&String> = backbones.iter().collect();
         let first = walk.token % (order.len() as u64).max(1);
-        order.rotate_left(first as usize);
+        order.rotate_left(usize::try_from(first).expect("rotation below order length"));
         let mut queues = Vec::with_capacity(order.len());
         for backbone in order {
             let due = self

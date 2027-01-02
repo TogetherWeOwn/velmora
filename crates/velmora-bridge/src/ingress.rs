@@ -1494,7 +1494,7 @@ impl SealPump {
     /// The next piece of the sealed stream. The final piece is given
     /// only by [`SealPump::end`], after the validator accepted the body.
     async fn piece(&mut self) -> Result<Vec<u8>, UploadReadError> {
-        let chunk = PLAIN_CHUNK_SIZE as usize;
+        let chunk = usize::try_from(PLAIN_CHUNK_SIZE).expect("media chunk fits wasm32");
         loop {
             let (Some(sealer), Some(validator)) = (self.sealer.as_mut(), self.validator.as_mut())
             else {

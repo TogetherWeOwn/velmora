@@ -126,7 +126,7 @@ async fn seed_group(
          'g_0000000000001'||lpad(to_hex(n),16,'0'), 'x_'||lpad(to_hex(n),26,'0'), lpad(to_hex(n),32,'0'), \
          CASE WHEN family='dispatch' THEN $5::bigint ELSE 1 END \
          FROM unnest($1::bigint[], $2::text[], $3::text[], $4::boolean[]) AS t(n,family,stage,held)",
-        &[(&n, Type::INT8_ARRAY), (&families, Type::TEXT_ARRAY), (&stages, Type::TEXT_ARRAY), (&held, Type::BOOL_ARRAY), (&(DISPATCH_KEYS as i64), Type::INT8)])
+        &[(&n, Type::INT8_ARRAY), (&families, Type::TEXT_ARRAY), (&stages, Type::TEXT_ARRAY), (&held, Type::BOOL_ARRAY), (&(i64::try_from(DISPATCH_KEYS).expect("100 dispatch keys")), Type::INT8)])
         .await.map_err(|e| sql_error("populate seed table", e))?;
     client
         .batch_execute(include_str!("seed.sql"))
@@ -434,13 +434,19 @@ pub(crate) async fn write<C: PgConnect>(
         Family::PermitsRelease => {
             cat.release_permit(&Permit {
                 provider: PROVIDER.into(),
-                slot: row.i as u32,
+                slot: u32::try_from(row.i).map_err(|_| OpError::Refused)?,
                 token: 1,
                 class: PermitClass::Background,
             })
             .await?
         }
-        Family::Gc => cat.gc_done(-(row.i as i64) - 1, now).await?,
+        Family::Gc => {
+            cat.gc_done(
+                -(i64::try_from(row.i).map_err(|_| OpError::Refused)?) - 1,
+                now,
+            )
+            .await?
+        }
         Family::Usage => {
             applied(cat.usage_recount_start(now, false, true, false).await?)?;
             count();

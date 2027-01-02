@@ -61,7 +61,9 @@ pub(super) fn list_params(owner: &str, bucket: &str, q: &ListQuery) -> Vec<SqlVa
         text(&lower),
         text(&upper),
         SqlValue::Int(i64::from(q.max_keys) + 1),
-        SqlValue::Int(q.prefix.chars().count() as i64),
+        SqlValue::Int(
+            i64::try_from(q.prefix.chars().count()).expect("bounded by addressable slice length"),
+        ),
         text(delimiter),
         text(&end),
         text("\u{1}"),

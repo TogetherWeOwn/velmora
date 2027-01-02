@@ -1284,12 +1284,12 @@ impl<'a, B: BlobStore, K: Kek> SegmentWriter<'a, B, K> {
         };
         let mut entry = SegmentEntry {
             seq: first.seq,
-            count: self.open.len() as u32,
+            count: u32::try_from(self.open.len()).expect("bounded by SEGMENT_EXTENTS"),
             plain_offset: first.plain_offset,
             plain_size: self.offset - first.plain_offset,
             sha256: Vec::new(),
         };
-        let index = self.segments.len() as u32;
+        let index = u32::try_from(self.segments.len()).expect("bounded by MAX_SEGMENTS");
         let key = self.layout.segment_key(&self.set, index);
         let segment = Segment {
             v: SEGMENTED_VERSION,

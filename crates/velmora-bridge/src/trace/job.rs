@@ -73,7 +73,7 @@ impl Activity {
 }
 
 pub(crate) fn elapsed(start: UnixMs, end: UnixMs) -> u64 {
-    end.0.saturating_sub(start.0).max(0) as u64
+    end.0.saturating_sub(start.0).max(0).unsigned_abs()
 }
 
 impl JobTrace {
